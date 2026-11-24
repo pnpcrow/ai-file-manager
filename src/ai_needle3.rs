@@ -368,6 +368,13 @@ pub struct ConflictItemAnalysis {
     pub explanation: String,
     /// Queued by a copy or move. A folder scan drops its own rows and leaves these.
     pub from_transfer: bool,
+    /// The window that queued this copy or move.
+    ///
+    /// `None` is a scan row, or a transfer that was not opened from a window.
+    /// Closing the window drops a tagged row and does not move the file.
+    /// A row with no window is left alone: guessing which window owned it
+    /// could drop another window's conflict.
+    pub queued_by: Option<usize>,
 }
 
 /// Why apply will not move or copy this conflict.
@@ -892,6 +899,41 @@ impl Needle3Engine {
         if stale {
             self.clear_pair_results();
         }
+    }
+
+    /// Copy and move rows queued by a window that is no longer open.
+    ///
+    /// Those rows are removed. Nothing is copied, moved, or applied.
+    /// A scan row, a transfer with no window, and a transfer still owned by
+    /// an open window stay, including the decision the user had picked.
+    pub fn drop_transfer_conflicts_for_closed_windows(&mut self, open: &[usize], is_ko: bool) {
+        let mut dropped = 0usize;
+        self.pending_conflicts.retain(|item| {
+            let gone = item.from_transfer && item.queued_by.is_some_and(|id| !open.contains(&id));
+            if gone {
+                dropped += 1;
+            }
+            !gone
+        });
+        if dropped == 0 {
+            return;
+        }
+        self.post_notice(Post {
+            kind: NoticeKind::ConflictScan,
+            class: NoticeClass::Attention,
+            persist: false,
+            text: if is_ko {
+                format!(
+                    "창을 닫아 대기 중이던 복사·이동 충돌 {dropped}건을 정리했습니다. 파일은 옮기지 않았습니다."
+                )
+            } else {
+                format!(
+                    "The window closed, so {dropped} pending copy or move conflict(s) were discarded. No files were moved."
+                )
+            },
+            dedup: Dedup::WhileSameText,
+            suppress: false,
+        });
     }
 
     /// The window that opened the modal is gone.
@@ -2641,6 +2683,7 @@ impl Needle3Engine {
                 confidence: 0.99,
                 explanation,
                 from_transfer: false,
+                queued_by: None,
             };
         }
 
@@ -2731,6 +2774,7 @@ impl Needle3Engine {
             confidence,
             explanation,
             from_transfer: false,
+            queued_by: None,
         }
     }
 
@@ -3228,13 +3272,20 @@ impl Needle3Engine {
             return false;
         }
         if !self.pending_conflicts.is_empty() && !self.open_modal {
-            // The opener was stored when the conflict was queued. If that
-            // window is gone, bind the window whose folder this frame is
-            // showing. Do not leave the modal open with no pin.
+            // The opener was stored when the conflict was queued. A copy or
+            // move row still names its window, so the modal stays on that
+            // window. A row with no window uses the window on screen.
             self.open_modal = true;
             self.active_tab = 2;
             if self.modal_opener.is_none() {
-                if let Some(id) = self.drawing_window {
+                let owner = self.pending_conflicts.iter().find_map(|item| {
+                    if item.from_transfer {
+                        item.queued_by
+                    } else {
+                        None
+                    }
+                });
+                if let Some(id) = owner.or(self.drawing_window) {
                     self.note_modal_opener(id);
                 }
             }

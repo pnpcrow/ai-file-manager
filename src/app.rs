@@ -1168,6 +1168,23 @@ impl AiCommanderApp {
         }
     }
 
+    /// Pending copy and move conflicts owned by a window that is no longer open.
+    ///
+    /// The rows are removed and a notice says why. No file is copied or moved.
+    /// Conflicts owned by a window that is still open stay.
+    fn drop_transfer_conflicts_for_closed_windows(&mut self) {
+        let open: Vec<usize> = self
+            .window_mgr
+            .windows
+            .iter()
+            .filter(|win| win.open)
+            .map(|win| win.window_id)
+            .collect();
+        let is_ko = self.config.language == Language::Korean;
+        self.needle3
+            .drop_transfer_conflicts_for_closed_windows(&open, is_ko);
+    }
+
     pub fn active_dir(&self, win_idx: usize) -> PathBuf {
         self.window_mgr
             .windows
@@ -1681,6 +1698,7 @@ impl AiCommanderApp {
         if !conflicts.is_empty() {
             for item in &mut conflicts {
                 item.from_transfer = true;
+                item.queued_by = opener;
             }
             self.needle3.pending_conflicts = conflicts;
             if let Some(id) = opener {
@@ -8368,6 +8386,9 @@ impl AiCommanderApp {
         self.close_quick_look_if_opener_gone();
         // The organize window's opener may be the child that just closed.
         self.drop_organize_if_opener_gone();
+        // A copy or move waiting on a window that just closed is dropped
+        // here. The file stays where it is.
+        self.drop_transfer_conflicts_for_closed_windows();
         // A result that arrived while that child was closing — by the window
         // chrome or by ✕, which only clears `open` — is judged now, after the
         // window is gone, and is not put on the screen. Records already made
@@ -26425,8 +26446,9 @@ mod organize_window_pin_tests {
             .collect()
     }
 
-    /// Closing the opener while a copy or move conflict is waiting clears the
-    /// plan. The next frame opens the modal again and binds it to the window
+    /// Closing the opener while an untagged copy or move conflict is waiting
+    /// clears the plan. The row has no window, so it is not discarded.
+    /// The next frame opens the modal again and binds it to the window
     /// whose folder is on screen, which is the root after the child is gone.
     #[test]
     fn closing_the_opener_with_a_pending_conflict_rebinds_the_modal() {
@@ -26464,6 +26486,94 @@ mod organize_window_pin_tests {
             "reopening wrote a plan before generate"
         );
         assert_eq!(app.needle3.pending_conflicts.len(), 1);
+        let _ = folders.tmp;
+    }
+
+    /// The closed window's copy and move rows are discarded. Nothing is moved.
+    /// A row queued by a window that is still open, and a scan row, stay.
+    #[test]
+    fn closing_the_opener_drops_only_its_copy_move_conflicts() {
+        let folders = folders();
+        let mut app = dual(&folders);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        let root_id = app.window_mgr.windows[0].window_id;
+        let child_id = app.window_mgr.windows[1].window_id;
+        app.execute_toolbar_action(ToolbarActionKind::AiOrganize, &ctx, 1);
+        run(&mut app, &ctx, &[]);
+
+        let mut child = transfer_conflict(&folders.a.join("a.txt"), &folders.root.join("root.txt"));
+        child.queued_by = Some(child_id);
+        let mut root = transfer_conflict(&folders.b.join("b.txt"), &folders.root.join("root.txt"));
+        root.queued_by = Some(root_id);
+        root.chosen_decision = ConflictDecision::KeepBothWithSuffix;
+        let scan = Needle3Engine::analyze_conflict(
+            &folders.root.join("root.txt"),
+            &folders.a.join("a.txt"),
+            false,
+            true,
+        );
+        app.needle3.pending_conflicts = vec![child, root, scan];
+        let a_before = std::fs::read(folders.a.join("a.txt")).unwrap();
+        let b_before = std::fs::read(folders.b.join("b.txt")).unwrap();
+        let root_before = std::fs::read(folders.root.join("root.txt")).unwrap();
+
+        run(
+            &mut app,
+            &ctx,
+            &[AiCommanderApp::secondary_viewport(child_id)],
+        );
+
+        assert!(
+            app.needle3
+                .pending_conflicts
+                .iter()
+                .all(|item| item.queued_by != Some(child_id)),
+            "the closed window's conflict stayed: {:?}",
+            app.needle3
+                .pending_conflicts
+                .iter()
+                .map(|item| item.queued_by)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(app.needle3.pending_conflicts.len(), 2);
+        let kept = app
+            .needle3
+            .pending_conflicts
+            .iter()
+            .find(|item| item.queued_by == Some(root_id))
+            .expect("the other window's conflict was removed");
+        assert!(kept.from_transfer);
+        assert_eq!(kept.chosen_decision, ConflictDecision::KeepBothWithSuffix);
+        assert!(kept.source_path.ends_with("b.txt"));
+        assert!(app
+            .needle3
+            .pending_conflicts
+            .iter()
+            .any(|item| !item.from_transfer));
+        assert_eq!(std::fs::read(folders.a.join("a.txt")).unwrap(), a_before);
+        assert_eq!(std::fs::read(folders.b.join("b.txt")).unwrap(), b_before);
+        assert_eq!(
+            std::fs::read(folders.root.join("root.txt")).unwrap(),
+            root_before
+        );
+        assert!(app.needle3.queued_notice_texts().iter().any(|text| {
+            text.contains("창을 닫아") && text.contains("옮기지 않았습니다")
+        }));
+
+        run(&mut app, &ctx, &[]);
+        assert_eq!(app.needle3.pending_conflicts.len(), 2);
+        assert!(app
+            .needle3
+            .pending_conflicts
+            .iter()
+            .any(|item| item.queued_by == Some(root_id) && item.from_transfer));
+        assert_eq!(std::fs::read(folders.a.join("a.txt")).unwrap(), a_before);
+        assert_eq!(std::fs::read(folders.b.join("b.txt")).unwrap(), b_before);
+        assert_eq!(
+            std::fs::read(folders.root.join("root.txt")).unwrap(),
+            root_before
+        );
         let _ = folders.tmp;
     }
 
