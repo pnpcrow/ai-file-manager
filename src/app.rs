@@ -27804,4 +27804,212 @@ mod conflict_pin_tests {
         assert_eq!(read(&kept), b"a-bytes");
         let _ = dirs.tmp;
     }
+
+    enum LinkMade {
+        Made,
+        #[cfg_attr(not(windows), allow(dead_code))]
+        Skip,
+    }
+
+    fn link_dir(target: &Path, link: &Path) -> LinkMade {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).expect("directory symlink");
+            LinkMade::Made
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                LinkMade::Made
+            } else {
+                LinkMade::Skip
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            LinkMade::Skip
+        }
+    }
+
+    fn link_file(target: &Path, link: &Path) -> LinkMade {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).expect("file symlink");
+            LinkMade::Made
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(target, link).is_ok() {
+                LinkMade::Made
+            } else {
+                LinkMade::Skip
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            LinkMade::Skip
+        }
+    }
+
+    fn pin_a(dirs: &Tree) -> Needle3Engine {
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        engine
+    }
+
+    /// A directory link inside A points at the root. Overwrite must not follow
+    /// it, and the row is recorded as a path through a link.
+    #[test]
+    fn overwrite_through_a_directory_link_leaves_the_outside_file() {
+        let dirs = tree();
+        let via = dirs.a.join("via");
+        if matches!(link_dir(&dirs.root, &via), LinkMade::Skip) {
+            return;
+        }
+        let mut engine = pin_a(&dirs);
+        let dest = via.join("root.txt");
+        let mut item = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &dest, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let root_before = read(&dirs.root.join("root.txt"));
+
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+
+        assert_eq!(
+            read(&dirs.root.join("root.txt")),
+            root_before,
+            "root.txt was overwritten through the directory link"
+        );
+        assert!(
+            engine
+                .pending_conflicts
+                .iter()
+                .any(|item| item.through_link),
+            "the refused row was not recorded as a path through a link"
+        );
+        let joined = engine.queued_notice_texts().join("\n");
+        assert!(
+            joined.contains("링크를 거친 경로"),
+            "the notice did not name the link: {joined}"
+        );
+        let _ = dirs.tmp;
+    }
+
+    /// A link to itself, and a two-link cycle, are refused without being followed.
+    #[test]
+    fn overwrite_through_a_link_cycle_returns_without_writing() {
+        let dirs = tree();
+        let self_link = dirs.a.join("loop");
+        let cyc_a = dirs.a.join("cyc-a");
+        let cyc_b = dirs.a.join("cyc-b");
+        if matches!(link_dir(Path::new("loop"), &self_link), LinkMade::Skip)
+            || matches!(link_dir(Path::new("cyc-b"), &cyc_a), LinkMade::Skip)
+            || matches!(link_dir(Path::new("cyc-a"), &cyc_b), LinkMade::Skip)
+        {
+            return;
+        }
+        let mut engine = pin_a(&dirs);
+        let mut self_item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &self_link.join("nope.txt"),
+            false,
+            true,
+        );
+        self_item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        let mut cycle_item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &cyc_a.join("nope.txt"),
+            false,
+            true,
+        );
+        cycle_item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![self_item, cycle_item];
+        let root_before = read(&dirs.root.join("root.txt"));
+        let a_before = read(&dirs.a.join("a.txt"));
+        let started = std::time::Instant::now();
+
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "walking the link cycle did not return"
+        );
+        assert_eq!(resolved, 0, "an overwrite through a cycle was applied");
+        assert_eq!(read(&dirs.root.join("root.txt")), root_before);
+        assert_eq!(read(&dirs.a.join("a.txt")), a_before);
+        assert!(engine
+            .pending_conflicts
+            .iter()
+            .all(|item| item.through_link));
+        assert_eq!(engine.pending_conflicts.len(), 2);
+        let _ = dirs.tmp;
+    }
+
+    /// The destination itself is a file link. Overwrite must not replace it.
+    #[test]
+    fn overwrite_of_a_file_link_is_refused() {
+        let dirs = tree();
+        let link = dirs.a.join("link.txt");
+        if matches!(
+            link_file(&dirs.root.join("root.txt"), &link),
+            LinkMade::Skip
+        ) {
+            return;
+        }
+        let mut engine = pin_a(&dirs);
+        let mut item = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &link, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let root_before = read(&dirs.root.join("root.txt"));
+
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the file link was replaced"
+        );
+        assert_eq!(read(&dirs.root.join("root.txt")), root_before);
+        assert!(
+            engine
+                .pending_conflicts
+                .iter()
+                .any(|item| item.through_link),
+            "the file link was not recorded as a path through a link"
+        );
+        let joined = engine.queued_notice_texts().join("\n");
+        assert!(
+            joined.contains("링크를 거친 경로"),
+            "the notice did not name the link: {joined}"
+        );
+        let _ = dirs.tmp;
+    }
+
+    /// A real file inside the pin is still overwritten.
+    #[test]
+    fn overwrite_of_a_real_file_inside_the_pin_still_happens() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = pin_a(&dirs);
+        let mut item = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+
+        assert!(resolved > 0, "the ordinary overwrite was refused");
+        assert_eq!(read(&kept), b"a-bytes");
+        assert!(engine
+            .pending_conflicts
+            .iter()
+            .all(|item| !item.through_link));
+        let _ = dirs.tmp;
+    }
 }

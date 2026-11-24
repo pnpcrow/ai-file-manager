@@ -407,6 +407,12 @@ pub struct ConflictItemAnalysis {
     /// the row and does not move the file. A scan cannot carry a window, and a
     /// copy or move cannot be mistaken for a scan row.
     pub tag: ConflictTag,
+    /// Apply refused this overwrite because a symlink, junction, or other
+    /// reparse point sits on the path. The link was not followed.
+    ///
+    /// This is not part of [`ConflictTag`]. The tag says where the row came
+    /// from. This says why the last apply left it in the list.
+    pub through_link: bool,
 }
 
 /// Why apply will not move or copy this conflict.
@@ -2726,6 +2732,7 @@ impl Needle3Engine {
                 confidence: 0.99,
                 explanation,
                 tag: ConflictTag::Scan,
+                through_link: false,
             };
         }
 
@@ -2816,6 +2823,7 @@ impl Needle3Engine {
             confidence,
             explanation,
             tag: ConflictTag::Scan,
+            through_link: false,
         }
     }
 
@@ -2845,21 +2853,36 @@ impl Needle3Engine {
             .unwrap_or(0)
     }
 
-    /// A scan overwrite whose destination is not under the live pin.
+    /// A scan overwrite whose destination is not under the live pin, or whose
+    /// path from the pin to the destination contains a link.
     ///
     /// A copy or move already named its own destination, so it is not this
     /// check. With no window and no broken pin, an overwrite keeps the
-    /// previous behavior.
-    fn scan_overwrite_outside_pin(&self, item: &ConflictItemAnalysis) -> bool {
+    /// previous behavior. Lexical [`path_is_under`] still runs. A link is
+    /// detected with `symlink_metadata` only and is not followed.
+    fn scan_overwrite_block(&self, item: &ConflictItemAnalysis) -> Option<PinBlock> {
         if !item.tag.is_scan() {
-            return false;
+            return None;
         }
         match &self.plan_pin {
             Some((id, folder)) if self.modal_opener == Some(*id) => {
-                !path_is_under(&item.dest_path, folder)
+                if !path_is_under(&item.dest_path, folder) {
+                    return Some(PinBlock::Outside);
+                }
+                match link_on_pin_path(folder, &item.dest_path) {
+                    LinkOnPath::ThroughLink => Some(PinBlock::ThroughLink),
+                    LinkOnPath::Unreadable => Some(PinBlock::Outside),
+                    LinkOnPath::Clear => None,
+                }
             }
-            Some(_) => true,
-            None => self.modal_opener.is_some() || self.plan_dropped,
+            Some(_) => Some(PinBlock::Outside),
+            None => {
+                if self.modal_opener.is_some() || self.plan_dropped {
+                    Some(PinBlock::Outside)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -2880,6 +2903,39 @@ impl Needle3Engine {
         });
     }
 
+    /// Pin refusals and link refusals share one notice. A pass that only
+    /// refused links names the link. A pass that only refused the pin keeps
+    /// the older sentence.
+    fn notice_refused_overwrites(&mut self, i18n: &I18n, refused_pin: usize, refused_link: usize) {
+        if refused_link == 0 {
+            self.notice_overwrite_left_alone(i18n);
+            return;
+        }
+        let mut text = if i18n.is_ko() {
+            "덮어쓰지 않았습니다. ".to_string()
+        } else {
+            "Nothing was overwritten. ".to_string()
+        };
+        if refused_pin > 0 {
+            text.push_str(&i18n.status_conflicts_outside_pin(refused_pin));
+            text.push(' ');
+        }
+        text.push_str(&i18n.status_conflicts_through_link(refused_link));
+        if i18n.is_ko() {
+            text.push_str(" 파일은 그대로입니다.");
+        } else {
+            text.push_str(" The files were left as they are.");
+        }
+        self.post_notice(Post {
+            kind: NoticeKind::ConflictResolved,
+            class: NoticeClass::Attention,
+            persist: false,
+            text,
+            dedup: Dedup::WhileSameText,
+            suppress: false,
+        });
+    }
+
     pub fn apply_conflict_resolutions(&mut self, i18n: &I18n) -> usize {
         let mut resolved = 0usize;
         let mut skipped_changed = 0usize;
@@ -2888,9 +2944,30 @@ impl Needle3Engine {
         let mut failures = Vec::new();
         let mut put_back = Vec::new();
         let mut refused_pin = 0usize;
+        let mut refused_link = 0usize;
         let items = std::mem::take(&mut self.pending_conflicts);
 
-        for item in items {
+        for mut item in items {
+            // A scan overwrite is judged before the stamp check. A link cycle
+            // cannot be stated, and that must be recorded as a link rather
+            // than as a missing file id. The check is still the last decision
+            // before the write. Links are not followed.
+            if item.chosen_decision == ConflictDecision::OverwriteWithSource {
+                match self.scan_overwrite_block(&item) {
+                    Some(PinBlock::ThroughLink) => {
+                        refused_link += 1;
+                        item.through_link = true;
+                        put_back.push(item);
+                        continue;
+                    }
+                    Some(PinBlock::Outside) => {
+                        refused_pin += 1;
+                        put_back.push(item);
+                        continue;
+                    }
+                    None => {}
+                }
+            }
             // Skip was chosen on purpose. A file that changed while this dialog
             // was open is not moved or copied, and `move_path` itself still
             // replaces a destination when called directly.
@@ -2923,14 +3000,6 @@ impl Needle3Engine {
                     resolved += 1;
                 }
                 ConflictDecision::OverwriteWithSource => {
-                    // A scan has no undo. The copy must not land outside the
-                    // pinned folder, including after the pin breaks. Checked
-                    // immediately before the write.
-                    if self.scan_overwrite_outside_pin(&item) {
-                        refused_pin += 1;
-                        put_back.push(item);
-                        continue;
-                    }
                     let res = if item.is_move_op {
                         move_path(&item.source_path, &item.dest_path)
                     } else {
@@ -2985,16 +3054,16 @@ impl Needle3Engine {
             }
         }
 
-        // Every row was a scan overwrite the pin would not allow. Nothing was
+        // Every refused overwrite was blocked before a write. Nothing was
         // copied or moved, and the rows stay so the choice is still visible.
-        if refused_pin > 0
+        if (refused_pin > 0 || refused_link > 0)
             && resolved == 0
             && skipped_changed == 0
             && skipped_unidentified == 0
             && failures.is_empty()
         {
             self.pending_conflicts = put_back;
-            self.notice_overwrite_left_alone(i18n);
+            self.notice_refused_overwrites(i18n, refused_pin, refused_link);
             return 0;
         }
 
@@ -3021,6 +3090,15 @@ impl Needle3Engine {
                 text.push(' ');
             }
             text.push_str(&i18n.status_conflicts_outside_pin(refused_pin));
+            if failed_names.is_empty() {
+                class = NoticeClass::Attention;
+            }
+        }
+        if refused_link > 0 {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&i18n.status_conflicts_through_link(refused_link));
             if failed_names.is_empty() {
                 class = NoticeClass::Attention;
             }
@@ -5442,6 +5520,128 @@ fn component_eq(left: Component<'_>, right: Component<'_>) -> bool {
     {
         left == right
     }
+}
+
+/// Why a scan overwrite was not written.
+enum PinBlock {
+    Outside,
+    ThroughLink,
+}
+
+/// What `lstat` found between the pin and the destination.
+enum LinkOnPath {
+    /// No link, and every component except a missing final name could be stated.
+    Clear,
+    /// A symlink, junction, or other reparse point. It was not followed.
+    ThroughLink,
+    /// `lstat` failed somewhere other than a missing final name.
+    Unreadable,
+}
+
+enum PinStep {
+    Dot,
+    DotDot,
+    Name(std::ffi::OsString),
+}
+
+/// Components of `dest` after the pinned folder, in the path as given.
+///
+/// `..` stays in the list. It is not folded away here, so a link that a later
+/// `..` would lexically cancel is still visible. `None` means `dest` never
+/// passed through `folder` as a prefix, which the caller treats as unreadable.
+fn steps_after_pin(folder: &Path, dest: &Path) -> Option<Vec<PinStep>> {
+    let mut acc = PathBuf::new();
+    let comps: Vec<Component<'_>> = dest.components().collect();
+    for (index, component) in comps.iter().copied().enumerate() {
+        push_plain(&mut acc, component);
+        if !paths_equal(&acc, folder) {
+            continue;
+        }
+        let mut steps = Vec::new();
+        for component in comps.iter().copied().skip(index + 1) {
+            match component {
+                Component::CurDir => steps.push(PinStep::Dot),
+                Component::ParentDir => steps.push(PinStep::DotDot),
+                Component::Normal(name) => steps.push(PinStep::Name(name.to_os_string())),
+                Component::Prefix(_) | Component::RootDir => return None,
+            }
+        }
+        return Some(steps);
+    }
+    None
+}
+
+fn push_plain(out: &mut PathBuf, component: Component<'_>) {
+    match component {
+        Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+        Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
+        Component::CurDir => {}
+        Component::ParentDir => {
+            out.pop();
+        }
+        Component::Normal(part) => out.push(part),
+    }
+}
+
+/// A symlink, or on Windows a junction or any other reparse point.
+fn metadata_is_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// `lstat` each component from `folder` through `dest`.
+///
+/// The next component is stated only after the one before it was a real
+/// directory. A link stops the walk, so a cycle is never opened.
+fn link_on_pin_path(folder: &Path, dest: &Path) -> LinkOnPath {
+    match std::fs::symlink_metadata(folder) {
+        Err(_) => return LinkOnPath::Unreadable,
+        Ok(meta) if metadata_is_link(&meta) => return LinkOnPath::ThroughLink,
+        Ok(_) => {}
+    }
+    let Some(steps) = steps_after_pin(folder, dest) else {
+        return LinkOnPath::Unreadable;
+    };
+    let mut cursor = folder.to_path_buf();
+    for (index, step) in steps.iter().enumerate() {
+        let last = index + 1 == steps.len();
+        match step {
+            PinStep::Dot => {}
+            PinStep::DotDot => {
+                if !cursor.pop() {
+                    return LinkOnPath::Unreadable;
+                }
+                match std::fs::symlink_metadata(&cursor) {
+                    Err(_) => return LinkOnPath::Unreadable,
+                    Ok(meta) if metadata_is_link(&meta) => return LinkOnPath::ThroughLink,
+                    Ok(_) => {}
+                }
+            }
+            PinStep::Name(name) => {
+                let next = cursor.join(name);
+                match std::fs::symlink_metadata(&next) {
+                    Err(err) if last && err.kind() == std::io::ErrorKind::NotFound => {
+                        return LinkOnPath::Clear;
+                    }
+                    Err(_) => return LinkOnPath::Unreadable,
+                    Ok(meta) if metadata_is_link(&meta) => return LinkOnPath::ThroughLink,
+                    Ok(_) => cursor = next,
+                }
+            }
+        }
+    }
+    LinkOnPath::Clear
 }
 
 /// The file sits directly in `folder`. A scan looks at one folder's listing.

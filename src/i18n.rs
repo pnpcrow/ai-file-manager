@@ -1928,6 +1928,29 @@ impl I18n {
         }
     }
 
+    /// Scan overwrites left in place because a link sits on the path.
+    ///
+    /// The link is not followed. The count is separate from
+    /// [`Self::status_conflicts_outside_pin`].
+    pub fn status_conflicts_through_link(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("링크를 거친 경로라 덮어쓰지 않은 항목 {n}건"),
+            Language::English => {
+                format!("Left {n} overwrite(s) unchanged because the path goes through a link")
+            }
+            Language::Japanese => {
+                format!("リンクを経由する経路のため上書きしなかった項目 {n} 件")
+            }
+            Language::ChineseSimplified => format!("因路径经过链接而未覆盖 {n} 项"),
+            Language::Spanish => {
+                format!("{n} sobrescritura(s) sin cambiar porque la ruta pasa por un enlace")
+            }
+            Language::German => format!(
+                "{n} Überschreibung(en) unverändert gelassen, weil der Pfad über einen Link führt"
+            ),
+        }
+    }
+
     /// Conflict apply finished, and every chosen action ran.
     pub fn status_conflicts_resolved(&self, n: usize) -> String {
         match self.lang {
@@ -3697,6 +3720,14 @@ mod u2_tests {
             "1 sobrescritura(s) sin cambiar porque están fuera de la carpeta de esta ventana, o la carpeta cambió",
             "1 Überschreibung(en) unverändert gelassen, weil sie außerhalb des Ordners dieses Fensters liegen oder der Ordner sich geändert hat",
         ];
+        let through_link = [
+            "링크를 거친 경로라 덮어쓰지 않은 항목 1건",
+            "Left 1 overwrite(s) unchanged because the path goes through a link",
+            "リンクを経由する経路のため上書きしなかった項目 1 件",
+            "因路径经过链接而未覆盖 1 项",
+            "1 sobrescritura(s) sin cambiar porque la ruta pasa por un enlace",
+            "1 Überschreibung(en) unverändert gelassen, weil der Pfad über einen Link führt",
+        ];
         for (index, lang) in ALL.iter().enumerate() {
             let i18n = I18n::new(*lang);
             assert_eq!(
@@ -3718,6 +3749,11 @@ mod u2_tests {
             assert_eq!(
                 i18n.status_conflicts_outside_pin(1),
                 outside[index],
+                "{lang:?}"
+            );
+            assert_eq!(
+                i18n.status_conflicts_through_link(1),
+                through_link[index],
                 "{lang:?}"
             );
             assert!(changed[index].contains('2'), "{lang:?}");
