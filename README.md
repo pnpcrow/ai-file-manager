@@ -64,6 +64,12 @@
 
 ---
 
+## 메뉴 키 (Menu key)
+
+키보드의 메뉴 키(Apps)는 Shift+F10과 같습니다. 선택이 있으면 그 행의 메뉴가 열리고, 선택이 없으면 현재 폴더의 배경 메뉴가 열립니다. Windows에서는 창 서브클래스로 `VK_APPS`를 읽고, Linux X11에서는 앱이 이미 쓰는 `x11rb`로 별도의 X 연결을 열어 Menu 키심을 읽습니다. 그 연결은 winit의 소켓을 읽지 않습니다. Wayland에서는 이 키를 받지 않습니다. 앱은 오류 없이 그대로 동작하고, Shift+F10은 그대로 쓸 수 있습니다.
+
+The keyboard Menu (Apps) key does the same thing as Shift+F10: the highlighted row's menu when something is selected, otherwise the current folder's background menu. Windows reads `VK_APPS` by subclassing the window. On Linux X11 the app reads the Menu keysym with `x11rb`, which it already uses, on a separate X connection that does not read winit's socket. Wayland does not deliver this key. The app keeps running, and Shift+F10 still works.
+
 ## 빌드 및 실행 방법 (Build & Run)
 
 ```powershell
