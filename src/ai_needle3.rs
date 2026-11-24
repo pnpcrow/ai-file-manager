@@ -366,6 +366,15 @@ pub struct ConflictItemAnalysis {
     pub chosen_decision: ConflictDecision,
     pub confidence: f32,
     pub explanation: String,
+    /// Queued by a copy or move. A folder scan drops its own rows and leaves these.
+    pub from_transfer: bool,
+    /// The window that queued this copy or move.
+    ///
+    /// `None` is a scan row, or a transfer that was not opened from a window.
+    /// Closing the window drops a tagged row and does not move the file.
+    /// A row with no window is left alone: guessing which window owned it
+    /// could drop another window's conflict.
+    pub queued_by: Option<usize>,
 }
 
 /// Why apply will not move or copy this conflict.
@@ -705,6 +714,22 @@ pub struct Needle3Engine {
     notice_backup_error: Option<String>,
     /// The window the next organize or image-name request belongs to.
     origin: Option<usize>,
+    /// The window that opened this modal. `None` when a test raised the flag
+    /// with no window. A different window replaces it and drops the old plan.
+    modal_opener: Option<usize>,
+    /// `(window_id, folder)` the organize and rename plans were built from.
+    /// Cleared when that window's active folder changes, until the next generate.
+    plan_pin: Option<(usize, PathBuf)>,
+    /// The plan was dropped. An image-name result must not rebuild it onto
+    /// whatever folder is on screen now.
+    plan_dropped: bool,
+    /// The folder `render_window` was asked to show. Rename generate uses it
+    /// when the listing has no file to take a parent from. Execute treats it
+    /// as the hint folder.
+    shown_folder: Option<PathBuf>,
+    /// The window whose folder this frame passes into [`Self::render_window`].
+    /// A conflict list that opens the modal again, with no opener, binds to this.
+    drawing_window: Option<usize>,
     /// The app sets this while a child window can still press ✕ later in the
     /// frame. A finished result is held, then shown or dropped after that press.
     pub(crate) postpone_screen: bool,
@@ -799,6 +824,11 @@ impl Default for Needle3Engine {
             notice_ko: true,
             notice_backup_error: None,
             origin: None,
+            modal_opener: None,
+            plan_pin: None,
+            plan_dropped: false,
+            shown_folder: None,
+            drawing_window: None,
             postpone_screen: false,
             held_classify: None,
             held_images: None,
@@ -822,6 +852,213 @@ impl Needle3Engine {
     /// The window the next organize or image-name request belongs to.
     pub fn set_origin(&mut self, window_id: usize) {
         self.origin = Some(window_id);
+    }
+
+    /// The window that opened the organize modal, when one did.
+    pub fn modal_opener(&self) -> Option<usize> {
+        self.modal_opener
+    }
+
+    /// The window and folder the current organize and rename plans belong to.
+    pub fn plan_pin(&self) -> Option<(usize, PathBuf)> {
+        self.plan_pin.clone()
+    }
+
+    /// `open_modal` is about to become true for `window_id`.
+    ///
+    /// Opening again from another window drops the previous plan. Copy and
+    /// move conflicts, undo, and the notice queue stay.
+    pub fn note_modal_opener(&mut self, window_id: usize) {
+        if self.modal_opener == Some(window_id) {
+            return;
+        }
+        if self.modal_opener.is_some() {
+            self.clear_pair_results();
+        }
+        self.modal_opener = Some(window_id);
+    }
+
+    /// The window whose folder [`Self::render_window`] is about to show.
+    pub fn note_drawing_window(&mut self, window_id: usize) {
+        self.drawing_window = Some(window_id);
+    }
+
+    /// The folder the last organize frame was asked to show.
+    #[cfg(test)]
+    pub fn shown_folder(&self) -> Option<&Path> {
+        self.shown_folder.as_deref()
+    }
+
+    /// The opener's active folder is no longer the folder the plan was built from.
+    /// The proposals are dropped. The modal stays, so the user can generate again.
+    pub fn break_pin_if_folder_changed(&mut self, window_id: usize, folder: &Path) {
+        let stale = self
+            .plan_pin
+            .as_ref()
+            .is_some_and(|(id, pinned)| *id != window_id || !paths_equal(pinned, folder));
+        if stale {
+            self.clear_pair_results();
+        }
+    }
+
+    /// Copy and move rows queued by a window that is no longer open.
+    ///
+    /// Those rows are removed. Nothing is copied, moved, or applied.
+    /// A scan row, a transfer with no window, and a transfer still owned by
+    /// an open window stay, including the decision the user had picked.
+    pub fn drop_transfer_conflicts_for_closed_windows(&mut self, open: &[usize], is_ko: bool) {
+        let mut dropped = 0usize;
+        self.pending_conflicts.retain(|item| {
+            let gone = item.from_transfer && item.queued_by.is_some_and(|id| !open.contains(&id));
+            if gone {
+                dropped += 1;
+            }
+            !gone
+        });
+        if dropped == 0 {
+            return;
+        }
+        self.post_notice(Post {
+            kind: NoticeKind::ConflictScan,
+            class: NoticeClass::Attention,
+            persist: false,
+            text: if is_ko {
+                format!(
+                    "창을 닫아 대기 중이던 복사·이동 충돌 {dropped}건을 정리했습니다. 파일은 옮기지 않았습니다."
+                )
+            } else {
+                format!(
+                    "The window closed, so {dropped} pending copy or move conflict(s) were discarded. No files were moved."
+                )
+            },
+            dedup: Dedup::WhileSameText,
+            suppress: false,
+        });
+    }
+
+    /// The window that opened the modal is gone.
+    pub fn drop_modal_for_closed_opener(&mut self) {
+        self.clear_pair_results();
+        self.open_modal = false;
+        self.modal_opener = None;
+    }
+
+    /// Drops the organize and rename plans. Undo, notices, conflicts, and the
+    /// rename step stack stay: those are not this plan. A running image naming
+    /// is cancelled; names already stored stay.
+    fn clear_pair_results(&mut self) {
+        self.organize_proposals.clear();
+        self.rename_proposals.clear();
+        self.rename_apply_armed = false;
+        self.organize_note = None;
+        self.organize_install_hint = false;
+        self.organize_consent_revoked = false;
+        self.cancel_organize_classify();
+        self.cancel_image_names();
+        self.held_classify = None;
+        self.plan_pin = None;
+        self.plan_dropped = true;
+    }
+
+    /// True when moving these paths would not be the pinned folder, or the
+    /// pinned folder is not the folder the window is showing.
+    ///
+    /// A plan that was never opened from a window (no opener, no pin, and the
+    /// pin was not dropped) is the engine's own plan and is left alone.
+    fn plan_left_the_hint(&self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        if self.modal_opener.is_none() && self.plan_pin.is_none() && !self.plan_dropped {
+            return false;
+        }
+        let Some((id, folder)) = &self.plan_pin else {
+            return true;
+        };
+        if self.modal_opener != Some(*id) {
+            return true;
+        }
+        let Some(hint) = &self.shown_folder else {
+            return true;
+        };
+        if !paths_equal(hint, folder) {
+            return true;
+        }
+        paths.iter().any(|path| {
+            path.parent()
+                .is_none_or(|parent| !paths_equal(parent, folder))
+        })
+    }
+
+    /// The plan is not the folder on screen. Move nothing, drop the plan, and
+    /// say so. Undo and the conflict list stay.
+    fn refuse_plan_that_left_its_folder(&mut self, is_ko: bool, paths: &[PathBuf]) -> bool {
+        if !self.plan_left_the_hint(paths) {
+            return false;
+        }
+        self.clear_pair_results();
+        self.post_notice(Post {
+            kind: NoticeKind::OrganizeBlocked,
+            class: NoticeClass::Attention,
+            persist: false,
+            text: if is_ko {
+                "지금 폴더와 다른 계획이라 파일을 옮기지 않았습니다.".to_string()
+            } else {
+                "Nothing was moved. The plan is not the current folder.".to_string()
+            },
+            dedup: Dedup::WhileSameText,
+            suppress: false,
+        });
+        true
+    }
+
+    /// Folder names on the newest organize undo, in the order the files return to.
+    fn organize_undo_folder_text(&self) -> Option<String> {
+        let batch = self.organize_undo_stack.last()?;
+        let mut folders = Vec::new();
+        for (_, orig) in batch {
+            let Some(parent) = orig.parent() else {
+                continue;
+            };
+            let text = parent.display().to_string();
+            if !folders.iter().any(|item: &String| item == &text) {
+                folders.push(text);
+            }
+        }
+        if folders.is_empty() {
+            None
+        } else {
+            Some(folders.join(", "))
+        }
+    }
+
+    fn pin_plan(&mut self, folder: &Path) {
+        let Some(window_id) = self.modal_opener else {
+            return;
+        };
+        self.plan_pin = Some((window_id, folder.to_path_buf()));
+        self.plan_dropped = false;
+    }
+
+    fn pin_from_entries(&mut self, entries: &[FileEntry]) {
+        let folder = folder_of_entries(entries)
+            .map(Path::to_path_buf)
+            .or_else(|| self.shown_folder.clone());
+        if let Some(folder) = folder {
+            self.pin_plan(&folder);
+        }
+    }
+
+    /// A finished image naming may refresh the rename preview only while the
+    /// plan is still the pinned folder. A dropped plan is not rebuilt here.
+    fn auto_rename_refresh_allowed(&self, entries: &[FileEntry]) -> bool {
+        if self.plan_dropped {
+            return false;
+        }
+        let Some((_, folder)) = &self.plan_pin else {
+            return self.modal_opener.is_none();
+        };
+        folder_of_entries(entries).is_some_and(|dir| paths_equal(dir, folder))
     }
 
     /// Windows that are still open. A tagged result is shown only when its
@@ -1273,6 +1510,13 @@ impl Needle3Engine {
             if entry.is_dir || entry.category == FileCategory::ParentDir {
                 continue;
             }
+            // Only this folder. A listing from another window is not a plan row.
+            let Some(parent) = entry.path.parent() else {
+                continue;
+            };
+            if !paths_equal(parent, dir) {
+                continue;
+            }
             let (subfolder, confidence, reason) =
                 if self.organize_strategy == OrganizeStrategy::TemplateRules {
                     // Template rules first; anything they do not cover falls back to the
@@ -1305,9 +1549,10 @@ impl Needle3Engine {
             self.organize_pending = Some(PendingClassify {
                 files,
                 dir: dir.to_path_buf(),
-                window_id: self.origin,
+                window_id: self.modal_opener.or(self.origin),
             });
         }
+        self.pin_plan(dir);
     }
 
     /// The classification is running, or its answer is held and not on the plan yet.
@@ -1554,6 +1799,14 @@ impl Needle3Engine {
             });
             return 0;
         }
+        let sources: Vec<PathBuf> = self
+            .organize_proposals
+            .iter()
+            .map(|prop| prop.source_path.clone())
+            .collect();
+        if self.refuse_plan_that_left_its_folder(is_ko, &sources) {
+            return 0;
+        }
         self.organize_pending = None;
         let mut moved_pairs = Vec::new();
         let mut count = 0usize;
@@ -1582,7 +1835,8 @@ impl Needle3Engine {
         }
 
         if !moved_pairs.is_empty() {
-            self.organize_undo_seq.push(crate::fs_engine::next_undo_seq());
+            self.organize_undo_seq
+                .push(crate::fs_engine::next_undo_seq());
             self.organize_undo_stack.push(moved_pairs);
         }
         self.organize_proposals.clear();
@@ -1682,6 +1936,7 @@ impl Needle3Engine {
             self.rename_proposals =
                 image_name_plan(entries, &self.image_names, &self.rename_proposals, is_ko);
             self.stamp_session_priors();
+            self.pin_from_entries(entries);
             return;
         }
         self.rename_proposals.clear();
@@ -1738,6 +1993,7 @@ impl Needle3Engine {
                 prior_step_changed,
             });
         }
+        self.pin_from_entries(entries);
     }
 
     /// The steps a preview folds: the bar, or the stored list, and never more
@@ -2025,7 +2281,9 @@ impl Needle3Engine {
                     ) {
                         Ok(job) => {
                             self.image_names_job = Some(job);
-                            self.image_names_window = self.origin;
+                            // The modal's opener, not the toolbar origin. A dropped
+                            // plan must not keep a run that belongs to another window.
+                            self.image_names_window = self.modal_opener;
                             self.image_names_note = None;
                             self.image_names_install_hint = false;
                         }
@@ -2043,7 +2301,12 @@ impl Needle3Engine {
         self.image_names_note = out.note;
         self.image_names_install_hint = out.install_hint;
         // A stack is not replaced by image names when a run finishes.
-        if self.rename_steps.is_empty() && self.rename_mode == SmartRenameMode::ImageContent {
+        // A plan that was dropped (the pane changed, or the opener closed) is
+        // not rebuilt from the entries of whatever folder is on screen now.
+        if self.rename_steps.is_empty()
+            && self.rename_mode == SmartRenameMode::ImageContent
+            && self.auto_rename_refresh_allowed(entries)
+        {
             self.generate_rename_plan(entries, is_ko);
         }
     }
@@ -2211,6 +2474,14 @@ impl Needle3Engine {
     /// a file outside the batch stay in the preview.
     pub fn execute_rename_plan(&mut self, is_ko: bool) -> usize {
         self.rename_apply_armed = false;
+        let sources: Vec<PathBuf> = self
+            .rename_proposals
+            .iter()
+            .map(|prop| prop.original_path.clone())
+            .collect();
+        if self.refuse_plan_that_left_its_folder(is_ko, &sources) {
+            return 0;
+        }
         let mut pairs = Vec::new();
         for prop in &self.rename_proposals {
             if !prop.selected || paths_equal(&prop.original_path, &prop.proposed_path) {
@@ -2411,6 +2682,8 @@ impl Needle3Engine {
                 chosen_decision: ConflictDecision::Skip,
                 confidence: 0.99,
                 explanation,
+                from_transfer: false,
+                queued_by: None,
             };
         }
 
@@ -2500,6 +2773,8 @@ impl Needle3Engine {
             chosen_decision: recommended,
             confidence,
             explanation,
+            from_transfer: false,
+            queued_by: None,
         }
     }
 
@@ -2863,7 +3138,14 @@ impl Needle3Engine {
     }
 
     pub fn scan_folder_for_conflicts(&mut self, entries: &[FileEntry], is_ko: bool) {
-        self.pending_conflicts.clear();
+        // Copy and move rows stay. The scan replaces only the rows it found itself.
+        // The template below is applied to the scan rows, then the copy and move
+        // rows are put back, so the template does not rewrite their decision.
+        let kept_transfers: Vec<_> = self
+            .pending_conflicts
+            .drain(..)
+            .filter(|item| item.from_transfer)
+            .collect();
         let files: Vec<&FileEntry> = entries
             .iter()
             .filter(|e| e.category != FileCategory::ParentDir && !e.is_dir)
@@ -2957,8 +3239,10 @@ impl Needle3Engine {
         });
         // The scan result is the notice the user came for. Applying the
         // current template is the follow-up, so its success line waits behind.
+        // Copy and move rows are not part of that count and are not retargeted.
         let tpl_idx = self.active_conflict_template_idx;
         self.apply_conflict_template(tpl_idx, is_ko);
+        self.pending_conflicts.extend(kept_transfers);
     }
 
     /// Renders the local organize tools window (rule-based organize, rename, conflict resolver, model downloads)
@@ -2975,6 +3259,7 @@ impl Needle3Engine {
         notices: &NoticeHide,
     ) -> bool {
         let is_ko = i18n.is_ko();
+        self.shown_folder = Some(current_dir.to_path_buf());
         if !self.open_modal {
             // Closed: a running classification is stale.
             self.cancel_organize_classify();
@@ -2987,8 +3272,23 @@ impl Needle3Engine {
             return false;
         }
         if !self.pending_conflicts.is_empty() && !self.open_modal {
+            // The opener was stored when the conflict was queued. A copy or
+            // move row still names its window, so the modal stays on that
+            // window. A row with no window uses the window on screen.
             self.open_modal = true;
             self.active_tab = 2;
+            if self.modal_opener.is_none() {
+                let owner = self.pending_conflicts.iter().find_map(|item| {
+                    if item.from_transfer {
+                        item.queued_by
+                    } else {
+                        None
+                    }
+                });
+                if let Some(id) = owner.or(self.drawing_window) {
+                    self.note_modal_opener(id);
+                }
+            }
         }
 
         // Poll before starting, so a result is seen at the earliest one frame later.
@@ -3294,20 +3594,25 @@ impl Needle3Engine {
                 }
             }
 
-            if !self.organize_undo_stack.is_empty()
-                && ui
-                    .button(i18n.pick([
-                        "이전 분류 실행 취소 (Undo)",
-                        "Undo Last Organize",
-                        "前回の分類を元に戻す",
-                        "撤销上次分类",
-                        "Deshacer la última organización",
-                        "Letzte Ordnung rückgängig machen",
-                    ]))
-                    .clicked()
-            {
-                if self.undo_last_organize(is_ko) > 0 {
-                    changed = true;
+            if !self.organize_undo_stack.is_empty() {
+                let base = i18n.pick([
+                    "이전 분류 실행 취소 (Undo)",
+                    "Undo Last Organize",
+                    "前回の分類を元に戻す",
+                    "撤销上次分类",
+                    "Deshacer la última organización",
+                    "Letzte Ordnung rückgängig machen",
+                ]);
+                // The hint follows the folder on screen. This name is the
+                // folder the files actually return to.
+                let label = match self.organize_undo_folder_text() {
+                    Some(folder) => format!("{base} — {folder}"),
+                    None => base.to_string(),
+                };
+                if ui.button(label).clicked() {
+                    if self.undo_last_organize(is_ko) > 0 {
+                        changed = true;
+                    }
                 }
             }
         });
@@ -4882,6 +5187,14 @@ fn rename_orphan_status(is_ko: bool, report: &OrphanReclaim) -> String {
             }
         }
     }
+}
+
+/// The folder a listing was read from. `..` is not that folder.
+fn folder_of_entries(entries: &[FileEntry]) -> Option<&Path> {
+    entries
+        .iter()
+        .find(|entry| entry.category != FileCategory::ParentDir)
+        .and_then(|entry| entry.path.parent())
 }
 
 /// Same file. Windows paths compare case-insensitively; other platforms do not.
