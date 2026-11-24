@@ -21,7 +21,7 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -341,6 +341,41 @@ impl ConflictDecision {
     }
 }
 
+/// Where a conflict row came from.
+///
+/// A scan and a copy or move are one value. A row cannot be both, and a copy
+/// or move cannot forget the window that queued it. Closing that window drops
+/// the row and does not move the file. A scan drops its own rows and leaves
+/// the copy or move rows, including after the pin breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictTag {
+    /// A pair recorded by [`Needle3Engine::scan_folder_for_conflicts`].
+    Scan,
+    /// Queued by a copy or move.
+    ///
+    /// `queued_by` is the window that started it. `None` was not opened from
+    /// a window, so closing a window does not drop it.
+    CopyMove { queued_by: Option<usize> },
+}
+
+impl ConflictTag {
+    pub fn is_copy_move(self) -> bool {
+        matches!(self, Self::CopyMove { .. })
+    }
+
+    pub fn is_scan(self) -> bool {
+        matches!(self, Self::Scan)
+    }
+
+    /// The window that queued a copy or move. A scan row has none.
+    pub fn queued_by(self) -> Option<usize> {
+        match self {
+            Self::CopyMove { queued_by } => queued_by,
+            Self::Scan => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConflictItemAnalysis {
     pub source_path: PathBuf,
@@ -366,15 +401,18 @@ pub struct ConflictItemAnalysis {
     pub chosen_decision: ConflictDecision,
     pub confidence: f32,
     pub explanation: String,
-    /// Queued by a copy or move. A folder scan drops its own rows and leaves these.
-    pub from_transfer: bool,
-    /// The window that queued this copy or move.
+    /// Scan, or a copy or move and the window that queued it.
     ///
-    /// `None` is a scan row, or a transfer that was not opened from a window.
-    /// Closing the window drops a tagged row and does not move the file.
-    /// A row with no window is left alone: guessing which window owned it
-    /// could drop another window's conflict.
-    pub queued_by: Option<usize>,
+    /// The window is part of the copy-or-move value. Closing that window drops
+    /// the row and does not move the file. A scan cannot carry a window, and a
+    /// copy or move cannot be mistaken for a scan row.
+    pub tag: ConflictTag,
+    /// Apply refused this overwrite because a symlink, junction, or other
+    /// reparse point sits on the path. The link was not followed.
+    ///
+    /// This is not part of [`ConflictTag`]. The tag says where the row came
+    /// from. This says why the last apply left it in the list.
+    pub through_link: bool,
 }
 
 /// Why apply will not move or copy this conflict.
@@ -909,7 +947,7 @@ impl Needle3Engine {
     pub fn drop_transfer_conflicts_for_closed_windows(&mut self, open: &[usize], is_ko: bool) {
         let mut dropped = 0usize;
         self.pending_conflicts.retain(|item| {
-            let gone = item.from_transfer && item.queued_by.is_some_and(|id| !open.contains(&id));
+            let gone = item.tag.queued_by().is_some_and(|id| !open.contains(&id));
             if gone {
                 dropped += 1;
             }
@@ -943,9 +981,12 @@ impl Needle3Engine {
         self.modal_opener = None;
     }
 
-    /// Drops the organize and rename plans. Undo, notices, conflicts, and the
-    /// rename step stack stay: those are not this plan. A running image naming
-    /// is cancelled; names already stored stay.
+    /// Drops the organize and rename plans. Undo, notices, copy or move
+    /// conflicts, and the rename step stack stay: those are not this plan.
+    /// Scan conflicts go with the pin. A later pin, including one on a parent
+    /// of the old folder, must not be able to overwrite through them, and
+    /// Keep both or Resolve for me must not run on them either. A running
+    /// image naming is cancelled; names already stored stay.
     fn clear_pair_results(&mut self) {
         self.organize_proposals.clear();
         self.rename_proposals.clear();
@@ -956,8 +997,14 @@ impl Needle3Engine {
         self.cancel_organize_classify();
         self.cancel_image_names();
         self.held_classify = None;
+        self.drop_scan_conflicts();
         self.plan_pin = None;
         self.plan_dropped = true;
+    }
+
+    /// Scan rows belong to the pin. Copy and move rows do not.
+    fn drop_scan_conflicts(&mut self) {
+        self.pending_conflicts.retain(|item| !item.tag.is_scan());
     }
 
     /// True when moving these paths would not be the pinned folder, or the
@@ -1552,6 +1599,8 @@ impl Needle3Engine {
                 window_id: self.modal_opener.or(self.origin),
             });
         }
+        // A broken pin already dropped its scan rows. Pinning this folder,
+        // even a parent of the old one, does not bring those overwrites back.
         self.pin_plan(dir);
     }
 
@@ -2682,8 +2731,8 @@ impl Needle3Engine {
                 chosen_decision: ConflictDecision::Skip,
                 confidence: 0.99,
                 explanation,
-                from_transfer: false,
-                queued_by: None,
+                tag: ConflictTag::Scan,
+                through_link: false,
             };
         }
 
@@ -2773,8 +2822,8 @@ impl Needle3Engine {
             chosen_decision: recommended,
             confidence,
             explanation,
-            from_transfer: false,
-            queued_by: None,
+            tag: ConflictTag::Scan,
+            through_link: false,
         }
     }
 
@@ -2804,15 +2853,121 @@ impl Needle3Engine {
             .unwrap_or(0)
     }
 
+    /// A scan overwrite whose destination is not under the live pin, or whose
+    /// path from the pin to the destination contains a link.
+    ///
+    /// A copy or move already named its own destination, so it is not this
+    /// check. With no window and no broken pin, an overwrite keeps the
+    /// previous behavior. Lexical [`path_is_under`] still runs. A link is
+    /// detected with `symlink_metadata` only and is not followed.
+    fn scan_overwrite_block(&self, item: &ConflictItemAnalysis) -> Option<PinBlock> {
+        if !item.tag.is_scan() {
+            return None;
+        }
+        match &self.plan_pin {
+            Some((id, folder)) if self.modal_opener == Some(*id) => {
+                if !path_is_under(&item.dest_path, folder) {
+                    return Some(PinBlock::Outside);
+                }
+                match link_on_pin_path(folder, &item.dest_path) {
+                    LinkOnPath::ThroughLink => Some(PinBlock::ThroughLink),
+                    LinkOnPath::Unreadable => Some(PinBlock::Outside),
+                    LinkOnPath::Clear => None,
+                }
+            }
+            Some(_) => Some(PinBlock::Outside),
+            None => {
+                if self.modal_opener.is_some() || self.plan_dropped {
+                    Some(PinBlock::Outside)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn notice_overwrite_left_alone(&mut self, i18n: &I18n) {
+        self.post_notice(Post {
+            kind: NoticeKind::ConflictResolved,
+            class: NoticeClass::Attention,
+            persist: false,
+            text: if i18n.is_ko() {
+                "덮어쓰지 않았습니다. 대상이 이 창의 폴더 밖이거나 폴더가 바뀌었습니다. 파일은 그대로입니다."
+                    .to_string()
+            } else {
+                "Nothing was overwritten. The file is outside this window's folder, or the folder changed. The files were left as they are."
+                    .to_string()
+            },
+            dedup: Dedup::WhileSameText,
+            suppress: false,
+        });
+    }
+
+    /// Pin refusals and link refusals share one notice. A pass that only
+    /// refused links names the link. A pass that only refused the pin keeps
+    /// the older sentence.
+    fn notice_refused_overwrites(&mut self, i18n: &I18n, refused_pin: usize, refused_link: usize) {
+        if refused_link == 0 {
+            self.notice_overwrite_left_alone(i18n);
+            return;
+        }
+        let mut text = if i18n.is_ko() {
+            "덮어쓰지 않았습니다. ".to_string()
+        } else {
+            "Nothing was overwritten. ".to_string()
+        };
+        if refused_pin > 0 {
+            text.push_str(&i18n.status_conflicts_outside_pin(refused_pin));
+            text.push(' ');
+        }
+        text.push_str(&i18n.status_conflicts_through_link(refused_link));
+        if i18n.is_ko() {
+            text.push_str(" 파일은 그대로입니다.");
+        } else {
+            text.push_str(" The files were left as they are.");
+        }
+        self.post_notice(Post {
+            kind: NoticeKind::ConflictResolved,
+            class: NoticeClass::Attention,
+            persist: false,
+            text,
+            dedup: Dedup::WhileSameText,
+            suppress: false,
+        });
+    }
+
     pub fn apply_conflict_resolutions(&mut self, i18n: &I18n) -> usize {
         let mut resolved = 0usize;
         let mut skipped_changed = 0usize;
         let mut skipped_unidentified = 0usize;
         let mut failed_names = Vec::new();
         let mut failures = Vec::new();
+        let mut put_back = Vec::new();
+        let mut refused_pin = 0usize;
+        let mut refused_link = 0usize;
         let items = std::mem::take(&mut self.pending_conflicts);
 
-        for item in items {
+        for mut item in items {
+            // A scan overwrite is judged before the stamp check. A link cycle
+            // cannot be stated, and that must be recorded as a link rather
+            // than as a missing file id. The check is still the last decision
+            // before the write. Links are not followed.
+            if item.chosen_decision == ConflictDecision::OverwriteWithSource {
+                match self.scan_overwrite_block(&item) {
+                    Some(PinBlock::ThroughLink) => {
+                        refused_link += 1;
+                        item.through_link = true;
+                        put_back.push(item);
+                        continue;
+                    }
+                    Some(PinBlock::Outside) => {
+                        refused_pin += 1;
+                        put_back.push(item);
+                        continue;
+                    }
+                    None => {}
+                }
+            }
             // Skip was chosen on purpose. A file that changed while this dialog
             // was open is not moved or copied, and `move_path` itself still
             // replaces a destination when called directly.
@@ -2899,6 +3054,23 @@ impl Needle3Engine {
             }
         }
 
+        // Every refused overwrite was blocked before a write. Nothing was
+        // copied or moved, and the rows stay so the choice is still visible.
+        if (refused_pin > 0 || refused_link > 0)
+            && resolved == 0
+            && skipped_changed == 0
+            && skipped_unidentified == 0
+            && failures.is_empty()
+        {
+            self.pending_conflicts = put_back;
+            self.notice_refused_overwrites(i18n, refused_pin, refused_link);
+            return 0;
+        }
+
+        // Some rows ran and some overwrites were refused. One notice has to
+        // name both counts. The "nothing was written" line would contradict
+        // the rows that did run.
+        self.pending_conflicts = put_back;
         self.last_conflict = Some(ConflictOutcome {
             resolved,
             skipped_changed,
@@ -2906,13 +3078,31 @@ impl Needle3Engine {
             failures,
             auto_counts: None,
         });
-        let (class, persist, text) = conflict_result_notice(
+        let (mut class, persist, mut text) = conflict_result_notice(
             i18n,
             resolved,
             skipped_changed,
             skipped_unidentified,
             &failed_names,
         );
+        if refused_pin > 0 {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&i18n.status_conflicts_outside_pin(refused_pin));
+            if failed_names.is_empty() {
+                class = NoticeClass::Attention;
+            }
+        }
+        if refused_link > 0 {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&i18n.status_conflicts_through_link(refused_link));
+            if failed_names.is_empty() {
+                class = NoticeClass::Attention;
+            }
+        }
         self.conflict_applies = self.conflict_applies.saturating_add(1);
         self.post_notice(Post {
             kind: NoticeKind::ConflictResolved,
@@ -3137,18 +3327,88 @@ impl Needle3Engine {
         });
     }
 
+    /// Adds copy or move conflicts behind the rows already waiting.
+    ///
+    /// The same source and destination are not added twice. A scan row has
+    /// no window, and a pin break deletes scan rows, so that row becomes
+    /// this copy or move. The decision already chosen on it stays. A copy or
+    /// move that is already waiting keeps its own window. Returns how many
+    /// rows were added.
+    pub fn queue_copy_move_conflicts(
+        &mut self,
+        items: Vec<ConflictItemAnalysis>,
+        opener: Option<usize>,
+    ) -> usize {
+        let mut added = 0usize;
+        for mut item in items {
+            item.tag = ConflictTag::CopyMove { queued_by: opener };
+            if let Some(old) = self.pending_conflicts.iter_mut().find(|old| {
+                paths_equal(&old.source_path, &item.source_path)
+                    && paths_equal(&old.dest_path, &item.dest_path)
+            }) {
+                // Replacing the whole row would put the template decision
+                // back, including an overwrite the user had already set to
+                // skip. Leaving the scan tag would drop `queued_by`, and the
+                // next pin break would delete the copy.
+                if old.tag.is_scan() {
+                    old.tag = item.tag;
+                    old.is_move_op = item.is_move_op;
+                    old.source_stamp = item.source_stamp;
+                    old.dest_stamp = item.dest_stamp;
+                    old.source_size = item.source_size;
+                    old.dest_size = item.dest_size;
+                    old.source_modified = item.source_modified;
+                    old.dest_modified = item.dest_modified;
+                    old.source_created = item.source_created;
+                    old.dest_created = item.dest_created;
+                }
+                continue;
+            }
+            self.pending_conflicts.push(item);
+            added += 1;
+        }
+        added
+    }
+
+    /// The folder a scan from a window is allowed to record.
+    ///
+    /// A live pin wins, so a listing that also contains another window's files
+    /// does not become part of the result. With no pin yet, the folder on
+    /// screen is pinned. A scan that was not opened from a window is not pinned.
+    fn folder_for_conflict_scan(&mut self, entries: &[FileEntry]) -> Option<PathBuf> {
+        if let Some((id, folder)) = self.plan_pin.clone() {
+            if self.modal_opener == Some(id) {
+                return Some(folder);
+            }
+        }
+        self.modal_opener?;
+        let folder = self
+            .shown_folder
+            .clone()
+            .or_else(|| folder_of_entries(entries).map(Path::to_path_buf))?;
+        self.pin_plan(&folder);
+        Some(folder)
+    }
+
     pub fn scan_folder_for_conflicts(&mut self, entries: &[FileEntry], is_ko: bool) {
         // Copy and move rows stay. The scan replaces only the rows it found itself.
         // The template below is applied to the scan rows, then the copy and move
         // rows are put back, so the template does not rewrite their decision.
-        let kept_transfers: Vec<_> = self
+        // Breaking the pin does not come through here; those rows are not in the plan.
+        let kept_copy_moves: Vec<_> = self
             .pending_conflicts
             .drain(..)
-            .filter(|item| item.from_transfer)
+            .filter(|item| item.tag.is_copy_move())
             .collect();
+        let folder = self.folder_for_conflict_scan(entries);
         let files: Vec<&FileEntry> = entries
             .iter()
-            .filter(|e| e.category != FileCategory::ParentDir && !e.is_dir)
+            .filter(|entry| entry.category != FileCategory::ParentDir && !entry.is_dir)
+            .filter(|entry| {
+                folder
+                    .as_ref()
+                    .is_none_or(|folder| entry_in_folder(entry, folder))
+            })
             .collect();
 
         let re_copy_suffix = Regex::new(r"(?i)(\s*\(\d+\)|\s*-\s*복사본|_복사본|^copy of\s+)").ok();
@@ -3242,7 +3502,7 @@ impl Needle3Engine {
         // Copy and move rows are not part of that count and are not retargeted.
         let tpl_idx = self.active_conflict_template_idx;
         self.apply_conflict_template(tpl_idx, is_ko);
-        self.pending_conflicts.extend(kept_transfers);
+        self.pending_conflicts.extend(kept_copy_moves);
     }
 
     /// Renders the local organize tools window (rule-based organize, rename, conflict resolver, model downloads)
@@ -3278,13 +3538,10 @@ impl Needle3Engine {
             self.open_modal = true;
             self.active_tab = 2;
             if self.modal_opener.is_none() {
-                let owner = self.pending_conflicts.iter().find_map(|item| {
-                    if item.from_transfer {
-                        item.queued_by
-                    } else {
-                        None
-                    }
-                });
+                let owner = self
+                    .pending_conflicts
+                    .iter()
+                    .find_map(|item| item.tag.queued_by());
                 if let Some(id) = owner.or(self.drawing_window) {
                     self.note_modal_opener(id);
                 }
@@ -4406,6 +4663,8 @@ impl Needle3Engine {
         crate::ui_kit::hint(ui, i18n.conflict_auto_resolve_hint());
 
         ui.separator();
+        // Scan rows are removed when the pin breaks, so Apply, Keep both,
+        // and Resolve for me above cannot run one that belonged to the old folder.
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (idx, item) in self.pending_conflicts.iter_mut().enumerate() {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -5195,6 +5454,202 @@ fn folder_of_entries(entries: &[FileEntry]) -> Option<&Path> {
         .iter()
         .find(|entry| entry.category != FileCategory::ParentDir)
         .and_then(|entry| entry.path.parent())
+}
+
+/// `path` is a file or folder inside `folder`, not `folder` itself.
+///
+/// `.` and `..` are folded first, without reading the filesystem. A `..`
+/// that climbs past the root is outside every folder.
+fn path_is_under(path: &Path, folder: &Path) -> bool {
+    let Some(path) = fold_lexical(path) else {
+        return false;
+    };
+    let Some(folder) = fold_lexical(folder) else {
+        return false;
+    };
+    if folder.as_os_str().is_empty() {
+        return false;
+    }
+    let mut rest = path.components();
+    for part in folder.components() {
+        match rest.next() {
+            Some(next) if component_eq(next, part) => {}
+            _ => return false,
+        }
+    }
+    rest.next().is_some()
+}
+
+/// Fold `.` and `..`. `None` when `..` climbs past a root or a drive prefix.
+fn fold_lexical(path: &Path) -> Option<PathBuf> {
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last().copied() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::ParentDir) | None => stack.push(Component::ParentDir),
+                Some(_) => return None,
+            },
+            other => stack.push(other),
+        }
+    }
+    let mut out = PathBuf::new();
+    for component in stack {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
+            Component::ParentDir => out.push(".."),
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+        }
+    }
+    Some(out)
+}
+
+fn component_eq(left: Component<'_>, right: Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        left.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+/// Why a scan overwrite was not written.
+enum PinBlock {
+    Outside,
+    ThroughLink,
+}
+
+/// What `lstat` found between the pin and the destination.
+enum LinkOnPath {
+    /// No link, and every component except a missing final name could be stated.
+    Clear,
+    /// A symlink, junction, or other reparse point. It was not followed.
+    ThroughLink,
+    /// `lstat` failed somewhere other than a missing final name.
+    Unreadable,
+}
+
+enum PinStep {
+    Dot,
+    DotDot,
+    Name(std::ffi::OsString),
+}
+
+/// Components of `dest` after the pinned folder, in the path as given.
+///
+/// `..` stays in the list. It is not folded away here, so a link that a later
+/// `..` would lexically cancel is still visible. `None` means `dest` never
+/// passed through `folder` as a prefix, which the caller treats as unreadable.
+fn steps_after_pin(folder: &Path, dest: &Path) -> Option<Vec<PinStep>> {
+    let mut acc = PathBuf::new();
+    let comps: Vec<Component<'_>> = dest.components().collect();
+    for (index, component) in comps.iter().copied().enumerate() {
+        push_plain(&mut acc, component);
+        if !paths_equal(&acc, folder) {
+            continue;
+        }
+        let mut steps = Vec::new();
+        for component in comps.iter().copied().skip(index + 1) {
+            match component {
+                Component::CurDir => steps.push(PinStep::Dot),
+                Component::ParentDir => steps.push(PinStep::DotDot),
+                Component::Normal(name) => steps.push(PinStep::Name(name.to_os_string())),
+                Component::Prefix(_) | Component::RootDir => return None,
+            }
+        }
+        return Some(steps);
+    }
+    None
+}
+
+fn push_plain(out: &mut PathBuf, component: Component<'_>) {
+    match component {
+        Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+        Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
+        Component::CurDir => {}
+        Component::ParentDir => {
+            out.pop();
+        }
+        Component::Normal(part) => out.push(part),
+    }
+}
+
+/// A symlink, or on Windows a junction or any other reparse point.
+fn metadata_is_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// `lstat` each component from `folder` through `dest`.
+///
+/// The next component is stated only after the one before it was a real
+/// directory. A link stops the walk, so a cycle is never opened.
+fn link_on_pin_path(folder: &Path, dest: &Path) -> LinkOnPath {
+    match std::fs::symlink_metadata(folder) {
+        Err(_) => return LinkOnPath::Unreadable,
+        Ok(meta) if metadata_is_link(&meta) => return LinkOnPath::ThroughLink,
+        Ok(_) => {}
+    }
+    let Some(steps) = steps_after_pin(folder, dest) else {
+        return LinkOnPath::Unreadable;
+    };
+    let mut cursor = folder.to_path_buf();
+    for (index, step) in steps.iter().enumerate() {
+        let last = index + 1 == steps.len();
+        match step {
+            PinStep::Dot => {}
+            PinStep::DotDot => {
+                if !cursor.pop() {
+                    return LinkOnPath::Unreadable;
+                }
+                match std::fs::symlink_metadata(&cursor) {
+                    Err(_) => return LinkOnPath::Unreadable,
+                    Ok(meta) if metadata_is_link(&meta) => return LinkOnPath::ThroughLink,
+                    Ok(_) => {}
+                }
+            }
+            PinStep::Name(name) => {
+                let next = cursor.join(name);
+                match std::fs::symlink_metadata(&next) {
+                    Err(err) if last && err.kind() == std::io::ErrorKind::NotFound => {
+                        return LinkOnPath::Clear;
+                    }
+                    Err(_) => return LinkOnPath::Unreadable,
+                    Ok(meta) if metadata_is_link(&meta) => return LinkOnPath::ThroughLink,
+                    Ok(_) => cursor = next,
+                }
+            }
+        }
+    }
+    LinkOnPath::Clear
+}
+
+/// The file sits directly in `folder`. A scan looks at one folder's listing.
+fn entry_in_folder(entry: &FileEntry, folder: &Path) -> bool {
+    entry
+        .path
+        .parent()
+        .is_some_and(|parent| paths_equal(parent, folder))
 }
 
 /// Same file. Windows paths compare case-insensitively; other platforms do not.
@@ -10364,6 +10819,25 @@ mod tests {
         );
         assert!(line.contains(&i18n.conflict_auto_moved_notice(1)), "{line}");
         assert_eq!(fs::read(&dst).unwrap(), b"source");
+    }
+
+    /// `..` that climbs past the root is outside every folder. Folding `.` and
+    /// `..` that stays inside the folder still counts as inside. No filesystem.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_climbs_past_the_root_is_outside_the_folder() {
+        let folder = Path::new("/tmp/work/folder-a");
+        let escaped = Path::new("/tmp/work/folder-a/../../../../etc/passwd");
+        assert!(
+            !path_is_under(escaped, folder),
+            "a .. that leaves the root was treated as inside the pin"
+        );
+        let sibling = Path::new("/tmp/work/folder-a/../root.txt");
+        assert!(!path_is_under(sibling, folder));
+        let inside = Path::new("/tmp/work/folder-a/sub/../file.txt");
+        assert!(path_is_under(inside, folder));
+        let dotted = Path::new("/tmp/work/folder-a/./file.txt");
+        assert!(path_is_under(dotted, folder));
     }
 
     impl Read for Script {

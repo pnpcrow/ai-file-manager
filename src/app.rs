@@ -1696,12 +1696,12 @@ impl AiCommanderApp {
 
         let queued = conflicts.len();
         if !conflicts.is_empty() {
-            for item in &mut conflicts {
-                item.from_transfer = true;
-                item.queued_by = opener;
-            }
-            self.needle3.pending_conflicts = conflicts;
-            if let Some(id) = opener {
+            // Append. Replacing the list would drop a conflict another window
+            // is still waiting on. A pair that is already waiting is not added
+            // again. A scan row becomes this copy or move so its window is
+            // kept. A copy or move that is already waiting keeps its window.
+            let added = self.needle3.queue_copy_move_conflicts(conflicts, opener);
+            if let (true, Some(id)) = (added > 0, opener) {
                 self.needle3.note_modal_opener(id);
             }
             self.needle3.open_modal = true;
@@ -26017,7 +26017,8 @@ mod single_pane_copy_tests {
 mod organize_window_pin_tests {
     use super::AiCommanderApp;
     use crate::ai_needle3::{
-        ConflictDecision, Needle3Engine, OrganizeStrategy, RenameProposal, SmartRenameMode,
+        ConflictDecision, ConflictTag, Needle3Engine, OrganizeStrategy, RenameProposal,
+        SmartRenameMode,
     };
     use crate::config::{AiConfig, AppConfig, NoticeHide, PaneOrientation, ToolbarActionKind};
     use crate::fs_engine::FileEntry;
@@ -26401,7 +26402,7 @@ mod organize_window_pin_tests {
 
     fn transfer_conflict(src: &Path, dst: &Path) -> crate::ai_needle3::ConflictItemAnalysis {
         let mut item = Needle3Engine::analyze_conflict(src, dst, true, true);
-        item.from_transfer = true;
+        item.tag = ConflictTag::CopyMove { queued_by: None };
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         item
     }
@@ -26476,7 +26477,7 @@ mod organize_window_pin_tests {
         assert!(!app.needle3.open_modal);
         assert!(app.needle3.modal_opener().is_none());
         assert_eq!(app.needle3.pending_conflicts.len(), 1);
-        assert!(app.needle3.pending_conflicts[0].from_transfer);
+        assert!(app.needle3.pending_conflicts[0].tag.is_copy_move());
 
         run(&mut app, &ctx, &[]);
         assert!(app.needle3.open_modal, "the conflict list did not reopen");
@@ -26490,7 +26491,8 @@ mod organize_window_pin_tests {
     }
 
     /// The closed window's copy and move rows are discarded. Nothing is moved.
-    /// A row queued by a window that is still open, and a scan row, stay.
+    /// A row queued by a window that is still open stays. Closing the opener
+    /// breaks the pin, so a scan row is discarded with it.
     #[test]
     fn closing_the_opener_drops_only_its_copy_move_conflicts() {
         let folders = folders();
@@ -26503,9 +26505,13 @@ mod organize_window_pin_tests {
         run(&mut app, &ctx, &[]);
 
         let mut child = transfer_conflict(&folders.a.join("a.txt"), &folders.root.join("root.txt"));
-        child.queued_by = Some(child_id);
+        child.tag = ConflictTag::CopyMove {
+            queued_by: Some(child_id),
+        };
         let mut root = transfer_conflict(&folders.b.join("b.txt"), &folders.root.join("root.txt"));
-        root.queued_by = Some(root_id);
+        root.tag = ConflictTag::CopyMove {
+            queued_by: Some(root_id),
+        };
         root.chosen_decision = ConflictDecision::KeepBothWithSuffix;
         let scan = Needle3Engine::analyze_conflict(
             &folders.root.join("root.txt"),
@@ -26528,29 +26534,29 @@ mod organize_window_pin_tests {
             app.needle3
                 .pending_conflicts
                 .iter()
-                .all(|item| item.queued_by != Some(child_id)),
+                .all(|item| item.tag.queued_by() != Some(child_id)),
             "the closed window's conflict stayed: {:?}",
             app.needle3
                 .pending_conflicts
                 .iter()
-                .map(|item| item.queued_by)
+                .map(|item| item.tag.queued_by())
                 .collect::<Vec<_>>()
         );
-        assert_eq!(app.needle3.pending_conflicts.len(), 2);
+        assert_eq!(app.needle3.pending_conflicts.len(), 1);
         let kept = app
             .needle3
             .pending_conflicts
             .iter()
-            .find(|item| item.queued_by == Some(root_id))
+            .find(|item| item.tag.queued_by() == Some(root_id))
             .expect("the other window's conflict was removed");
-        assert!(kept.from_transfer);
+        assert!(kept.tag.is_copy_move());
         assert_eq!(kept.chosen_decision, ConflictDecision::KeepBothWithSuffix);
         assert!(kept.source_path.ends_with("b.txt"));
         assert!(app
             .needle3
             .pending_conflicts
             .iter()
-            .any(|item| !item.from_transfer));
+            .all(|item| !item.tag.is_scan()));
         assert_eq!(std::fs::read(folders.a.join("a.txt")).unwrap(), a_before);
         assert_eq!(std::fs::read(folders.b.join("b.txt")).unwrap(), b_before);
         assert_eq!(
@@ -26562,12 +26568,12 @@ mod organize_window_pin_tests {
         }));
 
         run(&mut app, &ctx, &[]);
-        assert_eq!(app.needle3.pending_conflicts.len(), 2);
+        assert_eq!(app.needle3.pending_conflicts.len(), 1);
         assert!(app
             .needle3
             .pending_conflicts
             .iter()
-            .any(|item| item.queued_by == Some(root_id) && item.from_transfer));
+            .any(|item| { item.tag.queued_by() == Some(root_id) && item.tag.is_copy_move() }));
         assert_eq!(std::fs::read(folders.a.join("a.txt")).unwrap(), a_before);
         assert_eq!(std::fs::read(folders.b.join("b.txt")).unwrap(), b_before);
         assert_eq!(
@@ -26893,7 +26899,7 @@ mod organize_window_pin_tests {
         )];
         engine.scan_folder_for_conflicts(&[], true);
         assert_eq!(engine.pending_conflicts.len(), 1);
-        assert!(engine.pending_conflicts[0].from_transfer);
+        assert!(engine.pending_conflicts[0].tag.is_copy_move());
         assert_eq!(
             engine.pending_conflicts[0].chosen_decision,
             ConflictDecision::OverwriteWithSource
@@ -26990,6 +26996,240 @@ mod organize_window_pin_tests {
         let _ = folders.tmp;
     }
 
+    /// Conflict is opened from the child, with no organize plan. The scan
+    /// records folder A only, and the window stays that child.
+    #[test]
+    fn scanning_from_the_child_conflict_window_records_only_folder_a() {
+        let folders = folders();
+        std::fs::write(folders.root.join("root (1).txt"), b"ROOT-OTHER").unwrap();
+        std::fs::write(folders.a.join("a (1).txt"), b"A-OTHER").unwrap();
+        let mut app = dual(&folders);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        run(&mut app, &ctx, &[]);
+        let child_id = app.window_mgr.windows[1].window_id;
+        app.execute_toolbar_action(ToolbarActionKind::AiConflict, &ctx, 1);
+        assert!(
+            app.needle3.organize_proposals.is_empty(),
+            "opening conflict built an organize plan"
+        );
+        let clicked = click_button(&mut app, &ctx, "현재 폴더 내 중복/유사 충돌 파일 스캔");
+        assert!(clicked, "the scan button was not in the window");
+
+        let a = pane_dir(&app, 1, 0);
+        let root = pane_dir(&app, 0, 0);
+        assert!(!app.needle3.pending_conflicts.is_empty());
+        assert!(app.needle3.pending_conflicts.iter().all(|item| {
+            item.tag.is_scan() && under(&item.source_path, &a) && under(&item.dest_path, &a)
+        }));
+        assert!(app
+            .needle3
+            .pending_conflicts
+            .iter()
+            .all(|item| { !under(&item.source_path, &root) && !under(&item.dest_path, &root) }));
+        assert_eq!(app.needle3.modal_opener(), Some(child_id));
+        assert_eq!(app.needle3.plan_pin(), Some((child_id, a)));
+        assert_eq!(app.window_mgr.windows[1].window_id, child_id);
+
+        let main = folders.a.join("a.txt");
+        let copy = folders.a.join("a (1).txt");
+        let root_main = folders.root.join("root.txt");
+        let root_copy = folders.root.join("root (1).txt");
+        let before = (
+            std::fs::read(&main).unwrap(),
+            std::fs::read(&copy).unwrap(),
+            std::fs::read(&root_main).unwrap(),
+            std::fs::read(&root_copy).unwrap(),
+        );
+        for item in &mut app.needle3.pending_conflicts {
+            item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        }
+        let _ = app
+            .needle3
+            .apply_conflict_resolutions(&crate::i18n::I18n::new(crate::config::Language::Korean));
+        let after_main = std::fs::read(&main).unwrap();
+        let after_copy = std::fs::read(&copy).unwrap();
+        assert_ne!(
+            (after_main, after_copy.clone()),
+            (before.0.clone(), before.1.clone()),
+            "the overwrite did not change a file in A"
+        );
+        assert!(
+            under(&main, &folders.a) && under(&copy, &folders.a),
+            "the files that changed are not in A"
+        );
+        assert_eq!(std::fs::read(&root_main).unwrap(), before.2);
+        assert_eq!(std::fs::read(&root_copy).unwrap(), before.3);
+        let _ = (after_copy, folders.tmp);
+    }
+
+    /// A listing that also contains the root's pair does not record that pair
+    /// once the scan is pinned to A.
+    #[test]
+    fn a_pinned_scan_drops_root_pairs_mixed_into_the_listing() {
+        let folders = folders();
+        std::fs::write(folders.root.join("root (1).txt"), b"ROOT-OTHER").unwrap();
+        std::fs::write(folders.a.join("a (1).txt"), b"A-OTHER").unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(4);
+        let a_file = FileEntry::from_path(folders.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&folders.a, &[a_file], true);
+        assert_eq!(engine.plan_pin(), Some((4, folders.a.clone())));
+        let mixed = vec![
+            FileEntry::from_path(folders.a.join("a.txt")).unwrap(),
+            FileEntry::from_path(folders.a.join("a (1).txt")).unwrap(),
+            FileEntry::from_path(folders.root.join("root.txt")).unwrap(),
+            FileEntry::from_path(folders.root.join("root (1).txt")).unwrap(),
+        ];
+        engine.scan_folder_for_conflicts(&mixed, true);
+        assert!(!engine.pending_conflicts.is_empty());
+        assert!(engine.pending_conflicts.iter().all(|item| {
+            item.tag.is_scan()
+                && under(&item.source_path, &folders.a)
+                && under(&item.dest_path, &folders.a)
+        }));
+        assert!(engine.pending_conflicts.iter().all(|item| {
+            !under(&item.source_path, &folders.root) && !under(&item.dest_path, &folders.root)
+        }));
+        let _ = folders.tmp;
+    }
+
+    /// A scan replaces its own rows. A copy or move keeps its paths, and so
+    /// does a pin that then breaks.
+    #[test]
+    fn a_scan_and_a_broken_pin_keep_copy_move_paths() {
+        let folders = folders();
+        std::fs::write(folders.a.join("a (1).txt"), b"A-OTHER").unwrap();
+        std::fs::write(folders.root.join("root (1).txt"), b"ROOT-OTHER").unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(4);
+        let a_file = FileEntry::from_path(folders.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&folders.a, &[a_file], true);
+        let src = folders.a.join("a.txt");
+        let dst = folders.b.join("b.txt");
+        let mut waiting = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        waiting.tag = ConflictTag::CopyMove { queued_by: Some(4) };
+        waiting.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![waiting];
+        let mixed = vec![
+            FileEntry::from_path(folders.a.join("a.txt")).unwrap(),
+            FileEntry::from_path(folders.a.join("a (1).txt")).unwrap(),
+            FileEntry::from_path(folders.root.join("root.txt")).unwrap(),
+            FileEntry::from_path(folders.root.join("root (1).txt")).unwrap(),
+        ];
+        engine.scan_folder_for_conflicts(&mixed, true);
+        let kept = engine
+            .pending_conflicts
+            .iter()
+            .find(|item| item.tag.is_copy_move())
+            .expect("the copy or move row was cleared");
+        assert_eq!(kept.source_path, src);
+        assert_eq!(kept.dest_path, dst);
+        assert_eq!(kept.tag, ConflictTag::CopyMove { queued_by: Some(4) });
+        assert_eq!(kept.chosen_decision, ConflictDecision::OverwriteWithSource);
+        assert!(engine
+            .pending_conflicts
+            .iter()
+            .any(|item| item.tag.is_scan()));
+        assert!(engine
+            .pending_conflicts
+            .iter()
+            .all(|item| { item.tag.is_copy_move() || under(&item.dest_path, &folders.a) }));
+
+        engine.break_pin_if_folder_changed(4, &folders.b);
+        assert!(engine.plan_pin().is_none());
+        let kept = engine
+            .pending_conflicts
+            .iter()
+            .find(|item| item.tag.is_copy_move())
+            .expect("breaking the pin cleared the copy or move row");
+        assert_eq!(kept.source_path, src);
+        assert_eq!(kept.dest_path, dst);
+        assert_eq!(kept.tag, ConflictTag::CopyMove { queued_by: Some(4) });
+        let _ = folders.tmp;
+    }
+
+    /// The organize undo stack is its own paths. A scan does not clear them.
+    #[test]
+    fn a_scan_leaves_the_organize_undo_paths() {
+        let folders = folders();
+        let mut app = dual(&folders);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        app.execute_toolbar_action(ToolbarActionKind::AiOrganize, &ctx, 1);
+        run(&mut app, &ctx, &[]);
+        app.needle3.organize_strategy = OrganizeStrategy::ByFileCategory;
+        let (_id, dir, entries) = app.organize_window_view();
+        app.needle3.generate_organize_plan(&dir, &entries, true);
+        assert!(app.needle3.execute_organize_plan(true) > 0);
+        let before = app.needle3.organize_undo_stack.clone();
+        assert!(
+            !before.is_empty() && before.iter().all(|batch| !batch.is_empty()),
+            "organize did not record an undo path"
+        );
+        let (_id, _dir, entries) = app.organize_window_view();
+        app.needle3.scan_folder_for_conflicts(&entries, true);
+        assert_eq!(
+            app.needle3.organize_undo_stack, before,
+            "the scan cleared the organize undo paths"
+        );
+        let _ = folders.tmp;
+    }
+
+    /// The root window still scans and overwrites its own folder.
+    #[test]
+    fn a_scan_from_the_root_still_overwrites_a_root_file() {
+        let folders = folders();
+        std::fs::write(folders.root.join("root (1).txt"), b"ROOT-OTHER").unwrap();
+        std::fs::write(folders.a.join("a (1).txt"), b"A-OTHER").unwrap();
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        let mut app = AiCommanderApp::with_config(folders.root.clone(), config);
+        let ctx = egui::Context::default();
+        let root_id = app.window_mgr.windows[0].window_id;
+        app.execute_toolbar_action(ToolbarActionKind::AiConflict, &ctx, 0);
+        run(&mut app, &ctx, &[]);
+        let (id, dir, entries) = app.organize_window_view();
+        assert_eq!(id, root_id);
+        app.needle3.scan_folder_for_conflicts(&entries, true);
+
+        let root = pane_dir(&app, 0, 0);
+        assert_eq!(dir, root);
+        assert!(!app.needle3.pending_conflicts.is_empty());
+        assert!(app.needle3.pending_conflicts.iter().all(|item| {
+            item.tag.is_scan() && under(&item.source_path, &root) && under(&item.dest_path, &root)
+        }));
+        assert!(app.needle3.pending_conflicts.iter().all(|item| {
+            !under(&item.source_path, &folders.a) && !under(&item.dest_path, &folders.a)
+        }));
+        assert_eq!(app.needle3.modal_opener(), Some(root_id));
+        assert_eq!(app.needle3.plan_pin(), Some((root_id, root.clone())));
+
+        let main = root.join("root.txt");
+        let copy = root.join("root (1).txt");
+        let before_main = std::fs::read(&main).unwrap();
+        let before_copy = std::fs::read(&copy).unwrap();
+        let a_before = std::fs::read(folders.a.join("a.txt")).unwrap();
+        let a_copy_before = std::fs::read(folders.a.join("a (1).txt")).unwrap();
+        for item in &mut app.needle3.pending_conflicts {
+            item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        }
+        let resolved = app
+            .needle3
+            .apply_conflict_resolutions(&crate::i18n::I18n::new(crate::config::Language::Korean));
+        assert!(resolved > 0, "the root overwrite was refused");
+        assert_ne!(
+            (std::fs::read(&main).unwrap(), std::fs::read(&copy).unwrap()),
+            (before_main, before_copy)
+        );
+        assert_eq!(std::fs::read(folders.a.join("a.txt")).unwrap(), a_before);
+        assert_eq!(
+            std::fs::read(folders.a.join("a (1).txt")).unwrap(),
+            a_copy_before
+        );
+        let _ = folders.tmp;
+    }
+
     fn click_button(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) -> bool {
         let out = ctx.run(
             egui::RawInput {
@@ -27043,5 +27283,733 @@ mod organize_window_pin_tests {
             );
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod conflict_pin_tests {
+    use super::AiCommanderApp;
+    use crate::ai_needle3::{ConflictDecision, ConflictTag, Needle3Engine};
+    use crate::config::{AppConfig, ConflictCriterion, Language, PaneOrientation};
+    use crate::fs_engine::FileEntry;
+    use crate::i18n::I18n;
+    use std::path::{Path, PathBuf};
+
+    struct Tree {
+        tmp: tempfile::TempDir,
+        root: PathBuf,
+        root_dest: PathBuf,
+        a: PathBuf,
+        b: PathBuf,
+    }
+
+    fn tree() -> Tree {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let root_dest = tmp.path().join("root-dest");
+        let a = tmp.path().join("folder-a");
+        let b = tmp.path().join("folder-b");
+        for dir in [&root, &root_dest, &a, &b] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(root.join("root.txt"), b"root-bytes").unwrap();
+        std::fs::write(a.join("a.txt"), b"a-bytes").unwrap();
+        Tree {
+            tmp,
+            root,
+            root_dest,
+            a,
+            b,
+        }
+    }
+
+    fn read(path: &Path) -> Vec<u8> {
+        std::fs::read(path).unwrap()
+    }
+
+    /// Overwrite would replace a file outside the pinned folder. The bytes stay.
+    #[test]
+    fn overwrite_outside_the_pin_does_not_change_the_file() {
+        let dirs = tree();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        assert_eq!(engine.plan_pin(), Some((7, dirs.a.clone())));
+
+        let src = dirs.a.join("a.txt");
+        let dst = dirs.root.join("root.txt");
+        let mut item = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let root_before = read(&dst);
+        let a_before = read(&src);
+
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+
+        assert_eq!(read(&dst), root_before, "root.txt was overwritten");
+        assert_eq!(read(&src), a_before, "the source was changed");
+        assert_eq!(
+            engine.pending_conflicts.len(),
+            1,
+            "the conflict row was dropped without writing"
+        );
+        assert!(engine.queued_notice_texts().iter().any(|text| {
+            text.contains("덮어쓰지 않았습니다") && text.contains("그대로")
+        }));
+        let _ = dirs.tmp;
+    }
+
+    /// The pin is gone. Overwrite must not write, even when the path used to be in folder A.
+    #[test]
+    fn overwrite_after_the_pin_breaks_does_not_change_the_file() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        engine.break_pin_if_folder_changed(7, &dirs.b);
+        assert!(engine.plan_pin().is_none());
+
+        let src = dirs.a.join("a.txt");
+        let mut item = Needle3Engine::analyze_conflict(&src, &kept, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let kept_before = read(&kept);
+        let a_before = read(&src);
+
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+
+        assert_eq!(read(&kept), kept_before, "kept.txt was overwritten");
+        assert_eq!(read(&src), a_before, "the source was changed");
+        assert_eq!(engine.pending_conflicts.len(), 1);
+        assert!(engine
+            .queued_notice_texts()
+            .iter()
+            .any(|text| text.contains("덮어쓰지 않았습니다")));
+        let _ = dirs.tmp;
+    }
+
+    fn select_named(app: &mut AiCommanderApp, win: usize, name: &str) {
+        let tab = app.window_mgr.windows[win]
+            .active_pane_mut()
+            .active_tab_mut();
+        let idx = tab
+            .entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} is not in window {win}"));
+        tab.select_only(idx);
+    }
+
+    fn pair_paths(app: &AiCommanderApp) -> Vec<(PathBuf, PathBuf)> {
+        app.needle3
+            .pending_conflicts
+            .iter()
+            .map(|item| (item.source_path.clone(), item.dest_path.clone()))
+            .collect()
+    }
+
+    fn row_tag(app: &AiCommanderApp, src: &Path, dst: &Path) -> Option<ConflictTag> {
+        app.needle3
+            .pending_conflicts
+            .iter()
+            .find(|item| item.source_path == src && item.dest_path == dst)
+            .map(|item| item.tag)
+    }
+
+    /// Two windows copy, one after the other. The first window's conflict stays,
+    /// and copying that same pair again does not add a second row.
+    #[test]
+    fn a_later_copy_keeps_the_other_windows_conflict_without_a_duplicate() {
+        let dirs = tree();
+        std::fs::write(dirs.a.join("clash.txt"), b"from-a").unwrap();
+        std::fs::write(dirs.b.join("clash.txt"), b"in-b").unwrap();
+        std::fs::write(dirs.root.join("clash.txt"), b"from-root").unwrap();
+        std::fs::write(dirs.root_dest.join("clash.txt"), b"in-dest").unwrap();
+
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        config.ai.local_ai_auto_conflict_check = true;
+        let mut app = AiCommanderApp::with_config(dirs.root.clone(), config);
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(dirs.root_dest.clone(), false);
+        let child = app.open_window(0, Some(dirs.a.clone()));
+        {
+            let win = &mut app.window_mgr.windows[child];
+            win.single_pane = false;
+            win.active_pane = 0;
+            win.panes[1]
+                .active_tab_mut()
+                .navigate_to(dirs.b.clone(), false);
+        }
+        app.window_mgr.windows[0].active_pane = 0;
+
+        let child_id = app.window_mgr.windows[child].window_id;
+        let root_id = app.window_mgr.windows[0].window_id;
+        let child_src = app.window_mgr.windows[child].panes[0]
+            .active_tab()
+            .entries
+            .iter()
+            .find(|entry| entry.name == "clash.txt")
+            .unwrap()
+            .path
+            .clone();
+        let child_dst = app.window_mgr.windows[child].panes[1]
+            .active_tab()
+            .current_dir
+            .join("clash.txt");
+        let root_src = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .entries
+            .iter()
+            .find(|entry| entry.name == "clash.txt")
+            .unwrap()
+            .path
+            .clone();
+        let root_dst = app.window_mgr.windows[0].panes[1]
+            .active_tab()
+            .current_dir
+            .join("clash.txt");
+
+        select_named(&mut app, child, "clash.txt");
+        app.perform_copy_or_move(child, false);
+        select_named(&mut app, 0, "clash.txt");
+        app.perform_copy_or_move(0, false);
+
+        let pairs = pair_paths(&app);
+        assert!(
+            pairs
+                .iter()
+                .any(|(src, dst)| src == &child_src && dst == &child_dst),
+            "the first window's conflict was dropped: {pairs:?}"
+        );
+        assert!(
+            pairs
+                .iter()
+                .any(|(src, dst)| src == &root_src && dst == &root_dst),
+            "the second window's conflict is missing: {pairs:?}"
+        );
+        assert_eq!(
+            pairs
+                .iter()
+                .filter(|(src, dst)| src == &child_src && dst == &child_dst)
+                .count(),
+            1,
+            "the first pair was duplicated: {pairs:?}"
+        );
+        assert_eq!(
+            row_tag(&app, &child_src, &child_dst),
+            Some(ConflictTag::CopyMove {
+                queued_by: Some(child_id),
+            })
+        );
+        assert_eq!(
+            row_tag(&app, &root_src, &root_dst),
+            Some(ConflictTag::CopyMove {
+                queued_by: Some(root_id),
+            })
+        );
+
+        select_named(&mut app, child, "clash.txt");
+        app.perform_copy_or_move(child, false);
+        let pairs = pair_paths(&app);
+        assert_eq!(pairs.len(), 2, "a third row appeared: {pairs:?}");
+        assert_eq!(
+            pairs
+                .iter()
+                .filter(|(src, dst)| src == &child_src && dst == &child_dst)
+                .count(),
+            1
+        );
+        assert_eq!(
+            row_tag(&app, &child_src, &child_dst),
+            Some(ConflictTag::CopyMove {
+                queued_by: Some(child_id),
+            }),
+            "the duplicate copy replaced the first window's row"
+        );
+        assert_eq!(read(&child_src), b"from-a");
+        assert_eq!(read(&child_dst), b"in-b");
+        assert_eq!(read(&root_src), b"from-root");
+        assert_eq!(read(&root_dst), b"in-dest");
+        let _ = dirs.tmp;
+    }
+
+    /// The pin breaks, then a later plan is pinned to A's parent. The scan
+    /// overwrite must not come back just because the destination is inside
+    /// that parent. The copy or move row stays.
+    #[test]
+    fn breaking_the_pin_drops_scan_rows_so_an_ancestor_pin_cannot_overwrite() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        std::fs::write(dirs.b.join("b.txt"), b"b-bytes").unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+
+        let src = dirs.a.join("a.txt");
+        let mut scan = Needle3Engine::analyze_conflict(&src, &kept, false, true);
+        scan.chosen_decision = ConflictDecision::OverwriteWithSource;
+        assert!(scan.tag.is_scan());
+        let mut waiting = Needle3Engine::analyze_conflict(&src, &dirs.b.join("b.txt"), false, true);
+        waiting.tag = ConflictTag::CopyMove { queued_by: Some(7) };
+        waiting.chosen_decision = ConflictDecision::Skip;
+        engine.pending_conflicts = vec![scan, waiting];
+
+        engine.break_pin_if_folder_changed(7, &dirs.b);
+        assert!(engine.plan_pin().is_none());
+        let ancestor = dirs.a.parent().unwrap().to_path_buf();
+        engine.generate_organize_plan(&ancestor, &[], true);
+        assert_eq!(engine.plan_pin(), Some((7, ancestor)));
+        assert_eq!(engine.pending_conflicts.len(), 1);
+        assert_eq!(engine.pending_conflicts[0].source_path, src);
+        assert_eq!(engine.pending_conflicts[0].dest_path, dirs.b.join("b.txt"));
+        assert_eq!(
+            engine.pending_conflicts[0].tag,
+            ConflictTag::CopyMove { queued_by: Some(7) }
+        );
+
+        let kept_before = read(&kept);
+        let a_before = read(&src);
+        let b_before = read(&dirs.b.join("b.txt"));
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+
+        assert_eq!(
+            read(&kept),
+            kept_before,
+            "the ancestor pin opened the scan overwrite again"
+        );
+        assert_eq!(read(&src), a_before, "the source was changed");
+        assert_eq!(read(&dirs.b.join("b.txt")), b_before);
+        assert!(
+            engine
+                .pending_conflicts
+                .iter()
+                .all(|item| !item.tag.is_scan()),
+            "a scan row came back: {:?}",
+            engine
+                .pending_conflicts
+                .iter()
+                .map(|item| item.tag)
+                .collect::<Vec<_>>()
+        );
+        let _ = dirs.tmp;
+    }
+
+    /// After the pin breaks, Keep both must not write the scan row that was
+    /// still on the list.
+    #[test]
+    fn a_broken_pin_does_not_keep_both_or_auto_resolve_a_scan_row() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        let mut scan = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        scan.chosen_decision = ConflictDecision::KeepBothWithSuffix;
+        engine.pending_conflicts = vec![scan];
+        engine.break_pin_if_folder_changed(7, &dirs.b);
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert!(
+            !dirs.a.join("kept_1.txt").exists(),
+            "keep both wrote a second file after the pin broke"
+        );
+        assert_eq!(read(&kept), b"kept-bytes");
+        assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
+        let _ = dirs.tmp;
+    }
+
+    /// After the pin breaks, Resolve for me must not write the scan row either.
+    #[test]
+    fn a_broken_pin_does_not_auto_resolve_a_scan_row() {
+        let dirs = tree();
+        let newer = dirs.a.join("newer.txt");
+        let older = dirs.a.join("older.txt");
+        std::fs::write(&older, b"older-bytes").unwrap();
+        std::fs::write(&newer, b"newer-bytes").unwrap();
+        let file = std::fs::File::options().write(true).open(&older).unwrap();
+        file.set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        )
+        .unwrap();
+        let file = std::fs::File::options().write(true).open(&newer).unwrap();
+        file.set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000),
+        )
+        .unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(newer.clone()).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        engine.pending_conflicts =
+            vec![Needle3Engine::analyze_conflict(&newer, &older, false, true)];
+        engine.break_pin_if_folder_changed(7, &dirs.b);
+        let _ = engine
+            .auto_resolve_conflicts(&I18n::new(Language::Korean), ConflictCriterion::Modified);
+        assert_eq!(
+            read(&older),
+            b"older-bytes",
+            "resolve for me wrote the scan row after the pin broke"
+        );
+        assert_eq!(read(&newer), b"newer-bytes");
+        assert!(!dirs.a.join(".conflicts").exists());
+        let _ = dirs.tmp;
+    }
+
+    /// A scan row for this pair must not swallow the window that just queued
+    /// the copy or move. A later copy does not take that window away.
+    #[test]
+    fn a_copy_onto_a_scan_pair_keeps_the_window_that_queued_it() {
+        let dirs = tree();
+        let src = dirs.a.join("a.txt");
+        let dst = dirs.b.join("b.txt");
+        let mut engine = Needle3Engine::default();
+        let mut scan = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        scan.chosen_decision = ConflictDecision::Skip;
+        engine.pending_conflicts = vec![scan];
+
+        let incoming = Needle3Engine::analyze_conflict(&src, &dst, true, true);
+        let added = engine.queue_copy_move_conflicts(vec![incoming], Some(9));
+        assert_eq!(added, 0, "the scan pair was added a second time");
+        assert_eq!(engine.pending_conflicts.len(), 1);
+        assert_eq!(
+            engine.pending_conflicts[0].tag,
+            ConflictTag::CopyMove { queued_by: Some(9) },
+            "the scan row dropped the window that queued the copy"
+        );
+        assert_eq!(
+            engine.pending_conflicts[0].chosen_decision,
+            ConflictDecision::Skip,
+            "promoting the row replaced the decision already chosen"
+        );
+        assert!(engine.pending_conflicts[0].is_move_op);
+
+        let again = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        let added = engine.queue_copy_move_conflicts(vec![again], Some(3));
+        assert_eq!(added, 0);
+        assert_eq!(engine.pending_conflicts.len(), 1);
+        assert_eq!(
+            engine.pending_conflicts[0].tag,
+            ConflictTag::CopyMove { queued_by: Some(9) },
+            "a later copy replaced the window that already queued this pair"
+        );
+        assert_eq!(
+            engine.pending_conflicts[0].chosen_decision,
+            ConflictDecision::Skip
+        );
+        let _ = dirs.tmp;
+    }
+
+    /// One apply both writes a row inside the pin and refuses one outside it.
+    /// The notice has to say both counts. It must not also say that nothing changed.
+    #[test]
+    fn a_mixed_apply_names_the_refused_overwrite_and_the_applied_row() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+
+        let mut inside = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        inside.chosen_decision = ConflictDecision::OverwriteWithSource;
+        let mut outside = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &dirs.root.join("root.txt"),
+            false,
+            true,
+        );
+        outside.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![inside, outside];
+        let root_before = read(&dirs.root.join("root.txt"));
+
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+
+        assert_eq!(resolved, 1, "the row inside the pin was not applied");
+        assert_eq!(
+            read(&kept),
+            b"a-bytes",
+            "the file inside the pin was not overwritten"
+        );
+        assert_eq!(
+            read(&dirs.root.join("root.txt")),
+            root_before,
+            "the file outside the pin was overwritten"
+        );
+        let joined = engine.queued_notice_texts().join("\n");
+        assert!(
+            joined.contains("1건의 파일 이름 충돌을 처리했습니다"),
+            "the applied count is missing: {joined}"
+        );
+        assert!(
+            joined.contains("덮어쓰지 않은 항목 1건"),
+            "the refused count is missing: {joined}"
+        );
+        assert!(
+            !joined.contains("파일은 그대로입니다"),
+            "the notice said nothing changed after a row was applied: {joined}"
+        );
+        let _ = dirs.tmp;
+    }
+
+    /// `..` is folded before the pin check. A path that climbs out of A does
+    /// not write. A path that climbs and stays inside A still does.
+    #[test]
+    fn an_overwrite_whose_path_climbs_out_of_the_pin_does_not_change_the_file() {
+        let dirs = tree();
+        std::fs::create_dir(dirs.a.join("x")).unwrap();
+        std::fs::create_dir(dirs.a.join("sub")).unwrap();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+
+        let escaped = dirs
+            .a
+            .join("x")
+            .join("..")
+            .join("..")
+            .join("root")
+            .join("root.txt");
+        let mut item =
+            Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &escaped, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let root_before = read(&dirs.root.join("root.txt"));
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert_eq!(
+            read(&dirs.root.join("root.txt")),
+            root_before,
+            "the .. path left the pin and overwrote root.txt"
+        );
+        assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
+
+        let inside = dirs.a.join("sub").join("..").join("kept.txt");
+        let mut item = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &inside, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert!(resolved > 0, "a path that stays inside the pin was refused");
+        assert_eq!(read(&kept), b"a-bytes");
+        let _ = dirs.tmp;
+    }
+
+    enum LinkMade {
+        Made,
+        #[cfg_attr(not(windows), allow(dead_code))]
+        Skip,
+    }
+
+    fn link_dir(target: &Path, link: &Path) -> LinkMade {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).expect("directory symlink");
+            LinkMade::Made
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                LinkMade::Made
+            } else {
+                LinkMade::Skip
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            LinkMade::Skip
+        }
+    }
+
+    fn link_file(target: &Path, link: &Path) -> LinkMade {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).expect("file symlink");
+            LinkMade::Made
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(target, link).is_ok() {
+                LinkMade::Made
+            } else {
+                LinkMade::Skip
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            LinkMade::Skip
+        }
+    }
+
+    fn pin_a(dirs: &Tree) -> Needle3Engine {
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        engine
+    }
+
+    /// A directory link inside A points at the root. Overwrite must not follow
+    /// it, and the row is recorded as a path through a link.
+    #[test]
+    fn overwrite_through_a_directory_link_leaves_the_outside_file() {
+        let dirs = tree();
+        let via = dirs.a.join("via");
+        if matches!(link_dir(&dirs.root, &via), LinkMade::Skip) {
+            return;
+        }
+        let mut engine = pin_a(&dirs);
+        let dest = via.join("root.txt");
+        let mut item = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &dest, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let root_before = read(&dirs.root.join("root.txt"));
+
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+
+        assert_eq!(
+            read(&dirs.root.join("root.txt")),
+            root_before,
+            "root.txt was overwritten through the directory link"
+        );
+        assert!(
+            engine
+                .pending_conflicts
+                .iter()
+                .any(|item| item.through_link),
+            "the refused row was not recorded as a path through a link"
+        );
+        let joined = engine.queued_notice_texts().join("\n");
+        assert!(
+            joined.contains("링크를 거친 경로"),
+            "the notice did not name the link: {joined}"
+        );
+        let _ = dirs.tmp;
+    }
+
+    /// A link to itself, and a two-link cycle, are refused without being followed.
+    #[test]
+    fn overwrite_through_a_link_cycle_returns_without_writing() {
+        let dirs = tree();
+        let self_link = dirs.a.join("loop");
+        let cyc_a = dirs.a.join("cyc-a");
+        let cyc_b = dirs.a.join("cyc-b");
+        if matches!(link_dir(Path::new("loop"), &self_link), LinkMade::Skip)
+            || matches!(link_dir(Path::new("cyc-b"), &cyc_a), LinkMade::Skip)
+            || matches!(link_dir(Path::new("cyc-a"), &cyc_b), LinkMade::Skip)
+        {
+            return;
+        }
+        let mut engine = pin_a(&dirs);
+        let mut self_item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &self_link.join("nope.txt"),
+            false,
+            true,
+        );
+        self_item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        let mut cycle_item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &cyc_a.join("nope.txt"),
+            false,
+            true,
+        );
+        cycle_item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![self_item, cycle_item];
+        let root_before = read(&dirs.root.join("root.txt"));
+        let a_before = read(&dirs.a.join("a.txt"));
+        let started = std::time::Instant::now();
+
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "walking the link cycle did not return"
+        );
+        assert_eq!(resolved, 0, "an overwrite through a cycle was applied");
+        assert_eq!(read(&dirs.root.join("root.txt")), root_before);
+        assert_eq!(read(&dirs.a.join("a.txt")), a_before);
+        assert!(engine
+            .pending_conflicts
+            .iter()
+            .all(|item| item.through_link));
+        assert_eq!(engine.pending_conflicts.len(), 2);
+        let _ = dirs.tmp;
+    }
+
+    /// The destination itself is a file link. Overwrite must not replace it.
+    #[test]
+    fn overwrite_of_a_file_link_is_refused() {
+        let dirs = tree();
+        let link = dirs.a.join("link.txt");
+        if matches!(
+            link_file(&dirs.root.join("root.txt"), &link),
+            LinkMade::Skip
+        ) {
+            return;
+        }
+        let mut engine = pin_a(&dirs);
+        let mut item = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &link, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let root_before = read(&dirs.root.join("root.txt"));
+
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the file link was replaced"
+        );
+        assert_eq!(read(&dirs.root.join("root.txt")), root_before);
+        assert!(
+            engine
+                .pending_conflicts
+                .iter()
+                .any(|item| item.through_link),
+            "the file link was not recorded as a path through a link"
+        );
+        let joined = engine.queued_notice_texts().join("\n");
+        assert!(
+            joined.contains("링크를 거친 경로"),
+            "the notice did not name the link: {joined}"
+        );
+        let _ = dirs.tmp;
+    }
+
+    /// A real file inside the pin is still overwritten.
+    #[test]
+    fn overwrite_of_a_real_file_inside_the_pin_still_happens() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = pin_a(&dirs);
+        let mut item = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+
+        assert!(resolved > 0, "the ordinary overwrite was refused");
+        assert_eq!(read(&kept), b"a-bytes");
+        assert!(engine
+            .pending_conflicts
+            .iter()
+            .all(|item| !item.through_link));
+        let _ = dirs.tmp;
     }
 }
