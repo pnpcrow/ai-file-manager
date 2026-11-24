@@ -1698,7 +1698,8 @@ impl AiCommanderApp {
         if !conflicts.is_empty() {
             // Append. Replacing the list would drop a conflict another window
             // is still waiting on. A pair that is already waiting is not added
-            // again, and that row keeps the window that queued it.
+            // again. A scan row becomes this copy or move so its window is
+            // kept. A copy or move that is already waiting keeps its window.
             let added = self.needle3.queue_copy_move_conflicts(conflicts, opener);
             if let (true, Some(id)) = (added > 0, opener) {
                 self.needle3.note_modal_opener(id);
@@ -26490,7 +26491,8 @@ mod organize_window_pin_tests {
     }
 
     /// The closed window's copy and move rows are discarded. Nothing is moved.
-    /// A row queued by a window that is still open, and a scan row, stay.
+    /// A row queued by a window that is still open stays. Closing the opener
+    /// breaks the pin, so a scan row is discarded with it.
     #[test]
     fn closing_the_opener_drops_only_its_copy_move_conflicts() {
         let folders = folders();
@@ -26540,7 +26542,7 @@ mod organize_window_pin_tests {
                 .map(|item| item.tag.queued_by())
                 .collect::<Vec<_>>()
         );
-        assert_eq!(app.needle3.pending_conflicts.len(), 2);
+        assert_eq!(app.needle3.pending_conflicts.len(), 1);
         let kept = app
             .needle3
             .pending_conflicts
@@ -26554,7 +26556,7 @@ mod organize_window_pin_tests {
             .needle3
             .pending_conflicts
             .iter()
-            .any(|item| item.tag.is_scan()));
+            .all(|item| !item.tag.is_scan()));
         assert_eq!(std::fs::read(folders.a.join("a.txt")).unwrap(), a_before);
         assert_eq!(std::fs::read(folders.b.join("b.txt")).unwrap(), b_before);
         assert_eq!(
@@ -26566,7 +26568,7 @@ mod organize_window_pin_tests {
         }));
 
         run(&mut app, &ctx, &[]);
-        assert_eq!(app.needle3.pending_conflicts.len(), 2);
+        assert_eq!(app.needle3.pending_conflicts.len(), 1);
         assert!(app
             .needle3
             .pending_conflicts
@@ -27288,7 +27290,7 @@ mod organize_window_pin_tests {
 mod conflict_pin_tests {
     use super::AiCommanderApp;
     use crate::ai_needle3::{ConflictDecision, ConflictTag, Needle3Engine};
-    use crate::config::{AppConfig, Language, PaneOrientation};
+    use crate::config::{AppConfig, ConflictCriterion, Language, PaneOrientation};
     use crate::fs_engine::FileEntry;
     use crate::i18n::I18n;
     use std::path::{Path, PathBuf};
@@ -27534,6 +27536,272 @@ mod conflict_pin_tests {
         assert_eq!(read(&child_dst), b"in-b");
         assert_eq!(read(&root_src), b"from-root");
         assert_eq!(read(&root_dst), b"in-dest");
+        let _ = dirs.tmp;
+    }
+
+    /// The pin breaks, then a later plan is pinned to A's parent. The scan
+    /// overwrite must not come back just because the destination is inside
+    /// that parent. The copy or move row stays.
+    #[test]
+    fn breaking_the_pin_drops_scan_rows_so_an_ancestor_pin_cannot_overwrite() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        std::fs::write(dirs.b.join("b.txt"), b"b-bytes").unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+
+        let src = dirs.a.join("a.txt");
+        let mut scan = Needle3Engine::analyze_conflict(&src, &kept, false, true);
+        scan.chosen_decision = ConflictDecision::OverwriteWithSource;
+        assert!(scan.tag.is_scan());
+        let mut waiting = Needle3Engine::analyze_conflict(&src, &dirs.b.join("b.txt"), false, true);
+        waiting.tag = ConflictTag::CopyMove { queued_by: Some(7) };
+        waiting.chosen_decision = ConflictDecision::Skip;
+        engine.pending_conflicts = vec![scan, waiting];
+
+        engine.break_pin_if_folder_changed(7, &dirs.b);
+        assert!(engine.plan_pin().is_none());
+        let ancestor = dirs.a.parent().unwrap().to_path_buf();
+        engine.generate_organize_plan(&ancestor, &[], true);
+        assert_eq!(engine.plan_pin(), Some((7, ancestor)));
+        assert_eq!(engine.pending_conflicts.len(), 1);
+        assert_eq!(engine.pending_conflicts[0].source_path, src);
+        assert_eq!(engine.pending_conflicts[0].dest_path, dirs.b.join("b.txt"));
+        assert_eq!(
+            engine.pending_conflicts[0].tag,
+            ConflictTag::CopyMove { queued_by: Some(7) }
+        );
+
+        let kept_before = read(&kept);
+        let a_before = read(&src);
+        let b_before = read(&dirs.b.join("b.txt"));
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+
+        assert_eq!(
+            read(&kept),
+            kept_before,
+            "the ancestor pin opened the scan overwrite again"
+        );
+        assert_eq!(read(&src), a_before, "the source was changed");
+        assert_eq!(read(&dirs.b.join("b.txt")), b_before);
+        assert!(
+            engine
+                .pending_conflicts
+                .iter()
+                .all(|item| !item.tag.is_scan()),
+            "a scan row came back: {:?}",
+            engine
+                .pending_conflicts
+                .iter()
+                .map(|item| item.tag)
+                .collect::<Vec<_>>()
+        );
+        let _ = dirs.tmp;
+    }
+
+    /// After the pin breaks, Keep both must not write the scan row that was
+    /// still on the list.
+    #[test]
+    fn a_broken_pin_does_not_keep_both_or_auto_resolve_a_scan_row() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        let mut scan = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        scan.chosen_decision = ConflictDecision::KeepBothWithSuffix;
+        engine.pending_conflicts = vec![scan];
+        engine.break_pin_if_folder_changed(7, &dirs.b);
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert!(
+            !dirs.a.join("kept_1.txt").exists(),
+            "keep both wrote a second file after the pin broke"
+        );
+        assert_eq!(read(&kept), b"kept-bytes");
+        assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
+        let _ = dirs.tmp;
+    }
+
+    /// After the pin breaks, Resolve for me must not write the scan row either.
+    #[test]
+    fn a_broken_pin_does_not_auto_resolve_a_scan_row() {
+        let dirs = tree();
+        let newer = dirs.a.join("newer.txt");
+        let older = dirs.a.join("older.txt");
+        std::fs::write(&older, b"older-bytes").unwrap();
+        std::fs::write(&newer, b"newer-bytes").unwrap();
+        let file = std::fs::File::options().write(true).open(&older).unwrap();
+        file.set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        )
+        .unwrap();
+        let file = std::fs::File::options().write(true).open(&newer).unwrap();
+        file.set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000),
+        )
+        .unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(newer.clone()).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        engine.pending_conflicts =
+            vec![Needle3Engine::analyze_conflict(&newer, &older, false, true)];
+        engine.break_pin_if_folder_changed(7, &dirs.b);
+        let _ = engine
+            .auto_resolve_conflicts(&I18n::new(Language::Korean), ConflictCriterion::Modified);
+        assert_eq!(
+            read(&older),
+            b"older-bytes",
+            "resolve for me wrote the scan row after the pin broke"
+        );
+        assert_eq!(read(&newer), b"newer-bytes");
+        assert!(!dirs.a.join(".conflicts").exists());
+        let _ = dirs.tmp;
+    }
+
+    /// A scan row for this pair must not swallow the window that just queued
+    /// the copy or move. A later copy does not take that window away.
+    #[test]
+    fn a_copy_onto_a_scan_pair_keeps_the_window_that_queued_it() {
+        let dirs = tree();
+        let src = dirs.a.join("a.txt");
+        let dst = dirs.b.join("b.txt");
+        let mut engine = Needle3Engine::default();
+        let mut scan = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        scan.chosen_decision = ConflictDecision::Skip;
+        engine.pending_conflicts = vec![scan];
+
+        let incoming = Needle3Engine::analyze_conflict(&src, &dst, true, true);
+        let added = engine.queue_copy_move_conflicts(vec![incoming], Some(9));
+        assert_eq!(added, 0, "the scan pair was added a second time");
+        assert_eq!(engine.pending_conflicts.len(), 1);
+        assert_eq!(
+            engine.pending_conflicts[0].tag,
+            ConflictTag::CopyMove { queued_by: Some(9) },
+            "the scan row dropped the window that queued the copy"
+        );
+        assert_eq!(
+            engine.pending_conflicts[0].chosen_decision,
+            ConflictDecision::Skip,
+            "promoting the row replaced the decision already chosen"
+        );
+        assert!(engine.pending_conflicts[0].is_move_op);
+
+        let again = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        let added = engine.queue_copy_move_conflicts(vec![again], Some(3));
+        assert_eq!(added, 0);
+        assert_eq!(engine.pending_conflicts.len(), 1);
+        assert_eq!(
+            engine.pending_conflicts[0].tag,
+            ConflictTag::CopyMove { queued_by: Some(9) },
+            "a later copy replaced the window that already queued this pair"
+        );
+        assert_eq!(
+            engine.pending_conflicts[0].chosen_decision,
+            ConflictDecision::Skip
+        );
+        let _ = dirs.tmp;
+    }
+
+    /// One apply both writes a row inside the pin and refuses one outside it.
+    /// The notice has to say both counts. It must not also say that nothing changed.
+    #[test]
+    fn a_mixed_apply_names_the_refused_overwrite_and_the_applied_row() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+
+        let mut inside = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        inside.chosen_decision = ConflictDecision::OverwriteWithSource;
+        let mut outside = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &dirs.root.join("root.txt"),
+            false,
+            true,
+        );
+        outside.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![inside, outside];
+        let root_before = read(&dirs.root.join("root.txt"));
+
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+
+        assert_eq!(resolved, 1, "the row inside the pin was not applied");
+        assert_eq!(
+            read(&kept),
+            b"a-bytes",
+            "the file inside the pin was not overwritten"
+        );
+        assert_eq!(
+            read(&dirs.root.join("root.txt")),
+            root_before,
+            "the file outside the pin was overwritten"
+        );
+        let joined = engine.queued_notice_texts().join("\n");
+        assert!(
+            joined.contains("1건의 파일 이름 충돌을 처리했습니다"),
+            "the applied count is missing: {joined}"
+        );
+        assert!(
+            joined.contains("덮어쓰지 않은 항목 1건"),
+            "the refused count is missing: {joined}"
+        );
+        assert!(
+            !joined.contains("파일은 그대로입니다"),
+            "the notice said nothing changed after a row was applied: {joined}"
+        );
+        let _ = dirs.tmp;
+    }
+
+    /// `..` is folded before the pin check. A path that climbs out of A does
+    /// not write. A path that climbs and stays inside A still does.
+    #[test]
+    fn an_overwrite_whose_path_climbs_out_of_the_pin_does_not_change_the_file() {
+        let dirs = tree();
+        std::fs::create_dir(dirs.a.join("x")).unwrap();
+        std::fs::create_dir(dirs.a.join("sub")).unwrap();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+
+        let escaped = dirs
+            .a
+            .join("x")
+            .join("..")
+            .join("..")
+            .join("root")
+            .join("root.txt");
+        let mut item =
+            Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &escaped, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let root_before = read(&dirs.root.join("root.txt"));
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert_eq!(
+            read(&dirs.root.join("root.txt")),
+            root_before,
+            "the .. path left the pin and overwrote root.txt"
+        );
+        assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
+
+        let inside = dirs.a.join("sub").join("..").join("kept.txt");
+        let mut item = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &inside, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert!(resolved > 0, "a path that stays inside the pin was refused");
+        assert_eq!(read(&kept), b"a-bytes");
         let _ = dirs.tmp;
     }
 }

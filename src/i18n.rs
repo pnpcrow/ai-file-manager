@@ -1903,6 +1903,31 @@ impl I18n {
         }
     }
 
+    /// Scan overwrites that apply left in place because they were outside the pin.
+    ///
+    /// Used when other rows in the same pass did run, so the count sits beside
+    /// the count of rows that were applied.
+    pub fn status_conflicts_outside_pin(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("폴더 밖이라 덮어쓰지 않은 항목 {n}건"),
+            Language::English => format!(
+                "Left {n} overwrite(s) unchanged because they are outside this window's folder, or the folder changed"
+            ),
+            Language::Japanese => format!(
+                "フォルダーの外、またはフォルダーが変わったため上書きしなかった項目 {n} 件"
+            ),
+            Language::ChineseSimplified => {
+                format!("因在此窗口文件夹外或文件夹已改变而未覆盖 {n} 项")
+            }
+            Language::Spanish => format!(
+                "{n} sobrescritura(s) sin cambiar porque están fuera de la carpeta de esta ventana, o la carpeta cambió"
+            ),
+            Language::German => format!(
+                "{n} Überschreibung(en) unverändert gelassen, weil sie außerhalb des Ordners dieses Fensters liegen oder der Ordner sich geändert hat"
+            ),
+        }
+    }
+
     /// Conflict apply finished, and every chosen action ran.
     pub fn status_conflicts_resolved(&self, n: usize) -> String {
         match self.lang {
@@ -3664,6 +3689,14 @@ mod u2_tests {
             "2 elemento(s) omitidos porque no se pudo confirmar el id de archivo",
             "2 Element(e) übersprungen, weil die Datei-ID nicht bestätigt werden konnte",
         ];
+        let outside = [
+            "폴더 밖이라 덮어쓰지 않은 항목 1건",
+            "Left 1 overwrite(s) unchanged because they are outside this window's folder, or the folder changed",
+            "フォルダーの外、またはフォルダーが変わったため上書きしなかった項目 1 件",
+            "因在此窗口文件夹外或文件夹已改变而未覆盖 1 项",
+            "1 sobrescritura(s) sin cambiar porque están fuera de la carpeta de esta ventana, o la carpeta cambió",
+            "1 Überschreibung(en) unverändert gelassen, weil sie außerhalb des Ordners dieses Fensters liegen oder der Ordner sich geändert hat",
+        ];
         for (index, lang) in ALL.iter().enumerate() {
             let i18n = I18n::new(*lang);
             assert_eq!(
@@ -3680,6 +3713,11 @@ mod u2_tests {
             assert_eq!(
                 i18n.status_conflicts_unidentified(2),
                 unidentified[index],
+                "{lang:?}"
+            );
+            assert_eq!(
+                i18n.status_conflicts_outside_pin(1),
+                outside[index],
                 "{lang:?}"
             );
             assert!(changed[index].contains('2'), "{lang:?}");
