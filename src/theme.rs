@@ -281,6 +281,10 @@ pub struct ThemeLayoutEditorState {
     pub font_request: Option<Option<std::path::PathBuf>>,
     /// The file selected in the explorer, set by the app before drawing.
     pub selected_file: Option<std::path::PathBuf>,
+    /// The window that opened this studio (`CommanderWindow::window_id`).
+    /// `None` when a test sets `open` with no window. Another window replaces
+    /// it. When that window is gone, the app clears the studio.
+    pub opener: Option<usize>,
 }
 
 impl Default for ThemeLayoutEditorState {
@@ -301,6 +305,7 @@ impl Default for ThemeLayoutEditorState {
             font_path_input: String::new(),
             font_request: None,
             selected_file: None,
+            opener: None,
         }
     }
 }
@@ -333,6 +338,15 @@ fn tied_slider(
 }
 
 impl ThemeLayoutEditorState {
+    /// The window that opened the studio has closed.
+    ///
+    /// The studio closes and its typed drafts are dropped. A font path the
+    /// user had not applied is not applied. Settings already saved stay in
+    /// the config; this does not touch them.
+    pub fn close_for_gone_opener(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn render_window(
         &mut self,
         ctx: &egui::Context,
