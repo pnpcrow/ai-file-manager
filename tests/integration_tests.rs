@@ -42,12 +42,27 @@ fn test_file_categories_and_commander_operations() {
     create_empty_or_text_file(&vid_path, "0000ftypmp42").unwrap();
     create_empty_or_text_file(&aud_path, "ID3\x03\x00").unwrap();
 
-    assert_eq!(FileCategory::from_path(&img_path, false), FileCategory::Image);
-    assert_eq!(FileCategory::from_path(&vid_path, false), FileCategory::Video);
-    assert_eq!(FileCategory::from_path(&aud_path, false), FileCategory::Audio);
+    assert_eq!(
+        FileCategory::from_path(&img_path, false),
+        FileCategory::Image
+    );
+    assert_eq!(
+        FileCategory::from_path(&vid_path, false),
+        FileCategory::Video
+    );
+    assert_eq!(
+        FileCategory::from_path(&aud_path, false),
+        FileCategory::Audio
+    );
     assert_eq!(FileCategory::from_path(&pdf_path, false), FileCategory::Pdf);
-    assert_eq!(FileCategory::from_path(&txt_path, false), FileCategory::Text);
-    assert_eq!(FileCategory::from_path(&code_path, false), FileCategory::Code);
+    assert_eq!(
+        FileCategory::from_path(&txt_path, false),
+        FileCategory::Text
+    );
+    assert_eq!(
+        FileCategory::from_path(&code_path, false),
+        FileCategory::Code
+    );
     assert_eq!(
         FileCategory::from_path(&zip_path, false),
         FileCategory::Archive
@@ -221,6 +236,7 @@ fn test_needle3_local_ai_organize_rename_and_conflict_resolution() {
     needle3.rename_mode = SmartRenameMode::SnakeCase;
     needle3.generate_rename_plan(&entries, true);
     assert!(!needle3.rename_proposals.is_empty());
+    needle3.pin_plan_for_test(1, dir);
     let renamed_cnt = needle3.execute_rename_plan(true);
     assert!(renamed_cnt >= 1);
     let reverted_cnt = needle3.undo_last_rename(true);
@@ -243,7 +259,10 @@ fn test_needle3_local_ai_organize_rename_and_conflict_resolution() {
     fs::write(&dup_same, b"pub fn run() {}").unwrap();
     let analysis_identical = Needle3Engine::analyze_conflict(&f3, &dup_same, false, true);
     assert!(analysis_identical.exact_sha256_match);
-    assert_eq!(analysis_identical.recommended_decision, ConflictDecision::Skip);
+    assert_eq!(
+        analysis_identical.recommended_decision,
+        ConflictDecision::Skip
+    );
 
     let different_file = dir.join("completely_different.rs");
     fs::write(
@@ -353,7 +372,11 @@ fn test_quick_look_preview_modes_and_selection_sync() {
     let media_file = root.join("clip.mp4");
     fs::write(&txt_file, "Quick Look Text Line 1\nLine 2").unwrap();
     fs::write(&pdf_file, b"%PDF-1.7 (Hello PDF Preview World)").unwrap();
-    fs::write(&media_file, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom").unwrap();
+    fs::write(
+        &media_file,
+        b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom",
+    )
+    .unwrap();
 
     let entries = read_directory_entries(root, SortSpec::default(), "", false).unwrap();
     let ctx = egui::Context::default();
@@ -367,7 +390,10 @@ fn test_quick_look_preview_modes_and_selection_sync() {
     // Simulate navigating with Arrow keys or Mouse Click to PDF file -> preview automatically updates
     let pdf_entry = entries.iter().find(|e| e.name == "sample.pdf").unwrap();
     preview.sync_with_selection(&ctx, Some(pdf_entry));
-    assert!(matches!(preview.content, PreviewContent::PdfDocument { .. }));
+    assert!(matches!(
+        preview.content,
+        PreviewContent::PdfDocument { .. }
+    ));
 
     // Simulate navigating to Media (MP4) file -> preview automatically updates to Media player
     let media_entry = entries.iter().find(|e| e.name == "clip.mp4").unwrap();
@@ -460,7 +486,8 @@ fn test_builtin_templates_and_rule_classification() {
     assert!(needle3
         .rename_proposals
         .iter()
-        .any(|p| p.proposed_name.starts_with("[Finance]_") || p.proposed_name.starts_with("[Screenshot]_")));
+        .any(|p| p.proposed_name.starts_with("[Finance]_")
+            || p.proposed_name.starts_with("[Screenshot]_")));
 
     // The date + tag template adds a real keyword tag after the date, not a fixed marker.
     needle3.rename_mode = SmartRenameMode::DateTaggedClean;
@@ -537,14 +564,16 @@ fn test_explorer_ui_and_menubar_customization() {
     let restored: AppConfig = serde_json::from_str(&json).unwrap();
     assert!(!restored.menubar.sections[3].visible);
     assert!(restored.layout.show_button_labels);
-    assert_eq!(restored.menubar.custom_entries.len(), initial_custom_len + 1);
+    assert_eq!(
+        restored.menubar.custom_entries.len(),
+        initial_custom_len + 1
+    );
     assert_eq!(
         restored.menubar.custom_entries.last().unwrap().label,
         "Git Status"
     );
     assert_eq!(restored.menubar.toolbar_items[0].action, second_action);
 }
-
 
 #[test]
 fn test_legacy_config_with_needle3_fields_loads_and_keeps_settings() {

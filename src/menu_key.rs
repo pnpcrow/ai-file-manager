@@ -188,26 +188,123 @@ pub fn x11_selection_sticks(already_selected: bool, attributes_ok: bool) -> bool
     already_selected || attributes_ok
 }
 
-/// What the listener does after the X socket dies.
+/// How long to wait after an X socket error before dialing again.
 ///
-/// One reconnect. A new socket covers a server that came back. A failed
-/// connect stays off, so a dead display is not dialed on every frame, and
-/// nothing panics.
+/// A socket that then errors on every use is not opened on every frame.
+/// The wait ends, a new socket is tried, and a display that came back
+/// still receives the Menu key.
+pub const X11_RETRY_PAUSE_MS: u128 = 3_000;
+
+/// `elapsed_ms` is how long since the last failed connect or dead socket.
+/// The listener dials again only once this pause has passed.
 #[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum X11Link {
-    Live,
-    Off,
+pub fn x11_retry_due(elapsed_ms: u128, pause_ms: u128) -> bool {
+    elapsed_ms >= pause_ms
 }
 
-/// `reconnected` is whether a fresh `connect` returned a listener.
+/// Record a window only when select is accepted, or when it was already.
+///
+/// `already_selected` is read from the selected set at the call. Passing a
+/// constant `false` drops a window the server had already accepted. A refused
+/// select removes the id, so a dead window does not stay bound.
 #[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
-pub fn x11_link_after_error(reconnected: bool) -> X11Link {
-    if reconnected {
-        X11Link::Live
+pub fn x11_apply_bind(
+    bound: &mut std::collections::HashMap<u32, usize>,
+    selected: &mut std::collections::HashSet<u32>,
+    window: u32,
+    app_id: usize,
+    attributes_ok: bool,
+) {
+    let already_selected = selected.contains(&window);
+    if x11_selection_sticks(already_selected, attributes_ok) {
+        selected.insert(window);
+        bound.insert(window, app_id);
     } else {
-        X11Link::Off
+        bound.remove(&window);
     }
+}
+
+/// One read of a Win32 window title. `truncated` means the buffer was full
+/// except for the NUL, so the title may be longer.
+#[cfg_attr(not(any(test, windows)), allow(dead_code))]
+pub struct WindowsTitleChunk {
+    pub units: Vec<u16>,
+    pub truncated: bool,
+}
+
+/// `GetWindowTextW` filled every unit except the terminating NUL.
+#[cfg_attr(not(any(test, windows)), allow(dead_code))]
+pub fn windows_title_was_cut(buf_len: usize, returned: usize) -> bool {
+    buf_len > 0 && returned.saturating_add(1) >= buf_len
+}
+
+/// Read a window title, starting at `start_units` (including the NUL) and
+/// doubling until a read is not cut off. A title that never fits is `None`
+/// rather than a shortened name that would miss the real window.
+#[cfg_attr(not(any(test, windows)), allow(dead_code))]
+pub fn read_windows_title<F>(start_units: usize, mut read: F) -> Option<String>
+where
+    F: FnMut(usize) -> Option<WindowsTitleChunk>,
+{
+    let mut cap = start_units.max(1);
+    for _ in 0..8 {
+        let chunk = read(cap)?;
+        if !chunk.truncated {
+            let text = String::from_utf16_lossy(&chunk.units);
+            return if text.is_empty() { None } else { Some(text) };
+        }
+        let next = cap
+            .saturating_mul(2)
+            .max(chunk.units.len().saturating_add(2));
+        if next <= cap {
+            return None;
+        }
+        cap = next;
+    }
+    None
+}
+
+/// How many 32-bit units to ask X for next. `bytes_after` is what did not fit.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
+pub fn x11_property_units(asked: u32, value_len: usize, bytes_after: u32) -> u32 {
+    let need = value_len.saturating_add(bytes_after as usize);
+    let units = need.div_ceil(4) as u32;
+    units.max(asked.saturating_add(1))
+}
+
+fn x11_text(bytes: &[u8]) -> Option<String> {
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    let text = String::from_utf8_lossy(&bytes[..end]).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Read an X text property until `bytes_after` is zero. A short buffer is not
+/// returned as the title: matching would miss the real window.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
+pub fn read_x11_property_text<F>(mut read: F) -> Option<String>
+where
+    F: FnMut(u32) -> Option<(Vec<u8>, u32)>,
+{
+    let mut length = 1024u32;
+    for _ in 0..8 {
+        let (value, bytes_after) = read(length)?;
+        if bytes_after == 0 {
+            return x11_text(&value);
+        }
+        let next = x11_property_units(length, value.len(), bytes_after);
+        if next <= length {
+            return None;
+        }
+        length = next;
+    }
+    None
 }
 
 /// Read a menu-key press for one of `windows`. The first entry is the root
@@ -238,7 +335,8 @@ mod windows_os {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumThreadWindows, GetClassNameW, GetWindowTextW, WM_KEYDOWN, WM_NCDESTROY,
+        EnumThreadWindows, GetClassNameW, GetWindowTextLengthW, GetWindowTextW, WM_KEYDOWN,
+        WM_NCDESTROY,
     };
 
     /// Subclass id for this process. Removing the subclass uses the same value.
@@ -350,18 +448,27 @@ mod windows_os {
     }
 
     fn window_title(hwnd: HWND) -> Option<String> {
-        let mut buf = [0u16; 512];
-        // Safety: `buf` is a valid buffer of that length, including the null.
-        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-        if len <= 0 {
-            return None;
-        }
-        let text = String::from_utf16_lossy(&buf[..len as usize]);
-        if text.is_empty() {
-            None
-        } else {
-            Some(text)
-        }
+        // Ask the length first, then grow if the title got longer between the
+        // two calls. A fixed 511-unit buffer would cut a longer title and miss
+        // the window.
+        // Safety: the length call only reads the window's title size.
+        let reported = unsafe { GetWindowTextLengthW(hwnd) };
+        let start = (reported.max(0) as usize).saturating_add(1).max(1);
+        super::read_windows_title(start, |cap| {
+            let mut buf = vec![0u16; cap];
+            // Safety: `buf` is a valid buffer of that length, including the null.
+            let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+            if len <= 0 {
+                return None;
+            }
+            let len = len as usize;
+            let truncated = super::windows_title_was_cut(buf.len(), len);
+            let end = len.min(buf.len());
+            Some(super::WindowsTitleChunk {
+                units: buf[..end].to_vec(),
+                truncated,
+            })
+        })
     }
 
     /// `WM_KEYDOWN` for the Menu key records the window. `WM_NCDESTROY` removes
@@ -400,9 +507,9 @@ mod windows_os {
 #[cfg(all(unix, not(target_os = "macos")))]
 mod x11 {
     use super::{
-        x11_autorepeat, x11_client_candidates, x11_client_list_is_usable, x11_keycode_is_menu,
-        x11_link_after_error, x11_menu_transition, x11_selection_sticks, X11Link, X11MenuEvent,
-        X11WindowNode,
+        x11_apply_bind, x11_autorepeat, x11_client_candidates, x11_client_list_is_usable,
+        x11_keycode_is_menu, x11_menu_transition, x11_retry_due, X11MenuEvent, X11WindowNode,
+        X11_RETRY_PAUSE_MS,
     };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::collections::{HashMap, HashSet};
@@ -420,6 +527,10 @@ mod x11 {
 
     enum Mode {
         Off,
+        /// The socket died or connect failed at `failed_at`. Dial again after the pause.
+        Wait {
+            failed_at: Instant,
+        },
         // The connection and the keysym table are large. Keep them off the
         // stack of the small `Off` variant.
         Live(Box<Listener>),
@@ -459,21 +570,38 @@ mod x11 {
                 // Wayland has no X window for us. Stay off, including when
                 // DISPLAY is also set: the handle is a Wayland surface.
                 Surface::Wayland => *state = Some(Mode::Off),
-                Surface::X(_) => *state = Some(connect().unwrap_or(Mode::Off)),
+                Surface::X(_) => *state = Some(connect().unwrap_or_else(wait_mode)),
             }
+        }
+        let waiting = match state.as_ref() {
+            Some(Mode::Wait { failed_at }) => Some(*failed_at),
+            _ => None,
+        };
+        if let Some(failed_at) = waiting {
+            let elapsed = Instant::now()
+                .saturating_duration_since(failed_at)
+                .as_millis();
+            if !x11_retry_due(elapsed, X11_RETRY_PAUSE_MS) {
+                return None;
+            }
+            *state = Some(connect().unwrap_or_else(wait_mode));
         }
         let outcome = live_poll(state.as_mut()?, frame, windows);
         match outcome {
             Ok(found) => found,
-            // The socket died. One new connection, then off if that fails.
+            // The socket was up, then errored. Wait before dialing again so a
+            // broken connection is not opened on every frame. After the pause
+            // a new socket is tried, and a display that came back still works.
             Err(_) => {
-                let fresh = connect();
-                *state = Some(match (x11_link_after_error(fresh.is_some()), fresh) {
-                    (X11Link::Live, Some(mode)) => mode,
-                    _ => Mode::Off,
-                });
+                *state = Some(wait_mode());
                 None
             }
+        }
+    }
+
+    fn wait_mode() -> Mode {
+        Mode::Wait {
+            failed_at: Instant::now(),
         }
     }
 
@@ -558,25 +686,30 @@ mod x11 {
 
     impl Listener {
         fn bind(&mut self, window: Window, app_id: usize) -> Result<(), ConnectionError> {
-            self.bound.insert(window, app_id);
-            if self.selected.contains(&window) {
-                return Ok(());
-            }
-            let mut aux = ChangeWindowAttributesAux::new();
-            aux.event_mask =
-                Some(EventMask::KEY_PRESS | EventMask::KEY_RELEASE | EventMask::STRUCTURE_NOTIFY);
-            let cookie = self.conn.change_window_attributes(window, &aux)?;
-            // Remember the window only after the server accepts the mask.
-            // A refused request stays out of `selected`, so the next scan
-            // sends it again.
-            let attributes_ok = match cookie.check() {
-                Ok(()) => true,
-                Err(ReplyError::X11Error(_)) => false,
-                Err(ReplyError::ConnectionError(err)) => return Err(err),
+            let already_selected = self.selected.contains(&window);
+            let attributes_ok = if already_selected {
+                true
+            } else {
+                let mut aux = ChangeWindowAttributesAux::new();
+                aux.event_mask = Some(
+                    EventMask::KEY_PRESS | EventMask::KEY_RELEASE | EventMask::STRUCTURE_NOTIFY,
+                );
+                let cookie = self.conn.change_window_attributes(window, &aux)?;
+                match cookie.check() {
+                    Ok(()) => true,
+                    Err(ReplyError::X11Error(_)) => false,
+                    Err(ReplyError::ConnectionError(err)) => return Err(err),
+                }
             };
-            if x11_selection_sticks(false, attributes_ok) {
-                self.selected.insert(window);
-            }
+            // `x11_apply_bind` reads the selected set itself. The id is stored
+            // only after the server accepts, and a refusal drops a stale id.
+            x11_apply_bind(
+                &mut self.bound,
+                &mut self.selected,
+                window,
+                app_id,
+                attributes_ok,
+            );
             Ok(())
         }
 
@@ -731,28 +864,15 @@ mod x11 {
         }
 
         fn prop_string(&self, window: Window, property: u32, type_: u32) -> Option<String> {
-            let reply = self
-                .conn
-                .get_property(false, window, property, type_, 0, 1024)
-                .ok()?
-                .reply()
-                .ok()?;
-            if reply.value.is_empty() {
-                return None;
-            }
-            let end = reply
-                .value
-                .iter()
-                .position(|byte| *byte == 0)
-                .unwrap_or(reply.value.len());
-            let text = String::from_utf8_lossy(&reply.value[..end])
-                .trim()
-                .to_string();
-            if text.is_empty() {
-                None
-            } else {
-                Some(text)
-            }
+            super::read_x11_property_text(|length| {
+                let reply = self
+                    .conn
+                    .get_property(false, window, property, type_, 0, length)
+                    .ok()?
+                    .reply()
+                    .ok()?;
+                Some((reply.value, reply.bytes_after))
+            })
         }
 
         fn drain(&mut self) -> Result<Option<usize>, ConnectionError> {
@@ -842,11 +962,12 @@ mod x11 {
 #[cfg(test)]
 mod tests {
     use super::{
-        context_menu_from_keyboard, windows_context_menu, windows_keydown,
-        windows_message_is_menu_key, x11_autorepeat, x11_client_candidates,
-        x11_client_list_is_usable, x11_keycode_is_menu, x11_keysym_is_menu, x11_link_after_error,
-        x11_menu_transition, x11_selection_sticks, WindowsMessage, X11Link, X11MenuEvent,
-        X11WindowNode, CONTEXT_MENU_KEYBOARD_COORD, VK_APPS, XK_MENU,
+        context_menu_from_keyboard, read_windows_title, read_x11_property_text,
+        windows_context_menu, windows_keydown, windows_message_is_menu_key, windows_title_was_cut,
+        x11_apply_bind, x11_autorepeat, x11_client_candidates, x11_client_list_is_usable,
+        x11_keycode_is_menu, x11_keysym_is_menu, x11_menu_transition, x11_property_units,
+        x11_retry_due, x11_selection_sticks, WindowsMessage, WindowsTitleChunk, X11MenuEvent,
+        X11WindowNode, CONTEXT_MENU_KEYBOARD_COORD, VK_APPS, X11_RETRY_PAUSE_MS, XK_MENU,
     };
 
     #[test]
@@ -952,9 +1073,74 @@ mod tests {
         assert!(x11_selection_sticks(true, false));
     }
 
+    /// The selected set is what bind passes. A constant `false` would drop a
+    /// window the server had already accepted, and a refusal would leave the id.
     #[test]
-    fn a_dead_x_connection_reconnects_once_or_turns_off() {
-        assert_eq!(x11_link_after_error(true), X11Link::Live);
-        assert_eq!(x11_link_after_error(false), X11Link::Off);
+    fn bind_keeps_a_window_only_after_select_accepts_it() {
+        use std::collections::{HashMap, HashSet};
+        let mut bound = HashMap::new();
+        let mut selected = HashSet::new();
+        x11_apply_bind(&mut bound, &mut selected, 7, 3, false);
+        assert!(
+            bound.is_empty() && selected.is_empty(),
+            "a refused select left window 7 bound"
+        );
+        x11_apply_bind(&mut bound, &mut selected, 7, 3, true);
+        assert_eq!(bound.get(&7), Some(&3));
+        assert!(selected.contains(&7));
+        x11_apply_bind(&mut bound, &mut selected, 7, 4, false);
+        assert_eq!(
+            bound.get(&7),
+            Some(&4),
+            "an already selected window was dropped because already_selected was ignored"
+        );
+        assert!(selected.contains(&7));
+    }
+
+    #[test]
+    fn a_dead_x_socket_waits_before_the_next_dial() {
+        assert!(!x11_retry_due(0, X11_RETRY_PAUSE_MS));
+        assert!(!x11_retry_due(X11_RETRY_PAUSE_MS - 1, X11_RETRY_PAUSE_MS));
+        assert!(x11_retry_due(X11_RETRY_PAUSE_MS, X11_RETRY_PAUSE_MS));
+        assert!(x11_retry_due(X11_RETRY_PAUSE_MS + 1, X11_RETRY_PAUSE_MS));
+    }
+
+    #[test]
+    fn a_long_windows_title_is_not_cut_at_511_units() {
+        let title: String = "가".repeat(600);
+        let units: Vec<u16> = title.encode_utf16().collect();
+        assert!(units.len() > 511);
+        let text = read_windows_title(512, |cap| {
+            if cap <= units.len() {
+                let shown = cap.saturating_sub(1);
+                Some(WindowsTitleChunk {
+                    units: units[..shown].to_vec(),
+                    truncated: windows_title_was_cut(cap, shown),
+                })
+            } else {
+                Some(WindowsTitleChunk {
+                    units: units.clone(),
+                    truncated: false,
+                })
+            }
+        });
+        assert_eq!(text.as_deref(), Some(title.as_str()));
+    }
+
+    #[test]
+    fn a_long_x11_title_is_read_past_1024_units() {
+        let title = "A".repeat(5_000);
+        let raw = title.as_bytes();
+        assert!(raw.len() > 1024 * 4);
+        let text = read_x11_property_text(|asked| {
+            let cap = (asked as usize).saturating_mul(4);
+            if raw.len() > cap {
+                Some((raw[..cap].to_vec(), (raw.len() - cap) as u32))
+            } else {
+                Some((raw.to_vec(), 0))
+            }
+        });
+        assert_eq!(text.as_deref(), Some(title.as_str()));
+        assert!(x11_property_units(1024, 4096, 904) > 1024);
     }
 }

@@ -1010,14 +1010,15 @@ impl Needle3Engine {
     /// True when moving these paths would not be the pinned folder, or the
     /// pinned folder is not the folder the window is showing.
     ///
-    /// A plan that was never opened from a window (no opener, no pin, and the
-    /// pin was not dropped) is the engine's own plan and is left alone.
+    /// No opener and no pin means the plan is not tied to a window. Execution
+    /// is refused. A root window sets the opener before it builds the plan, so
+    /// that path still has both.
     fn plan_left_the_hint(&self, paths: &[PathBuf]) -> bool {
         if paths.is_empty() {
             return false;
         }
-        if self.modal_opener.is_none() && self.plan_pin.is_none() && !self.plan_dropped {
-            return false;
+        if self.modal_opener.is_none() && self.plan_pin.is_none() {
+            return true;
         }
         let Some((id, folder)) = &self.plan_pin else {
             return true;
@@ -1087,13 +1088,15 @@ impl Needle3Engine {
         self.plan_dropped = false;
     }
 
-    fn pin_from_entries(&mut self, entries: &[FileEntry]) {
-        let folder = folder_of_entries(entries)
-            .map(Path::to_path_buf)
-            .or_else(|| self.shown_folder.clone());
-        if let Some(folder) = folder {
-            self.pin_plan(&folder);
-        }
+    /// Pins a plan the way a window does, including the folder on screen.
+    /// Unit tests that rename without drawing a window use this so the pin
+    /// check still has a folder to compare.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pin_plan_for_test(&mut self, window_id: usize, folder: &Path) {
+        self.note_modal_opener(window_id);
+        self.plan_pin = Some((window_id, folder.to_path_buf()));
+        self.plan_dropped = false;
+        self.shown_folder = Some(folder.to_path_buf());
     }
 
     /// A finished image naming may refresh the rename preview only while the
@@ -1976,26 +1979,50 @@ impl Needle3Engine {
     // ------------------------------------------------------------------------
     // Feature 2: Smart Batch Rename
     // ------------------------------------------------------------------------
+    /// The pinned folder, or the folder this listing was read from.
+    /// Entries outside that folder are not rename targets.
+    fn entries_in_rename_folder(&self, entries: &[FileEntry]) -> (Option<PathBuf>, Vec<FileEntry>) {
+        let folder = self
+            .plan_pin
+            .as_ref()
+            .map(|(_, folder)| folder.clone())
+            .or_else(|| folder_of_entries(entries).map(Path::to_path_buf))
+            .or_else(|| self.shown_folder.clone());
+        let kept = entries
+            .iter()
+            .filter(|entry| entry.category != FileCategory::ParentDir)
+            .filter(|entry| {
+                folder
+                    .as_ref()
+                    .is_none_or(|folder| entry_in_folder(entry, folder))
+            })
+            .cloned()
+            .collect();
+        (folder, kept)
+    }
+
     pub fn generate_rename_plan(&mut self, entries: &[FileEntry], is_ko: bool) {
         // Editing the preview drops a confirmation that was about the old rows.
         self.rename_apply_armed = false;
+        let (folder, actionable) = self.entries_in_rename_folder(entries);
         // Image names are the empty-stack bar only. A stored step, including
         // ImageContent, goes through `apply_step` (that mode keeps the stem).
         if self.rename_steps.is_empty() && self.rename_mode == SmartRenameMode::ImageContent {
-            self.rename_proposals =
-                image_name_plan(entries, &self.image_names, &self.rename_proposals, is_ko);
+            self.rename_proposals = image_name_plan(
+                &actionable,
+                &self.image_names,
+                &self.rename_proposals,
+                is_ko,
+            );
             self.stamp_session_priors();
-            self.pin_from_entries(entries);
+            if let Some(folder) = folder {
+                self.pin_plan(&folder);
+            }
             return;
         }
         self.rename_proposals.clear();
         let steps = self.steps_to_fold();
         let mut used_names = HashSet::new();
-
-        let actionable: Vec<&FileEntry> = entries
-            .iter()
-            .filter(|e| e.category != FileCategory::ParentDir)
-            .collect();
 
         for (idx, entry) in actionable.iter().enumerate() {
             // Steps fold onto the disk name. A collision suffix is decided once,
@@ -2042,7 +2069,9 @@ impl Needle3Engine {
                 prior_step_changed,
             });
         }
-        self.pin_from_entries(entries);
+        if let Some(folder) = folder {
+            self.pin_plan(&folder);
+        }
     }
 
     /// The steps a preview folds: the bar, or the stored list, and never more
@@ -2332,7 +2361,7 @@ impl Needle3Engine {
                             self.image_names_job = Some(job);
                             // The modal's opener, not the toolbar origin. A dropped
                             // plan must not keep a run that belongs to another window.
-                            self.image_names_window = self.modal_opener;
+                            self.image_names_window = self.image_names_owner();
                             self.image_names_note = None;
                             self.image_names_install_hint = false;
                         }
@@ -2343,6 +2372,12 @@ impl Needle3Engine {
             ImageNamesAsk::Install => self.runtime.ask_install(Feature::Vision),
             ImageNamesAsk::Nothing => {}
         }
+    }
+
+    /// Image names belong to the window that opened the tool.
+    fn image_names_owner(&self) -> Option<usize> {
+        let _ = self.origin;
+        self.modal_opener
     }
 
     fn paint_images(&mut self, out: vision::Outcome, entries: &[FileEntry], is_ko: bool) {
@@ -2886,6 +2921,34 @@ impl Needle3Engine {
         }
     }
 
+    /// The same pin and link check, immediately before the write, plus an open
+    /// of the last component that does not follow a link.
+    ///
+    /// A test hook runs once here so a path can become a link after the first
+    /// check. Copy and move still look the path up again inside
+    /// `copy_path_recursive` / `move_path`, so a link created after this open
+    /// can still be followed. That remaining gap is not closed here.
+    fn recheck_scan_write(&self, item: &ConflictItemAnalysis, dest: &Path) -> Option<PinBlock> {
+        if !item.tag.is_scan() {
+            return None;
+        }
+        take_scan_write_recheck();
+        if let Some(block) = self.scan_overwrite_block(item) {
+            return Some(block);
+        }
+        // Without a live pin, a symlink destination is still replaced as a
+        // link (the copy does not follow it). The no-follow open is only the
+        // last look on a path the pin check just called clear.
+        let pinned = matches!(
+            &self.plan_pin,
+            Some((id, _)) if self.modal_opener == Some(*id)
+        );
+        if pinned && last_component_is_link(dest) {
+            return Some(PinBlock::ThroughLink);
+        }
+        None
+    }
+
     fn notice_overwrite_left_alone(&mut self, i18n: &I18n) {
         self.post_notice(Post {
             kind: NoticeKind::ConflictResolved,
@@ -2948,24 +3011,27 @@ impl Needle3Engine {
         let items = std::mem::take(&mut self.pending_conflicts);
 
         for mut item in items {
-            // A scan overwrite is judged before the stamp check. A link cycle
-            // cannot be stated, and that must be recorded as a link rather
-            // than as a missing file id. The check is still the last decision
-            // before the write. Links are not followed.
-            if item.chosen_decision == ConflictDecision::OverwriteWithSource {
-                match self.scan_overwrite_block(&item) {
-                    Some(PinBlock::ThroughLink) => {
-                        refused_link += 1;
-                        item.through_link = true;
-                        put_back.push(item);
-                        continue;
+            // A scan overwrite, keep-both, or later auto pass is judged before
+            // the stamp check. A link cycle cannot be stated, and that must be
+            // recorded as a link rather than as a missing file id. Copy and
+            // move rows are not this check. Links are not followed.
+            if matches!(
+                item.chosen_decision,
+                ConflictDecision::OverwriteWithSource | ConflictDecision::KeepBothWithSuffix
+            ) {
+                if let Some(block) = self.scan_overwrite_block(&item) {
+                    match block {
+                        PinBlock::ThroughLink => {
+                            refused_link += 1;
+                            item.through_link = true;
+                        }
+                        PinBlock::Outside => {
+                            refused_pin += 1;
+                            item.through_link = false;
+                        }
                     }
-                    Some(PinBlock::Outside) => {
-                        refused_pin += 1;
-                        put_back.push(item);
-                        continue;
-                    }
-                    None => {}
+                    put_back.push(item);
+                    continue;
                 }
             }
             // Skip was chosen on purpose. A file that changed while this dialog
@@ -3000,6 +3066,20 @@ impl Needle3Engine {
                     resolved += 1;
                 }
                 ConflictDecision::OverwriteWithSource => {
+                    if let Some(block) = self.recheck_scan_write(&item, &item.dest_path) {
+                        match block {
+                            PinBlock::ThroughLink => {
+                                refused_link += 1;
+                                item.through_link = true;
+                            }
+                            PinBlock::Outside => {
+                                refused_pin += 1;
+                                item.through_link = false;
+                            }
+                        }
+                        put_back.push(item);
+                        continue;
+                    }
                     let res = if item.is_move_op {
                         move_path(&item.source_path, &item.dest_path)
                     } else {
@@ -3033,6 +3113,20 @@ impl Needle3Engine {
                             continue;
                         }
                     };
+                    if let Some(block) = self.recheck_scan_write(&item, &unique_dst) {
+                        match block {
+                            PinBlock::ThroughLink => {
+                                refused_link += 1;
+                                item.through_link = true;
+                            }
+                            PinBlock::Outside => {
+                                refused_pin += 1;
+                                item.through_link = false;
+                            }
+                        }
+                        put_back.push(item);
+                        continue;
+                    }
                     let res = if item.is_move_op {
                         move_path(&item.source_path, &unique_dst)
                     } else {
@@ -3131,9 +3225,40 @@ impl Needle3Engine {
         let mut failed_names = Vec::new();
         let mut failures = Vec::new();
         let mut book = crate::conflict_auto::Book::default();
+        let mut put_back = Vec::new();
+        let mut refused_pin = 0usize;
+        let mut refused_link = 0usize;
         let items = std::mem::take(&mut self.pending_conflicts);
         let use_created = criterion == ConflictCriterion::Created;
-        for item in items {
+        for mut item in items {
+            if let Some(block) = self.scan_overwrite_block(&item) {
+                match block {
+                    PinBlock::ThroughLink => {
+                        refused_link += 1;
+                        item.through_link = true;
+                    }
+                    PinBlock::Outside => {
+                        refused_pin += 1;
+                        item.through_link = false;
+                    }
+                }
+                put_back.push(item);
+                continue;
+            }
+            if let Some(block) = self.recheck_scan_write(&item, &item.dest_path) {
+                match block {
+                    PinBlock::ThroughLink => {
+                        refused_link += 1;
+                        item.through_link = true;
+                    }
+                    PinBlock::Outside => {
+                        refused_pin += 1;
+                        item.through_link = false;
+                    }
+                }
+                put_back.push(item);
+                continue;
+            }
             match conflict_blocks_auto(&item) {
                 Some(ConflictSkip::Changed) => {
                     skipped_changed += 1;
@@ -3165,7 +3290,17 @@ impl Needle3Engine {
         if book.conflicts_dir.is_some() {
             self.auto_conflicts_dir = book.conflicts_dir;
         }
-        let (class, persist, text) = auto_result_notice(
+        self.pending_conflicts = put_back;
+        if (refused_pin > 0 || refused_link > 0)
+            && resolved == 0
+            && skipped_changed == 0
+            && skipped_unidentified == 0
+            && failures.is_empty()
+        {
+            self.notice_refused_overwrites(i18n, refused_pin, refused_link);
+            return 0;
+        }
+        let (mut class, persist, mut text) = auto_result_notice(
             i18n,
             &book.counts,
             resolved,
@@ -3173,6 +3308,24 @@ impl Needle3Engine {
             skipped_unidentified,
             &failed_names,
         );
+        if refused_pin > 0 {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&i18n.status_conflicts_outside_pin(refused_pin));
+            if failed_names.is_empty() {
+                class = NoticeClass::Attention;
+            }
+        }
+        if refused_link > 0 {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&i18n.status_conflicts_through_link(refused_link));
+            if failed_names.is_empty() {
+                class = NoticeClass::Attention;
+            }
+        }
         self.last_conflict = Some(ConflictOutcome {
             resolved,
             skipped_changed,
@@ -3268,6 +3421,10 @@ impl Needle3Engine {
         let tpl = &templates[template_idx];
 
         for item in &mut self.pending_conflicts {
+            // A copy or move row already has the decision the user chose.
+            if item.tag.is_copy_move() {
+                continue;
+            }
             let dec = match tpl.policy {
                 "strict_dedup" => {
                     if item.exact_sha256_match || item.content_similarity >= 0.85 {
@@ -3352,6 +3509,7 @@ impl Needle3Engine {
                 // next pin break would delete the copy.
                 if old.tag.is_scan() {
                     old.tag = item.tag;
+                    old.through_link = false;
                     old.is_move_op = item.is_move_op;
                     old.source_stamp = item.source_stamp;
                     old.dest_stamp = item.dest_stamp;
@@ -3457,6 +3615,9 @@ impl Needle3Engine {
         }
 
         let found = self.pending_conflicts.len();
+        // Put the copy and move rows back before the notice and the template.
+        // The count above is the scan only. The template skips these rows.
+        self.pending_conflicts.extend(kept_copy_moves);
         let (class, text) = if is_ko {
             if found == 0 {
                 (
@@ -3499,10 +3660,9 @@ impl Needle3Engine {
         });
         // The scan result is the notice the user came for. Applying the
         // current template is the follow-up, so its success line waits behind.
-        // Copy and move rows are not part of that count and are not retargeted.
+        // Copy and move rows are already back and the template leaves them.
         let tpl_idx = self.active_conflict_template_idx;
         self.apply_conflict_template(tpl_idx, is_ko);
-        self.pending_conflicts.extend(kept_copy_moves);
     }
 
     /// Renders the local organize tools window (rule-based organize, rename, conflict resolver, model downloads)
@@ -5600,11 +5760,126 @@ fn metadata_is_link(meta: &std::fs::Metadata) -> bool {
     }
 }
 
+/// `lstat` every component that sits in front of a `..` in `dest` as given.
+///
+/// The cursor never contains `..`: the kernel would resolve that `..` through
+/// a link and the check would look inside the pin. A link stops the walk, so
+/// a self-link or a cycle is not followed. A path with no `..` is not walked
+/// here. `lstat` failure is unreadable, which the caller treats as outside.
+fn link_before_parent_dir(dest: &Path) -> LinkOnPath {
+    let mut cursor = PathBuf::new();
+    for component in dest.components() {
+        match component {
+            Component::Prefix(prefix) => cursor.push(prefix.as_os_str()),
+            Component::RootDir => cursor.push(std::path::MAIN_SEPARATOR_STR),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                match lstat_chain(&cursor) {
+                    LinkOnPath::Clear => {}
+                    other => return other,
+                }
+                if !cursor.pop() {
+                    return LinkOnPath::Unreadable;
+                }
+            }
+            Component::Normal(name) => cursor.push(name),
+        }
+    }
+    LinkOnPath::Clear
+}
+
+/// `lstat` of `path` one component at a time. `path` must not contain `..`.
+fn lstat_chain(path: &Path) -> LinkOnPath {
+    let mut acc = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                acc.push(prefix.as_os_str());
+                continue;
+            }
+            Component::RootDir => {
+                acc.push(std::path::MAIN_SEPARATOR_STR);
+                continue;
+            }
+            Component::CurDir => continue,
+            Component::ParentDir => return LinkOnPath::Unreadable,
+            Component::Normal(name) => acc.push(name),
+        }
+        match std::fs::symlink_metadata(&acc) {
+            Err(_) => return LinkOnPath::Unreadable,
+            Ok(meta) if metadata_is_link(&meta) => return LinkOnPath::ThroughLink,
+            Ok(_) => {}
+        }
+    }
+    LinkOnPath::Clear
+}
+
+/// Opens the last component without following a link. `true` when that name is
+/// a symlink, junction, or other reparse point. A missing name is not a link.
+/// The open still walks earlier components, so it does not replace `lstat`.
+fn last_component_is_link(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+        {
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => true,
+            Ok(file) => file.metadata().is_ok_and(|meta| metadata_is_link(&meta)),
+            Err(_) => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => file.metadata().is_ok_and(|meta| metadata_is_link(&meta)),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCAN_WRITE_RECHECK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs once on the next scan write recheck, on this thread.
+#[cfg(test)]
+pub(crate) fn arm_scan_write_recheck(hook: fn()) {
+    SCAN_WRITE_RECHECK.with(|slot| slot.set(Some(hook)));
+}
+
+fn take_scan_write_recheck() {
+    #[cfg(test)]
+    {
+        if let Some(hook) = SCAN_WRITE_RECHECK.with(|slot| slot.take()) {
+            hook();
+        }
+    }
+}
+
 /// `lstat` each component from `folder` through `dest`.
 ///
 /// The next component is stated only after the one before it was a real
 /// directory. A link stops the walk, so a cycle is never opened.
 fn link_on_pin_path(folder: &Path, dest: &Path) -> LinkOnPath {
+    match link_before_parent_dir(dest) {
+        LinkOnPath::Clear => {}
+        other => return other,
+    }
     match std::fs::symlink_metadata(folder) {
         Err(_) => return LinkOnPath::Unreadable,
         Ok(meta) if metadata_is_link(&meta) => return LinkOnPath::ThroughLink,
@@ -6175,6 +6450,103 @@ fn free_name(
 mod tests {
     use super::*;
 
+    #[test]
+    fn image_names_belong_to_the_window_that_opened_the_tool() {
+        let engine = Needle3Engine {
+            origin: Some(9),
+            modal_opener: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(engine.image_names_owner(), Some(4));
+    }
+
+    #[test]
+    fn a_template_leaves_a_copy_or_move_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.txt");
+        let dst = dir.path().join("b.txt");
+        fs::write(&src, b"same").unwrap();
+        fs::write(&dst, b"same").unwrap();
+        let mut copy = Needle3Engine::analyze_conflict(&src, &dst, true, true);
+        copy.tag = ConflictTag::CopyMove { queued_by: Some(1) };
+        copy.chosen_decision = ConflictDecision::OverwriteWithSource;
+        let mut scan = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        scan.chosen_decision = ConflictDecision::OverwriteWithSource;
+        let mut engine = Needle3Engine {
+            pending_conflicts: vec![copy, scan],
+            ..Default::default()
+        };
+        engine.apply_conflict_template(0, true);
+        assert_eq!(
+            engine.pending_conflicts[0].chosen_decision,
+            ConflictDecision::OverwriteWithSource,
+            "the template replaced the copy or move decision"
+        );
+        assert_eq!(
+            engine.pending_conflicts[1].chosen_decision,
+            ConflictDecision::Skip,
+            "the template did not run on the scan row"
+        );
+    }
+
+    #[test]
+    fn rename_plan_targets_only_the_pinned_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(a.join("notes.txt"), b"a").unwrap();
+        fs::write(b.join("notes.txt"), b"b").unwrap();
+        let entries = vec![
+            FileEntry::from_path(a.join("notes.txt")).unwrap(),
+            FileEntry::from_path(b.join("notes.txt")).unwrap(),
+        ];
+        let mut engine = Needle3Engine {
+            rename_mode: SmartRenameMode::SnakeCase,
+            ..Default::default()
+        };
+        engine.pin_plan_for_test(1, &a);
+        engine.generate_rename_plan(&entries, true);
+        let names: Vec<_> = engine
+            .rename_proposals
+            .iter()
+            .map(|row| row.original_path.clone())
+            .collect();
+        assert_eq!(names, vec![a.join("notes.txt")]);
+        assert!(b.join("notes.txt").is_file());
+    }
+
+    #[test]
+    fn execute_without_a_window_does_not_move_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("notes.txt");
+        let dst = dir.path().join("notes-renamed.txt");
+        fs::write(&src, b"bytes").unwrap();
+        let mut engine = Needle3Engine {
+            rename_proposals: vec![RenameProposal {
+                original_path: src.clone(),
+                original_name: "notes.txt".into(),
+                proposed_name: "notes-renamed.txt".into(),
+                proposed_path: dst.clone(),
+                confidence: 1.0,
+                reason: String::new(),
+                selected: true,
+                never_overwrite: false,
+                prior_step_changed: false,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(engine.execute_rename_plan(true), 0);
+        assert_eq!(fs::read(&src).unwrap(), b"bytes");
+        assert!(!dst.exists());
+        let text = engine.queued_notice_texts().join("\n");
+        assert!(
+            text.contains("옮기지 않았습니다"),
+            "the refusal was not announced: {text}"
+        );
+    }
+
     fn folder(files: &[&str]) -> (tempfile::TempDir, Vec<FileEntry>) {
         let dir = tempfile::tempdir().unwrap();
         for f in files {
@@ -6301,6 +6673,7 @@ mod tests {
             p.selected = true;
         }
         fs::write(dir.path().join("Bus.jpg"), b"someone else's").unwrap();
+        n3.pin_plan_for_test(1, dir.path());
         assert_eq!(n3.execute_rename_plan(true), 1);
         assert!(dir.path().join("Dog.jpg").exists());
         assert!(dir.path().join("b.jpg").exists());
@@ -6607,6 +6980,7 @@ mod tests {
         n3.generate_rename_plan(&entries, true);
         let to = n3.rename_proposals[0].proposed_path.clone();
         assert_ne!(to, path);
+        n3.pin_plan_for_test(1, dir.path());
         assert_eq!(n3.execute_rename_plan(true), 1);
         let after = fs::metadata(&to).unwrap();
         assert_eq!(after.modified().unwrap(), then);
@@ -6761,6 +7135,7 @@ mod tests {
         assert_eq!(fs::read(&copy).unwrap(), b"COPY");
         assert_eq!(fs::read(&notes).unwrap(), b"ORIG");
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 2);
         let notes_2 = dir.path().join("notes_2.txt");
@@ -6791,6 +7166,7 @@ mod tests {
             rename_proposals: vec![planned_rename(&a, &b), planned_rename(&b, &a)],
             ..Default::default()
         };
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 2);
         assert_eq!(fs::read(&a).unwrap(), b"BBB");
@@ -6813,6 +7189,7 @@ mod tests {
             rename_proposals: vec![planned_rename(&notes, &taken)],
             ..Default::default()
         };
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 0);
         assert_eq!(fs::read(&notes).unwrap(), b"ORIG");
@@ -6839,6 +7216,7 @@ mod tests {
             rename_proposals: vec![planned_rename(&a, &a2), planned_rename(&b, &taken)],
             ..Default::default()
         };
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 1);
         assert_eq!(fs::read(&a2).unwrap(), b"AAA");
@@ -6900,6 +7278,7 @@ mod tests {
         let disk = dir.path().join("notes_2026.txt");
         assert_eq!(fs::read(&disk).unwrap(), b"x");
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(fs::read(&disk).unwrap(), b"x");
         assert!(!dir.path().join("notes_1999_2026.txt").exists());
@@ -6910,12 +7289,14 @@ mod tests {
         assert_eq!(fs::read(&disk).unwrap(), b"x");
 
         // Regenerating the preview is not a confirm.
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         n3.generate_rename_plan(&entries, true);
         assert_eq!(n3.confirm_rename_apply(true), 0);
         assert_eq!(fs::read(&disk).unwrap(), b"x");
         assert_eq!(proposal(&n3, "notes_2026.txt").proposed_name, planned);
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(true), 1);
         let once = dir.path().join("notes_1999_2026.txt");
@@ -6938,6 +7319,7 @@ mod tests {
         assert!(once.is_file());
         assert!(!dir.path().join("notes_1999_1999_2026.txt").exists());
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert!(once.is_file());
         assert_eq!(n3.confirm_rename_apply(true), 1);
@@ -6958,6 +7340,7 @@ mod tests {
         };
         n3.generate_rename_plan(&entries, false);
         assert!(!proposal(&n3, "notes_2026.txt").prior_step_changed);
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 1);
         assert_eq!(n3.undo_last_rename(false), 1);
@@ -7008,6 +7391,7 @@ mod tests {
             ..Default::default()
         };
         n3.generate_rename_plan(&entries, false);
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 1);
         let renamed = dir.path().join("shot_1999.jpg");
@@ -7157,6 +7541,7 @@ mod tests {
         assert!(!dir.path().join("notes_1999_1999_2026.txt").exists());
         assert!(n3.rename_undo_stack.is_empty());
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(fs::read(&src).unwrap(), b"x");
         assert_eq!(n3.confirm_rename_apply(false), 1);
@@ -7204,6 +7589,7 @@ mod tests {
         assert!(!dir.path().join("p_notes_1999.txt").exists());
         assert!(!dir.path().join("p_notes_2000.txt").exists());
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert!(n3.delete_rename_step(1, &entries, false));
         assert_eq!(n3.rename_steps.len(), 1);
@@ -7214,6 +7600,7 @@ mod tests {
         assert_eq!(n3.confirm_rename_apply(false), 0);
         assert_eq!(fs::read(&src).unwrap(), b"x");
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         n3.cancel_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 0);
@@ -7221,6 +7608,7 @@ mod tests {
             proposal(&n3, "notes_2026.txt").proposed_name,
             "notes_2000.txt"
         );
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         n3.generate_rename_plan(&entries, false);
         assert_eq!(n3.confirm_rename_apply(false), 0);
@@ -7251,6 +7639,7 @@ mod tests {
         assert_eq!(names_on_disk(dir.path()), ["notes_2026.txt"]);
         assert!(!dir.path().join("notes_2000.txt").exists());
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 1);
         assert_eq!(fs::read(dir.path().join("memo_2026.txt")).unwrap(), b"x");
@@ -7298,6 +7687,7 @@ mod tests {
         assert_eq!(fs::read(&same).unwrap(), b"ORIG");
         assert!(n3.rename_undo_stack.is_empty());
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(fs::read(&copy).unwrap(), b"COPY");
         assert_eq!(fs::read(&same).unwrap(), b"ORIG");
@@ -7328,6 +7718,7 @@ mod tests {
         };
         n3.generate_rename_plan(&entries, false);
         assert!(!proposal(&n3, "notes_2026.txt").prior_step_changed);
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 1);
         let renamed = dir.path().join("notes_1999.txt");
@@ -8470,6 +8861,7 @@ mod tests {
             rename_proposals: vec![skipped, planned_rename(&b, &dir.path().join("b2.txt"))],
             ..Default::default()
         };
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 1);
         assert_eq!(fs::read(&a).unwrap(), b"AAA");
@@ -8493,6 +8885,7 @@ mod tests {
             rename_proposals: vec![planned_rename(&a, &a2), planned_rename(&b, &b2)],
             ..Default::default()
         };
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 2);
         fs::write(&a, b"BLOCK").unwrap();
@@ -8545,6 +8938,7 @@ mod tests {
             rename_proposals: vec![planned_rename(&src, &done)],
             ..Default::default()
         };
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 1);
         assert_eq!(fs::read(&done).unwrap(), b"NOTES");
@@ -8630,6 +9024,7 @@ mod tests {
             rename_proposals: vec![planned_rename(&a, &b)],
             ..Default::default()
         };
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert!(n3.status_line().is_none(), "confirm is not a notice");
         assert_eq!(n3.confirm_rename_apply(false), 1);

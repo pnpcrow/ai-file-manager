@@ -15531,6 +15531,112 @@ mod range_selection_tests {
             .clone()
     }
 
+    /// Wine's `canonicalize` keeps the `\\?\` prefix. The app stores the same
+    /// path without it. Either form is that file.
+    fn same_path_ignoring_verbatim(left: &std::path::Path, right: &std::path::Path) -> bool {
+        fn strip(path: &std::path::Path) -> std::path::PathBuf {
+            let text = path.to_string_lossy();
+            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                return std::path::PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                return std::path::PathBuf::from(rest);
+            }
+            path.to_path_buf()
+        }
+        let left = strip(left);
+        let right = strip(right);
+        #[cfg(windows)]
+        {
+            left.to_string_lossy()
+                .eq_ignore_ascii_case(&right.to_string_lossy())
+        }
+        #[cfg(not(windows))]
+        {
+            left == right
+        }
+    }
+
+    fn canonical_path(path: &std::path::Path) -> std::path::PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    fn open_empty_background_menu(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        press(
+            app,
+            ctx,
+            Some(egui::Key::F10),
+            egui::Modifiers::SHIFT,
+            false,
+        );
+    }
+
+    /// Paste from the folder background menu writes the clipboard file there
+    /// and does not select a row.
+    fn open_background_and_paste(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        files_dir: &std::path::Path,
+    ) {
+        let source = files_dir.parent().unwrap_or(files_dir).join("clip-src.txt");
+        std::fs::write(&source, b"pasted-bytes").unwrap();
+        crate::file_clipboard::set_files(&[source], crate::file_clipboard::ClipboardOp::Copy)
+            .unwrap();
+        open_empty_background_menu(app, ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        click_named(
+            app,
+            ctx,
+            i18n.menu_paste(),
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let copied = files_dir.join("clip-src.txt");
+        assert_eq!(
+            std::fs::read(&copied).unwrap_or_default(),
+            b"pasted-bytes",
+            "the background menu paste did not write into the folder"
+        );
+        assert!(
+            marked(app, 0, 0).is_empty(),
+            "the background menu paste selected a row"
+        );
+    }
+
+    /// The background menu's terminal opens in that folder.
+    fn open_background_and_terminal(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        files_dir: &std::path::Path,
+    ) {
+        let before = app.tty_mgr.sessions.len();
+        open_empty_background_menu(app, ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        click_named(
+            app,
+            ctx,
+            i18n.tty_new_in_current_dir(),
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            app.tty_mgr.sessions.len(),
+            before + 1,
+            "the background menu terminal did not open a session"
+        );
+        let opened = latest_terminal_dir(app);
+        assert!(
+            same_path_ignoring_verbatim(&opened, &canonical_path(files_dir)),
+            "the background menu terminal used {} instead of {}",
+            opened.display(),
+            canonical_path(files_dir).display()
+        );
+        assert!(
+            marked(app, 0, 0).is_empty(),
+            "the background menu terminal selected a row"
+        );
+    }
+
     /// Shift+F10 opens the row menu for the highlighted selection. The terminal
     /// command then uses that highlighted folder.
     #[test]
@@ -15607,10 +15713,11 @@ mod range_selection_tests {
         );
         assert_eq!(app.tty_mgr.sessions.len(), before + 1);
         let opened = latest_terminal_dir(&app);
-        let current = std::fs::canonicalize(&files).unwrap_or(files.clone());
-        assert_eq!(
-            opened, current,
-            "Shift+F10 terminal did not use the folder that holds the highlighted file"
+        assert!(
+            same_path_ignoring_verbatim(&opened, &canonical_path(&files)),
+            "Shift+F10 terminal did not use the folder that holds the highlighted file: {} vs {}",
+            opened.display(),
+            canonical_path(&files).display()
         );
         close_row_menu(&mut app, &ctx);
         click_row(&mut app, &ctx, "sub", egui::Modifiers::NONE);
@@ -15629,10 +15736,11 @@ mod range_selection_tests {
             egui::Modifiers::NONE,
         );
         let opened = latest_terminal_dir(&app);
-        let folder = std::fs::canonicalize(&sub).unwrap_or(sub);
-        assert_eq!(
-            opened, folder,
-            "Shift+F10 terminal did not use the highlighted folder"
+        assert!(
+            same_path_ignoring_verbatim(&opened, &canonical_path(&sub)),
+            "Shift+F10 terminal did not use the highlighted folder: {} vs {}",
+            opened.display(),
+            canonical_path(&sub).display()
         );
     }
 
@@ -15671,14 +15779,20 @@ mod range_selection_tests {
         );
         match &app.modal {
             ModalDialog::CreateFolder { parent_dir, .. } => {
-                assert_eq!(
-                    parent_dir,
-                    &std::fs::canonicalize(&files).unwrap_or(files.clone())
+                assert!(
+                    same_path_ignoring_verbatim(parent_dir, &canonical_path(&files)),
+                    "new folder used {} instead of {}",
+                    parent_dir.display(),
+                    canonical_path(&files).display()
                 );
             }
             other => panic!("new folder did not open: {other:?}"),
         }
         assert!(marked(&app, 0, 0).is_empty(), "new folder selected a row");
+        app.modal = ModalDialog::None;
+        close_row_menu(&mut app, &ctx);
+        open_background_and_paste(&mut app, &ctx, &files);
+        open_background_and_terminal(&mut app, &ctx, &files);
     }
 
     fn run_with_focus(app: &mut AiCommanderApp, ctx: &egui::Context, focused: Option<bool>) {
@@ -15760,6 +15874,10 @@ mod range_selection_tests {
             0,
             "the folder menu offered delete"
         );
+        let files = app.active_dir(0);
+        close_row_menu(&mut app, &ctx);
+        open_background_and_paste(&mut app, &ctx, &files);
+        open_background_and_terminal(&mut app, &ctx, &files);
     }
 
     /// A text field has the key, so the Menu key does not open a menu.
@@ -16071,10 +16189,11 @@ mod range_selection_tests {
             egui::Modifiers::NONE,
         );
         let opened = latest_terminal_dir(&app);
-        assert_eq!(
-            opened,
-            std::fs::canonicalize(&sub).unwrap_or(sub.clone()),
-            "Shift+F10 used the first file's folder"
+        assert!(
+            same_path_ignoring_verbatim(&opened, &canonical_path(&sub)),
+            "Shift+F10 used the first file's folder: {} vs {}",
+            opened.display(),
+            canonical_path(&sub).display()
         );
         click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
         click_row(&mut app, &ctx, "sub", primary());
@@ -16098,14 +16217,14 @@ mod range_selection_tests {
         });
         click_at(&mut app, &ctx, terminal_at[0], egui::Modifiers::NONE);
         let opened = latest_terminal_dir(&app);
-        assert_eq!(
-            opened,
-            std::fs::canonicalize(&other).unwrap_or(other),
-            "the right-click terminal did not use the clicked folder"
+        assert!(
+            same_path_ignoring_verbatim(&opened, &canonical_path(&other)),
+            "the right-click terminal did not use the clicked folder: {} vs {}",
+            opened.display(),
+            canonical_path(&other).display()
         );
-        assert_ne!(
-            opened,
-            std::fs::canonicalize(&files).unwrap_or(files),
+        assert!(
+            !same_path_ignoring_verbatim(&opened, &canonical_path(&files)),
             "the right-click terminal used the first file"
         );
     }
@@ -16135,9 +16254,9 @@ mod range_selection_tests {
             egui::Modifiers::NONE,
         );
         assert_eq!(app.tty_mgr.sessions.len(), before + 1);
-        assert_eq!(
-            latest_terminal_dir(&app),
-            std::fs::canonicalize(&sub).unwrap_or(sub)
+        assert!(
+            same_path_ignoring_verbatim(&latest_terminal_dir(&app), &canonical_path(&sub)),
+            "the row menu terminal did not use the clicked folder"
         );
         right_click_row(&mut app, &ctx, "a.txt");
         click_named(
@@ -16147,9 +16266,9 @@ mod range_selection_tests {
             egui::accesskit::Role::Button,
             egui::Modifiers::NONE,
         );
-        assert_eq!(
-            latest_terminal_dir(&app),
-            std::fs::canonicalize(&files).unwrap_or(files)
+        assert!(
+            same_path_ignoring_verbatim(&latest_terminal_dir(&app), &canonical_path(&files)),
+            "the row menu terminal did not use the folder that holds the clicked file"
         );
     }
 
@@ -26426,9 +26545,15 @@ mod organize_window_pin_tests {
         });
     }
 
-    fn label_names(app: &mut AiCommanderApp, ctx: &egui::Context) -> Vec<String> {
+    /// AccessKit role and name. The organize window title is not a node name
+    /// in egui 0.29, so a parent walk cannot find that window. The hint is a
+    /// label; the path bar is a button.
+    fn accesskit_named(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+    ) -> Vec<(egui::accesskit::Role, String)> {
         ctx.enable_accesskit();
-        let out = ctx.run(
+        ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -26437,14 +26562,14 @@ mod organize_window_pin_tests {
                 ..Default::default()
             },
             |ctx| app.frame(ctx),
-        );
-        out.platform_output
-            .accesskit_update
-            .expect("AccessKit is on")
-            .nodes
-            .into_iter()
-            .filter_map(|(_, node)| node.name().map(|name| name.to_string()))
-            .collect()
+        )
+        .platform_output
+        .accesskit_update
+        .expect("AccessKit is on")
+        .nodes
+        .into_iter()
+        .filter_map(|(_, node)| Some((node.role(), node.name()?.to_string())))
+        .collect()
     }
 
     /// Closing the opener while an untagged copy or move conflict is waiting
@@ -26872,18 +26997,34 @@ mod organize_window_pin_tests {
         assert!(app.needle3.execute_organize_plan(true) > 0);
         assert!(!folders.a.join("a.txt").is_file());
         app.window_mgr.windows[1].active_pane = 1;
-        let names = label_names(&mut app, &ctx);
+        run(&mut app, &ctx, &[]);
+        assert_eq!(
+            app.needle3.shown_folder(),
+            Some(folders.b.as_path()),
+            "the organize window is not showing folder B"
+        );
+        let named = accesskit_named(&mut app, &ctx);
         let restore = folders.a.display().to_string();
         assert!(
-            names
-                .iter()
-                .any(|name| name.contains(&restore) && name.contains("실행 취소")),
-            "the undo button did not name {restore}: {names:?}"
+            named.iter().any(|(role, name)| {
+                *role == egui::accesskit::Role::Button
+                    && name.contains(&restore)
+                    && name.contains("실행 취소")
+            }),
+            "the undo button did not name {restore}: {named:?}"
         );
         let hint = folders.b.display().to_string();
         assert!(
-            names.iter().any(|name| name == &hint),
-            "the hint did not follow the pane to {hint}"
+            named
+                .iter()
+                .any(|(role, name)| { *role == egui::accesskit::Role::Label && name == &hint }),
+            "the organize hint label did not name {hint}: {named:?}"
+        );
+        assert!(
+            named
+                .iter()
+                .any(|(role, name)| { *role == egui::accesskit::Role::Button && name == &hint }),
+            "the path bar button for {hint} disappeared: {named:?}"
         );
         let _ = folders.tmp;
     }
@@ -26931,6 +27072,7 @@ mod organize_window_pin_tests {
             never_overwrite: false,
             prior_step_changed: false,
         }];
+        app.needle3.pin_plan_for_test(1, &folders.a);
         assert_eq!(app.needle3.execute_rename_plan(true), 1);
         assert_eq!(app.needle3.rename_undo_stack.len(), 1);
         assert!(renamed.is_file());
@@ -27674,6 +27816,7 @@ mod conflict_pin_tests {
         let mut engine = Needle3Engine::default();
         let mut scan = Needle3Engine::analyze_conflict(&src, &dst, false, true);
         scan.chosen_decision = ConflictDecision::Skip;
+        scan.through_link = true;
         engine.pending_conflicts = vec![scan];
 
         let incoming = Needle3Engine::analyze_conflict(&src, &dst, true, true);
@@ -27689,6 +27832,10 @@ mod conflict_pin_tests {
             engine.pending_conflicts[0].chosen_decision,
             ConflictDecision::Skip,
             "promoting the row replaced the decision already chosen"
+        );
+        assert!(
+            !engine.pending_conflicts[0].through_link,
+            "promoting the scan row left the old link mark"
         );
         assert!(engine.pending_conflicts[0].is_move_op);
 
@@ -27832,6 +27979,12 @@ mod conflict_pin_tests {
         }
     }
 
+    /// Wine can create a link and then report `NotFound` from lstat. That is the
+    /// same as the link not being created: the test cannot see the behavior.
+    fn created_link_is_visible(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok()
+    }
+
     fn link_file(target: &Path, link: &Path) -> LinkMade {
         #[cfg(unix)]
         {
@@ -27867,7 +28020,7 @@ mod conflict_pin_tests {
     fn overwrite_through_a_directory_link_leaves_the_outside_file() {
         let dirs = tree();
         let via = dirs.a.join("via");
-        if matches!(link_dir(&dirs.root, &via), LinkMade::Skip) {
+        if matches!(link_dir(&dirs.root, &via), LinkMade::Skip) || !created_link_is_visible(&via) {
             return;
         }
         let mut engine = pin_a(&dirs);
@@ -27909,6 +28062,9 @@ mod conflict_pin_tests {
         if matches!(link_dir(Path::new("loop"), &self_link), LinkMade::Skip)
             || matches!(link_dir(Path::new("cyc-b"), &cyc_a), LinkMade::Skip)
             || matches!(link_dir(Path::new("cyc-a"), &cyc_b), LinkMade::Skip)
+            || !created_link_is_visible(&self_link)
+            || !created_link_is_visible(&cyc_a)
+            || !created_link_is_visible(&cyc_b)
         {
             return;
         }
@@ -27957,7 +28113,8 @@ mod conflict_pin_tests {
         if matches!(
             link_file(&dirs.root.join("root.txt"), &link),
             LinkMade::Skip
-        ) {
+        ) || !created_link_is_visible(&link)
+        {
             return;
         }
         let mut engine = pin_a(&dirs);
@@ -28010,6 +28167,240 @@ mod conflict_pin_tests {
             .pending_conflicts
             .iter()
             .all(|item| !item.through_link));
+        let _ = dirs.tmp;
+    }
+
+    /// `<tmp>/jump/../folder-a/kept.txt` folds inside the pin, but `jump` is a
+    /// link and the kernel applies `..` after following it. The file that
+    /// path really names, outside the pin, stays. A self-link returns too.
+    #[test]
+    fn an_overwrite_through_dotdot_past_a_link_does_not_leave_the_pin() {
+        let dirs = tree();
+        let elsewhere = dirs.tmp.path().join("elsewhere");
+        let inner = elsewhere.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let outside_dir = elsewhere.join("folder-a");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let outside = outside_dir.join("kept.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        let inside = dirs.a.join("kept.txt");
+        std::fs::write(&inside, b"inside").unwrap();
+        let jump = dirs.tmp.path().join("jump");
+        if matches!(link_dir(&inner, &jump), LinkMade::Skip) || !created_link_is_visible(&jump) {
+            return;
+        }
+        let escaped = jump.join("..").join("folder-a").join("kept.txt");
+        let mut engine = pin_a(&dirs);
+        let mut item =
+            Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &escaped, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let started = std::time::Instant::now();
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the link in front of .. was followed"
+        );
+        assert_eq!(
+            read(&outside),
+            b"outside",
+            "the file outside the pin changed"
+        );
+        assert_eq!(read(&inside), b"inside");
+        assert!(
+            engine
+                .pending_conflicts
+                .iter()
+                .any(|item| item.through_link),
+            "the planted .. path was not recorded as a link"
+        );
+        let joined = engine.queued_notice_texts().join("\n");
+        assert!(
+            joined.contains("링크를 거친 경로"),
+            "the notice did not name the link: {joined}"
+        );
+
+        let self_link = dirs.tmp.path().join("self-jump");
+        if matches!(link_dir(Path::new("self-jump"), &self_link), LinkMade::Skip)
+            || !created_link_is_visible(&self_link)
+        {
+            let _ = dirs.tmp;
+            return;
+        }
+        let self_dest = self_link.join("..").join("folder-a").join("kept.txt");
+        let mut item =
+            Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &self_dest, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let started = std::time::Instant::now();
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(read(&outside), b"outside");
+        let _ = dirs.tmp;
+    }
+
+    /// A scan row planted after the pin is released is refused for keep-both
+    /// and for resolve-for-me. A copy or move row is not.
+    #[test]
+    fn a_scan_row_planted_after_the_pin_breaks_is_refused() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(7);
+        let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        engine.break_pin_if_folder_changed(7, &dirs.b);
+        assert!(engine.plan_pin().is_none());
+
+        let mut scan = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        scan.chosen_decision = ConflictDecision::KeepBothWithSuffix;
+        engine.pending_conflicts = vec![scan];
+        let applies = engine.conflict_applies();
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert!(
+            !dirs.a.join("kept_1.txt").exists(),
+            "keep both wrote after the pin broke"
+        );
+        assert_eq!(read(&kept), b"kept-bytes");
+        assert_eq!(
+            engine.conflict_applies(),
+            applies,
+            "a refused pass counted as an apply"
+        );
+        let joined = engine.queued_notice_texts().join("\n");
+        assert!(
+            joined.contains("폴더 밖"),
+            "the refusal was not counted in the notice: {joined}"
+        );
+        assert_eq!(engine.pending_conflicts.len(), 1);
+        assert!(!engine.pending_conflicts[0].through_link);
+
+        engine.pending_conflicts.clear();
+        let mut scan = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        scan.through_link = true;
+        scan.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![scan];
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert_eq!(read(&kept), b"kept-bytes");
+        assert!(
+            !engine.pending_conflicts[0].through_link,
+            "an outside refusal kept the old link mark"
+        );
+
+        let newer = dirs.a.join("newer.txt");
+        std::fs::write(&newer, b"newer-bytes").unwrap();
+        let older_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let newer_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&kept)
+            .unwrap()
+            .set_modified(older_time)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&newer)
+            .unwrap()
+            .set_modified(newer_time)
+            .unwrap();
+        let mut scan = Needle3Engine::analyze_conflict(&newer, &kept, false, true);
+        scan.chosen_decision = ConflictDecision::KeepBothWithSuffix;
+        engine.pending_conflicts = vec![scan];
+        let _ = engine
+            .auto_resolve_conflicts(&I18n::new(Language::Korean), ConflictCriterion::Modified);
+        assert_eq!(
+            read(&kept),
+            b"kept-bytes",
+            "resolve for me wrote the scan row"
+        );
+        assert_eq!(read(&newer), b"newer-bytes");
+        assert!(!dirs.a.join(".conflicts").exists());
+
+        let copy_dst = dirs.b.join("copied.txt");
+        std::fs::write(&copy_dst, b"there").unwrap();
+        let mut waiting =
+            Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &copy_dst, false, true);
+        waiting.tag = ConflictTag::CopyMove { queued_by: Some(7) };
+        waiting.chosen_decision = ConflictDecision::KeepBothWithSuffix;
+        engine.pending_conflicts = vec![waiting];
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert!(
+            resolved > 0,
+            "a copy or move keep-both was refused with the scan rows"
+        );
+        assert!(
+            dirs.b.read_dir().unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("copied")),
+            "keep both did not write the copy or move row"
+        );
+        let _ = dirs.tmp;
+    }
+
+    thread_local! {
+        static RECHECK_SWAP: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn swap_dest_to_link() {
+        RECHECK_SWAP.with(|slot| {
+            let Some((dest, target)) = slot.borrow_mut().take() else {
+                return;
+            };
+            let _ = std::fs::remove_file(&dest);
+            #[cfg(unix)]
+            {
+                let _ = std::os::unix::fs::symlink(&target, &dest);
+            }
+            #[cfg(windows)]
+            {
+                let _ = std::os::windows::fs::symlink_file(&target, &dest);
+            }
+        });
+    }
+
+    /// The destination becomes a link after the first check. The write is
+    /// checked again and does not replace that link.
+    #[test]
+    fn a_link_appearing_before_the_write_is_not_replaced() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let probe = dirs.a.join("probe-link");
+        if matches!(
+            link_file(&dirs.root.join("root.txt"), &probe),
+            LinkMade::Skip
+        ) || !created_link_is_visible(&probe)
+        {
+            return;
+        }
+        std::fs::remove_file(&probe).unwrap();
+        let mut engine = pin_a(&dirs);
+        let mut item = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        RECHECK_SWAP.with(|slot| {
+            slot.borrow_mut()
+                .replace((kept.clone(), dirs.root.join("root.txt")));
+        });
+        crate::ai_needle3::arm_scan_write_recheck(swap_dest_to_link);
+        let root_before = read(&dirs.root.join("root.txt"));
+        let _ = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert_eq!(read(&dirs.root.join("root.txt")), root_before);
+        let meta = std::fs::symlink_metadata(&kept).expect("the destination is gone");
+        assert!(
+            meta.file_type().is_symlink(),
+            "the link created before the write was replaced"
+        );
+        assert!(engine
+            .pending_conflicts
+            .iter()
+            .any(|item| item.through_link));
         let _ = dirs.tmp;
     }
 }

@@ -394,6 +394,7 @@ fn the_rename_plan_offers_the_models_names_unticked_and_applies_only_ticked_ones
     n3.rename_mode = SmartRenameMode::ImageContent;
     n3.add_image_names(out.answers);
     n3.generate_rename_plan(&entries, true);
+    n3.pin_plan_for_test(1, w.images[0].parent().unwrap());
     let proposed: Vec<_> = n3
         .rename_proposals
         .iter()
