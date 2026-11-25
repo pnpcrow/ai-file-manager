@@ -433,7 +433,7 @@ thread. There is no second copy and no message bus inside the process.
 | Search indexes | `ContentSearch.engines` | One engine per folder, at most `MAX_ENGINES` (3). |
 | Search UI | `ContentSearch.tabs`, keyed by tab id | The question, chips, and answer belong to the tab. Tab ids are process-wide (`alloc_tab_id`). |
 | Quick Look | one `QuickLookPreview` | One extra viewport, id hashed from `"macos_finder_quick_look_native_window"` (`src/preview.rs`). |
-| Terminal dock | one `TtyManager`, drawn only in the root frame (`app.rs` `frame`, the dock at 3935-3968) | `render_ui` is given `active_dir_0` (`app.rs` 3927), the root window's folder, every frame. A child can retarget a session's cwd. The dock is not drawn in the child, and that path argument stays the root's. |
+| Terminal dock | one `TtyManager` per window, keyed by `window_id`. The root's dock is `tty_mgr`. Every other open window keeps its dock in `child_terminals` | A terminal opened in a window starts in that window's active folder, or in the folder that was clicked. Input, output, focus, and dock height stay on that window. Closing the window drops its dock and reaps its shells. Dock position (bottom, top, floating, hidden) stays one layout setting. |
 | Dialogs | `modal` and the installer dialog | Drawn in the root viewport. A dialog opened from another window uses `DialogHandoff`. |
 | AI settings | one window | Drawn in the root frame. Opening from a child raises the root (PR 4). It does not choose a folder and it does not move files. |
 | Theme editor | one window, opener recorded when it is opened | Drawn in the root frame. "Use selected font" (`theme.rs` 504) reads the selection of the window that opened it, not `selected_entry(0)` (`app.rs` 4049). |
@@ -442,11 +442,24 @@ thread. There is no second copy and no message bus inside the process.
 | Legacy key prompt | `legacy_key_prompt_open` | One prompt, drawn in the root frame. |
 | Instance lock and channel | `instance: Option<Primary>` | None in emergency mode and in tests. |
 
-The terminal stays one dock on the root window, fed `active_dir_0` as the
-table says. A child window can still point the active session at a folder
-(`tty_mgr` from the child callback). A dock in every window is a later
-follow-up (PR 8). It is not part of the first window work, because each
-dock would add PTY sessions.
+Each window has its own terminal dock. The root's dock is `tty_mgr`, created
+with the window. `open_window` creates the new window's dock on that
+window's folder. A menu, a toolbar toggle, a shell command, and "open
+terminal here" all use the window they were clicked in. The dock is drawn
+in that window's viewport, and its widget ids include `window_id`.
+
+Height is per window. The root still reads and writes
+`config.layout.tty_height`, so one window behaves as before, and the theme
+editor's height still applies to the root and to a window opened afterwards.
+A child keeps the height it was given. Resizing it does not change the
+root. Dock position stays the one layout value: Explorer has no dock, and
+the position is the existing preference, not a per-window session.
+
+Closing a child drops its dock. That kills the shell's process group on
+Unix (or the process tree on Windows) and waits, so the shell and a command
+it started are not left behind. Another window's dock is not signalled.
+On root handover the promoted window's dock replaces `tty_mgr` and its
+height becomes `tty_height`. The closed root's shells are reaped then.
 
 Quick Look stays one viewport. Arrow keys inside it currently move the
 selection of `windows[0]` only (`frame`, `pending_cursor_delta`). Follow-up
@@ -682,7 +695,8 @@ The callback sees `viewport().close_requested()` and calls
 false (`Closed::Secondary`). After the callbacks, closed child windows are
 removed from the `Vec`. The next frame does not call
 `show_viewport_immediate` for them, so the OS window goes away. The instance
-lock and the runtime stay.
+lock and the runtime stay. The closed window's terminal dock is dropped
+with it, and that window's shells are reaped. Another window's dock stays.
 
 ### Closing the root window
 
@@ -1092,6 +1106,7 @@ it stays serial.
 | PR 5 | A fake in-flight request whose window id was closed does not change `status_text`. `shutdown_all` is not called. The supervisor's `in_flight` count is unchanged by the close. |
 | PR 6 | A folder argument `b"/tmp/caf\xe9"` is `Forwarded` to a v=2 primary and `OpenWindow.dir` equals that path. Today's failure, kept as a named case until the bump, is `Refusal::Rejected("other protocol version")`, not `Refusal::OtherVersion`. A v=1 `instance.json` makes the v=2 launch `Refusal::OtherVersion` and opens no window. A non-UTF-8 data directory on Unix still connects: the second launch is `Forwarded` while the primary is alive. On Unix, mode `000` on `instance.json` stays `OtherPrivileges` at once (`an_unreadable_instance_file_is_another_users`). The Windows delete-pending retry is not asserted on Unix, where `PermissionDenied` is final. It is a unit test of the function that classifies that error: Windows `PermissionDenied` is `Attempt::Again`, Unix `PermissionDenied` is `Final(OtherPrivileges)`. A `#[cfg(windows)]` test can also show a file that is unreadable and then readable ending as `Forwarded`. |
 | PR 7 | On a machine, with Orca, NVDA, and Narrator: the root window's own tree is announced (its adapter was attached in the 266-278 block, before `post_rendering` showed it). A second window and Quick Look are announced (on Windows, the child adapter was attached before the first show). Closing a child window keeps the root readable. Turning the reader off stops tree generation (Unix; Windows has no deactivation event). The root stays shown across later frames. A child hidden with `Visible(false)` stays hidden on the next frame. `ui_kit::heard` still checks one tree and does not replace that pass. |
+| PR 8 | A terminal opened from a child starts in that child's folder and does not add a session to the root dock. Typing in one window's command field does not change the other window's input, history, or output. Closing the child reaps only its shells. With one window, a new terminal still lands on `tty_mgr` and a height change is still saved. Handing over the root keeps the survivor's shell and reaps the old root's. |
 
 On a machine, once, not in CI: Linux (X11 and a Wayland session) and Windows.
 Launch twice with a folder argument. The second process exits and one new
@@ -1120,7 +1135,7 @@ patched eframe is no longer the registry crate.
 | 5 | `fix(ai): drop a result for a window that has closed` | Remember the window id on the UI side of a request. Ignore the result when that window is gone. Do not call `stop_all` or `shutdown_all`. The HTTP call runs to the end. `ureq` 2 has no cancel token, and killing `llama-server` would cancel every window. This is the chosen behavior. |
 | 6 | `fix(instance): round-trip a non-UTF-8 path` | `PROTOCOL` becomes 2. Unix `dir_hex` is hex of `OsStrExt::as_bytes`, decoded with `from_bytes`. Windows `dir_hex` is hex of little-endian `encode_wide` units, decoded with `from_wide`. `hex::decode`'s `OddLength` is `BAD_PATH` on both platforms. An odd byte count after a successful decode is `BAD_PATH` on Windows only. Tests and the module note (`src/instance.rs` 18-20, 1272-1303, 1390-1400, 1772-1781) use `PROTOCOL` and `PROTOCOL + 1`, not a hard-coded 2 as the other version. The Unix socket endpoint uses the same byte hex. The Windows pipe name stays the ASCII string in `instance.rs` 1121-1125. On Windows, `PermissionDenied` while reading `instance.json` retries. A pid mismatch stays `Again` (`src/instance.rs` 301-304), then `NotAnswering`. |
 | 7 | `fix(a11y): attach AccessKit to every viewport` | Patch eframe 0.29.1 glow only (`Cargo.toml` line 12). `State::new` stays unconditional in `get_or_insert_with` (1121). The root window already exists when `initialize_window(ROOT)` runs (1038-1039, call at 1061), so `created` is false and must not gate `State::new`. The root adapter stays in the block at 266-278, before `post_rendering` (312) shows the root. Child windows: creation branch 1096-1117 only, hidden create, then one `init_accesskit`, then `set_visible` from the builder. Later calls (719, 1316, 1415, 1525, 403) do not call `set_visible`. Step 4 does not apply to the root. Add the event-loop proxy to `GlutinWindowContext` (fields at 86-101 have none). Track readers as a set of viewport ids, and drop closed ids in `remove_viewports_not_in` (1249). Wgpu is upstream-only. No new crate. `Cargo.lock` may record the patched eframe. Section 4. Do not upgrade eframe for this. |
-| 8 | `feat(tty): draw a terminal dock in each window` | Later. Today one `TtyManager` dock stays on the root (`app.rs` 3935-3968, `active_dir_0`). A child can still retarget the session. A dock per window is a separate change and adds PTY sessions. |
+| 8 | `feat(tty): draw a terminal dock in each window` | One `TtyManager` per `window_id`. The root's is `tty_mgr`; the others live in `child_terminals` until that window is closed or becomes the root. Opening a terminal uses that window's active folder, or the clicked folder. Input, output, focus, and height do not cross windows. Closing the window reaps its shells. Dock position stays one layout setting. |
 
 Not scheduled:
 
@@ -1142,8 +1157,10 @@ The five questions that were open are decided:
    The local AI stays off. Section 1.5.
 4. **A model call after its window closes.** Drop the UI result and let
    the HTTP call finish. Do not stop `llama-server`. PR 5.
-5. **Terminal dock.** One shared dock on the root window for now. A dock
-   per window is PR 8, later.
+5. **Terminal dock.** One dock per window, keyed by `window_id`. Sessions,
+   input, output, focus, and height do not cross windows. Closing a window
+   reaps that window's shells. Dock position stays a single layout setting.
+   Section 2.
 
 Nothing in that list adds a crate. The channel, the lock, the viewports,
 and AccessKit for the root window are already in the dependency set. PR 7

@@ -189,6 +189,9 @@ struct PersistentShell {
     shell_kind: ShellKind,
     stdin_tx: mpsc::Sender<String>,
     child_pid: u32,
+    /// The live child. `None` after it has been waited for, so a later drop
+    /// does not signal a pid the system may have reused.
+    child: Option<std::process::Child>,
     stop_flag: Arc<AtomicBool>,
 }
 
@@ -224,6 +227,31 @@ impl PersistentShell {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
+        // A new process group lets window-close kill the shell and a command
+        // it started, instead of leaving that command running under init.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                command.pre_exec(|| {
+                    // SAFETY: async-signal-safe. The shell dies with the app if
+                    // the UI thread never gets to drop it. A parent of 1 means
+                    // the app is already gone, so the child must not exec.
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() == 1 {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
 
         let mut child = command.spawn().ok()?;
         let child_pid = child.id();
@@ -251,7 +279,8 @@ impl PersistentShell {
             let _ = stdin.flush();
         }
 
-        // Stdin writer thread
+        // Stdin writer thread. The child stays with the shell so drop can
+        // wait for it; this thread only writes.
         let stop_in = Arc::clone(&stop_flag);
         thread::spawn(move || {
             while let Ok(line) = stdin_rx.recv() {
@@ -262,7 +291,6 @@ impl PersistentShell {
                     break;
                 }
             }
-            let _ = child.kill();
         });
 
         // Stdout streaming reader thread (with immediate UI repaint wakeup)
@@ -321,8 +349,47 @@ impl PersistentShell {
             shell_kind,
             stdin_tx,
             child_pid,
+            child: Some(child),
             stop_flag,
         })
+    }
+
+    /// Reaps a shell that already exited, so it does not stay a zombie while
+    /// the window is still open.
+    fn reap_if_exited(&mut self) {
+        let exited = match self.child.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+            None => false,
+        };
+        if exited {
+            self.stop_flag.store(true, Ordering::Relaxed);
+            self.child = None;
+        }
+    }
+
+    fn kill_tree(&self) {
+        #[cfg(unix)]
+        {
+            let pid = self.child_pid as libc::pid_t;
+            if pid > 0 {
+                // SAFETY: the pid is still our child (not waited for), and it
+                // leads the process group created at spawn. A negative pid
+                // signals that group.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &self.child_pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x08000000)
+                .status();
+        }
     }
 
     fn send_command(&self, cwd: &Path, cmd: &str) -> bool {
@@ -345,17 +412,35 @@ impl PersistentShell {
         self.stdin_tx.send(payload).is_ok()
     }
 
-    fn terminate(&self) {
+    fn terminate(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            let _ = Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &self.child_pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x08000000)
-                .spawn();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        self.kill_tree();
+        let _ = child.kill();
+        let _ = child.wait();
+        // A command the shell started is reparented when the shell is reaped.
+        // If it comes back to us, wait for it. Otherwise init reaps it.
+        #[cfg(unix)]
+        self.reap_group();
+    }
+
+    #[cfg(unix)]
+    fn reap_group(&self) {
+        let pgid = self.child_pid as libc::pid_t;
+        if pgid <= 0 {
+            return;
+        }
+        let mut status = 0;
+        for _ in 0..32 {
+            // SAFETY: this process group belongs to the shell we just killed.
+            // WNOHANG does not block. A negative id waits for that group only,
+            // not for other children of this process.
+            let got = unsafe { libc::waitpid(-pgid, &mut status, libc::WNOHANG) };
+            if got <= 0 {
+                break;
+            }
         }
     }
 }
@@ -439,7 +524,7 @@ impl TtySession {
             None => true,
         };
         if needs_respawn {
-            if let Some(old) = self.persistent_shell.take() {
+            if let Some(mut old) = self.persistent_shell.take() {
                 old.terminate();
             }
             self.persistent_shell = PersistentShell::spawn(
@@ -475,7 +560,17 @@ impl TtySession {
         }
     }
 
+    /// The shell process, when it is still running and has not been reaped.
+    pub fn shell_pid(&self) -> Option<u32> {
+        self.persistent_shell
+            .as_ref()
+            .and_then(|shell| shell.child.is_some().then_some(shell.child_pid))
+    }
+
     pub fn poll_output(&mut self) -> bool {
+        if let Some(shell) = self.persistent_shell.as_mut() {
+            shell.reap_if_exited();
+        }
         let mut updated = false;
         while let Ok(ev) = self.rx.try_recv() {
             updated = true;
@@ -739,7 +834,7 @@ impl TtySession {
     }
 
     pub fn kill_running(&mut self) {
-        if let Some(old) = self.persistent_shell.take() {
+        if let Some(mut old) = self.persistent_shell.take() {
             old.terminate();
         }
         self.is_running = false;
@@ -774,6 +869,9 @@ pub struct TtyManager {
     pub sessions: Vec<TtySession>,
     pub active_session: usize,
     pub auto_sync_with_explorer: bool,
+    /// The window this dock is drawn in. Widget ids include it, so two docks
+    /// do not share scroll or focus memory.
+    pub window_id: usize,
     next_id: usize,
 }
 
@@ -789,8 +887,17 @@ impl TtyManager {
             sessions: vec![first],
             active_session: 0,
             auto_sync_with_explorer: false,
+            window_id: 0,
             next_id: 2,
         }
+    }
+
+    /// Shells that are still running in this dock.
+    pub fn live_shell_pids(&self) -> Vec<u32> {
+        self.sessions
+            .iter()
+            .filter_map(|session| session.shell_pid())
+            .collect()
     }
 
     pub fn open_new_session_in_dir(&mut self, dir: PathBuf) -> usize {
@@ -927,15 +1034,16 @@ impl TtyManager {
 
             ui.separator();
             let current_shell = self.active_session_mut().shell;
-            let shell_box = egui::ComboBox::from_id_salt("tty_shell_selector")
-                .selected_text(current_shell.label())
-                .width(105.0)
-                .show_ui(ui, |ui| {
-                    let s = &mut self.active_session_mut().shell;
-                    ui.selectable_value(s, ShellKind::PowerShell, "PowerShell");
-                    ui.selectable_value(s, ShellKind::Cmd, "CMD");
-                    ui.selectable_value(s, ShellKind::BashOrSh, "Bash/Sh");
-                });
+            let shell_box =
+                egui::ComboBox::from_id_salt(format!("tty_shell_selector_{}", self.window_id))
+                    .selected_text(current_shell.label())
+                    .width(105.0)
+                    .show_ui(ui, |ui| {
+                        let s = &mut self.active_session_mut().shell;
+                        ui.selectable_value(s, ShellKind::PowerShell, "PowerShell");
+                        ui.selectable_value(s, ShellKind::Cmd, "CMD");
+                        ui.selectable_value(s, ShellKind::BashOrSh, "Bash/Sh");
+                    });
             crate::ui_kit::name_if_empty(&shell_box.response, i18n.shell_choice());
 
             if self.active_session_mut().is_running {
@@ -985,6 +1093,7 @@ impl TtyManager {
         ui.separator();
 
         // Scrollable Terminal Output Area with strictly bounded height (never pushes parent panel)
+        let window_id = self.window_id;
         let session = self.active_session_mut();
         let scroll_h = if is_docked {
             (*panel_height - 104.0).max(48.0)
@@ -999,7 +1108,7 @@ impl TtyManager {
             .inner_margin(egui::Margin::same(8.0))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt(format!("tty_output_scroll_{}", session.id))
+                    .id_salt(format!("tty_output_scroll_{window_id}_{}", session.id))
                     .max_height(scroll_h)
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
@@ -1224,5 +1333,58 @@ mod screen_reader_tests {
                 .any(|(r, n, _)| *r == Role::Button && n.starts_with("닫기 TTY ")),
             "{heard:?}"
         );
+    }
+}
+
+/// Dropping a session kills its shell and a command the shell started, and
+/// waits so neither is left as a zombie.
+#[cfg(all(test, target_os = "linux"))]
+mod process_tests {
+    use super::*;
+
+    fn proc_state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = stat.rsplit_once(')')?.1.trim_start();
+        rest.chars().next()
+    }
+
+    fn children(pid: u32) -> Vec<u32> {
+        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|text| text.parse().ok())
+            .collect()
+    }
+
+    #[test]
+    fn dropping_a_session_reaps_the_shell_and_its_command() {
+        let dir = std::env::temp_dir();
+        let mut session = TtySession::new(7, dir, ShellKind::BashOrSh);
+        let pid = session.shell_pid().expect("the shell did not start");
+        session.execute_command("sleep 30");
+        let mut child = None;
+        for _ in 0..50 {
+            if let Some(found) = children(pid).into_iter().next() {
+                child = Some(found);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let child = child.expect("sleep did not start under the shell");
+        drop(session);
+        assert!(
+            proc_state(pid).is_none(),
+            "shell {pid} is still {:?}",
+            proc_state(pid)
+        );
+        let mut command = proc_state(child);
+        for _ in 0..25 {
+            if command.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            command = proc_state(child);
+        }
+        assert!(command.is_none(), "command {child} is still {command:?}");
     }
 }
