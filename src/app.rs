@@ -11408,7 +11408,9 @@ mod quick_look_cursor_tests {
     /// A real (not embedded) Quick Look viewport whose own close was requested
     /// closes the preview. No OS window is opened: the test renderer only runs
     /// the viewport callback. The renderer is installed on a thread that ends
-    /// with the test, including when the test panics.
+    /// at the join, including when this panics. egui 0.29.1 cannot clear it.
+    /// The harness starts every test on a fresh thread, so the next-frame test
+    /// calls this and then continues on that same thread.
     #[test]
     fn a_quick_look_viewport_close_request_closes_it() {
         let result = std::thread::spawn(close_quick_look_from_its_own_viewport).join();
@@ -11458,10 +11460,14 @@ mod quick_look_cursor_tests {
         assert_eq!(app.preview.current_path, shown);
     }
 
-    /// Runs after the close-request test when tests share a thread. A renderer
-    /// left behind would close this preview even though this frame installs none.
+    /// A frame that installs no renderer, on the thread that just joined the
+    /// viewport close. Quick Look stays open. The harness starts every test
+    /// on a fresh thread, even with `--test-threads=1`, so this calls the
+    /// close itself and joins it before the frame. Dropping that spawn leaves
+    /// the renderer on this thread, and this frame then closes the preview.
     #[test]
     fn the_next_frame_does_not_inherit_a_viewport_renderer() {
+        a_quick_look_viewport_close_request_closes_it();
         let (_tmp, mut app) = files_app(1);
         let ctx = egui::Context::default();
         open_from(&mut app, &ctx, 0);
@@ -11477,7 +11483,7 @@ mod quick_look_cursor_tests {
         let _ = ctx.run(input, |ctx| app.frame(ctx));
         assert!(
             app.preview.open,
-            "a renderer left by another test closed Quick Look"
+            "a renderer left on this thread closed Quick Look"
         );
     }
 

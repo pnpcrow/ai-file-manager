@@ -464,8 +464,10 @@ impl QuickLookPreview {
             }
             if !vp_ctx.wants_keyboard_input() {
                 vp_ctx.input_mut(|i| {
-                    // The root shortcut spends Space first, and a dialog blocks every
-                    // window. Still spend it here so a blocked shortcut leaves no key.
+                    // The root shortcut spends Space first. A dialog makes the
+                    // shortcut pass return at `shortcuts_blocked` before any
+                    // window spends Space, so a child cannot open Quick Look
+                    // again. This viewport still has to see Space and close.
                     let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
                     if space || i.key_pressed(egui::Key::Escape) {
                         win_open = false;
