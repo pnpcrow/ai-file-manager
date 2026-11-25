@@ -192,7 +192,9 @@ pub fn x11_selection_sticks(already_selected: bool, attributes_ok: bool) -> bool
 ///
 /// A socket that then errors on every use is not opened on every frame.
 /// The wait ends, a new socket is tried, and a display that came back
-/// still receives the Menu key.
+/// still receives the Menu key. The X11 listener is the only reader outside
+/// tests, so a Windows build of the library does not use it.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
 pub const X11_RETRY_PAUSE_MS: u128 = 3_000;
 
 /// `elapsed_ms` is how long since the last failed connect or dead socket.

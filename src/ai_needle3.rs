@@ -2922,7 +2922,10 @@ impl Needle3Engine {
     }
 
     /// The same pin and link check, immediately before the write, plus an open
-    /// of the last component that does not follow a link.
+    /// of the last component that does not follow a link. On Windows that open
+    /// also sets `FILE_FLAG_BACKUP_SEMANTICS`: without it a directory, a
+    /// junction, or a directory symlink fails to open and is reported as an
+    /// ordinary name.
     ///
     /// A test hook runs once here so a path can become a link after the first
     /// check. Copy and move still look the path up again inside
@@ -5814,40 +5817,66 @@ fn lstat_chain(path: &Path) -> LinkOnPath {
     LinkOnPath::Clear
 }
 
-/// Opens the last component without following a link. `true` when that name is
-/// a symlink, junction, or other reparse point. A missing name is not a link.
-/// The open still walks earlier components, so it does not replace `lstat`.
-fn last_component_is_link(path: &Path) -> bool {
+/// Opens the last component without following it.
+///
+/// Unix uses `O_NOFOLLOW` (a symlink fails with `ELOOP`). Windows sets
+/// `FILE_FLAG_OPEN_REPARSE_POINT` so the handle is the reparse point, and
+/// `FILE_FLAG_BACKUP_SEMANTICS` so a directory can be opened at all. A
+/// junction and a directory symlink are directories; without the backup flag
+/// `CreateFile` fails and the name would look like it is not a link. Access
+/// is 0, so the open does not ask to read the target. The kernel still walks
+/// earlier components, so this does not replace `lstat`.
+fn open_last_component(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        match std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
-        {
-            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => true,
-            Ok(file) => file.metadata().is_ok_and(|meta| metadata_is_link(&meta)),
-            Err(_) => false,
-        }
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
-        {
-            Ok(file) => file.metadata().is_ok_and(|meta| metadata_is_link(&meta)),
-            Err(_) => false,
-        }
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no no-follow open on this platform",
+        ))
+    }
+}
+
+fn nofollow_means_link(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
         false
+    }
+}
+
+/// `true` when the last component is a symlink, junction, or other reparse
+/// point. A missing name is not a link.
+fn last_component_is_link(path: &Path) -> bool {
+    match open_last_component(path) {
+        Err(err) if nofollow_means_link(&err) => true,
+        Ok(file) => file.metadata().is_ok_and(|meta| metadata_is_link(&meta)),
+        Err(_) => false,
     }
 }
 
@@ -6449,6 +6478,124 @@ fn free_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_dir(target, link) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("directory symlink was not created: {err}");
+                    false
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    /// `mklink /J` needs no symlink privilege. Wine can report success and
+    /// still leave no name; lstat failure is "not created", same as the other
+    /// link tests.
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) -> bool {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status();
+        match status {
+            Ok(status) if status.success() && fs::symlink_metadata(link).is_ok() => true,
+            Ok(status) if status.success() => {
+                eprintln!("skipped: junction lstat failed right after mklink");
+                false
+            }
+            Ok(status) => {
+                eprintln!("skipped: mklink /J exited {status}");
+                false
+            }
+            Err(err) => {
+                eprintln!("skipped: mklink /J could not start: {err}");
+                false
+            }
+        }
+    }
+
+    fn assert_opened_as_link(path: &Path, what: &str) {
+        assert!(
+            last_component_is_link(path),
+            "{what} was not treated as a link"
+        );
+        match open_last_component(path) {
+            Ok(file) => {
+                let meta = file
+                    .metadata()
+                    .unwrap_or_else(|err| panic!("{what} metadata: {err}"));
+                assert!(
+                    metadata_is_link(&meta),
+                    "{what} was followed and opened as its target"
+                );
+            }
+            Err(err) if nofollow_means_link(&err) => {}
+            Err(err) => panic!("{what} did not open: {err}"),
+        }
+    }
+
+    /// A plain directory must open. On Windows that only works with
+    /// `FILE_FLAG_BACKUP_SEMANTICS`; without it a junction and a directory
+    /// symlink fail the open and look like ordinary names. When this
+    /// environment can create those links, they are reported as links and the
+    /// target file is left alone.
+    #[test]
+    fn a_directory_junction_and_symlink_are_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        let plain = dir.path().join("plain");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&plain).unwrap();
+        fs::write(folder.join("note.txt"), b"keep").unwrap();
+        let missing = dir.path().join("missing");
+
+        let opened = open_last_component(&plain).unwrap_or_else(|err| {
+            panic!("a directory did not open ({err}); a junction would be missed")
+        });
+        let meta = opened.metadata().unwrap();
+        assert!(!metadata_is_link(&meta));
+        assert!(!last_component_is_link(&plain));
+        assert!(!last_component_is_link(&missing));
+        assert_eq!(fs::read(folder.join("note.txt")).unwrap(), b"keep");
+
+        let link = dir.path().join("dir-link");
+        let created = make_dir_link(&folder, &link);
+        if !created || fs::symlink_metadata(&link).is_err() {
+            if created {
+                eprintln!("skipped: directory symlink lstat failed right after create");
+            } else {
+                eprintln!("skipped: this environment cannot create a directory symlink");
+            }
+        } else {
+            assert_opened_as_link(&link, "directory symlink");
+            assert_eq!(fs::read(folder.join("note.txt")).unwrap(), b"keep");
+        }
+
+        #[cfg(windows)]
+        {
+            let junction = dir.path().join("junction");
+            if !make_junction(&junction, &folder) {
+                eprintln!("skipped: this environment cannot create a junction");
+            } else {
+                assert_opened_as_link(&junction, "junction");
+                assert_eq!(fs::read(folder.join("note.txt")).unwrap(), b"keep");
+            }
+        }
+    }
 
     #[test]
     fn image_names_belong_to_the_window_that_opened_the_tool() {
