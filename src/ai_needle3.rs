@@ -2957,7 +2957,14 @@ impl Needle3Engine {
         let Some((_, folder)) = &self.plan_pin else {
             return Recheck::Plain;
         };
-        let Some(steps) = steps_after_pin(folder, dest) else {
+        // `path_is_under` already folded `..` and allowed `pin/sub/../file`.
+        // Walk that folded path. Opening `..` from a directory fd follows the
+        // directory's real parent, which can be outside the pin if the
+        // directory was moved after it was opened.
+        let Some(folded) = fold_lexical(dest) else {
+            return Recheck::Refuse(PinBlock::Outside);
+        };
+        let Some(steps) = steps_after_pin(folder, &folded) else {
             return Recheck::Refuse(PinBlock::Outside);
         };
         let steps = steps
@@ -2968,7 +2975,7 @@ impl Needle3Engine {
                 PinStep::Name(name) => crate::pinned_write::RelStep::Name(name),
             })
             .collect();
-        match crate::pinned_write::PinnedWrite::open(folder, dest, steps) {
+        match crate::pinned_write::PinnedWrite::open(folder, &folded, steps) {
             Ok(write) => Recheck::Pinned(write),
             Err(crate::pinned_write::Fail::Link) => Recheck::Refuse(PinBlock::ThroughLink),
             Err(_) => Recheck::Refuse(PinBlock::Outside),
@@ -6825,6 +6832,86 @@ mod tests {
             fs::read(&dest).unwrap(),
             b"new",
             "a missing name was refused"
+        );
+    }
+
+    /// `pin/sub/../file` is inside the pin once `..` is folded. Moving `sub`
+    /// out of the pin after it was opened must not make `openat("..")` write
+    /// the file that now sits beside `sub`. The outside file stays.
+    #[test]
+    fn a_directory_moved_before_parent_open_does_not_leave_the_pin() {
+        thread_local! {
+            static SLOT: std::cell::RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            SLOT.with(|slot| {
+                let (sub, outside) = slot.borrow().clone().expect("parent-open paths");
+                fs::rename(&sub, outside.join("moved")).unwrap();
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("pin");
+        let sub = pin.join("sub");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let src = pin.join("a.txt");
+        let inside = pin.join("escaped.txt");
+        let escaped = outside.join("escaped.txt");
+        fs::write(&src, b"NEW").unwrap();
+        fs::write(&inside, b"old").unwrap();
+        fs::write(&escaped, b"safe").unwrap();
+        let dest = sub.join("..").join("escaped.txt");
+        let mut item = Needle3Engine::analyze_conflict(&src, &dest, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        let mut engine = Needle3Engine::default();
+        engine.pin_plan_for_test(1, &pin);
+        engine.pending_conflicts = vec![item];
+        SLOT.with(|slot| slot.replace(Some((sub, outside))));
+        crate::pinned_write::arm_before_parent_open(plant);
+        let _ = engine.apply_conflict_resolutions(&I18n::new(crate::config::Language::Korean));
+        assert_eq!(
+            fs::read(&escaped).unwrap(),
+            b"safe",
+            "the copy followed .. out of the pin"
+        );
+        assert_eq!(
+            fs::read(&inside).unwrap(),
+            b"NEW",
+            "the folded path inside the pin was not written"
+        );
+    }
+
+    /// Two names of one file. Truncating the destination before the source is
+    /// read would empty the only bytes and copy that emptiness back.
+    #[test]
+    fn a_hard_link_overwrite_keeps_the_only_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        let src = pin.join("a.txt");
+        let dst = pin.join("b.txt");
+        fs::write(&src, b"kept-bytes").unwrap();
+        if fs::hard_link(&src, &dst).is_err() {
+            eprintln!("skipped: hard links are not available");
+            return;
+        }
+        let mut item = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        let mut engine = Needle3Engine::default();
+        engine.pin_plan_for_test(1, &pin);
+        engine.pending_conflicts = vec![item];
+        let _ = engine.apply_conflict_resolutions(&I18n::new(crate::config::Language::Korean));
+        assert_eq!(
+            fs::read(&dst).unwrap(),
+            b"kept-bytes",
+            "the hard link was emptied"
+        );
+        assert_eq!(
+            fs::read(&src).unwrap(),
+            b"kept-bytes",
+            "the hard link was emptied"
         );
     }
 

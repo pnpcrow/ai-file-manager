@@ -12,9 +12,7 @@
 use crate::fs_engine::CopyReport;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io;
-#[cfg(unix)]
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// One component of the destination after the pinned folder.
@@ -105,6 +103,25 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn arm_pinned_write_gap(hook: fn()) {
     PLANT.with(|slot| slot.set(Some(hook)));
+}
+
+fn note_parent_open() {
+    #[cfg(test)]
+    if let Some(hook) = PARENT.with(|slot| slot.take()) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PARENT: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs once, immediately before a walk would open `..`. The walk refuses
+/// that step and does not open it. Tests move the directory there.
+#[cfg(test)]
+pub(crate) fn arm_before_parent_open(hook: fn()) {
+    PARENT.with(|slot| slot.set(Some(hook)));
 }
 
 #[cfg(unix)]
@@ -220,19 +237,12 @@ fn unix_commit(held: PinnedWrite, source: &Path, is_move: bool) -> Result<(), Fa
     for step in steps {
         dir = match step {
             RelStep::Dot => dir,
+            // `..` is folded before the walk. A leftover parent step is
+            // refused here and is never opened: `openat("..")` would follow
+            // the directory's real parent after a rename.
             RelStep::Up => {
-                let up = component(std::ffi::OsStr::new(".."))?;
-                match kind_at(&dir, &up)? {
-                    Kind::Link => return Err(Fail::Link),
-                    Kind::Dir => dir
-                        .open_at(
-                            &up,
-                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                        )
-                        .map(Dir)
-                        .map_err(classify_open)?,
-                    Kind::Missing | Kind::File => return Err(Fail::Unreadable),
-                }
+                note_parent_open();
+                return Err(Fail::Unreadable);
             }
             RelStep::Name(name) => {
                 let child = component(&name)?;
@@ -310,9 +320,14 @@ fn copy_into(
     dest: &Path,
     exists: bool,
 ) -> Result<(), Fail> {
-    let same = exists && same_inode(dir, name, source);
-    let buffered = if same {
-        Some(fs::read(source).map_err(|err| copy_err(source, dest, err))?)
+    // Open the source before truncating. A hard link of that file shares the
+    // inode, and an id that cannot be read is not proof they differ.
+    let mut input = File::open(source).map_err(|err| copy_err(source, dest, err))?;
+    let buffered = if exists && same_or_unknown(&input, dir, name) {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut input, &mut bytes)
+            .map_err(|err| copy_err(source, dest, err))?;
+        Some(bytes)
     } else {
         None
     };
@@ -332,7 +347,6 @@ fn copy_into(
         out.write_all(&bytes)
             .map_err(|err| copy_err(source, dest, err))?;
     } else {
-        let mut input = File::open(source).map_err(|err| copy_err(source, dest, err))?;
         io::copy(&mut input, &mut out).map_err(|err| copy_err(source, dest, err))?;
     }
     if let Ok(meta) = fs::metadata(source) {
@@ -344,14 +358,16 @@ fn copy_into(
     Ok(())
 }
 
+/// True when the open source and `name` are one file, or when either id
+/// cannot be read. The caller keeps the bytes before `O_TRUNC` in both cases.
 #[cfg(unix)]
-fn same_inode(dir: &Dir, name: &std::ffi::CStr, source: &Path) -> bool {
+fn same_or_unknown(input: &File, dir: &Dir, name: &std::ffi::CStr) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let Ok(src) = fs::metadata(source) else {
-        return false;
+    let Ok(src) = input.metadata() else {
+        return true;
     };
     let Ok(info) = dir.stat(name) else {
-        return false;
+        return true;
     };
     src.dev() as libc::dev_t == info.st_dev && src.ino() as libc::ino_t == info.st_ino
 }
@@ -428,9 +444,8 @@ fn windows_commit(held: PinnedWrite, source: &Path, is_move: bool) -> Result<(),
         match step {
             RelStep::Dot => {}
             RelStep::Up => {
-                let parent = dir_path.parent().ok_or(Fail::Unreadable)?.to_path_buf();
-                dir = reopen_listed(&dir, &dir_path, std::ffi::OsStr::new(".."), None, true)?;
-                dir_path = parent;
+                note_parent_open();
+                return Err(Fail::Unreadable);
             }
             RelStep::Name(name) => match lookup(&dir, &dir_path, &name)? {
                 Listed::Link => return Err(Fail::Link),
@@ -712,7 +727,10 @@ fn open_file_nofollow(path: &Path, write: bool) -> Result<File, Fail> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     if write {
-        options.write(true).truncate(true);
+        // Truncating here would empty a hard link of `source` before
+        // `write_source` can read it. That function truncates only after
+        // the two handles are known to be different files.
+        options.write(true);
     }
     options.open(path).map_err(|err| copy_err(path, path, err))
 }
@@ -841,9 +859,24 @@ fn temp_beside(source: &Path) -> io::Result<PathBuf> {
 
 #[cfg(windows)]
 fn write_source(source: &Path, dest: &Path, out: &mut File) -> Result<(), Fail> {
-    out.set_len(0).map_err(|err| copy_err(source, dest, err))?;
     let mut input = File::open(source).map_err(|err| copy_err(source, dest, err))?;
-    io::copy(&mut input, out).map_err(|err| copy_err(source, dest, err))?;
+    // Same volume serial and file index, or an id that did not come back.
+    // Truncating first would copy the emptied bytes back.
+    let buffered = if same_or_unknown_id(&input, out) {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut input, &mut bytes)
+            .map_err(|err| copy_err(source, dest, err))?;
+        Some(bytes)
+    } else {
+        None
+    };
+    out.set_len(0).map_err(|err| copy_err(source, dest, err))?;
+    if let Some(bytes) = buffered {
+        out.write_all(&bytes)
+            .map_err(|err| copy_err(source, dest, err))?;
+    } else {
+        io::copy(&mut input, out).map_err(|err| copy_err(source, dest, err))?;
+    }
     if let Ok(meta) = fs::metadata(source) {
         let _ = out.set_permissions(meta.permissions());
         if let Ok(modified) = meta.modified() {
@@ -851,4 +884,31 @@ fn write_source(source: &Path, dest: &Path, out: &mut File) -> Result<(), Fail> 
         }
     }
     Ok(())
+}
+
+/// True when both handles name one file, or when either id cannot be read.
+/// The id is the volume serial plus the 64-bit file index. A zero index is
+/// not an id. The caller reads the bytes before `set_len(0)` in both cases.
+#[cfg(windows)]
+fn same_or_unknown_id(input: &File, out: &File) -> bool {
+    match (windows_file_id(input), windows_file_id(out)) {
+        (Some(src), Some(dst)) => src == dst,
+        _ => true,
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_id(file: &File) -> Option<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+    let mut info = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    if index == 0 {
+        return None;
+    }
+    Some((info.dwVolumeSerialNumber, index))
 }
