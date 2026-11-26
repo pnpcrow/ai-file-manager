@@ -28434,6 +28434,46 @@ mod window_terminal_tests {
         (folders, app, ctx, probe)
     }
 
+    fn installs_the_child_renderer() {
+        let probe = Arc::new(Mutex::new(Probe {
+            events: Vec::new(),
+            time: 0.0,
+            hits: Vec::new(),
+        }));
+        install(&probe);
+    }
+
+    /// The child renderer is installed on the worker thread. The next frame
+    /// on this thread has no renderer. A leaked renderer that does not forward
+    /// Close runs the viewport as immediate and drops the close.
+    #[test]
+    fn a_renderer_that_drops_close_does_not_leak_into_the_next_frame() {
+        with_child_viewport(installs_the_child_renderer);
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let saw = std::cell::Cell::new((egui::ViewportClass::Embedded, false));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("close_leak_probe"),
+                egui::ViewportBuilder::default(),
+                |vp_ctx, class| {
+                    let close = vp_ctx.input(|input| input.viewport().close_requested());
+                    saw.set((class, close));
+                },
+            );
+        });
+        let (class, close) = saw.get();
+        assert!(
+            class == egui::ViewportClass::Embedded || close,
+            "a renderer that does not forward Close leaked (immediate {}, close {close})",
+            class == egui::ViewportClass::Immediate
+        );
+    }
+
     /// The new-terminal button in the child dock starts in the child's folder.
     /// The root dock does not gain that session.
     #[test]
@@ -28676,8 +28716,17 @@ mod window_terminal_tests {
 
     #[cfg(target_os = "linux")]
     fn assert_reaped(pids: &[u32]) {
+        // The signal is sent before the frame returns. The wait that collects
+        // the zombie runs on another thread, so it can finish just after close.
         for pid in pids {
-            let state = proc_state(*pid);
+            let mut state = proc_state(*pid);
+            for _ in 0..40 {
+                if state.is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                state = proc_state(*pid);
+            }
             assert!(state.is_none(), "shell {pid} is still {state:?}");
         }
     }

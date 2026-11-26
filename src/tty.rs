@@ -189,10 +189,18 @@ struct PersistentShell {
     shell_kind: ShellKind,
     stdin_tx: mpsc::Sender<String>,
     child_pid: u32,
-    /// The live child. `None` after it has been waited for, so a later drop
-    /// does not signal a pid the system may have reused.
+    /// The live child. `None` after it has been waited for.
     child: Option<std::process::Child>,
     stop_flag: Arc<AtomicBool>,
+    /// The process group (or the Windows job) was already signalled. After the
+    /// group is empty its pgid can be reused, so a later drop must not signal it.
+    group_signalled: bool,
+    /// No job, so the background reap falls back to `taskkill /T`.
+    #[cfg(windows)]
+    needs_taskkill: bool,
+    /// Descendants stay in this job. Closing it kills them.
+    #[cfg(windows)]
+    job: Option<winjob::Job>,
 }
 
 impl PersistentShell {
@@ -225,10 +233,14 @@ impl PersistentShell {
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+            // Suspended until it is inside the job, so it cannot start a
+            // process outside the job first. No console window.
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
         }
-        // A new process group lets window-close kill the shell and a command
-        // it started, instead of leaving that command running under init.
+        // The shell leads a new process group. A normal Drop or window close
+        // signals that group only. A process that left it (`setsid`) is not
+        // signalled. PDEATHSIG below is not that path.
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -239,9 +251,10 @@ impl PersistentShell {
             use std::os::unix::process::CommandExt;
             unsafe {
                 command.pre_exec(|| {
-                    // SAFETY: async-signal-safe. The shell dies with the app if
-                    // the UI thread never gets to drop it. A parent of 1 means
-                    // the app is already gone, so the child must not exec.
+                    // SAFETY: async-signal-safe. If the app is killed and Drop
+                    // never runs, this kills the shell only. The group is reaped
+                    // on a normal Drop or window close, not here. A parent of 1
+                    // means the app is already gone, so the child must not exec.
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -254,6 +267,8 @@ impl PersistentShell {
         }
 
         let mut child = command.spawn().ok()?;
+        #[cfg(windows)]
+        let tied = winjob::tie(&mut child)?;
         let child_pid = child.id();
         let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take();
@@ -345,51 +360,148 @@ impl PersistentShell {
             }
         });
 
+        #[cfg(windows)]
+        let (needs_taskkill, job) = tied.into_parts();
         Some(Self {
             shell_kind,
             stdin_tx,
             child_pid,
             child: Some(child),
             stop_flag,
+            group_signalled: false,
+            #[cfg(windows)]
+            needs_taskkill,
+            #[cfg(windows)]
+            job,
         })
     }
 
     /// Reaps a shell that already exited, so it does not stay a zombie while
-    /// the window is still open.
+    /// the window is still open. The group is signalled first, while this pid
+    /// is still ours, so a background child is not left behind and the pgid
+    /// is not signalled again after it can be reused.
     fn reap_if_exited(&mut self) {
-        let exited = match self.child.as_mut() {
-            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
-            None => false,
+        if self.child.is_none() || !self.leader_has_exited() {
+            return;
+        }
+        self.signal_group();
+        let Some(mut child) = self.child.take() else {
+            return;
         };
-        if exited {
-            self.stop_flag.store(true, Ordering::Relaxed);
-            self.child = None;
+        self.stop_flag.store(true, Ordering::Relaxed);
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                #[cfg(unix)]
+                self.reap_group();
+                #[cfg(windows)]
+                self.taskkill_later();
+            }
+            _ => {
+                // waitid said it had exited, but the status is not collected
+                // yet. Finish off the UI thread.
+                self.finish_later(child);
+            }
         }
     }
 
-    fn kill_tree(&self) {
+    /// `true` when the leader has exited and has not been waited for.
+    #[cfg(unix)]
+    fn leader_has_exited(&self) -> bool {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: `info` is writable. WNOWAIT leaves the child waitable, so
+        // the pid cannot be reused before `signal_group`.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.child_pid as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc != 0 {
+            return false;
+        }
+        // SAFETY: waitid wrote `info` on success. si_pid is 0 when no child
+        // was ready.
+        let info = unsafe { info.assume_init() };
+        let pid = unsafe { info.si_pid() };
+        pid == self.child_pid as libc::pid_t
+    }
+
+    /// `true` when the leader has exited. Does not reap it.
+    #[cfg(windows)]
+    fn leader_has_exited(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let Some(child) = self.child.as_ref() else {
+            return false;
+        };
+        // SAFETY: the handle belongs to `child` and outlives the call.
+        // A zero timeout does not wait.
+        let state = unsafe { WaitForSingleObject(child.as_raw_handle() as _, 0) };
+        state == 0
+    }
+
+    /// Signals the process group once, before the leader is waited for.
+    /// Only processes still in the group are signalled. On Windows, closing
+    /// the job kills descendants that are still in it; without a job the
+    /// background reap uses `taskkill /T`.
+    fn signal_group(&mut self) {
+        if self.group_signalled || self.child_pid == 0 {
+            return;
+        }
+        self.group_signalled = true;
         #[cfg(unix)]
         {
             let pid = self.child_pid as libc::pid_t;
             if pid > 0 {
-                // SAFETY: the pid is still our child (not waited for), and it
-                // leads the process group created at spawn. A negative pid
-                // signals that group.
+                // SAFETY: this pid is still our child (not waited for) and
+                // leads the group created at spawn. A negative pid signals
+                // that group only, not a process that has left it.
                 unsafe {
                     libc::kill(-pid, libc::SIGKILL);
                 }
+                #[cfg(test)]
+                note_group_signal(self.child_pid);
             }
         }
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            let _ = Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &self.child_pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x08000000)
-                .status();
+            // Drop closes the job handle. KILL_ON_JOB_CLOSE ends the tree.
+            if self.job.take().is_none() {
+                self.needs_taskkill = true;
+            }
         }
+    }
+
+    #[cfg(windows)]
+    fn taskkill_later(&mut self) {
+        if !self.needs_taskkill {
+            return;
+        }
+        self.needs_taskkill = false;
+        let pid = self.child_pid;
+        thread::spawn(move || winjob::taskkill(pid));
+    }
+
+    /// Waits for `child` off the UI thread. The signal already happened.
+    fn finish_later(&mut self, child: std::process::Child) {
+        let pgid = self.child_pid;
+        #[cfg(windows)]
+        let taskkill = std::mem::replace(&mut self.needs_taskkill, false);
+        thread::spawn(move || {
+            #[cfg(windows)]
+            if taskkill {
+                winjob::taskkill(pgid);
+            }
+            // The leader was already signalled. `kill` does not wait; `wait`
+            // collects it so it is not a zombie. Both stay off the UI thread.
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
+            #[cfg(unix)]
+            reap_group_id(pgid);
+        });
     }
 
     fn send_command(&self, cwd: &Path, cmd: &str) -> bool {
@@ -414,33 +526,36 @@ impl PersistentShell {
 
     fn terminate(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        let Some(mut child) = self.child.take() else {
+        // Already reaped, and the group was signalled then. Do not signal the
+        // old pgid again.
+        let Some(child) = self.child.take() else {
             return;
         };
-        self.kill_tree();
-        let _ = child.kill();
-        let _ = child.wait();
-        // A command the shell started is reparented when the shell is reaped.
-        // If it comes back to us, wait for it. Otherwise init reaps it.
-        #[cfg(unix)]
-        self.reap_group();
+        self.signal_group();
+        self.finish_later(child);
     }
 
     #[cfg(unix)]
     fn reap_group(&self) {
-        let pgid = self.child_pid as libc::pid_t;
-        if pgid <= 0 {
-            return;
-        }
-        let mut status = 0;
-        for _ in 0..32 {
-            // SAFETY: this process group belongs to the shell we just killed.
-            // WNOHANG does not block. A negative id waits for that group only,
-            // not for other children of this process.
-            let got = unsafe { libc::waitpid(-pgid, &mut status, libc::WNOHANG) };
-            if got <= 0 {
-                break;
-            }
+        reap_group_id(self.child_pid);
+    }
+}
+
+/// Collects children in `pgid` that were reparented to us. Does not block.
+#[cfg(unix)]
+fn reap_group_id(pgid: u32) {
+    let pgid = pgid as libc::pid_t;
+    if pgid <= 0 {
+        return;
+    }
+    let mut status = 0;
+    for _ in 0..32 {
+        // SAFETY: this process group belongs to the shell we just killed.
+        // WNOHANG does not block. A negative id waits for that group only,
+        // not for other children of this process.
+        let got = unsafe { libc::waitpid(-pgid, &mut status, libc::WNOHANG) };
+        if got <= 0 {
+            break;
         }
     }
 }
@@ -1203,6 +1318,169 @@ pub fn decode_console_bytes(raw: &[u8]) -> String {
     cow.into_owned()
 }
 
+#[cfg(all(test, unix))]
+pub(crate) static UNIX_SIGNALLED_PGIDS: std::sync::Mutex<Vec<u32>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+fn note_group_signal(pgid: u32) {
+    UNIX_SIGNALLED_PGIDS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(pgid);
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn unix_signals_for(pgid: u32) -> usize {
+    UNIX_SIGNALLED_PGIDS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .filter(|id| **id == pgid)
+        .count()
+}
+
+/// A per-shell job. Closing the handle kills every process still in it.
+#[cfg(windows)]
+mod winjob {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    pub struct Job(HANDLE);
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: the handle was opened by `create` and not closed yet.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    pub struct Tied {
+        pub job: Option<Job>,
+    }
+
+    impl Tied {
+        pub fn into_parts(self) -> (bool, Option<Job>) {
+            let needs_taskkill = self.job.is_none();
+            (needs_taskkill, self.job)
+        }
+    }
+
+    /// Puts a suspended `child` in a kill-on-close job and resumes it.
+    /// `None` means the process could not be resumed and has been killed.
+    pub fn tie(child: &mut Child) -> Option<Tied> {
+        let job = create().and_then(|job| if assign(&job, child) { Some(job) } else { None });
+        if resume(child) {
+            Some(Tied { job })
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
+
+    fn create() -> Option<Job> {
+        // SAFETY: no name and default security. The handle is checked.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: all-zero is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` is the structure the class names, with its size.
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: `handle` is ours.
+            unsafe { CloseHandle(handle) };
+            return None;
+        }
+        Some(Job(handle))
+    }
+
+    fn assign(job: &Job, child: &Child) -> bool {
+        // SAFETY: both handles are open. The child's handle is owned by `child`.
+        let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) };
+        assigned != 0
+    }
+
+    fn resume(child: &Child) -> bool {
+        // SAFETY: a snapshot of every thread. The handle is checked and closed.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let snap = Owned(snap);
+        // SAFETY: all-zero is a valid THREADENTRY32 once dwSize is set.
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let pid = child.id();
+        let mut resumed = 0;
+        // SAFETY: `entry` is writable and sized. `snap` is open.
+        let first = unsafe { Thread32First(snap.0, &mut entry) };
+        let mut more = first != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                // SAFETY: plain OpenThread. The handle is checked.
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                if !thread.is_null() {
+                    let thread = Owned(thread);
+                    // SAFETY: `thread` is open with THREAD_SUSPEND_RESUME.
+                    let previous = unsafe { ResumeThread(thread.0) };
+                    if previous != u32::MAX {
+                        resumed += 1;
+                    }
+                }
+            }
+            // SAFETY: as above.
+            let next = unsafe { Thread32Next(snap.0, &mut entry) };
+            more = next != 0;
+        }
+        resumed > 0
+    }
+
+    pub fn taskkill(pid: u32) {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000)
+            .status();
+    }
+
+    struct Owned(HANDLE);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: our open handle.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod colour_tests {
     use super::*;
@@ -1372,19 +1650,109 @@ mod process_tests {
         }
         let child = child.expect("sleep did not start under the shell");
         drop(session);
-        assert!(
-            proc_state(pid).is_none(),
-            "shell {pid} is still {:?}",
-            proc_state(pid)
-        );
+        // The wait runs off the UI thread, so the zombie can outlive `drop`.
+        let mut shell = proc_state(pid);
         let mut command = proc_state(child);
         for _ in 0..25 {
-            if command.is_none() {
+            if shell.is_none() && command.is_none() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
+            shell = proc_state(pid);
             command = proc_state(child);
         }
+        assert!(shell.is_none(), "shell {pid} is still {shell:?}");
         assert!(command.is_none(), "command {child} is still {command:?}");
+    }
+
+    fn cmdline(pid: u32) -> String {
+        std::fs::read(format!("/proc/{pid}/cmdline"))
+            .unwrap_or_default()
+            .split(|byte| *byte == 0)
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn group_pids(pgid: u32) -> Vec<u32> {
+        let mut found = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return found;
+        };
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let _state = fields.next();
+            let _ppid = fields.next();
+            if fields.next().and_then(|text| text.parse().ok()) == Some(pgid) {
+                found.push(pid);
+            }
+        }
+        found
+    }
+
+    /// The shell exits after starting a background command. Closing the
+    /// session (what closing the window does) still ends that command, and
+    /// the old process group is signalled only once.
+    #[test]
+    fn a_shell_that_exits_first_takes_its_background_child_once() {
+        let dir = std::env::temp_dir();
+        let mut session = TtySession::new(9, dir, ShellKind::BashOrSh);
+        let shell = session.shell_pid().expect("the shell did not start");
+        session.execute_command("sleep 47 & exit");
+        let mut sleep_pid = None;
+        for _ in 0..100 {
+            for pid in group_pids(shell) {
+                if pid != shell && cmdline(pid).contains("sleep") {
+                    sleep_pid = Some(pid);
+                }
+            }
+            if proc_state(shell) == Some('Z') && sleep_pid.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let sleep_pid = sleep_pid.expect("the background sleep did not start");
+        assert_eq!(
+            proc_state(shell),
+            Some('Z'),
+            "the shell should still be unreaped"
+        );
+        assert_eq!(proc_state(sleep_pid), Some('S'));
+        let before = super::unix_signals_for(shell);
+        session.poll_output();
+        assert_eq!(
+            super::unix_signals_for(shell),
+            before + 1,
+            "the group was not signalled before the leader was reaped"
+        );
+        let mut sleep_state = proc_state(sleep_pid);
+        for _ in 0..25 {
+            if sleep_state.is_none() && proc_state(shell).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            sleep_state = proc_state(sleep_pid);
+        }
+        assert!(
+            sleep_state.is_none(),
+            "background sleep {sleep_pid} is still {sleep_state:?}"
+        );
+        assert!(proc_state(shell).is_none(), "the shell was not reaped");
+        let after_reap = super::unix_signals_for(shell);
+        drop(session);
+        assert_eq!(
+            super::unix_signals_for(shell),
+            after_reap,
+            "the empty group's pgid was signalled again"
+        );
     }
 }

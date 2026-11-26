@@ -455,11 +455,21 @@ A child keeps the height it was given. Resizing it does not change the
 root. Dock position stays the one layout value: Explorer has no dock, and
 the position is the existing preference, not a per-window session.
 
-Closing a child drops its dock. That kills the shell's process group on
-Unix (or the process tree on Windows) and waits, so the shell and a command
-it started are not left behind. Another window's dock is not signalled.
-On root handover the promoted window's dock replaces `tty_mgr` and its
-height becomes `tty_height`. The closed root's shells are reaped then.
+Closing a child drops its dock. On Unix that signals the shell's process
+group once, before the leader is waited for, and only processes still in
+that group. A process that called `setsid` and left the group is not
+signalled, and the old pgid is not signalled again after the group is
+empty. The wait runs off the UI thread. If the app is killed outright,
+`PR_SET_PDEATHSIG` ends the shell only; the group is reaped on a normal
+Drop or window close, not on that path. On Windows the shell is started
+suspended and placed in its own job with `KILL_ON_JOB_CLOSE`, so
+descendants that stay in the job end when the handle closes, including
+after the shell itself has exited. A process that broke away from the job
+is not included. If the shell cannot be placed in a job, the fallback is
+`taskkill /T` on a background thread. Another window's dock is not
+signalled. On root handover the promoted window's dock replaces `tty_mgr`
+and its height becomes `tty_height`. The closed root's shells are reaped
+then.
 
 Quick Look stays one viewport. Arrow keys inside it currently move the
 selection of `windows[0]` only (`frame`, `pending_cursor_delta`). Follow-up
@@ -1159,8 +1169,11 @@ The five questions that were open are decided:
    the HTTP call finish. Do not stop `llama-server`. PR 5.
 5. **Terminal dock.** One dock per window, keyed by `window_id`. Sessions,
    input, output, focus, and height do not cross windows. Closing a window
-   reaps that window's shells. Dock position stays a single layout setting.
-   Section 2.
+   reaps that window's shells that are still in the shell's process group
+   (Unix) or job (Windows). A process that left the group, or broke away
+   from the job, is not reaped. The group is reaped on a normal close, not
+   when the app is killed outright. Dock position stays a single layout
+   setting. Section 2.
 
 Nothing in that list adds a crate. The channel, the lock, the viewports,
 and AccessKit for the root window are already in the dependency set. PR 7
