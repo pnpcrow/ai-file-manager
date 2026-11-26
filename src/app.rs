@@ -600,6 +600,15 @@ fn copy_or_move_calls() -> u32 {
     COPY_OR_MOVE_CALLS.with(|calls| calls.get())
 }
 
+/// One test at a time may install egui's immediate-viewport renderer.
+/// The renderer is process-wide for the thread that set it, and two tests
+/// must not replace each other's.
+#[cfg(test)]
+fn immediate_viewport_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 /// Paths of a cut that is waiting on the conflict list.
 #[derive(Clone)]
 struct CutClear {
@@ -1197,6 +1206,74 @@ impl AiCommanderApp {
             .any(|win| win.open && win.window_id == opener);
         if !alive {
             self.needle3.drop_modal_for_closed_opener();
+        }
+    }
+
+    /// Records `win_idx` as the window opening the theme studio.
+    ///
+    /// A different window replaces the opener and stops serving the previous
+    /// window's file. The same window does not reset the studio. The studio
+    /// stays the one shared window, drawn in the root frame.
+    fn remember_theme_editor_opener(&mut self, win_idx: usize) {
+        let Some(id) = self.window_mgr.windows.get(win_idx).map(|w| w.window_id) else {
+            return;
+        };
+        if self.theme_editor.opener == Some(id) {
+            return;
+        }
+        self.theme_editor.opener = Some(id);
+        self.theme_editor.selected_file = self.selected_entry(win_idx).map(|e| e.path);
+    }
+
+    /// Opens the theme studio from `win_idx` on `tab`.
+    fn open_theme_editor(&mut self, win_idx: usize, tab: usize) {
+        self.remember_theme_editor_opener(win_idx);
+        self.theme_editor.open = true;
+        self.theme_editor.active_tab = tab;
+    }
+
+    /// The open window the theme studio was opened from.
+    fn theme_editor_opener_index(&self) -> Option<usize> {
+        let opener = self.theme_editor.opener?;
+        self.window_mgr
+            .windows
+            .iter()
+            .position(|w| w.open && w.window_id == opener)
+    }
+
+    /// The file the studio offers as the explorer's selection.
+    ///
+    /// That is the opener's selection. A studio a test opened with no window
+    /// still offers the root's, which is what that test already saw. A closed
+    /// studio does not take a selection.
+    fn sync_theme_editor_selection(&mut self) {
+        if !self.theme_editor.open {
+            return;
+        }
+        let idx = if self.theme_editor.opener.is_some() {
+            self.theme_editor_opener_index()
+        } else {
+            Some(0)
+        };
+        self.theme_editor.selected_file = idx.and_then(|i| self.selected_entry(i).map(|e| e.path));
+    }
+
+    /// The window that opened the theme studio is gone, so the studio closes.
+    ///
+    /// Drafts that were not applied are dropped. A theme already stored in
+    /// `custom_themes` and written to `config.json` is left as it is. A studio
+    /// with no opener is a test's and is left alone.
+    fn drop_theme_editor_if_opener_gone(&mut self) {
+        let Some(opener) = self.theme_editor.opener else {
+            return;
+        };
+        let alive = self
+            .window_mgr
+            .windows
+            .iter()
+            .any(|win| win.open && win.window_id == opener);
+        if !alive {
+            self.theme_editor.close_for_gone_opener();
         }
     }
 
@@ -3500,8 +3577,7 @@ impl AiCommanderApp {
                                 ]))
                                 .clicked()
                             {
-                                self.theme_editor.open = true;
-                                self.theme_editor.active_tab = 2;
+                                self.open_theme_editor(win_idx, 2);
                                 ui.close_menu();
                             }
                         });
@@ -3750,8 +3826,7 @@ impl AiCommanderApp {
                                 ]))
                                 .clicked()
                             {
-                                self.theme_editor.open = true;
-                                self.theme_editor.active_tab = 2;
+                                self.open_theme_editor(win_idx, 2);
                                 ui.close_menu();
                             }
                             if ui
@@ -3765,8 +3840,7 @@ impl AiCommanderApp {
                                 ]))
                                 .clicked()
                             {
-                                self.theme_editor.open = true;
-                                self.theme_editor.active_tab = 0;
+                                self.open_theme_editor(win_idx, 0);
                                 ui.close_menu();
                             }
                             ui.separator();
@@ -3875,8 +3949,7 @@ impl AiCommanderApp {
             )
             .clicked()
             {
-                self.theme_editor.open = true;
-                self.theme_editor.active_tab = 2;
+                self.open_theme_editor(win_idx, 2);
             }
 
             // Interactive Chromeless Titlebar Drag Area
@@ -4053,8 +4126,7 @@ impl AiCommanderApp {
                     )
                     .clicked()
                     {
-                        self.theme_editor.open = true;
-                        self.theme_editor.active_tab = 0;
+                        self.open_theme_editor(win_idx, 0);
                     }
 
                     if explorer_action_button(
@@ -4070,8 +4142,7 @@ impl AiCommanderApp {
                     )
                     .clicked()
                     {
-                        self.theme_editor.open = true;
-                        self.theme_editor.active_tab = 2;
+                        self.open_theme_editor(win_idx, 2);
                     }
 
                     if explorer_action_button(
@@ -7073,7 +7144,16 @@ impl AiCommanderApp {
             // The root already wrote its own delay. This viewport's begin_pass
             // copies whatever is current, so the child gets its own value here.
             self.sync_touch_menu_delay_for(ctx, vp_id);
-            ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
+            ctx.show_viewport_immediate(vp_id, builder, |ctx, class| {
+                // `embed_viewports` is false and this thread has no immediate
+                // renderer. egui still runs this callback inside the root pass.
+                // Drawing the child there would mix it into the root, so this
+                // pass stays the root window only. eframe installs a renderer
+                // and calls this as `ViewportClass::Immediate`, so a real
+                // window still draws the child.
+                if class == egui::ViewportClass::Embedded && !ctx.embed_viewports() {
+                    return;
+                }
                 // Focus can arrive in this pass, after the copy above.
                 self.sync_touch_menu_delay(ctx);
                 // This viewport's own input. The root pass already stored its
@@ -8370,6 +8450,9 @@ impl AiCommanderApp {
         }
         // The root may have been handed over. If it had opened Quick Look, that preview closes.
         self.close_quick_look_if_opener_gone();
+        // The theme studio's opener may be the root that just closed. Drop it
+        // before the studio is drawn, so a font it had not applied is not applied.
+        self.drop_theme_editor_if_opener_gone();
         self.prune_list_scroll();
         self.remember_single_pane();
         // Open ids are known for a root close already applied above. A child
@@ -8495,9 +8578,10 @@ impl AiCommanderApp {
             &mut self.config.search,
         );
 
-        // Live Theme & Layout Editor Studio
+        // Theme studio. It is drawn in this root frame. The file it offers is
+        // the selection of the window that opened it, not always window 0.
         let prev_show_hidden = self.config.layout.show_hidden_files;
-        self.theme_editor.selected_file = self.selected_entry(0).map(|e| e.path);
+        self.sync_theme_editor_selection();
         if self
             .theme_editor
             .render_window(ctx, &mut self.config, inert)
@@ -8523,6 +8607,8 @@ impl AiCommanderApp {
         self.close_quick_look_if_opener_gone();
         // The organize window's opener may be the child that just closed.
         self.drop_organize_if_opener_gone();
+        // A child that opened the theme studio may have closed in that pass.
+        self.drop_theme_editor_if_opener_gone();
         // A copy or move waiting on a window that just closed is dropped
         // here. The file stays where it is.
         self.drop_transfer_conflicts_for_closed_windows();
@@ -24107,8 +24193,7 @@ mod drag_selection_tests {
     }
 
     pub(super) fn secondary_viewport_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|err| err.into_inner())
+        super::immediate_viewport_test_lock()
     }
 
     struct ChildProbe {
@@ -28164,6 +28249,820 @@ mod conflict_pin_tests {
             .iter()
             .all(|item| !item.through_link));
         let _ = dirs.tmp;
+    }
+}
+
+#[cfg(test)]
+mod theme_editor_pin_tests {
+    use super::AiCommanderApp;
+    use crate::config::AppConfig;
+    use crate::theme::ThemeLayoutEditorState;
+    use eframe::egui;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    const FONT_BUTTON: &str = "탐색기에서 고른 파일 쓰기";
+    const DRAFT_PATH: &str = "draft-not-applied.ttf";
+
+    struct Entry {
+        menu: Option<&'static str>,
+        item: &'static str,
+        tab: usize,
+    }
+
+    fn entries() -> [Entry; 6] {
+        [
+            Entry {
+                menu: Some("보기"),
+                item: "메뉴바 및 툴바 구성 편집...",
+                tab: 2,
+            },
+            Entry {
+                menu: Some("설정"),
+                item: "메뉴바 및 툴바 구성 편집...",
+                tab: 2,
+            },
+            Entry {
+                menu: Some("설정"),
+                item: "테마 및 레이아웃 스튜디오...",
+                tab: 0,
+            },
+            Entry {
+                menu: None,
+                item: "메뉴바 및 툴바 편집",
+                tab: 2,
+            },
+            Entry {
+                menu: None,
+                item: "테마 및 레이아웃",
+                tab: 0,
+            },
+            Entry {
+                menu: None,
+                item: "메뉴/툴바 편집",
+                tab: 2,
+            },
+        ]
+    }
+
+    fn screen() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800.0, 1200.0))
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn action(id: egui::accesskit::NodeId) -> egui::Event {
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Default,
+            target: id,
+            data: None,
+        })
+    }
+
+    #[derive(Clone)]
+    struct Named {
+        id: egui::accesskit::NodeId,
+        name: String,
+        disabled: bool,
+        role: egui::accesskit::Role,
+    }
+
+    fn named_from(out: &egui::FullOutput) -> Vec<Named> {
+        out.platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit is on")
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| {
+                let name = node.name()?.to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                Some(Named {
+                    id: *id,
+                    name,
+                    disabled: node.is_disabled(),
+                    role: node.role(),
+                })
+            })
+            .collect()
+    }
+
+    fn enabled_button<'a>(nodes: &'a [Named], name: &str) -> Option<&'a Named> {
+        let mut found = nodes
+            .iter()
+            .filter(|n| n.name == name && n.role == egui::accesskit::Role::Button && !n.disabled);
+        let button = found.next()?;
+        assert!(
+            found.next().is_none(),
+            "more than one enabled button named {name}"
+        );
+        Some(button)
+    }
+
+    fn find_id(nodes: &[Named], name: &str) -> egui::accesskit::NodeId {
+        if let Some(button) = enabled_button(nodes, name) {
+            return button.id;
+        }
+        let other: Vec<String> = nodes
+            .iter()
+            .filter(|n| n.name == name)
+            .map(|n| format!("{:?} disabled={}", n.role, n.disabled))
+            .collect();
+        let saw: Vec<&str> = nodes
+            .iter()
+            .filter(|n| n.role == egui::accesskit::Role::Button)
+            .map(|n| n.name.as_str())
+            .collect();
+        panic!("no enabled button named {name}. matches: {other:?}. buttons: {saw:?}");
+    }
+
+    fn write_font(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, crate::fonts::PRETENDARD_SEMIBOLD).unwrap();
+        path
+    }
+
+    fn select(app: &mut AiCommanderApp, idx: usize, name: &str) -> PathBuf {
+        let tab = app.window_mgr.windows[idx]
+            .active_pane_mut()
+            .active_tab_mut();
+        let index = tab
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap_or_else(|| {
+                let saw: Vec<&str> = tab.entries.iter().map(|e| e.name.as_str()).collect();
+                panic!("{name} is not in window {idx}: {saw:?}");
+            });
+        tab.selected_idx = index;
+        tab.entries[index].path.clone()
+    }
+
+    fn selected(app: &AiCommanderApp, idx: usize) -> PathBuf {
+        app.selected_entry(idx)
+            .unwrap_or_else(|| panic!("window {idx} has no selection"))
+            .path
+    }
+
+    fn fill_drafts(app: &mut AiCommanderApp) {
+        app.theme_editor.font_path_input = DRAFT_PATH.into();
+        app.theme_editor.custom_theme_name_input = "draft-name".into();
+        app.theme_editor.json_buffer = "{draft}".into();
+        app.theme_editor.status_message = "DRAFT-STATUS".into();
+        app.theme_editor.new_menu_label = "draft-menu".into();
+    }
+
+    fn drafts_kept(app: &AiCommanderApp) {
+        assert_eq!(app.theme_editor.font_path_input, DRAFT_PATH);
+        assert_eq!(app.theme_editor.custom_theme_name_input, "draft-name");
+        assert_eq!(app.theme_editor.json_buffer, "{draft}");
+        assert_eq!(app.theme_editor.status_message, "DRAFT-STATUS");
+        assert_eq!(app.theme_editor.new_menu_label, "draft-menu");
+    }
+
+    fn drafts_gone(app: &AiCommanderApp) {
+        assert!(
+            app.theme_editor.font_path_input.is_empty(),
+            "font path draft leaked: {}",
+            app.theme_editor.font_path_input
+        );
+        assert!(app.theme_editor.custom_theme_name_input.is_empty());
+        assert!(app.theme_editor.json_buffer.is_empty());
+        assert!(
+            app.theme_editor.status_message.is_empty(),
+            "status leaked: {}",
+            app.theme_editor.status_message
+        );
+        assert!(app.theme_editor.new_menu_label.is_empty());
+        assert!(app.theme_editor.font_request.is_none());
+        assert!(!app.theme_editor.open, "the studio stayed open");
+        assert!(app.theme_editor.opener.is_none());
+        assert!(
+            app.theme_editor.selected_file.is_none(),
+            "a file was still offered: {:?}",
+            app.theme_editor.selected_file
+        );
+    }
+
+    fn assert_open(app: &AiCommanderApp, window_id: usize, tab: usize, item: &str) {
+        assert!(app.theme_editor.open, "{item}: the studio did not open");
+        assert_eq!(app.theme_editor.opener, Some(window_id), "{item}: opener");
+        assert_eq!(app.theme_editor.active_tab, tab, "{item}: tab");
+    }
+
+    struct RootUi {
+        app: AiCommanderApp,
+        ctx: egui::Context,
+        time: f64,
+    }
+
+    impl RootUi {
+        fn new(app: AiCommanderApp) -> Self {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            assert!(ctx.embed_viewports());
+            Self {
+                app,
+                ctx,
+                time: 10.0,
+            }
+        }
+
+        fn run(
+            &mut self,
+            events: Vec<egui::Event>,
+            close: &[egui::ViewportId],
+        ) -> egui::FullOutput {
+            self.time += 0.25;
+            self.ctx.enable_accesskit();
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen()),
+                time: Some(self.time),
+                predicted_dt: 1.0 / 60.0,
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            for id in close {
+                input
+                    .viewports
+                    .entry(*id)
+                    .or_default()
+                    .events
+                    .push(egui::ViewportEvent::Close);
+            }
+            self.ctx.run(input, |ctx| self.app.frame(ctx))
+        }
+
+        fn frame(&mut self) -> egui::FullOutput {
+            self.run(Vec::new(), &[])
+        }
+
+        fn press(&mut self, name: &str) -> egui::FullOutput {
+            let shown = named_from(&self.frame());
+            let id = find_id(&shown, name);
+            self.run(vec![action(id)], &[])
+        }
+
+        fn open_entry(&mut self, entry: &Entry) {
+            if let Some(menu) = entry.menu {
+                // The frame a menu opens is a sizing pass, so its buttons are disabled.
+                let mut opened = named_from(&self.press(menu));
+                if enabled_button(&opened, entry.item).is_none() {
+                    opened = named_from(&self.frame());
+                }
+                let id = find_id(&opened, entry.item);
+                self.run(vec![action(id)], &[]);
+            } else {
+                self.press(entry.item);
+            }
+        }
+
+        fn settle(&mut self) {
+            self.app.theme_editor = ThemeLayoutEditorState::default();
+            self.run(vec![key(egui::Key::Escape)], &[]);
+            self.frame();
+        }
+    }
+
+    struct Probe {
+        events: Vec<egui::Event>,
+        target: Option<egui::ViewportId>,
+        time: f64,
+        buttons: Vec<Named>,
+    }
+
+    struct SplitUi {
+        app: AiCommanderApp,
+        ctx: egui::Context,
+        time: f64,
+        probe: Arc<Mutex<Probe>>,
+    }
+
+    impl SplitUi {
+        fn install(probe: &Arc<Mutex<Probe>>) {
+            let probe = Arc::clone(probe);
+            egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+                let (events, time, target) = {
+                    let slot = probe.lock().expect("child probe");
+                    (slot.events.clone(), slot.time, slot.target)
+                };
+                let mine = target == Some(viewport.ids.this);
+                let mut raw = egui::RawInput {
+                    viewport_id: viewport.ids.this,
+                    screen_rect: Some(screen()),
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    focused: true,
+                    events: if mine { events } else { Vec::new() },
+                    ..Default::default()
+                };
+                raw.viewports.entry(viewport.ids.this).or_default().focused = Some(true);
+                ctx.enable_accesskit();
+                let output = ctx.run(raw, |ctx| {
+                    (viewport.viewport_ui_cb)(ctx);
+                });
+                if mine {
+                    probe.lock().expect("child probe").buttons = named_from(&output);
+                }
+            });
+        }
+
+        fn new(app: AiCommanderApp) -> Self {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let probe = Arc::new(Mutex::new(Probe {
+                events: Vec::new(),
+                target: None,
+                time: 10.0,
+                buttons: Vec::new(),
+            }));
+            Self::install(&probe);
+            ctx.set_embed_viewports(false);
+            Self {
+                app,
+                ctx,
+                time: 10.0,
+                probe,
+            }
+        }
+
+        fn run(
+            &mut self,
+            root_events: Vec<egui::Event>,
+            child_events: Vec<egui::Event>,
+            close: &[egui::ViewportId],
+        ) -> egui::FullOutput {
+            self.time += 0.25;
+            {
+                let mut slot = self.probe.lock().expect("child probe");
+                slot.events = child_events;
+                slot.time = self.time;
+                slot.buttons.clear();
+            }
+            self.ctx.enable_accesskit();
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen()),
+                time: Some(self.time),
+                predicted_dt: 1.0 / 60.0,
+                focused: true,
+                events: root_events,
+                ..Default::default()
+            };
+            for id in close {
+                input
+                    .viewports
+                    .entry(*id)
+                    .or_default()
+                    .events
+                    .push(egui::ViewportEvent::Close);
+            }
+            self.ctx.run(input, |ctx| self.app.frame(ctx))
+        }
+
+        fn child_buttons(&mut self, events: Vec<egui::Event>) -> Vec<Named> {
+            self.run(Vec::new(), events, &[]);
+            self.probe.lock().expect("child probe").buttons.clone()
+        }
+
+        fn press_child(&mut self, name: &str) -> Vec<Named> {
+            let shown = self.child_buttons(Vec::new());
+            let id = find_id(&shown, name);
+            self.child_buttons(vec![action(id)])
+        }
+
+        fn open_child(&mut self, entry: &Entry) {
+            if let Some(menu) = entry.menu {
+                let mut opened = self.press_child(menu);
+                if enabled_button(&opened, entry.item).is_none() {
+                    opened = self.child_buttons(Vec::new());
+                }
+                let id = find_id(&opened, entry.item);
+                self.child_buttons(vec![action(id)]);
+            } else {
+                self.press_child(entry.item);
+            }
+        }
+
+        fn press_root(&mut self, name: &str) -> egui::FullOutput {
+            let shown = named_from(&self.run(Vec::new(), Vec::new(), &[]));
+            let id = find_id(&shown, name);
+            self.run(vec![action(id)], Vec::new(), &[])
+        }
+
+        fn open_root(&mut self, entry: &Entry) {
+            if let Some(menu) = entry.menu {
+                let mut opened = named_from(&self.press_root(menu));
+                if enabled_button(&opened, entry.item).is_none() {
+                    opened = named_from(&self.run(Vec::new(), Vec::new(), &[]));
+                }
+                let id = find_id(&opened, entry.item);
+                self.run(vec![action(id)], Vec::new(), &[]);
+            } else {
+                self.press_root(entry.item);
+            }
+        }
+
+        fn settle(&mut self) {
+            self.app.theme_editor = ThemeLayoutEditorState::default();
+            self.run(
+                vec![key(egui::Key::Escape)],
+                vec![key(egui::Key::Escape)],
+                &[],
+            );
+            self.run(Vec::new(), Vec::new(), &[]);
+        }
+
+        fn aim(&mut self, window_id: usize) {
+            self.probe.lock().expect("child probe").target =
+                Some(AiCommanderApp::secondary_viewport(window_id));
+        }
+    }
+
+    struct RestoreEmbed(egui::Context);
+
+    impl Drop for RestoreEmbed {
+        fn drop(&mut self) {
+            self.0.set_embed_viewports(true);
+        }
+    }
+
+    fn on_renderer_thread(body: fn()) {
+        let result = std::thread::spawn(move || {
+            let _guard = super::drag_selection_tests::secondary_viewport_test_lock();
+            body();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// A studio a test opens with no window still offers the root selection.
+    /// Every real entry on the root records that window, and "use the selected
+    /// file" still applies the root's font.
+    #[test]
+    fn the_root_studio_records_the_root_and_uses_its_font() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("root-win");
+        std::fs::create_dir(&dir).unwrap();
+        write_font(&dir, "root-font.otf");
+        let mut app = AiCommanderApp::with_config(dir, AppConfig::default());
+        let font = select(&mut app, 0, "root-font.otf");
+        let mut ui = RootUi::new(app);
+        ui.frame();
+        ui.frame();
+
+        ui.app.theme_editor.open = true;
+        ui.frame();
+        assert!(
+            ui.app.theme_editor.opener.is_none(),
+            "a flag with no window became an opener"
+        );
+        assert_eq!(ui.app.theme_editor.selected_file.as_ref(), Some(&font));
+        assert!(ui.app.theme_editor.open);
+
+        let root_id = ui.app.window_mgr.windows[0].window_id;
+        for entry in entries() {
+            ui.settle();
+            ui.open_entry(&entry);
+            ui.frame();
+            assert_open(&ui.app, root_id, entry.tab, entry.item);
+            assert_eq!(ui.app.window_mgr.windows.len(), 1, "{}", entry.item);
+        }
+
+        ui.settle();
+        ui.open_entry(&entries()[4]);
+        ui.frame();
+        assert_open(&ui.app, root_id, 0, entries()[4].item);
+        assert_eq!(ui.app.theme_editor.selected_file.as_ref(), Some(&font));
+        assert_eq!(selected(&ui.app, 0), font);
+        ui.frame();
+        assert!(
+            ui.app.theme_editor.open,
+            "a later frame closed the root studio"
+        );
+        assert_eq!(ui.app.theme_editor.opener, Some(root_id));
+        assert_eq!(ui.app.theme_editor.selected_file.as_ref(), Some(&font));
+
+        let shown = named_from(&ui.frame());
+        let id = find_id(&shown, FONT_BUTTON);
+        ui.run(vec![action(id)], &[]);
+        assert_eq!(ui.app.config.ui_font.as_ref(), Some(&font));
+        let _ = tmp;
+    }
+
+    /// The root window closed while its studio still had an unapplied font.
+    /// The font is not applied, the drafts go, and a theme already saved stays.
+    #[test]
+    fn closing_the_root_drops_an_unapplied_font_and_keeps_the_saved_theme() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root-win");
+        let other = tmp.path().join("other-win");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        write_font(&root, "root-font.otf");
+        std::fs::write(other.join("other.txt"), b"other").unwrap();
+        let mut app = AiCommanderApp::with_config(root, AppConfig::default());
+        let font = select(&mut app, 0, "root-font.otf");
+        let mut ui = RootUi::new(app);
+        ui.frame();
+        let root_id = ui.app.window_mgr.windows[0].window_id;
+        ui.open_entry(&entries()[4]);
+        ui.frame();
+        assert_eq!(ui.app.theme_editor.opener, Some(root_id));
+        // A second window is what lets the root close hand the frame over
+        // instead of leaving the process. It is opened after the studio, so
+        // the toolbar click is the root's own button.
+        ui.app.open_window(0, Some(other));
+        ui.app.theme_editor.custom_theme_name_input = "Kept Theme".into();
+        let shown = named_from(&ui.frame());
+        let save_id = find_id(&shown, "💾 테마 저장");
+        ui.run(vec![action(save_id)], &[]);
+        assert_eq!(ui.app.config.theme.name, "Kept Theme");
+        let saved_themes = serde_json::to_value(&ui.app.config.custom_themes).unwrap();
+        assert_eq!(
+            saved_themes.as_array().map(|themes| themes.len()),
+            Some(1),
+            "saving did not keep the theme: {saved_themes}"
+        );
+        assert_eq!(saved_themes[0]["name"], "Kept Theme");
+        ui.app.theme_editor.font_request = Some(Some(font));
+        fill_drafts(&mut ui.app);
+        assert!(ui.app.config.ui_font.is_none());
+
+        ui.run(Vec::new(), &[egui::ViewportId::ROOT]);
+
+        assert!(
+            ui.app.config.ui_font.is_none(),
+            "the unapplied font was applied"
+        );
+        assert_eq!(ui.app.config.theme.name, "Kept Theme");
+        assert_eq!(
+            serde_json::to_value(&ui.app.config.custom_themes).unwrap(),
+            saved_themes,
+            "closing the opener dropped the saved theme"
+        );
+        let path = AppConfig::config_file_path();
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["theme"]["name"], "Kept Theme");
+        assert_eq!(
+            on_disk["custom_themes"],
+            saved_themes,
+            "config.json lost the saved theme at {}",
+            path.display()
+        );
+        drafts_gone(&ui.app);
+        ui.frame();
+        assert!(
+            !ui.app.theme_editor.open,
+            "the next frame reopened the studio"
+        );
+        assert!(ui.app.theme_editor.selected_file.is_none());
+        assert!(ui.app.config.ui_font.is_none());
+        let _ = tmp;
+    }
+
+    /// `embed_viewports(false)` with no immediate renderer. The child is not
+    /// drawn into the root pass. This runs on the test thread and does not
+    /// take the renderer lock: a renderer installed on another thread does
+    /// not cover this one.
+    fn child_is_absent_from_the_root_without_a_renderer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root-win");
+        let child = tmp.path().join("child-win");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&child).unwrap();
+        write_font(&root, "root-only.otf");
+        write_font(&child, "child-only.otf");
+        let mut app = AiCommanderApp::with_config(root, AppConfig::default());
+        select(&mut app, 0, "root-only.otf");
+        let child_at = app.open_window(0, Some(child));
+        select(&mut app, child_at, "child-only.otf");
+        assert_ne!(child_at, 0);
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.set_embed_viewports(false);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen()),
+                time: Some(1.0),
+                predicted_dt: 1.0 / 60.0,
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| app.frame(ctx),
+        );
+        ctx.set_embed_viewports(true);
+        let names = named_from(&out);
+        let has_root = names.iter().any(|node| node.name == "root-only.otf");
+        let has_child = names.iter().any(|node| node.name == "child-only.otf");
+        assert!(
+            has_root && !has_child,
+            "root file present: {has_root}, child file in the root pass: {has_child}"
+        );
+        let theme_buttons = names
+            .iter()
+            .filter(|node| {
+                node.name == "테마 및 레이아웃" && node.role == egui::accesskit::Role::Button
+            })
+            .count();
+        assert_eq!(
+            theme_buttons, 1,
+            "the child's toolbar leaked into the root pass"
+        );
+        let _ = tmp;
+    }
+
+    /// Opened from a window that is not at index 0. The studio uses that
+    /// window's font, follows a later selection, and closes with that window.
+    #[test]
+    fn a_child_studio_uses_that_windows_font_and_closes_with_it() {
+        child_is_absent_from_the_root_without_a_renderer();
+        on_renderer_thread(child_studio_body);
+    }
+
+    fn child_studio_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root-win");
+        let second = tmp.path().join("second-win");
+        let filler = tmp.path().join("filler-win");
+        let third = tmp.path().join("third-win");
+        for dir in [&root, &second, &filler, &third] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        write_font(&root, "root-font.otf");
+        write_font(&second, "second-font.otf");
+        write_font(&filler, "filler-font.otf");
+        write_font(&third, "third-a.otf");
+        write_font(&third, "third-b.otf");
+
+        let mut app = AiCommanderApp::with_config(root, AppConfig::default());
+        select(&mut app, 0, "root-font.otf");
+        let second_at = app.open_window(0, Some(second));
+        let second_font = select(&mut app, second_at, "second-font.otf");
+        let filler_at = app.open_window(0, Some(filler));
+        let filler_font = select(&mut app, filler_at, "filler-font.otf");
+        let third_at = app.open_window(0, Some(third));
+        let third_a = select(&mut app, third_at, "third-a.otf");
+        let third_id = app.window_mgr.windows[third_at].window_id;
+        assert_ne!(third_at, 0);
+        assert_eq!(
+            third_id, third_at,
+            "ids are assigned in order before handover"
+        );
+
+        let mut ui = SplitUi::new(app);
+        let _restore = RestoreEmbed(ui.ctx.clone());
+        ui.run(Vec::new(), Vec::new(), &[]);
+        ui.run(Vec::new(), Vec::new(), &[egui::ViewportId::ROOT]);
+        assert!(ui.app.window_mgr.windows.iter().all(|w| w.window_id != 0));
+        let third_at = ui
+            .app
+            .window_mgr
+            .windows
+            .iter()
+            .position(|w| w.window_id == third_id)
+            .expect("the third window survived handover");
+        assert_ne!(third_at, 0);
+        assert_ne!(
+            third_id, third_at,
+            "handover separated the index from the id"
+        );
+        let second_font_now = selected(&ui.app, 0);
+        assert_eq!(second_font_now, second_font);
+
+        // A click on the root, with the child windows present, records the root.
+        ui.aim(third_id);
+        ui.settle();
+        ui.open_root(&entries()[4]);
+        ui.run(Vec::new(), Vec::new(), &[]);
+        let root_now = ui.app.window_mgr.windows[0].window_id;
+        assert_open(&ui.app, root_now, 0, "root click beside children");
+        assert_ne!(root_now, third_id);
+
+        ui.aim(third_id);
+        for entry in entries() {
+            ui.settle();
+            ui.open_child(&entry);
+            ui.run(Vec::new(), Vec::new(), &[]);
+            let at = ui
+                .app
+                .window_mgr
+                .windows
+                .iter()
+                .position(|w| w.window_id == third_id)
+                .expect("opener window");
+            assert_ne!(at, 0, "{}", entry.item);
+            assert_open(&ui.app, third_id, entry.tab, entry.item);
+            assert_ne!(
+                ui.app.theme_editor.opener,
+                Some(ui.app.window_mgr.windows[0].window_id),
+                "{}",
+                entry.item
+            );
+        }
+
+        ui.settle();
+        ui.open_child(&entries()[4]);
+        ui.ctx.set_embed_viewports(true);
+        ui.run(Vec::new(), Vec::new(), &[]);
+        assert_eq!(ui.app.theme_editor.opener, Some(third_id));
+        assert_eq!(ui.app.theme_editor.selected_file.as_ref(), Some(&third_a));
+        assert_ne!(
+            ui.app.theme_editor.selected_file.as_deref(),
+            Some(second_font.as_path())
+        );
+
+        let third_at = ui
+            .app
+            .window_mgr
+            .windows
+            .iter()
+            .position(|w| w.window_id == third_id)
+            .unwrap();
+        let third_b = select(&mut ui.app, third_at, "third-b.otf");
+        let shown = ui.run(Vec::new(), Vec::new(), &[]);
+        assert_eq!(ui.app.theme_editor.selected_file.as_ref(), Some(&third_b));
+        assert_eq!(selected(&ui.app, 0), second_font);
+        assert_ne!(third_b, second_font);
+        let id = find_id(&named_from(&shown), FONT_BUTTON);
+        ui.run(vec![action(id)], Vec::new(), &[]);
+        assert_eq!(
+            ui.app.config.ui_font.as_ref(),
+            Some(&third_b),
+            "the button used {:?}, not the opener's font",
+            ui.app.config.ui_font
+        );
+
+        fill_drafts(&mut ui.app);
+        ui.run(Vec::new(), Vec::new(), &[egui::ViewportId::ROOT]);
+        let third_at = ui
+            .app
+            .window_mgr
+            .windows
+            .iter()
+            .position(|w| w.window_id == third_id)
+            .expect("closing another window closed the opener");
+        assert_ne!(third_at, 0);
+        assert!(ui.app.theme_editor.open);
+        assert_eq!(ui.app.theme_editor.opener, Some(third_id));
+        assert_eq!(ui.app.theme_editor.selected_file.as_ref(), Some(&third_b));
+        assert_ne!(
+            ui.app.theme_editor.selected_file.as_deref(),
+            Some(selected(&ui.app, 0).as_path()),
+            "the new root's file replaced the opener's"
+        );
+        drafts_kept(&ui.app);
+
+        // The studio is still the third window's. Opening it from the window
+        // now at index 0 replaces the opener and keeps the typed drafts.
+        ui.ctx.set_embed_viewports(false);
+        ui.open_root(&entries()[4]);
+        ui.ctx.set_embed_viewports(true);
+        ui.run(Vec::new(), Vec::new(), &[]);
+        let new_root = ui.app.window_mgr.windows[0].window_id;
+        assert_ne!(new_root, third_id);
+        assert_open(&ui.app, new_root, 0, "reopen from the other window");
+        assert_eq!(
+            ui.app.theme_editor.selected_file.as_deref(),
+            Some(filler_font.as_path())
+        );
+        assert_ne!(
+            ui.app.theme_editor.selected_file.as_deref(),
+            Some(third_b.as_path())
+        );
+        drafts_kept(&ui.app);
+        assert_eq!(ui.app.config.ui_font.as_deref(), Some(third_b.as_path()));
+
+        ui.run(Vec::new(), Vec::new(), &[egui::ViewportId::ROOT]);
+        drafts_gone(&ui.app);
+        ui.run(Vec::new(), Vec::new(), &[]);
+        drafts_gone(&ui.app);
+        assert_eq!(
+            ui.app.config.ui_font.as_deref(),
+            Some(third_b.as_path()),
+            "closing the studio reverted a font that was already applied"
+        );
+        assert!(ui
+            .app
+            .window_mgr
+            .windows
+            .iter()
+            .all(|w| w.window_id != new_root));
+        let _ = tmp;
     }
 }
 
