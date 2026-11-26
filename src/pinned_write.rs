@@ -1627,3 +1627,598 @@ fn temp_dir_near(near: &Path) -> io::Result<PathBuf> {
     }
     Err(io::Error::other("no temporary directory"))
 }
+
+/// Delete `path` without following a symlink at any component.
+///
+/// Unix opens each component with `O_NOFOLLOW` and deletes with `unlinkat`.
+/// Windows checks each component for a reparse point, then deletes with
+/// `FILE_DISPOSITION_INFO` on a handle opened by file id or with
+/// `FILE_FLAG_OPEN_REPARSE_POINT`. `remove_dir_all` is not used. A link on
+/// the way, including an ancestor, is [`Fail::Link`] and nothing past it is
+/// removed.
+pub(crate) fn remove_tree_nofollow(path: &Path) -> Result<(), Fail> {
+    #[cfg(unix)]
+    {
+        remove_tree_unix(path)
+    }
+    #[cfg(windows)]
+    {
+        remove_tree_windows(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(Fail::Unreadable)
+    }
+}
+
+/// Remove `path` when it is an empty directory, without following a link.
+///
+/// `Ok(true)` means the empty directory was removed. `Ok(false)` means it
+/// is still a directory with something in it, so it stays. A link is
+/// [`Fail::Link`].
+pub(crate) fn remove_empty_nofollow(path: &Path) -> Result<bool, Fail> {
+    #[cfg(unix)]
+    {
+        remove_empty_unix(path)
+    }
+    #[cfg(windows)]
+    {
+        remove_empty_windows(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(Fail::Unreadable)
+    }
+}
+
+#[cfg(unix)]
+fn open_root_dir() -> Result<Dir, Fail> {
+    use std::os::unix::io::FromRawFd;
+    let fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(Fail::Unreadable);
+    }
+    Ok(Dir(unsafe { File::from_raw_fd(fd) }))
+}
+
+#[cfg(unix)]
+fn open_cwd() -> Result<Dir, Fail> {
+    use std::os::unix::io::FromRawFd;
+    let fd = unsafe {
+        libc::open(
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(Fail::Unreadable);
+    }
+    Ok(Dir(unsafe { File::from_raw_fd(fd) }))
+}
+
+#[cfg(unix)]
+fn descend(dir: &Dir, name: &std::ffi::OsStr) -> Result<Dir, Fail> {
+    let child = component(name)?;
+    match kind_at(dir, &child)? {
+        Kind::Link => Err(Fail::Link),
+        Kind::Dir => dir
+            .open_at(
+                &child,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+            .map(Dir)
+            .map_err(classify_open),
+        Kind::Missing | Kind::File => Err(Fail::Unreadable),
+    }
+}
+
+/// Open `path` by walking each component from the root or the working
+/// directory. `..` is refused. A symlink is [`Fail::Link`] and is not opened.
+#[cfg(unix)]
+fn walk_open(path: &Path) -> Result<Dir, Fail> {
+    use std::path::Component;
+    if path.as_os_str().is_empty() {
+        return open_cwd();
+    }
+    let mut parts = path.components();
+    let mut dir = match parts.next() {
+        Some(Component::RootDir) => open_root_dir()?,
+        Some(Component::CurDir) => open_cwd()?,
+        Some(Component::Normal(name)) => descend(&open_cwd()?, name)?,
+        Some(Component::ParentDir | Component::Prefix(_)) | None => return Err(Fail::Unreadable),
+    };
+    for part in parts {
+        dir = match part {
+            Component::Normal(name) => descend(&dir, name)?,
+            Component::CurDir => dir,
+            Component::RootDir | Component::Prefix(_) | Component::ParentDir => {
+                return Err(Fail::Unreadable);
+            }
+        };
+    }
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn unlink_name(dir: &Dir, name: &std::ffi::CStr, directory: bool) -> Result<(), Fail> {
+    let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
+    let rc = unsafe { libc::unlinkat(dir.fd(), name.as_ptr(), flags) };
+    if rc == 0 {
+        Ok(())
+    } else if io::Error::last_os_error().raw_os_error() == Some(libc::ELOOP) {
+        Err(Fail::Link)
+    } else {
+        Err(Fail::Unreadable)
+    }
+}
+
+#[cfg(unix)]
+fn errno_value() -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        *libc::__errno_location()
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    unsafe {
+        *libc::__error()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+fn set_errno(value: i32) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        *libc::__errno_location() = value;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    unsafe {
+        *libc::__error() = value;
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = value;
+    }
+}
+
+#[cfg(unix)]
+fn list_names(dir: &Dir) -> Result<Vec<std::ffi::OsString>, Fail> {
+    use std::os::unix::ffi::OsStrExt;
+    let fd = unsafe { libc::dup(dir.fd()) };
+    if fd < 0 {
+        return Err(Fail::Unreadable);
+    }
+    let dirp = unsafe { libc::fdopendir(fd) };
+    if dirp.is_null() {
+        unsafe { libc::close(fd) };
+        return Err(Fail::Unreadable);
+    }
+    let mut names = Vec::new();
+    loop {
+        set_errno(0);
+        let entry = unsafe { libc::readdir(dirp) };
+        if entry.is_null() {
+            if errno_value() != 0 {
+                unsafe { libc::closedir(dirp) };
+                return Err(Fail::Unreadable);
+            }
+            break;
+        }
+        let bytes = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(std::ffi::OsStr::from_bytes(bytes).to_os_string());
+    }
+    unsafe { libc::closedir(dirp) };
+    Ok(names)
+}
+
+#[cfg(unix)]
+fn clear_dir(dir: &Dir) -> Result<(), Fail> {
+    for name in list_names(dir)? {
+        let child = component(&name)?;
+        match kind_at(dir, &child)? {
+            Kind::Missing => {}
+            // `unlinkat` removes the link itself. It does not follow it.
+            Kind::Link | Kind::File => unlink_name(dir, &child, false)?,
+            Kind::Dir => {
+                let next = dir
+                    .open_at(
+                        &child,
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                    .map(Dir)
+                    .map_err(classify_open)?;
+                clear_dir(&next)?;
+                unlink_name(dir, &child, true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_tree_unix(path: &Path) -> Result<(), Fail> {
+    let Some(parent) = path.parent() else {
+        return Err(Fail::Unreadable);
+    };
+    let Some(name) = path.file_name() else {
+        return Err(Fail::Unreadable);
+    };
+    let dir = walk_open(parent)?;
+    let child = component(name)?;
+    match kind_at(&dir, &child)? {
+        Kind::Link => Err(Fail::Link),
+        Kind::Missing => Ok(()),
+        Kind::File => unlink_name(&dir, &child, false),
+        Kind::Dir => {
+            let next = dir
+                .open_at(
+                    &child,
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+                .map(Dir)
+                .map_err(classify_open)?;
+            clear_dir(&next)?;
+            unlink_name(&dir, &child, true)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn remove_empty_unix(path: &Path) -> Result<bool, Fail> {
+    let Some(parent) = path.parent() else {
+        return Err(Fail::Unreadable);
+    };
+    let Some(name) = path.file_name() else {
+        return Err(Fail::Unreadable);
+    };
+    let dir = walk_open(parent)?;
+    let child = component(name)?;
+    match kind_at(&dir, &child)? {
+        Kind::Link => Err(Fail::Link),
+        Kind::Missing => Ok(false),
+        Kind::File => Err(Fail::Unreadable),
+        Kind::Dir => {
+            let rc = unsafe { libc::unlinkat(dir.fd(), child.as_ptr(), libc::AT_REMOVEDIR) };
+            if rc == 0 {
+                return Ok(true);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                Err(Fail::Link)
+            } else if err.raw_os_error() == Some(libc::ENOTEMPTY)
+                || err.raw_os_error() == Some(libc::EEXIST)
+            {
+                Ok(false)
+            } else {
+                Err(Fail::Unreadable)
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_start(path: &Path) -> Result<File, Fail> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| Fail::Unreadable)?;
+    if is_reparse(&file) {
+        return Err(Fail::Link);
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn split_root(path: &Path) -> Result<(PathBuf, Vec<std::ffi::OsString>), Fail> {
+    use std::path::Component;
+    let mut root = PathBuf::new();
+    let mut names = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::Prefix(_) | Component::RootDir => root.push(part.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => return Err(Fail::Unreadable),
+            Component::Normal(name) => names.push(name.to_os_string()),
+        }
+    }
+    if root.as_os_str().is_empty() || names.is_empty() {
+        return Err(Fail::Unreadable);
+    }
+    Ok((root, names))
+}
+
+#[cfg(windows)]
+fn listed_at(dir: &File, dir_path: &Path, name: &std::ffi::OsStr) -> Result<Listed, Fail> {
+    match list_handle(dir, name) {
+        // A short directory listing can report success and still omit the
+        // name. The path listing runs only after it still names this handle.
+        Ok(Listed::Missing) | Err(ListErr::Again) => list_find(dir, dir_path, name),
+        Ok(found) => Ok(found),
+    }
+}
+
+#[cfg(windows)]
+fn descend_windows(dir: &File, dir_path: &Path, name: &std::ffi::OsStr) -> Result<File, Fail> {
+    match listed_at(dir, dir_path, name)? {
+        Listed::Link => Err(Fail::Link),
+        Listed::Dir { id } => {
+            let file = reopen_listed(dir, dir_path, name, id, true)?;
+            if is_reparse(&file) {
+                Err(Fail::Link)
+            } else {
+                Ok(file)
+            }
+        }
+        Listed::Missing | Listed::File { .. } => Err(Fail::Unreadable),
+    }
+}
+
+#[cfg(windows)]
+fn dispose_handle(file: &File) -> Result<(), Fail> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            &info as *const FILE_DISPOSITION_INFO as *const _,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(Fail::Unreadable)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn open_for_delete(path: &Path) -> Result<File, Fail> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    fs::OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| Fail::Unreadable)
+}
+
+/// Delete one name. The file id is preferred. If that open fails, the path is
+/// opened with `FILE_FLAG_OPEN_REPARSE_POINT` and accepted only when it is
+/// still the same file and not a reparse point.
+#[cfg(windows)]
+fn delete_named(
+    dir: &File,
+    dir_path: &Path,
+    name: &std::ffi::OsStr,
+    id: Option<u64>,
+) -> Result<(), Fail> {
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
+    if let Some(id) = id {
+        if let Ok(file) = open_id_access(dir, id, DELETE | FILE_READ_ATTRIBUTES) {
+            if is_reparse(&file) {
+                return Err(Fail::Link);
+            }
+            return dispose_handle(&file);
+        }
+    }
+    let path = dir_path.join(name);
+    let file = open_for_delete(&path)?;
+    if is_reparse(&file) {
+        return Err(Fail::Link);
+    }
+    if let Some(id) = id {
+        if file_index(&file).ok() != Some(id) {
+            return Err(Fail::Link);
+        }
+    }
+    dispose_handle(&file)
+}
+
+#[cfg(windows)]
+fn entries_by_find(dir_path: &Path) -> Result<Vec<(std::ffi::OsString, Listed)>, Fail> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindFirstFileW, FindNextFileW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+    };
+    let mut pattern: Vec<u16> = dir_path.as_os_str().encode_wide().collect();
+    if !matches!(pattern.last().copied(), Some(0x5c) | Some(0x2f)) {
+        pattern.push(b'\\' as u16);
+    }
+    pattern.push(b'*' as u16);
+    pattern.push(0);
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let found = unsafe { FindFirstFileW(pattern.as_ptr(), &mut data) };
+    if found == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return Err(Fail::Unreadable);
+    }
+    let mut names = Vec::new();
+    loop {
+        let end = data
+            .cFileName
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(data.cFileName.len());
+        let name = std::ffi::OsString::from_wide(&data.cFileName[..end]);
+        if name != "." && name != ".." {
+            let listed = if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                Listed::Link
+            } else if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                Listed::Dir { id: None }
+            } else {
+                Listed::File { id: None }
+            };
+            names.push((name, listed));
+        }
+        let more = unsafe { FindNextFileW(found, &mut data) };
+        if more == 0 {
+            break;
+        }
+    }
+    unsafe { FindClose(found) };
+    Ok(names)
+}
+
+/// Names in `dir`. The path is listed only after it still names this handle
+/// and is not a reparse point.
+#[cfg(windows)]
+fn entries_of(dir: &File, dir_path: &Path) -> Result<Vec<(std::ffi::OsString, Listed)>, Fail> {
+    let opened = open_directory(dir_path)?;
+    if is_reparse(&opened) {
+        return Err(Fail::Link);
+    }
+    match (file_index(dir), file_index(&opened)) {
+        (Ok(held), Ok(now)) if held == now => {}
+        _ => return Err(Fail::Unreadable),
+    }
+    entries_by_find(dir_path)
+}
+
+#[cfg(windows)]
+fn clear_windows(dir: &File, dir_path: &Path) -> Result<(), Fail> {
+    for (name, listed) in entries_of(dir, dir_path)? {
+        match listed {
+            Listed::Missing => {}
+            Listed::Link => return Err(Fail::Link),
+            Listed::File { id } => delete_named(dir, dir_path, &name, id)?,
+            Listed::Dir { id } => {
+                let child = reopen_listed(dir, dir_path, &name, id, true)?;
+                if is_reparse(&child) {
+                    return Err(Fail::Link);
+                }
+                let child_path = dir_path.join(&name);
+                clear_windows(&child, &child_path)?;
+                delete_named(dir, dir_path, &name, id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn walk_parent_windows(path: &Path) -> Result<(File, PathBuf, std::ffi::OsString), Fail> {
+    let (root, names) = split_root(path)?;
+    let Some((final_name, parents)) = names.split_last() else {
+        return Err(Fail::Unreadable);
+    };
+    let mut dir = open_start(&root)?;
+    let mut dir_path = root;
+    for name in parents {
+        dir = descend_windows(&dir, &dir_path, name)?;
+        dir_path.push(name);
+    }
+    Ok((dir, dir_path, final_name.clone()))
+}
+
+#[cfg(windows)]
+fn remove_tree_windows(path: &Path) -> Result<(), Fail> {
+    let (dir, dir_path, name) = walk_parent_windows(path)?;
+    match listed_at(&dir, &dir_path, &name)? {
+        Listed::Link => Err(Fail::Link),
+        Listed::Missing => Ok(()),
+        Listed::File { id } => delete_named(&dir, &dir_path, &name, id),
+        Listed::Dir { id } => {
+            let child = reopen_listed(&dir, &dir_path, &name, id, true)?;
+            if is_reparse(&child) {
+                return Err(Fail::Link);
+            }
+            let child_path = dir_path.join(&name);
+            clear_windows(&child, &child_path)?;
+            delete_named(&dir, &dir_path, &name, id)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn remove_empty_windows(path: &Path) -> Result<bool, Fail> {
+    let (dir, dir_path, name) = walk_parent_windows(path)?;
+    match listed_at(&dir, &dir_path, &name)? {
+        Listed::Link => Err(Fail::Link),
+        Listed::Missing => Ok(false),
+        Listed::File { .. } => Err(Fail::Unreadable),
+        Listed::Dir { id } => match delete_named(&dir, &dir_path, &name, id) {
+            Ok(()) => Ok(true),
+            Err(Fail::Link) => Err(Fail::Link),
+            Err(Fail::Copy(err)) => Err(Fail::Copy(err)),
+            Err(Fail::Unreadable) => {
+                let child_path = dir_path.join(&name);
+                match listed_at(&dir, &dir_path, &name)? {
+                    Listed::Missing => Ok(true),
+                    Listed::Link => Err(Fail::Link),
+                    Listed::Dir { id } => {
+                        let child = reopen_listed(&dir, &dir_path, &name, id, true)?;
+                        if is_reparse(&child) {
+                            return Err(Fail::Link);
+                        }
+                        if entries_of(&child, &child_path)?.is_empty() {
+                            Err(Fail::Unreadable)
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                    Listed::File { .. } => Err(Fail::Unreadable),
+                }
+            }
+        },
+    }
+}

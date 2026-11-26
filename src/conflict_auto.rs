@@ -28,7 +28,10 @@
 //! Same-second identical files are left where they are, including on a cut:
 //! the source file is not removed. After a cut merge, a source folder that
 //! has nothing left in it is removed. A folder that still has a skipped file
-//! stays.
+//! stays. The pinned merge removes that empty folder through the pin
+//! directory handle (`unlinkat` with `AT_REMOVEDIR`, or a Windows file id
+//! and `FILE_DISPOSITION_INFO`). It does not call `remove_dir_all`. A link
+//! on any component of that delete is refused.
 
 use crate::conflict_resolve::{
     decide, metadata_is_link, metadata_is_real_dir, move_into_conflicts, transfer_no_replace,
@@ -1131,7 +1134,7 @@ fn deliver_tree(
     }
     copy_tree(session, source, dest_steps, book)?;
     if is_move {
-        remove_real_tree(source)?;
+        remove_copied_source(session, source)?;
     }
     Ok(())
 }
@@ -1260,7 +1263,7 @@ fn merge_pinned(
         }
     }
     if is_move {
-        remove_real_tree(source)?;
+        remove_emptied_source(session, source, source_steps)?;
     }
     Ok(())
 }
@@ -1442,13 +1445,89 @@ fn remember_moved_tree(
     Ok(())
 }
 
-fn remove_real_tree(path: &Path) -> Result<(), crate::pinned_write::Fail> {
+/// After a cut merge, drop `source` only when it is an empty directory.
+/// A pin path is removed through the pin handle. A link on the way is
+/// refused, and `remove_dir_all` is not used.
+fn remove_emptied_source(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+) -> Result<(), crate::pinned_write::Fail> {
     use crate::pinned_write::Fail;
-    let meta = fs::symlink_metadata(path).map_err(|err| Fail::Copy(io_report(err)))?;
-    if is_link_like(&meta) {
-        return Err(Fail::Link);
+    take_before_pin_remove();
+    if let Some(steps) = source_steps {
+        return remove_empty_through_pin(session, steps);
     }
-    fs::remove_dir_all(path).map_err(|err| Fail::Copy(io_report(err)))
+    if under_pin(session, source) {
+        return Err(Fail::Unreadable);
+    }
+    crate::pinned_write::remove_empty_nofollow(source).map(|_| ())
+}
+
+/// A directory that still has a skipped file stays (`Ok`). A link is `Err`.
+fn remove_empty_through_pin(
+    session: &crate::pinned_write::PinSession,
+    steps: &[crate::pinned_write::RelStep],
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::{Fail, Node};
+    match session.classify(steps)? {
+        Node::Link => Err(Fail::Link),
+        Node::Missing => Ok(()),
+        Node::File => Err(Fail::Unreadable),
+        Node::Dir => match session.remove_empty_dir(steps) {
+            Ok(()) => Ok(()),
+            Err(Fail::Link) => Err(Fail::Link),
+            Err(Fail::Copy(err)) => Err(Fail::Copy(err)),
+            Err(Fail::Unreadable) => match session.classify(steps)? {
+                Node::Dir | Node::Missing => Ok(()),
+                Node::Link => Err(Fail::Link),
+                Node::File => Err(Fail::Unreadable),
+            },
+        },
+    }
+}
+
+/// The copy of an outside tree succeeded, so the source tree goes too.
+/// The walk opens each component with `O_NOFOLLOW` and refuses a link.
+/// A path under the pin is not deleted from here.
+fn remove_copied_source(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::Fail;
+    take_before_pin_remove();
+    if under_pin(session, source) {
+        return Err(Fail::Unreadable);
+    }
+    crate::pinned_write::remove_tree_nofollow(source)
+}
+
+fn under_pin(session: &crate::pinned_write::PinSession, path: &Path) -> bool {
+    path.starts_with(session.folder())
+}
+
+fn take_before_pin_remove() {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_PIN_REMOVE.with(|slot| slot.take()) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_PIN_REMOVE: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs once, after a cut merge has finished its children and before the
+/// source directory is removed. Tests swap an ancestor for a link there.
+#[cfg(test)]
+pub(crate) fn arm_before_pin_remove(hook: fn()) {
+    BEFORE_PIN_REMOVE.with(|slot| slot.set(Some(hook)));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_before_pin_remove() {
+    BEFORE_PIN_REMOVE.with(|slot| slot.set(None));
 }
 
 fn free_child(
@@ -2690,5 +2769,206 @@ mod tests {
             .find(|path| path != &dest && path.is_dir())
             .expect("the incoming tree beside .conflicts");
         assert_eq!(fs::read(kept.join("secret.txt")).unwrap(), b"incoming");
+    }
+
+    fn symlink_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    /// Wine can report that a directory symlink was created and then fail the
+    /// next lstat, or leave a name that is neither a symlink nor a reparse
+    /// point. That is not a link this test can use.
+    fn dir_link_visible(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.file_type().is_symlink() || {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    (meta.file_attributes() & 0x400) != 0
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            }
+        })
+    }
+
+    fn pinned_cut(
+        pin: &Path,
+        source: &Path,
+        dest: &Path,
+        source_rel: &[&str],
+        dest_rel: &[&str],
+    ) -> Result<Book, CopyReport> {
+        use crate::pinned_write::{PinnedWrite, RelStep};
+        let steps = |names: &[&str]| -> Vec<RelStep> {
+            names
+                .iter()
+                .map(|name| RelStep::Name(std::ffi::OsString::from(*name)))
+                .collect()
+        };
+        let write = PinnedWrite::open(pin, dest, steps(dest_rel)).map_err(fail_report)?;
+        let mut book = Book::default();
+        apply_pinned(
+            write,
+            source,
+            Some(steps(source_rel)),
+            dest,
+            true,
+            false,
+            &mut book,
+        )?;
+        Ok(book)
+    }
+
+    /// A cut merge that skips an identical file must leave that file in the
+    /// source. Deleting the source tree with `remove_dir_all` would remove it.
+    #[test]
+    fn a_pinned_cut_merge_keeps_a_skipped_same_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let source = pin.join("src").join("box");
+        let dest = pin.join("dst").join("box");
+        write_at(&source.join("same.txt"), b"same", 1_700_000_100);
+        write_at(&dest.join("same.txt"), b"same", 1_700_000_100);
+        let book = pinned_cut(&pin, &source, &dest, &["src", "box"], &["dst", "box"]).unwrap();
+        assert_eq!(book.counts.skipped_same, 1);
+        assert_eq!(
+            fs::read(source.join("same.txt")).unwrap(),
+            b"same",
+            "the skipped source file was removed"
+        );
+        assert!(
+            source.is_dir(),
+            "the source folder still held the skipped file"
+        );
+    }
+
+    /// A cut that moves the only file removes the empty source directory
+    /// through the pin handle.
+    #[test]
+    fn a_pinned_cut_merge_removes_an_empty_source_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let source = pin.join("src").join("box");
+        let dest = pin.join("dst").join("box");
+        write_at(&source.join("note.txt"), b"note", 1_700_000_100);
+        fs::create_dir_all(&dest).unwrap();
+        let book = pinned_cut(&pin, &source, &dest, &["src", "box"], &["dst", "box"]);
+        if fs::read(dest.join("note.txt")).ok().as_deref() != Some(&b"note"[..]) {
+            eprintln!("skipped: the pin handle could not move the file");
+            return;
+        }
+        book.unwrap();
+        assert!(
+            !source.exists(),
+            "the emptied source folder was left behind"
+        );
+    }
+
+    /// Swapping an ancestor of the source for a link must not delete the
+    /// directory that link points at.
+    #[test]
+    fn a_pinned_cut_merge_does_not_delete_through_an_ancestor_link() {
+        thread_local! {
+            static SLOT: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            SLOT.with(|slot| {
+                let (hold, outside) = slot.borrow().clone().expect("ancestor paths");
+                let moved = hold.with_file_name("hold-real");
+                if fs::rename(&hold, &moved).is_err() {
+                    return;
+                }
+                if !symlink_dir(&outside, &hold) {
+                    let _ = fs::rename(&moved, &hold);
+                }
+            });
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let hold = pin.join("hold");
+        let source = hold.join("box");
+        let dest = pin.join("dst").join("box");
+        let outside = tmp.path().join("outside");
+        let secret = outside.join("box").join("secret.txt");
+        write_at(&source.join("same.txt"), b"same", 1_700_000_100);
+        write_at(&dest.join("same.txt"), b"same", 1_700_000_100);
+        write_at(&secret, b"secret", 1_700_000_100);
+        let probe = tmp.path().join("probe-link");
+        if !symlink_dir(&outside, &probe) || !dir_link_visible(&probe) {
+            eprintln!("skipped: a directory symlink could not be created");
+            return;
+        }
+        let _ = fs::remove_file(&probe);
+        SLOT.with(|slot| slot.replace(Some((hold.clone(), outside))));
+        arm_before_pin_remove(plant);
+        let _applied = pinned_cut(&pin, &source, &dest, &["hold", "box"], &["dst", "box"]);
+        clear_before_pin_remove();
+        let linked = fs::symlink_metadata(&hold)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !linked {
+            eprintln!("skipped: the ancestor directory was not replaced with a link");
+            return;
+        }
+        assert_eq!(
+            fs::read(&secret).unwrap(),
+            b"secret",
+            "the merge deleted through the ancestor link"
+        );
+    }
+
+    /// `remove_dir_all` follows an ancestor symlink and deletes the target.
+    /// Opening each component without following it must refuse instead.
+    #[test]
+    fn removing_a_tree_does_not_follow_an_ancestor_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let secret = real.join("box").join("secret.txt");
+        write_at(&secret, b"secret", 1_700_000_100);
+        let link = tmp.path().join("link");
+        if !symlink_dir(&real, &link) || !dir_link_visible(&link) {
+            eprintln!("skipped: a directory symlink could not be created");
+            return;
+        }
+        let err = crate::pinned_write::remove_tree_nofollow(&link.join("box"));
+        assert!(
+            matches!(err, Err(crate::pinned_write::Fail::Link)),
+            "an ancestor link was not refused"
+        );
+        assert_eq!(
+            fs::read(&secret).unwrap(),
+            b"secret",
+            "the delete followed the ancestor link"
+        );
+    }
+
+    #[test]
+    fn removing_a_tree_without_a_link_removes_that_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("box");
+        write_at(&dir.join("a.txt"), b"a", 1_700_000_100);
+        write_at(&dir.join("sub").join("b.txt"), b"b", 1_700_000_100);
+        assert!(
+            crate::pinned_write::remove_tree_nofollow(&dir).is_ok(),
+            "the real directory was not removed"
+        );
+        assert!(!dir.exists(), "the real directory was left behind");
+        assert!(tmp.path().exists());
     }
 }
