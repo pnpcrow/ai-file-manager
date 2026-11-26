@@ -2933,6 +2933,31 @@ impl Needle3Engine {
     /// is refused. A missing name is not a link. A clear pin also keeps the
     /// pin directory open. The copy or move then walks from that handle and
     /// does not look the destination up from the root again.
+    /// Steps of `source` when it is inside the live pin. `..` is folded first
+    /// and a leftover parent step is not returned, so a later walk never
+    /// opens `..`.
+    fn source_pin_steps(&self, source: &Path) -> Option<Vec<crate::pinned_write::RelStep>> {
+        let (_, folder) = self.plan_pin.as_ref()?;
+        let folded = fold_lexical(source)?;
+        let raw = steps_after_pin(folder, &folded)?;
+        let steps: Vec<_> = raw
+            .into_iter()
+            .map(|step| match step {
+                PinStep::Dot => crate::pinned_write::RelStep::Dot,
+                PinStep::DotDot => crate::pinned_write::RelStep::Up,
+                PinStep::Name(name) => crate::pinned_write::RelStep::Name(name),
+            })
+            .collect();
+        if steps.is_empty()
+            || steps
+                .iter()
+                .any(|step| matches!(step, crate::pinned_write::RelStep::Up))
+        {
+            return None;
+        }
+        Some(steps)
+    }
+
     fn recheck_scan_write(&self, item: &ConflictItemAnalysis, dest: &Path) -> Recheck {
         if !item.tag.is_scan() {
             return Recheck::Plain;
@@ -3258,16 +3283,16 @@ impl Needle3Engine {
                 put_back.push(item);
                 continue;
             }
-            match self.recheck_scan_write(&item, &item.dest_path) {
+            let opened = match self.recheck_scan_write(&item, &item.dest_path) {
                 Recheck::Refuse(block) => {
                     record_pin_block(&mut item, block, &mut refused_pin, &mut refused_link);
                     put_back.push(item);
                     continue;
                 }
-                // Resolve-for-me parks and places through its own book, not
-                // through `copy_path_recursive` / `move_path`.
-                Recheck::Plain | Recheck::Pinned(_) => {}
-            }
+                // No live pin: resolve-for-me still parks and places by path.
+                Recheck::Plain => None,
+                Recheck::Pinned(write) => Some(write),
+            };
             match conflict_blocks_auto(&item) {
                 Some(ConflictSkip::Changed) => {
                     skipped_changed += 1;
@@ -3279,13 +3304,27 @@ impl Needle3Engine {
                 }
                 None => {}
             }
-            match crate::conflict_auto::apply_one(
-                &item.source_path,
-                &item.dest_path,
-                item.is_move_op,
-                use_created,
-                &mut book,
-            ) {
+            let applied = if let Some(write) = opened {
+                let source_steps = self.source_pin_steps(&item.source_path);
+                crate::conflict_auto::apply_pinned(
+                    write,
+                    &item.source_path,
+                    source_steps,
+                    &item.dest_path,
+                    item.is_move_op,
+                    use_created,
+                    &mut book,
+                )
+            } else {
+                crate::conflict_auto::apply_one(
+                    &item.source_path,
+                    &item.dest_path,
+                    item.is_move_op,
+                    use_created,
+                    &mut book,
+                )
+            };
+            match applied {
                 Ok(()) => resolved += 1,
                 Err(err) => {
                     failures.push((item.file_name.clone(), err.clone()));
@@ -6912,6 +6951,160 @@ mod tests {
             fs::read(&src).unwrap(),
             b"kept-bytes",
             "the hard link was emptied"
+        );
+    }
+
+    /// During resolve-for-me the pin folder is moved aside and its name is
+    /// replaced with a link. The file outside that link stays as it was.
+    #[test]
+    fn an_auto_resolve_does_not_follow_a_folder_swapped_for_a_link() {
+        thread_local! {
+            static SLOT: std::cell::RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            SLOT.with(|slot| {
+                let (sub, outside) = slot.borrow().clone().expect("swap paths");
+                let moved = sub.with_file_name("sub-real");
+                if fs::rename(&sub, &moved).is_err() {
+                    return;
+                }
+                let linked = {
+                    #[cfg(unix)]
+                    {
+                        std::os::unix::fs::symlink(&outside, &sub).is_ok()
+                    }
+                    #[cfg(windows)]
+                    {
+                        std::os::windows::fs::symlink_dir(&outside, &sub).is_ok()
+                    }
+                    #[cfg(not(any(unix, windows)))]
+                    {
+                        false
+                    }
+                };
+                if !linked {
+                    let _ = fs::rename(&moved, &sub);
+                }
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("pin");
+        let sub = pin.join("sub");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let src = pin.join("a.txt");
+        let inside = sub.join("b.txt");
+        let escaped = outside.join("b.txt");
+        fs::write(&src, b"NEW").unwrap();
+        fs::write(&inside, b"old").unwrap();
+        fs::write(&escaped, b"safe").unwrap();
+        set_mtime(&src, 1_800_000_000);
+        set_mtime(&inside, 1_700_000_000);
+        let item = Needle3Engine::analyze_conflict(&src, &inside, false, true);
+        let mut engine = Needle3Engine::default();
+        engine.pin_plan_for_test(1, &pin);
+        engine.pending_conflicts = vec![item];
+        SLOT.with(|slot| slot.replace(Some((sub.clone(), outside))));
+        crate::pinned_write::arm_pinned_write_gap(plant);
+        let _ = engine.auto_resolve_conflicts(
+            &I18n::new(crate::config::Language::Korean),
+            ConflictCriterion::Modified,
+        );
+        let linked = fs::symlink_metadata(pin.join("sub"))
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !linked {
+            eprintln!("skipped: a directory symlink could not replace the pin folder");
+            return;
+        }
+        assert_eq!(
+            fs::read(&escaped).unwrap(),
+            b"safe",
+            "the auto resolve followed the link"
+        );
+        assert_eq!(
+            fs::read(pin.join("sub-real").join("b.txt")).unwrap(),
+            b"old",
+            "the folder that was moved out was changed"
+        );
+    }
+
+    /// Undo of a pinned resolve must not write through a link planted on the
+    /// folder after the resolve finished.
+    #[test]
+    fn an_auto_resolve_undo_does_not_follow_a_swapped_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("pin");
+        let sub = pin.join("sub");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let src = pin.join("a.txt");
+        let inside = sub.join("b.txt");
+        let escaped = outside.join("b.txt");
+        fs::write(&src, b"NEW").unwrap();
+        fs::write(&inside, b"old").unwrap();
+        fs::write(&escaped, b"safe").unwrap();
+        set_mtime(&src, 1_800_000_000);
+        set_mtime(&inside, 1_700_000_000);
+        let item = Needle3Engine::analyze_conflict(&src, &inside, false, true);
+        let mut engine = Needle3Engine::default();
+        engine.pin_plan_for_test(1, &pin);
+        engine.pending_conflicts = vec![item];
+        let _ = engine.auto_resolve_conflicts(
+            &I18n::new(crate::config::Language::Korean),
+            ConflictCriterion::Modified,
+        );
+        // Wine rejects `FileRenameInfo` for a directory (error 87), so the
+        // `.conflicts` folder is not created and the winner is not placed.
+        // Linux `mkdirat` does create it. A skip here is not the proof.
+        #[cfg(not(windows))]
+        assert_eq!(
+            fs::read(&inside).unwrap(),
+            b"NEW",
+            "the pinned resolve did not place the file"
+        );
+        #[cfg(windows)]
+        if fs::read(&inside).ok().as_deref() != Some(&b"NEW"[..]) {
+            eprintln!("skipped: the pin handle could not create the conflicts directory");
+            return;
+        }
+        let moved = pin.join("sub-real");
+        fs::rename(&sub, &moved).unwrap();
+        let linked = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &sub).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(&outside, &sub).is_ok()
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
+        if !linked
+            || !fs::symlink_metadata(&sub)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            eprintln!("skipped: a directory symlink could not replace the pin folder");
+            return;
+        }
+        let _ = engine.undo_last_conflict_auto(&I18n::new(crate::config::Language::Korean));
+        assert_eq!(
+            fs::read(&escaped).unwrap(),
+            b"safe",
+            "the undo followed the link"
+        );
+        assert_eq!(
+            fs::read(moved.join("b.txt")).unwrap(),
+            b"NEW",
+            "the undo changed the folder that was moved out"
         );
     }
 

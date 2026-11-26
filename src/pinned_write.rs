@@ -16,7 +16,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// One component of the destination after the pinned folder.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum RelStep {
     Dot,
     Up,
@@ -27,7 +27,6 @@ pub(crate) struct PinnedWrite {
     root: File,
     /// The pin path. Windows lists this path only after the open handle still
     /// names it. Unix walks from `root` and does not read the path again.
-    #[cfg(windows)]
     folder: PathBuf,
     dest: PathBuf,
     steps: Vec<RelStep>,
@@ -51,11 +50,22 @@ impl PinnedWrite {
         let root = open_directory(folder)?;
         Ok(Self {
             root,
-            #[cfg(windows)]
             folder: folder.to_path_buf(),
             dest: dest.to_path_buf(),
             steps,
         })
+    }
+
+    /// The open pin and the folded steps. Auto-resolve keeps this handle for
+    /// every later write under the pin, including the undo record.
+    pub(crate) fn into_session(self) -> (PinSession, Vec<RelStep>) {
+        (
+            PinSession {
+                root: self.root,
+                folder: self.folder,
+            },
+            self.steps,
+        )
     }
 
     /// Copies or moves `source` onto the destination. A link on any component
@@ -91,6 +101,12 @@ fn take_planted_link() {
     if let Some(hook) = PLANT.with(|slot| slot.take()) {
         hook();
     }
+}
+
+/// Runs the one-shot gap hook. Auto-resolve calls this after the pin is open
+/// and before it walks a destination name.
+pub(crate) fn take_pinned_gap() {
+    take_planted_link();
 }
 
 #[cfg(test)]
@@ -681,21 +697,37 @@ fn reopen_listed(
 
 #[cfg(windows)]
 fn open_id(hint: &File, id: u64, directory: bool) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
+    };
+    // A directory handle is also a rename parent, so it needs the same
+    // add and delete rights as the pin root. List-only handles make
+    // `FileRenameInfo` fail with an invalid parameter.
+    let access = if directory {
+        FILE_LIST_DIRECTORY
+            | FILE_READ_ATTRIBUTES
+            | FILE_ADD_FILE
+            | FILE_ADD_SUBDIRECTORY
+            | FILE_TRAVERSE
+            | FILE_DELETE_CHILD
+    } else {
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE
+    };
+    open_id_access(hint, id, access)
+}
+
+#[cfg(windows)]
+fn open_id_access(hint: &File, id: u64, access: u32) -> io::Result<File> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         FileIdType, OpenFileById, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_DESCRIPTOR, FILE_LIST_DIRECTORY,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_ID_DESCRIPTOR, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     let mut desc: FILE_ID_DESCRIPTOR = unsafe { std::mem::zeroed() };
     desc.dwSize = std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32;
     desc.Type = FileIdType;
     desc.Anonymous.FileId = id as i64;
-    let access = if directory {
-        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
-    } else {
-        FILE_GENERIC_READ | FILE_GENERIC_WRITE
-    };
     // SAFETY: `desc` is initialized and `hint` is an open file on the volume.
     // A valid handle is owned by the `File` below.
     let handle = unsafe {
@@ -795,13 +827,10 @@ fn rename_handle(
     dest: &Path,
     replace: bool,
 ) -> Result<(), Fail> {
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileRenameInfo, SetFileInformationByHandle, DELETE, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE,
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     let file = fs::OpenOptions::new()
         .access_mode(DELETE)
@@ -812,6 +841,23 @@ fn rename_handle(
     if is_reparse(&file) {
         return Err(Fail::Link);
     }
+    rename_opened(&file, parent, name, dest, replace)
+}
+
+/// `file` is already open. Its new name is one component of `parent`.
+#[cfg(windows)]
+fn rename_opened(
+    file: &File,
+    parent: &File,
+    name: &std::ffi::OsStr,
+    dest: &Path,
+    replace: bool,
+) -> Result<(), Fail> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
+    };
     let wide: Vec<u16> = name.encode_wide().collect();
     let bytes = std::mem::size_of::<FILE_RENAME_INFO>() + wide.len().saturating_mul(2);
     let mut buf = vec![0u8; bytes];
@@ -830,7 +876,7 @@ fn rename_handle(
             buf.len() as u32,
         );
         if ok == 0 {
-            return Err(copy_err(source, dest, io::Error::last_os_error()));
+            return Err(copy_err(dest, dest, io::Error::last_os_error()));
         }
     }
     Ok(())
@@ -911,4 +957,673 @@ fn windows_file_id(file: &File) -> Option<(u32, u64)> {
         return None;
     }
     Some((info.dwVolumeSerialNumber, index))
+}
+
+/// What one name under the pin is, without following a link.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Node {
+    Missing,
+    File,
+    Dir,
+    Link,
+}
+
+/// The pin directory opened at recheck. Later writes use this handle.
+pub(crate) struct PinSession {
+    root: File,
+    folder: PathBuf,
+}
+
+impl PinSession {
+    pub(crate) fn open(folder: &Path) -> Result<Self, Fail> {
+        Ok(Self {
+            root: open_directory(folder)?,
+            folder: folder.to_path_buf(),
+        })
+    }
+
+    pub(crate) fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    pub(crate) fn classify(&self, steps: &[RelStep]) -> Result<Node, Fail> {
+        #[cfg(unix)]
+        {
+            self.classify_unix(steps)
+        }
+        #[cfg(windows)]
+        {
+            self.classify_windows(steps)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = steps;
+            Err(Fail::Unreadable)
+        }
+    }
+
+    pub(crate) fn make_dir(&self, steps: &[RelStep]) -> Result<(), Fail> {
+        #[cfg(unix)]
+        {
+            self.make_dir_unix(steps)
+        }
+        #[cfg(windows)]
+        {
+            self.make_dir_windows(steps)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = steps;
+            Err(Fail::Unreadable)
+        }
+    }
+
+    /// Copy or move one file onto `steps`. A directory or a link at that name
+    /// is refused. The source path is the file being read, not a pin lookup.
+    pub(crate) fn place_file(
+        &self,
+        source: &Path,
+        steps: &[RelStep],
+        is_move: bool,
+    ) -> Result<(), Fail> {
+        #[cfg(unix)]
+        {
+            self.place_file_unix(source, steps, is_move)
+        }
+        #[cfg(windows)]
+        {
+            self.place_file_windows(source, steps, is_move)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (source, steps, is_move);
+            Err(Fail::Unreadable)
+        }
+    }
+
+    /// Rename one pin name onto another pin name. Neither side is looked up
+    /// from the root path.
+    pub(crate) fn move_name(&self, from: &[RelStep], to: &[RelStep]) -> Result<(), Fail> {
+        #[cfg(unix)]
+        {
+            self.move_name_unix(from, to)
+        }
+        #[cfg(windows)]
+        {
+            self.move_name_windows(from, to)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (from, to);
+            Err(Fail::Unreadable)
+        }
+    }
+
+    /// Move `source` (a path, possibly outside the pin) onto a pin name.
+    /// `Ok(false)` means the rename crossed devices and nothing was moved.
+    pub(crate) fn rename_in(&self, source: &Path, steps: &[RelStep]) -> Result<bool, Fail> {
+        #[cfg(unix)]
+        {
+            self.rename_in_unix(source, steps)
+        }
+        #[cfg(windows)]
+        {
+            self.rename_in_windows(source, steps)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (source, steps);
+            Err(Fail::Unreadable)
+        }
+    }
+
+    pub(crate) fn remove_file(&self, steps: &[RelStep]) -> Result<(), Fail> {
+        #[cfg(unix)]
+        {
+            self.remove_unix(steps, false)
+        }
+        #[cfg(windows)]
+        {
+            self.remove_windows(steps, false)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = steps;
+            Err(Fail::Unreadable)
+        }
+    }
+
+    pub(crate) fn remove_empty_dir(&self, steps: &[RelStep]) -> Result<(), Fail> {
+        #[cfg(unix)]
+        {
+            self.remove_unix(steps, true)
+        }
+        #[cfg(windows)]
+        {
+            self.remove_windows(steps, true)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = steps;
+            Err(Fail::Unreadable)
+        }
+    }
+
+    /// Move a pin name out to `dest`. `Ok(false)` means the rename crossed
+    /// devices and the name is still in the pin.
+    pub(crate) fn rename_out(&self, steps: &[RelStep], dest: &Path) -> Result<bool, Fail> {
+        #[cfg(unix)]
+        {
+            self.rename_out_unix(steps, dest)
+        }
+        #[cfg(windows)]
+        {
+            self.rename_out_windows(steps, dest)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (steps, dest);
+            Err(Fail::Unreadable)
+        }
+    }
+
+    /// Open the final name without following it, so a stamp can be taken
+    /// from the handle.
+    pub(crate) fn open_leaf(&self, steps: &[RelStep]) -> Result<File, Fail> {
+        #[cfg(unix)]
+        {
+            self.open_leaf_unix(steps)
+        }
+        #[cfg(windows)]
+        {
+            self.open_leaf_windows(steps)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = steps;
+            Err(Fail::Unreadable)
+        }
+    }
+}
+
+#[cfg(unix)]
+impl PinSession {
+    fn root_dir(&self) -> Result<Dir, Fail> {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let fd = unsafe { libc::dup(self.root.as_raw_fd()) };
+        if fd < 0 {
+            return Err(Fail::Unreadable);
+        }
+        Ok(Dir(unsafe { File::from_raw_fd(fd) }))
+    }
+
+    fn open_parent(&self, steps: &[RelStep]) -> Result<(Dir, OsString), Fail> {
+        let RelStep::Name(final_name) = steps.last().ok_or(Fail::Unreadable)? else {
+            return Err(Fail::Unreadable);
+        };
+        let mut dir = self.root_dir()?;
+        for step in &steps[..steps.len() - 1] {
+            dir = match step {
+                RelStep::Dot => dir,
+                RelStep::Up => {
+                    note_parent_open();
+                    return Err(Fail::Unreadable);
+                }
+                RelStep::Name(name) => {
+                    let child = component(name)?;
+                    match kind_at(&dir, &child)? {
+                        Kind::Link => return Err(Fail::Link),
+                        Kind::Dir => dir
+                            .open_at(
+                                &child,
+                                libc::O_RDONLY
+                                    | libc::O_DIRECTORY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_CLOEXEC,
+                            )
+                            .map(Dir)
+                            .map_err(classify_open)?,
+                        Kind::Missing | Kind::File => return Err(Fail::Unreadable),
+                    }
+                }
+            };
+        }
+        Ok((dir, final_name.clone()))
+    }
+
+    fn node_at(&self, dir: &Dir, name: &OsString) -> Result<Node, Fail> {
+        let child = component(name)?;
+        Ok(match kind_at(dir, &child)? {
+            Kind::Missing => Node::Missing,
+            Kind::File => Node::File,
+            Kind::Dir => Node::Dir,
+            Kind::Link => Node::Link,
+        })
+    }
+
+    fn classify_unix(&self, steps: &[RelStep]) -> Result<Node, Fail> {
+        if steps.is_empty() {
+            return Ok(Node::Dir);
+        }
+        let (dir, name) = self.open_parent(steps)?;
+        self.node_at(&dir, &name)
+    }
+
+    fn make_dir_unix(&self, steps: &[RelStep]) -> Result<(), Fail> {
+        let (dir, name) = self.open_parent(steps)?;
+        let child = component(&name)?;
+        match kind_at(&dir, &child)? {
+            Kind::Dir => Ok(()),
+            Kind::Link => Err(Fail::Link),
+            Kind::File => Err(Fail::Unreadable),
+            Kind::Missing => {
+                let rc = unsafe { libc::mkdirat(dir.fd(), child.as_ptr(), 0o755) };
+                if rc == 0 {
+                    Ok(())
+                } else if io::Error::last_os_error().raw_os_error() == Some(libc::ELOOP) {
+                    Err(Fail::Link)
+                } else {
+                    Err(Fail::Unreadable)
+                }
+            }
+        }
+    }
+
+    fn place_file_unix(&self, source: &Path, steps: &[RelStep], is_move: bool) -> Result<(), Fail> {
+        let (dir, name) = self.open_parent(steps)?;
+        let child = component(&name)?;
+        let exists = match kind_at(&dir, &child)? {
+            Kind::Link => return Err(Fail::Link),
+            Kind::Dir => return Err(Fail::Unreadable),
+            Kind::File => true,
+            Kind::Missing => false,
+        };
+        if is_move {
+            move_into(&dir, &child, source, source, exists)
+        } else {
+            copy_into(&dir, &child, source, source, exists)
+        }
+    }
+
+    fn move_name_unix(&self, from: &[RelStep], to: &[RelStep]) -> Result<(), Fail> {
+        let (from_dir, from_name) = self.open_parent(from)?;
+        let (to_dir, to_name) = self.open_parent(to)?;
+        let from_c = component(&from_name)?;
+        let to_c = component(&to_name)?;
+        match kind_at(&from_dir, &from_c)? {
+            Kind::Link => return Err(Fail::Link),
+            Kind::Missing => return Err(Fail::Unreadable),
+            Kind::File | Kind::Dir => {}
+        }
+        match kind_at(&to_dir, &to_c)? {
+            Kind::Missing => {}
+            Kind::Link => return Err(Fail::Link),
+            Kind::File | Kind::Dir => return Err(Fail::Unreadable),
+        }
+        let rc =
+            unsafe { libc::renameat(from_dir.fd(), from_c.as_ptr(), to_dir.fd(), to_c.as_ptr()) };
+        if rc == 0 {
+            Ok(())
+        } else if io::Error::last_os_error().raw_os_error() == Some(libc::ELOOP) {
+            Err(Fail::Link)
+        } else {
+            Err(Fail::Unreadable)
+        }
+    }
+
+    fn rename_in_unix(&self, source: &Path, steps: &[RelStep]) -> Result<bool, Fail> {
+        use std::os::unix::ffi::OsStrExt;
+        let (dir, name) = self.open_parent(steps)?;
+        let child = component(&name)?;
+        match kind_at(&dir, &child)? {
+            Kind::Missing => {}
+            Kind::Link => return Err(Fail::Link),
+            Kind::File | Kind::Dir => return Err(Fail::Unreadable),
+        }
+        let source_name =
+            std::ffi::CString::new(source.as_os_str().as_bytes()).map_err(|_| Fail::Unreadable)?;
+        let rc = unsafe {
+            libc::renameat(
+                libc::AT_FDCWD,
+                source_name.as_ptr(),
+                dir.fd(),
+                child.as_ptr(),
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            Err(Fail::Link)
+        } else if err.raw_os_error() == Some(libc::EXDEV) {
+            Ok(false)
+        } else {
+            Err(Fail::Unreadable)
+        }
+    }
+
+    fn remove_unix(&self, steps: &[RelStep], directory: bool) -> Result<(), Fail> {
+        let (dir, name) = self.open_parent(steps)?;
+        let child = component(&name)?;
+        match kind_at(&dir, &child)? {
+            Kind::Link => return Err(Fail::Link),
+            Kind::Dir if directory => {}
+            Kind::File if !directory => {}
+            _ => return Err(Fail::Unreadable),
+        }
+        let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
+        let rc = unsafe { libc::unlinkat(dir.fd(), child.as_ptr(), flags) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Fail::Unreadable)
+        }
+    }
+
+    fn rename_out_unix(&self, steps: &[RelStep], dest: &Path) -> Result<bool, Fail> {
+        use std::os::unix::ffi::OsStrExt;
+        let (dir, name) = self.open_parent(steps)?;
+        let child = component(&name)?;
+        match kind_at(&dir, &child)? {
+            Kind::Link => return Err(Fail::Link),
+            Kind::Missing => return Err(Fail::Unreadable),
+            Kind::File | Kind::Dir => {}
+        }
+        let dest_name =
+            std::ffi::CString::new(dest.as_os_str().as_bytes()).map_err(|_| Fail::Unreadable)?;
+        let rc =
+            unsafe { libc::renameat(dir.fd(), child.as_ptr(), libc::AT_FDCWD, dest_name.as_ptr()) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            Err(Fail::Link)
+        } else if err.raw_os_error() == Some(libc::EXDEV) {
+            Ok(false)
+        } else {
+            Err(Fail::Unreadable)
+        }
+    }
+
+    fn open_leaf_unix(&self, steps: &[RelStep]) -> Result<File, Fail> {
+        let (dir, name) = self.open_parent(steps)?;
+        let child = component(&name)?;
+        let flags = match kind_at(&dir, &child)? {
+            Kind::Link => return Err(Fail::Link),
+            Kind::Missing => return Err(Fail::Unreadable),
+            Kind::Dir => libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            Kind::File => libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        };
+        dir.open_at(&child, flags).map_err(classify_open)
+    }
+}
+
+#[cfg(windows)]
+fn dup_file(file: &File) -> io::Result<File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut copied = std::ptr::null_mut();
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            file.as_raw_handle(),
+            GetCurrentProcess(),
+            &mut copied,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(copied) })
+}
+
+#[cfg(windows)]
+impl PinSession {
+    fn open_parent(&self, steps: &[RelStep]) -> Result<(File, PathBuf, OsString), Fail> {
+        let RelStep::Name(final_name) = steps.last().ok_or(Fail::Unreadable)? else {
+            return Err(Fail::Unreadable);
+        };
+        let mut dir = dup_file(&self.root).map_err(|_| Fail::Unreadable)?;
+        let mut dir_path = self.folder.clone();
+        for step in &steps[..steps.len() - 1] {
+            match step {
+                RelStep::Dot => {}
+                RelStep::Up => {
+                    note_parent_open();
+                    return Err(Fail::Unreadable);
+                }
+                RelStep::Name(name) => match lookup(&dir, &dir_path, name)? {
+                    Listed::Link => return Err(Fail::Link),
+                    Listed::Dir { id } => {
+                        let next = dir_path.join(name);
+                        dir = reopen_listed(&dir, &dir_path, name, id, true)?;
+                        dir_path = next;
+                    }
+                    Listed::Missing | Listed::File { .. } => return Err(Fail::Unreadable),
+                },
+            }
+        }
+        Ok((dir, dir_path, final_name.clone()))
+    }
+
+    fn listed_node(listed: Listed) -> Node {
+        match listed {
+            Listed::Missing => Node::Missing,
+            Listed::Link => Node::Link,
+            Listed::File { .. } => Node::File,
+            Listed::Dir { .. } => Node::Dir,
+        }
+    }
+
+    fn classify_windows(&self, steps: &[RelStep]) -> Result<Node, Fail> {
+        if steps.is_empty() {
+            return Ok(Node::Dir);
+        }
+        let (dir, dir_path, name) = self.open_parent(steps)?;
+        Ok(Self::listed_node(lookup(&dir, &dir_path, &name)?))
+    }
+
+    fn make_dir_windows(&self, steps: &[RelStep]) -> Result<(), Fail> {
+        let (dir, dir_path, name) = self.open_parent(steps)?;
+        match lookup(&dir, &dir_path, &name)? {
+            Listed::Dir { .. } => Ok(()),
+            Listed::Link => Err(Fail::Link),
+            Listed::File { .. } => Err(Fail::Unreadable),
+            Listed::Missing => {
+                let tmp = temp_dir_near(&self.folder).map_err(|_| Fail::Unreadable)?;
+                let landed = dir_path.join(&name);
+                let renamed = rename_handle(&tmp, &dir, &name, &landed, false);
+                if renamed.is_err() {
+                    let _ = fs::remove_dir(&tmp);
+                }
+                renamed
+            }
+        }
+    }
+
+    fn place_file_windows(
+        &self,
+        source: &Path,
+        steps: &[RelStep],
+        is_move: bool,
+    ) -> Result<(), Fail> {
+        let (dir, dir_path, name) = self.open_parent(steps)?;
+        let display = dir_path.join(&name);
+        match lookup(&dir, &dir_path, &name)? {
+            Listed::Link => Err(Fail::Link),
+            Listed::Dir { .. } => Err(Fail::Unreadable),
+            Listed::Missing => {
+                if is_move {
+                    rename_into(&dir, &name, source, &display, false)
+                } else {
+                    copy_created(&dir, &name, source, &display)
+                }
+            }
+            Listed::File { id } => {
+                if is_move {
+                    rename_into(&dir, &name, source, &display, true)
+                } else {
+                    copy_over(&dir, &dir_path, &name, id, source, &display)
+                }
+            }
+        }
+    }
+
+    fn move_name_windows(&self, from: &[RelStep], to: &[RelStep]) -> Result<(), Fail> {
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
+        let (from_dir, from_path, from_name) = self.open_parent(from)?;
+        let (to_dir, to_path, to_name) = self.open_parent(to)?;
+        let id = match lookup(&from_dir, &from_path, &from_name)? {
+            Listed::Link => return Err(Fail::Link),
+            Listed::Missing => return Err(Fail::Unreadable),
+            Listed::File { id } | Listed::Dir { id } => id,
+        };
+        match lookup(&to_dir, &to_path, &to_name)? {
+            Listed::Missing => {}
+            Listed::Link => return Err(Fail::Link),
+            Listed::File { .. } | Listed::Dir { .. } => return Err(Fail::Unreadable),
+        }
+        let Some(id) = id else {
+            return Err(Fail::Unreadable);
+        };
+        let file = open_id_access(&from_dir, id, DELETE | FILE_READ_ATTRIBUTES)
+            .map_err(|_| Fail::Unreadable)?;
+        if is_reparse(&file) {
+            return Err(Fail::Link);
+        }
+        rename_opened(&file, &to_dir, &to_name, &to_path.join(&to_name), false)
+    }
+
+    fn rename_in_windows(&self, source: &Path, steps: &[RelStep]) -> Result<bool, Fail> {
+        let (dir, dir_path, name) = self.open_parent(steps)?;
+        match lookup(&dir, &dir_path, &name)? {
+            Listed::Missing => {}
+            Listed::Link => return Err(Fail::Link),
+            Listed::File { .. } | Listed::Dir { .. } => return Err(Fail::Unreadable),
+        }
+        match rename_handle(source, &dir, &name, &dir_path.join(&name), false) {
+            Ok(()) => Ok(true),
+            Err(Fail::Link) => Err(Fail::Link),
+            Err(Fail::Unreadable) => Err(Fail::Unreadable),
+            Err(Fail::Copy(err)) if err.to_string().contains("cross") => Ok(false),
+            Err(Fail::Copy(_)) => {
+                // A different volume comes back as a copy error from SetFileInformation.
+                // Try the caller’s copy path when the source is still in place.
+                if fs::symlink_metadata(source).is_ok() {
+                    Ok(false)
+                } else {
+                    Err(Fail::Unreadable)
+                }
+            }
+        }
+    }
+
+    fn remove_windows(&self, steps: &[RelStep], directory: bool) -> Result<(), Fail> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+            FILE_READ_ATTRIBUTES,
+        };
+        let (dir, dir_path, name) = self.open_parent(steps)?;
+        let id = match lookup(&dir, &dir_path, &name)? {
+            Listed::Link => return Err(Fail::Link),
+            Listed::Missing => return Err(Fail::Unreadable),
+            Listed::Dir { id } if directory => id,
+            Listed::File { id } if !directory => id,
+            Listed::Dir { .. } | Listed::File { .. } => return Err(Fail::Unreadable),
+        };
+        let Some(id) = id else {
+            return Err(Fail::Unreadable);
+        };
+        let file = open_id_access(&dir, id, DELETE | FILE_READ_ATTRIBUTES)
+            .map_err(|_| Fail::Unreadable)?;
+        if is_reparse(&file) {
+            return Err(Fail::Link);
+        }
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                &info as *const FILE_DISPOSITION_INFO as *const _,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            Err(Fail::Unreadable)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn rename_out_windows(&self, steps: &[RelStep], dest: &Path) -> Result<bool, Fail> {
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
+        let (dir, dir_path, name) = self.open_parent(steps)?;
+        let id = match lookup(&dir, &dir_path, &name)? {
+            Listed::Link => return Err(Fail::Link),
+            Listed::Missing => return Err(Fail::Unreadable),
+            Listed::File { id } | Listed::Dir { id } => id,
+        };
+        let Some(id) = id else {
+            return Err(Fail::Unreadable);
+        };
+        let file = open_id_access(&dir, id, DELETE | FILE_READ_ATTRIBUTES)
+            .map_err(|_| Fail::Unreadable)?;
+        if is_reparse(&file) {
+            return Err(Fail::Link);
+        }
+        // The destination is outside the pin. Its parent is opened by path
+        // only after the pin walk has already accepted this name.
+        let Some(parent) = dest.parent() else {
+            return Err(Fail::Unreadable);
+        };
+        let Some(dest_name) = dest.file_name() else {
+            return Err(Fail::Unreadable);
+        };
+        let parent_file = open_directory(parent)?;
+        match rename_opened(&file, &parent_file, dest_name, dest, false) {
+            Ok(()) => Ok(true),
+            Err(Fail::Copy(_)) if fs::symlink_metadata(dest).is_err() => Ok(false),
+            Err(other) => Err(other),
+        }
+    }
+
+    fn open_leaf_windows(&self, steps: &[RelStep]) -> Result<File, Fail> {
+        let (dir, dir_path, name) = self.open_parent(steps)?;
+        let (id, directory) = match lookup(&dir, &dir_path, &name)? {
+            Listed::Link => return Err(Fail::Link),
+            Listed::Missing => return Err(Fail::Unreadable),
+            Listed::Dir { id } => (id, true),
+            Listed::File { id } => (id, false),
+        };
+        let Some(id) = id else {
+            return Err(Fail::Unreadable);
+        };
+        let file = open_id(&dir, id, directory).map_err(|_| Fail::Unreadable)?;
+        if is_reparse(&file) {
+            Err(Fail::Link)
+        } else {
+            Ok(file)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn temp_dir_near(near: &Path) -> io::Result<PathBuf> {
+    let parent = near.parent().unwrap_or(near);
+    for n in 0..1000u32 {
+        let path = parent.join(format!(".aifm-pindir-{}-{n}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::other("no temporary directory"))
 }
