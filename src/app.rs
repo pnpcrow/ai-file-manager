@@ -15531,30 +15531,65 @@ mod range_selection_tests {
             .clone()
     }
 
-    /// Wine's `canonicalize` keeps the `\\?\` prefix. The app stores the same
-    /// path without it. Either form is that file.
-    fn same_path_ignoring_verbatim(left: &std::path::Path, right: &std::path::Path) -> bool {
-        fn strip(path: &std::path::Path) -> std::path::PathBuf {
-            let text = path.to_string_lossy();
-            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-                return std::path::PathBuf::from(format!(r"\\{rest}"));
-            }
-            if let Some(rest) = text.strip_prefix(r"\\?\") {
-                return std::path::PathBuf::from(rest);
-            }
-            path.to_path_buf()
-        }
-        let left = strip(left);
-        let right = strip(right);
+    /// Wine's `canonicalize` keeps the `\\?\` prefix. Only that observed path
+    /// is stripped. `stored` is what the app kept, and a prefix on that side
+    /// is not the same path.
+    fn same_path_ignoring_verbatim(stored: &std::path::Path, observed: &std::path::Path) -> bool {
+        let observed = strip_verbatim_prefix(observed);
         #[cfg(windows)]
         {
-            left.to_string_lossy()
-                .eq_ignore_ascii_case(&right.to_string_lossy())
+            stored
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&observed.to_string_lossy())
         }
         #[cfg(not(windows))]
         {
-            left == right
+            stored == observed
         }
+    }
+
+    fn strip_verbatim_prefix(path: &std::path::Path) -> std::path::PathBuf {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(rest);
+        }
+        path.to_path_buf()
+    }
+
+    /// The stored path must not carry the prefix the compare is willing to
+    /// ignore on the observed side.
+    fn assert_stored_has_no_verbatim_prefix(stored: &std::path::Path) {
+        assert!(
+            !stored.to_string_lossy().starts_with(r"\\?\"),
+            "the stored path kept a verbatim prefix: {}",
+            stored.display()
+        );
+    }
+
+    #[test]
+    fn a_stored_verbatim_prefix_is_not_stripped() {
+        let plain = std::path::Path::new(r"C:\folder");
+        let prefixed = std::path::Path::new(r"\\?\C:\folder");
+        assert_stored_has_no_verbatim_prefix(plain);
+        assert!(
+            prefixed.to_string_lossy().starts_with(r"\\?\"),
+            "the fixture lost its verbatim prefix"
+        );
+        assert!(
+            same_path_ignoring_verbatim(plain, prefixed),
+            "the observed prefix was not ignored"
+        );
+        assert!(
+            !same_path_ignoring_verbatim(prefixed, prefixed),
+            "the stored verbatim prefix was stripped before compare"
+        );
+        assert!(same_path_ignoring_verbatim(
+            std::path::Path::new(r"\\server\share"),
+            std::path::Path::new(r"\\?\UNC\server\share"),
+        ));
     }
 
     fn canonical_path(path: &std::path::Path) -> std::path::PathBuf {
@@ -15625,6 +15660,7 @@ mod range_selection_tests {
             "the background menu terminal did not open a session"
         );
         let opened = latest_terminal_dir(app);
+        assert_stored_has_no_verbatim_prefix(&opened);
         assert!(
             same_path_ignoring_verbatim(&opened, &canonical_path(files_dir)),
             "the background menu terminal used {} instead of {}",
@@ -15713,6 +15749,7 @@ mod range_selection_tests {
         );
         assert_eq!(app.tty_mgr.sessions.len(), before + 1);
         let opened = latest_terminal_dir(&app);
+        assert_stored_has_no_verbatim_prefix(&opened);
         assert!(
             same_path_ignoring_verbatim(&opened, &canonical_path(&files)),
             "Shift+F10 terminal did not use the folder that holds the highlighted file: {} vs {}",
@@ -15736,6 +15773,7 @@ mod range_selection_tests {
             egui::Modifiers::NONE,
         );
         let opened = latest_terminal_dir(&app);
+        assert_stored_has_no_verbatim_prefix(&opened);
         assert!(
             same_path_ignoring_verbatim(&opened, &canonical_path(&sub)),
             "Shift+F10 terminal did not use the highlighted folder: {} vs {}",
@@ -15779,6 +15817,7 @@ mod range_selection_tests {
         );
         match &app.modal {
             ModalDialog::CreateFolder { parent_dir, .. } => {
+                assert_stored_has_no_verbatim_prefix(parent_dir);
                 assert!(
                     same_path_ignoring_verbatim(parent_dir, &canonical_path(&files)),
                     "new folder used {} instead of {}",
@@ -16189,6 +16228,7 @@ mod range_selection_tests {
             egui::Modifiers::NONE,
         );
         let opened = latest_terminal_dir(&app);
+        assert_stored_has_no_verbatim_prefix(&opened);
         assert!(
             same_path_ignoring_verbatim(&opened, &canonical_path(&sub)),
             "Shift+F10 used the first file's folder: {} vs {}",
@@ -16217,6 +16257,7 @@ mod range_selection_tests {
         });
         click_at(&mut app, &ctx, terminal_at[0], egui::Modifiers::NONE);
         let opened = latest_terminal_dir(&app);
+        assert_stored_has_no_verbatim_prefix(&opened);
         assert!(
             same_path_ignoring_verbatim(&opened, &canonical_path(&other)),
             "the right-click terminal did not use the clicked folder: {} vs {}",
@@ -16254,8 +16295,10 @@ mod range_selection_tests {
             egui::Modifiers::NONE,
         );
         assert_eq!(app.tty_mgr.sessions.len(), before + 1);
+        let opened = latest_terminal_dir(&app);
+        assert_stored_has_no_verbatim_prefix(&opened);
         assert!(
-            same_path_ignoring_verbatim(&latest_terminal_dir(&app), &canonical_path(&sub)),
+            same_path_ignoring_verbatim(&opened, &canonical_path(&sub)),
             "the row menu terminal did not use the clicked folder"
         );
         right_click_row(&mut app, &ctx, "a.txt");
@@ -16266,8 +16309,10 @@ mod range_selection_tests {
             egui::accesskit::Role::Button,
             egui::Modifiers::NONE,
         );
+        let opened = latest_terminal_dir(&app);
+        assert_stored_has_no_verbatim_prefix(&opened);
         assert!(
-            same_path_ignoring_verbatim(&latest_terminal_dir(&app), &canonical_path(&files)),
+            same_path_ignoring_verbatim(&opened, &canonical_path(&files)),
             "the row menu terminal did not use the folder that holds the clicked file"
         );
     }

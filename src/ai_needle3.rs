@@ -2928,9 +2928,12 @@ impl Needle3Engine {
     /// ordinary name.
     ///
     /// A test hook runs once here so a path can become a link after the first
-    /// check. Copy and move still look the path up again inside
-    /// `copy_path_recursive` / `move_path`, so a link created after this open
-    /// can still be followed. That remaining gap is not closed here.
+    /// check. While the pin is live, an open error other than a missing name
+    /// is unreadable and is refused the same way an lstat that cannot be read
+    /// is refused. A missing name is not a link. Copy and move still look the
+    /// path up again inside `copy_path_recursive` / `move_path`, so a link
+    /// created after this open can still be followed. That remaining gap is
+    /// not closed here.
     fn recheck_scan_write(&self, item: &ConflictItemAnalysis, dest: &Path) -> Option<PinBlock> {
         if !item.tag.is_scan() {
             return None;
@@ -2946,8 +2949,10 @@ impl Needle3Engine {
             &self.plan_pin,
             Some((id, _)) if self.modal_opener == Some(*id)
         );
-        if pinned && last_component_is_link(dest) {
-            return Some(PinBlock::ThroughLink);
+        if pinned {
+            if let Some(block) = pinned_last_open_block(dest) {
+                return Some(block);
+            }
         }
         None
     }
@@ -5827,6 +5832,9 @@ fn lstat_chain(path: &Path) -> LinkOnPath {
 /// is 0, so the open does not ask to read the target. The kernel still walks
 /// earlier components, so this does not replace `lstat`.
 fn open_last_component(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(err) = forced_last_open_error() {
+        return Err(err);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -5871,12 +5879,71 @@ fn nofollow_means_link(err: &std::io::Error) -> bool {
 }
 
 /// `true` when the last component is a symlink, junction, or other reparse
-/// point. A missing name is not a link.
+/// point. A missing name is not a link. The pinned recheck uses
+/// [`pinned_last_open_block`], which also refuses other open errors; this
+/// predicate is what the link tests call.
+#[cfg_attr(not(test), allow(dead_code))]
 fn last_component_is_link(path: &Path) -> bool {
+    matches!(classify_last_open(path), LastOpen::Link)
+}
+
+enum LastOpen {
+    Link,
+    Missing,
+    Unreadable,
+    Clear,
+}
+
+fn classify_last_open(path: &Path) -> LastOpen {
     match open_last_component(path) {
-        Err(err) if nofollow_means_link(&err) => true,
-        Ok(file) => file.metadata().is_ok_and(|meta| metadata_is_link(&meta)),
-        Err(_) => false,
+        Err(err) if nofollow_means_link(&err) => LastOpen::Link,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => LastOpen::Missing,
+        Err(_) => LastOpen::Unreadable,
+        Ok(file) => {
+            if file.metadata().is_ok_and(|meta| metadata_is_link(&meta)) {
+                LastOpen::Link
+            } else {
+                LastOpen::Clear
+            }
+        }
+    }
+}
+
+/// The no-follow open while a pin is live.
+///
+/// A missing last component is not a refusal. A link is a link. Any other
+/// open error is unreadable, which the caller records as outside the pin and
+/// does not write.
+fn pinned_last_open_block(path: &Path) -> Option<PinBlock> {
+    match classify_last_open(path) {
+        LastOpen::Link => Some(PinBlock::ThroughLink),
+        LastOpen::Missing | LastOpen::Clear => None,
+        LastOpen::Unreadable => Some(PinBlock::Outside),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCED_LAST_OPEN: std::cell::Cell<Option<std::io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The next no-follow open fails with `kind`, once, on this thread.
+#[cfg(test)]
+fn force_last_open_error(kind: std::io::ErrorKind) {
+    FORCED_LAST_OPEN.with(|slot| slot.set(Some(kind)));
+}
+
+fn forced_last_open_error() -> Option<std::io::Error> {
+    #[cfg(test)]
+    {
+        FORCED_LAST_OPEN
+            .with(|slot| slot.take())
+            .map(std::io::Error::from)
+    }
+    #[cfg(not(test))]
+    {
+        None
     }
 }
 
@@ -6645,9 +6712,11 @@ mod tests {
         fs::create_dir(&b).unwrap();
         fs::write(a.join("notes.txt"), b"a").unwrap();
         fs::write(b.join("notes.txt"), b"b").unwrap();
+        // B is first. A pin that is ignored would follow this listing and
+        // rename B, so the order cannot make the pin look like it worked.
         let entries = vec![
-            FileEntry::from_path(a.join("notes.txt")).unwrap(),
             FileEntry::from_path(b.join("notes.txt")).unwrap(),
+            FileEntry::from_path(a.join("notes.txt")).unwrap(),
         ];
         let mut engine = Needle3Engine {
             rename_mode: SmartRenameMode::SnakeCase,
@@ -6662,6 +6731,50 @@ mod tests {
             .collect();
         assert_eq!(names, vec![a.join("notes.txt")]);
         assert!(b.join("notes.txt").is_file());
+    }
+
+    /// A live pin refuses an open error that is not a missing name. NotFound
+    /// still writes. The forced error stands in for a failure between the
+    /// lstat and the open.
+    #[test]
+    fn a_pinned_open_error_other_than_not_found_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let src = folder.join("a.txt");
+        let dest = folder.join("b.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dest, b"old").unwrap();
+        let mut item = Needle3Engine::analyze_conflict(&src, &dest, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        let mut engine = Needle3Engine::default();
+        engine.pin_plan_for_test(1, folder);
+        engine.pending_conflicts = vec![item];
+        force_last_open_error(std::io::ErrorKind::PermissionDenied);
+        let _ = engine.apply_conflict_resolutions(&I18n::new(crate::config::Language::Korean));
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"old",
+            "an unreadable open was overwritten"
+        );
+        assert!(
+            engine.pending_conflicts.iter().all(|row| !row.through_link),
+            "an open error was recorded as a link"
+        );
+        assert!(
+            !engine.pending_conflicts.is_empty(),
+            "an unreadable open was applied"
+        );
+
+        let mut item = Needle3Engine::analyze_conflict(&src, &dest, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        force_last_open_error(std::io::ErrorKind::NotFound);
+        let _ = engine.apply_conflict_resolutions(&I18n::new(crate::config::Language::Korean));
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"new",
+            "a missing name was refused"
+        );
     }
 
     #[test]

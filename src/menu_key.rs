@@ -204,6 +204,31 @@ pub fn x11_retry_due(elapsed_ms: u128, pause_ms: u128) -> bool {
     elapsed_ms >= pause_ms
 }
 
+/// What a poll does with a remembered X socket failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
+pub enum X11Wait {
+    /// Not waiting. The live socket is polled.
+    Ready,
+    /// Still inside the pause. Do not dial.
+    Hold,
+    /// The pause has elapsed. Open a new socket.
+    Dial,
+}
+
+/// `waiting` is `Mode::Wait`. A frame still inside the pause holds. A frame
+/// past it dials. Any other mode is ready, even when `elapsed_ms` is short.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
+pub fn x11_wait_step(waiting: bool, elapsed_ms: u128, pause_ms: u128) -> X11Wait {
+    if !waiting {
+        X11Wait::Ready
+    } else if x11_retry_due(elapsed_ms, pause_ms) {
+        X11Wait::Dial
+    } else {
+        X11Wait::Hold
+    }
+}
+
 /// Record a window only when select is accepted, or when it was already.
 ///
 /// `already_selected` is read from the selected set at the call. Passing a
@@ -510,8 +535,8 @@ mod windows_os {
 mod x11 {
     use super::{
         x11_apply_bind, x11_autorepeat, x11_client_candidates, x11_client_list_is_usable,
-        x11_keycode_is_menu, x11_menu_transition, x11_retry_due, X11MenuEvent, X11WindowNode,
-        X11_RETRY_PAUSE_MS,
+        x11_keycode_is_menu, x11_menu_transition, x11_wait_step, X11MenuEvent, X11Wait,
+        X11WindowNode, X11_RETRY_PAUSE_MS,
     };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::collections::{HashMap, HashSet};
@@ -575,18 +600,19 @@ mod x11 {
                 Surface::X(_) => *state = Some(connect().unwrap_or_else(wait_mode)),
             }
         }
-        let waiting = match state.as_ref() {
-            Some(Mode::Wait { failed_at }) => Some(*failed_at),
-            _ => None,
+        let (waiting, elapsed) = match state.as_ref() {
+            Some(Mode::Wait { failed_at }) => (
+                true,
+                Instant::now()
+                    .saturating_duration_since(*failed_at)
+                    .as_millis(),
+            ),
+            _ => (false, 0),
         };
-        if let Some(failed_at) = waiting {
-            let elapsed = Instant::now()
-                .saturating_duration_since(failed_at)
-                .as_millis();
-            if !x11_retry_due(elapsed, X11_RETRY_PAUSE_MS) {
-                return None;
-            }
-            *state = Some(connect().unwrap_or_else(wait_mode));
+        match x11_wait_step(waiting, elapsed, X11_RETRY_PAUSE_MS) {
+            X11Wait::Hold => return None,
+            X11Wait::Dial => *state = Some(connect().unwrap_or_else(wait_mode)),
+            X11Wait::Ready => {}
         }
         let outcome = live_poll(state.as_mut()?, frame, windows);
         match outcome {
@@ -968,8 +994,9 @@ mod tests {
         windows_context_menu, windows_keydown, windows_message_is_menu_key, windows_title_was_cut,
         x11_apply_bind, x11_autorepeat, x11_client_candidates, x11_client_list_is_usable,
         x11_keycode_is_menu, x11_keysym_is_menu, x11_menu_transition, x11_property_units,
-        x11_retry_due, x11_selection_sticks, WindowsMessage, WindowsTitleChunk, X11MenuEvent,
-        X11WindowNode, CONTEXT_MENU_KEYBOARD_COORD, VK_APPS, X11_RETRY_PAUSE_MS, XK_MENU,
+        x11_retry_due, x11_selection_sticks, x11_wait_step, WindowsMessage, WindowsTitleChunk,
+        X11MenuEvent, X11Wait, X11WindowNode, CONTEXT_MENU_KEYBOARD_COORD, VK_APPS,
+        X11_RETRY_PAUSE_MS, XK_MENU,
     };
 
     #[test]
@@ -1105,6 +1132,13 @@ mod tests {
         assert!(!x11_retry_due(X11_RETRY_PAUSE_MS - 1, X11_RETRY_PAUSE_MS));
         assert!(x11_retry_due(X11_RETRY_PAUSE_MS, X11_RETRY_PAUSE_MS));
         assert!(x11_retry_due(X11_RETRY_PAUSE_MS + 1, X11_RETRY_PAUSE_MS));
+        let pause = X11_RETRY_PAUSE_MS;
+        assert_eq!(x11_wait_step(false, 0, pause), X11Wait::Ready);
+        assert_eq!(x11_wait_step(false, pause, pause), X11Wait::Ready);
+        assert_eq!(x11_wait_step(true, 0, pause), X11Wait::Hold);
+        assert_eq!(x11_wait_step(true, pause - 1, pause), X11Wait::Hold);
+        assert_eq!(x11_wait_step(true, pause, pause), X11Wait::Dial);
+        assert_eq!(x11_wait_step(true, pause + 1, pause), X11Wait::Dial);
     }
 
     #[test]
