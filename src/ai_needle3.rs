@@ -2930,17 +2930,16 @@ impl Needle3Engine {
     /// A test hook runs once here so a path can become a link after the first
     /// check. While the pin is live, an open error other than a missing name
     /// is unreadable and is refused the same way an lstat that cannot be read
-    /// is refused. A missing name is not a link. Copy and move still look the
-    /// path up again inside `copy_path_recursive` / `move_path`, so a link
-    /// created after this open can still be followed. That remaining gap is
-    /// not closed here.
-    fn recheck_scan_write(&self, item: &ConflictItemAnalysis, dest: &Path) -> Option<PinBlock> {
+    /// is refused. A missing name is not a link. A clear pin also keeps the
+    /// pin directory open. The copy or move then walks from that handle and
+    /// does not look the destination up from the root again.
+    fn recheck_scan_write(&self, item: &ConflictItemAnalysis, dest: &Path) -> Recheck {
         if !item.tag.is_scan() {
-            return None;
+            return Recheck::Plain;
         }
         take_scan_write_recheck();
         if let Some(block) = self.scan_overwrite_block(item) {
-            return Some(block);
+            return Recheck::Refuse(block);
         }
         // Without a live pin, a symlink destination is still replaced as a
         // link (the copy does not follow it). The no-follow open is only the
@@ -2949,12 +2948,31 @@ impl Needle3Engine {
             &self.plan_pin,
             Some((id, _)) if self.modal_opener == Some(*id)
         );
-        if pinned {
-            if let Some(block) = pinned_last_open_block(dest) {
-                return Some(block);
-            }
+        if !pinned {
+            return Recheck::Plain;
         }
-        None
+        if let Some(block) = pinned_last_open_block(dest) {
+            return Recheck::Refuse(block);
+        }
+        let Some((_, folder)) = &self.plan_pin else {
+            return Recheck::Plain;
+        };
+        let Some(steps) = steps_after_pin(folder, dest) else {
+            return Recheck::Refuse(PinBlock::Outside);
+        };
+        let steps = steps
+            .into_iter()
+            .map(|step| match step {
+                PinStep::Dot => crate::pinned_write::RelStep::Dot,
+                PinStep::DotDot => crate::pinned_write::RelStep::Up,
+                PinStep::Name(name) => crate::pinned_write::RelStep::Name(name),
+            })
+            .collect();
+        match crate::pinned_write::PinnedWrite::open(folder, dest, steps) {
+            Ok(write) => Recheck::Pinned(write),
+            Err(crate::pinned_write::Fail::Link) => Recheck::Refuse(PinBlock::ThroughLink),
+            Err(_) => Recheck::Refuse(PinBlock::Outside),
+        }
     }
 
     fn notice_overwrite_left_alone(&mut self, i18n: &I18n) {
@@ -3074,28 +3092,20 @@ impl Needle3Engine {
                     resolved += 1;
                 }
                 ConflictDecision::OverwriteWithSource => {
-                    if let Some(block) = self.recheck_scan_write(&item, &item.dest_path) {
-                        match block {
-                            PinBlock::ThroughLink => {
-                                refused_link += 1;
-                                item.through_link = true;
-                            }
-                            PinBlock::Outside => {
-                                refused_pin += 1;
-                                item.through_link = false;
-                            }
-                        }
-                        put_back.push(item);
-                        continue;
-                    }
-                    let res = if item.is_move_op {
-                        move_path(&item.source_path, &item.dest_path)
-                    } else {
-                        copy_path_recursive(&item.source_path, &item.dest_path).map(|_| ())
-                    };
-                    match res {
+                    let recheck = self.recheck_scan_write(&item, &item.dest_path);
+                    match transfer_checked(
+                        &item.source_path,
+                        &item.dest_path,
+                        item.is_move_op,
+                        recheck,
+                    ) {
                         Ok(()) => resolved += 1,
-                        Err(err) => {
+                        Err(TransferErr::Block(block)) => {
+                            record_pin_block(&mut item, block, &mut refused_pin, &mut refused_link);
+                            put_back.push(item);
+                            continue;
+                        }
+                        Err(TransferErr::Copy(err)) => {
                             failures.push((item.file_name.clone(), err.clone()));
                             failed_names.push(conflict_failure_name(
                                 i18n,
@@ -3121,28 +3131,16 @@ impl Needle3Engine {
                             continue;
                         }
                     };
-                    if let Some(block) = self.recheck_scan_write(&item, &unique_dst) {
-                        match block {
-                            PinBlock::ThroughLink => {
-                                refused_link += 1;
-                                item.through_link = true;
-                            }
-                            PinBlock::Outside => {
-                                refused_pin += 1;
-                                item.through_link = false;
-                            }
-                        }
-                        put_back.push(item);
-                        continue;
-                    }
-                    let res = if item.is_move_op {
-                        move_path(&item.source_path, &unique_dst)
-                    } else {
-                        copy_path_recursive(&item.source_path, &unique_dst).map(|_| ())
-                    };
-                    match res {
+                    let recheck = self.recheck_scan_write(&item, &unique_dst);
+                    match transfer_checked(&item.source_path, &unique_dst, item.is_move_op, recheck)
+                    {
                         Ok(()) => resolved += 1,
-                        Err(err) => {
+                        Err(TransferErr::Block(block)) => {
+                            record_pin_block(&mut item, block, &mut refused_pin, &mut refused_link);
+                            put_back.push(item);
+                            continue;
+                        }
+                        Err(TransferErr::Copy(err)) => {
                             failures.push((item.file_name.clone(), err.clone()));
                             failed_names.push(conflict_failure_name(
                                 i18n,
@@ -3253,19 +3251,15 @@ impl Needle3Engine {
                 put_back.push(item);
                 continue;
             }
-            if let Some(block) = self.recheck_scan_write(&item, &item.dest_path) {
-                match block {
-                    PinBlock::ThroughLink => {
-                        refused_link += 1;
-                        item.through_link = true;
-                    }
-                    PinBlock::Outside => {
-                        refused_pin += 1;
-                        item.through_link = false;
-                    }
+            match self.recheck_scan_write(&item, &item.dest_path) {
+                Recheck::Refuse(block) => {
+                    record_pin_block(&mut item, block, &mut refused_pin, &mut refused_link);
+                    put_back.push(item);
+                    continue;
                 }
-                put_back.push(item);
-                continue;
+                // Resolve-for-me parks and places through its own book, not
+                // through `copy_path_recursive` / `move_path`.
+                Recheck::Plain | Recheck::Pinned(_) => {}
             }
             match conflict_blocks_auto(&item) {
                 Some(ConflictSkip::Changed) => {
@@ -5696,6 +5690,63 @@ enum PinBlock {
     ThroughLink,
 }
 
+/// What the scan recheck allows the following copy or move to do.
+enum Recheck {
+    /// Pin or link refusal. Nothing is written.
+    Refuse(PinBlock),
+    /// No live pin. The existing path copy replaces a link itself.
+    Plain,
+    /// The pin directory is already open. Write from that handle.
+    Pinned(crate::pinned_write::PinnedWrite),
+}
+
+fn record_pin_block(
+    item: &mut ConflictItemAnalysis,
+    block: PinBlock,
+    refused_pin: &mut usize,
+    refused_link: &mut usize,
+) {
+    match block {
+        PinBlock::ThroughLink => {
+            *refused_link += 1;
+            item.through_link = true;
+        }
+        PinBlock::Outside => {
+            *refused_pin += 1;
+            item.through_link = false;
+        }
+    }
+}
+
+fn transfer_checked(
+    source: &Path,
+    dest: &Path,
+    is_move: bool,
+    recheck: Recheck,
+) -> Result<(), TransferErr> {
+    match recheck {
+        Recheck::Refuse(block) => Err(TransferErr::Block(block)),
+        Recheck::Plain => {
+            let copied = if is_move {
+                move_path(source, dest)
+            } else {
+                copy_path_recursive(source, dest).map(|_| ())
+            };
+            copied.map_err(TransferErr::Copy)
+        }
+        Recheck::Pinned(write) => write.commit(source, is_move).map_err(|err| match err {
+            crate::pinned_write::Fail::Link => TransferErr::Block(PinBlock::ThroughLink),
+            crate::pinned_write::Fail::Unreadable => TransferErr::Block(PinBlock::Outside),
+            crate::pinned_write::Fail::Copy(err) => TransferErr::Copy(err),
+        }),
+    }
+}
+
+enum TransferErr {
+    Block(PinBlock),
+    Copy(crate::fs_engine::CopyReport),
+}
+
 /// What `lstat` found between the pin and the destination.
 enum LinkOnPath {
     /// No link, and every component except a missing final name could be stated.
@@ -6775,6 +6826,83 @@ mod tests {
             b"new",
             "a missing name was refused"
         );
+    }
+
+    /// After the recheck, a link planted on an earlier component must not be
+    /// followed. Copy and move both leave the file outside the pin alone.
+    #[test]
+    fn a_link_planted_after_recheck_does_not_leave_the_pin() {
+        thread_local! {
+            static PLANT: std::cell::RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            PLANT.with(|slot| {
+                let (sub, outside) = slot.borrow().clone().expect("plant paths");
+                let real = sub.parent().unwrap().join("sub-real");
+                fs::rename(&sub, &real).unwrap();
+                assert!(
+                    make_dir_link(&outside, &sub),
+                    "the earlier component could not be replaced with a link"
+                );
+            });
+        }
+        for is_move in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let pin = dir.path().join("pin");
+            let sub = pin.join("sub");
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&sub).unwrap();
+            fs::create_dir(&outside).unwrap();
+            let src = pin.join("a.txt");
+            let dest = sub.join("b.txt");
+            let escaped = outside.join("b.txt");
+            fs::write(&src, b"new").unwrap();
+            fs::write(&dest, b"old").unwrap();
+            fs::write(&escaped, b"safe").unwrap();
+            let probe = dir.path().join("probe-link");
+            if !make_dir_link(&outside, &probe) {
+                let _ = fs::rename(pin.join("sub-real"), &sub);
+                eprintln!("skipped: a directory link could not be planted");
+                return;
+            }
+            let visible = fs::symlink_metadata(&probe).is_ok_and(|meta| {
+                meta.file_type().is_symlink() || {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        (meta.file_attributes() & 0x400) != 0
+                    }
+                    #[cfg(not(windows))]
+                    false
+                }
+            });
+            let _ = fs::remove_file(&probe);
+            if !visible {
+                eprintln!("skipped: the planted directory link was not visible");
+                return;
+            }
+            let mut item = Needle3Engine::analyze_conflict(&src, &dest, is_move, true);
+            item.chosen_decision = ConflictDecision::OverwriteWithSource;
+            let mut engine = Needle3Engine::default();
+            engine.pin_plan_for_test(1, &pin);
+            engine.pending_conflicts = vec![item];
+            PLANT.with(|slot| slot.replace(Some((sub.clone(), outside.clone()))));
+            crate::pinned_write::arm_pinned_write_gap(plant);
+            let _ = engine.apply_conflict_resolutions(&I18n::new(crate::config::Language::Korean));
+            assert_eq!(
+                fs::read(&escaped).unwrap(),
+                b"safe",
+                "the {} followed the link",
+                if is_move { "move" } else { "copy" }
+            );
+            assert!(
+                engine.pending_conflicts.iter().any(|row| row.through_link),
+                "the planted link was not refused"
+            );
+            let real = pin.join("sub-real").join("b.txt");
+            assert_eq!(fs::read(&real).unwrap(), b"old");
+        }
     }
 
     #[test]
