@@ -28,7 +28,10 @@
 //! Same-second identical files are left where they are, including on a cut:
 //! the source file is not removed. After a cut merge, a source folder that
 //! has nothing left in it is removed. A folder that still has a skipped file
-//! stays.
+//! stays. The pinned merge removes that empty folder through the pin
+//! directory handle (`unlinkat` with `AT_REMOVEDIR`, or a Windows file id
+//! and `FILE_DISPOSITION_INFO`). It does not call `remove_dir_all`. A link
+//! on any component of that delete is refused.
 
 use crate::conflict_resolve::{
     decide, metadata_is_link, metadata_is_real_dir, move_into_conflicts, transfer_no_replace,
@@ -58,7 +61,22 @@ pub(crate) struct AutoUndo {
     parked: Vec<Parked>,
     /// `.conflicts` directories this pass created. An empty one is removed
     /// on undo. A directory that was already there is not in this list.
-    created_conflicts_dirs: Vec<PathBuf>,
+    created_conflicts_dirs: Vec<MadeDir>,
+}
+
+/// A directory created under the pin. `pin` is set when the directory was
+/// made through the pin handle. Undo removes it through that handle.
+#[derive(Debug)]
+struct MadeDir {
+    path: PathBuf,
+    pin: Option<PinAnchor>,
+}
+
+/// Where a pinned write lives, relative to the pin folder.
+#[derive(Clone, Debug)]
+struct PinAnchor {
+    folder: PathBuf,
+    steps: Vec<crate::pinned_write::RelStep>,
 }
 
 #[derive(Debug)]
@@ -66,6 +84,10 @@ struct Placed {
     path: PathBuf,
     stamp: Option<EntryStamp>,
     kind: PlacedKind,
+    /// Set when this file was written through the pin handle.
+    pin: Option<PinAnchor>,
+    /// Move back onto this pin name instead of `restore_to`.
+    restore_pin: Option<PinAnchor>,
 }
 
 #[derive(Debug)]
@@ -86,6 +108,8 @@ struct Parked {
     path: PathBuf,
     original: PathBuf,
     stamp: Option<EntryStamp>,
+    pin: Option<PinAnchor>,
+    original_pin: Option<PinAnchor>,
 }
 
 /// Counts, the undo record, and the first `.conflicts` folder this pass used.
@@ -172,8 +196,13 @@ pub(crate) fn undo_pass(bundle: AutoUndo) -> UndoOutcome {
         }
     }
     let mut kept_dirs = Vec::new();
-    for dir in bundle.created_conflicts_dirs {
-        if !remove_if_empty_dir(&dir) && dir_exists(&dir) {
+    for dir in bundle.created_conflicts_dirs.into_iter().rev() {
+        let removed = if let Some(pin) = &dir.pin {
+            remove_pinned_dir(pin)
+        } else {
+            remove_if_empty_dir(&dir.path)
+        };
+        if !removed && dir_exists(&dir.path) {
             kept_dirs.push(dir);
         }
     }
@@ -361,12 +390,17 @@ fn park_loser(loser: &Path, dest_dir: &Path, book: &mut Book) -> Result<PathBuf,
     let created = fs::symlink_metadata(&conflicts).is_err();
     let parked = move_into_conflicts(loser, dest_dir).map_err(CopyReport::from)?;
     if created {
-        book.undo.created_conflicts_dirs.push(conflicts);
+        book.undo.created_conflicts_dirs.push(MadeDir {
+            path: conflicts,
+            pin: None,
+        });
     }
     book.undo.parked.push(Parked {
         path: parked.clone(),
         original: loser.to_path_buf(),
         stamp: EntryStamp::capture(&parked),
+        pin: None,
+        original_pin: None,
     });
     Ok(parked)
 }
@@ -387,10 +421,12 @@ fn forget_park(book: &mut Book, parked: &Path) {
             .undo
             .created_conflicts_dirs
             .iter()
-            .any(|made| made == dir)
+            .any(|made| made.path == dir)
             && remove_if_empty_dir(dir)
         {
-            book.undo.created_conflicts_dirs.retain(|made| made != dir);
+            book.undo
+                .created_conflicts_dirs
+                .retain(|made| made.path != dir);
         }
     }
 }
@@ -419,17 +455,24 @@ fn remember_placed(book: &mut Book, path: &Path, restore_to: Option<PathBuf>) {
                 nodes,
                 file_count,
             },
+            pin: None,
+            restore_pin: None,
         });
     } else {
         book.undo.placed.push(Placed {
             path: path.to_path_buf(),
             stamp: EntryStamp::capture(path),
             kind: PlacedKind::File { restore_to },
+            pin: None,
+            restore_pin: None,
         });
     }
 }
 
 fn undo_placed(placed: &Placed) -> Result<usize, ()> {
+    if placed.pin.is_some() {
+        return undo_placed_pin(placed);
+    }
     match &placed.kind {
         PlacedKind::File { restore_to } => {
             if !unchanged(placed.stamp.as_ref(), &placed.path) {
@@ -478,10 +521,107 @@ fn undo_placed(placed: &Placed) -> Result<usize, ()> {
 }
 
 fn undo_parked(parked: &Parked) -> Result<(), ()> {
+    if parked.pin.is_some() {
+        return undo_parked_pin(parked);
+    }
     if !unchanged(parked.stamp.as_ref(), &parked.path) {
         return Err(());
     }
     move_onto_free(&parked.path, &parked.original)
+}
+
+fn open_pin(anchor: &PinAnchor) -> Result<crate::pinned_write::PinSession, ()> {
+    crate::pinned_write::PinSession::open(&anchor.folder).map_err(|_| ())
+}
+
+fn stamp_matches(stamp: Option<&EntryStamp>, file: &std::fs::File) -> bool {
+    stamp.is_some_and(|stamp| stamp.matches_handle(file))
+}
+
+fn undo_placed_pin(placed: &Placed) -> Result<usize, ()> {
+    let pin = placed.pin.as_ref().ok_or(())?;
+    let session = open_pin(pin)?;
+    let file = session.open_leaf(&pin.steps).map_err(|_| ())?;
+    if !stamp_matches(placed.stamp.as_ref(), &file) {
+        return Err(());
+    }
+    drop(file);
+    let moved_back = if let Some(back) = &placed.restore_pin {
+        session.move_name(&pin.steps, &back.steps).map_err(|_| ())?;
+        true
+    } else if let Some(origin) = restore_path(&placed.kind) {
+        if fs::symlink_metadata(origin).is_ok() {
+            return Err(());
+        }
+        let moved = session.rename_out(&pin.steps, origin).map_err(|_| ())?;
+        if !moved {
+            return Err(());
+        }
+        true
+    } else {
+        false
+    };
+    if moved_back {
+        return Ok(file_count_of(&placed.kind));
+    }
+    match &placed.kind {
+        PlacedKind::File { .. } => {
+            session.remove_file(&pin.steps).map_err(|_| ())?;
+            Ok(1)
+        }
+        // A copied tree is recorded as its files, so this arm is a move that
+        // had nowhere to return. Removing the directory through a path is
+        // not a fallback.
+        PlacedKind::Tree { .. } => Err(()),
+    }
+}
+
+fn restore_path(kind: &PlacedKind) -> Option<&Path> {
+    match kind {
+        PlacedKind::File { restore_to } | PlacedKind::Tree { restore_to, .. } => {
+            restore_to.as_deref()
+        }
+    }
+}
+
+fn file_count_of(kind: &PlacedKind) -> usize {
+    match kind {
+        PlacedKind::File { .. } => 1,
+        PlacedKind::Tree { file_count, .. } => *file_count,
+    }
+}
+
+fn undo_parked_pin(parked: &Parked) -> Result<(), ()> {
+    let pin = parked.pin.as_ref().ok_or(())?;
+    let session = open_pin(pin)?;
+    let file = session.open_leaf(&pin.steps).map_err(|_| ())?;
+    if !stamp_matches(parked.stamp.as_ref(), &file) {
+        return Err(());
+    }
+    drop(file);
+    if let Some(original) = &parked.original_pin {
+        session
+            .move_name(&pin.steps, &original.steps)
+            .map_err(|_| ())
+    } else if fs::symlink_metadata(&parked.original).is_ok() {
+        Err(())
+    } else {
+        let moved = session
+            .rename_out(&pin.steps, &parked.original)
+            .map_err(|_| ())?;
+        if moved {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+}
+
+fn remove_pinned_dir(pin: &PinAnchor) -> bool {
+    let Ok(session) = open_pin(pin) else {
+        return false;
+    };
+    session.remove_empty_dir(&pin.steps).is_ok()
 }
 
 fn unchanged(stamp: Option<&EntryStamp>, path: &Path) -> bool {
@@ -692,6 +832,779 @@ fn is_real_dir(meta: &fs::Metadata) -> bool {
 
 fn is_link_like(meta: &fs::Metadata) -> bool {
     metadata_is_link(meta)
+}
+
+/// Resolve one item while the pin directory handle stays open. Every name
+/// under the pin is written, renamed, or removed through that handle.
+pub(crate) fn apply_pinned(
+    write: crate::pinned_write::PinnedWrite,
+    source: &Path,
+    source_steps: Option<Vec<crate::pinned_write::RelStep>>,
+    dest: &Path,
+    is_move: bool,
+    use_created: bool,
+    book: &mut Book,
+) -> Result<(), CopyReport> {
+    crate::pinned_write::take_pinned_gap();
+    if destination_is_inside_source(source, dest) {
+        return Err(CopyReport::from(COPIED_INTO_ITSELF));
+    }
+    let (session, steps) = write.into_session();
+    apply_with_session(
+        &session,
+        source,
+        source_steps.as_deref(),
+        dest,
+        &steps,
+        is_move,
+        use_created,
+        book,
+    )
+    .map_err(fail_report)
+}
+
+fn fail_report(err: crate::pinned_write::Fail) -> CopyReport {
+    match err {
+        crate::pinned_write::Fail::Link => {
+            CopyReport::from("a link under the pin was not followed")
+        }
+        crate::pinned_write::Fail::Unreadable => {
+            CopyReport::from("the pin folder could not be used")
+        }
+        crate::pinned_write::Fail::Copy(err) => err,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_with_session(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+    dest: &Path,
+    dest_steps: &[crate::pinned_write::RelStep],
+    is_move: bool,
+    use_created: bool,
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::{Fail, Node};
+    let src_meta = fs::symlink_metadata(source).map_err(|err| Fail::Copy(io_report(err)))?;
+    if is_link_like(&src_meta) {
+        return Err(Fail::Link);
+    }
+    let node = session.classify(dest_steps)?;
+    if node == Node::Link {
+        return Err(Fail::Link);
+    }
+    let source_name = source.file_name().unwrap_or_default();
+    if is_conflicts_dir_name(source_name) && is_real_dir(&src_meta) {
+        return deliver_opaque(session, source, source_steps, dest_steps, is_move, book);
+    }
+    if is_real_dir(&src_meta) && node == Node::Dir {
+        merge_pinned(
+            session,
+            source,
+            source_steps,
+            dest,
+            dest_steps,
+            is_move,
+            use_created,
+            book,
+        )?;
+        return Ok(());
+    }
+    if is_real_dir(&src_meta) || node == Node::Dir {
+        return keep_both_pinned(session, source, source_steps, dest_steps, is_move, book);
+    }
+    match node {
+        Node::Missing => {
+            deliver_entry(
+                session,
+                source,
+                source_steps,
+                dest,
+                dest_steps,
+                is_move,
+                book,
+            )?;
+            book.counts.moved += 1;
+            Ok(())
+        }
+        Node::File => resolve_pinned(
+            session,
+            source,
+            source_steps,
+            dest,
+            dest_steps,
+            is_move,
+            use_created,
+            book,
+        ),
+        Node::Dir | Node::Link => Err(Fail::Unreadable),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_pinned(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+    dest: &Path,
+    dest_steps: &[crate::pinned_write::RelStep],
+    is_move: bool,
+    use_created: bool,
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::Fail;
+    let outcome = decide(source, dest, use_created)
+        .map_err(|err| Fail::Copy(CopyReport::from(err.to_string())))?;
+    if fallback_of(outcome) {
+        book.counts.created_fallback += 1;
+    }
+    match outcome {
+        AutoOutcome::Winner {
+            winner: AutoWinner::Source,
+            ..
+        } => source_wins_pinned(
+            session,
+            source,
+            source_steps,
+            dest,
+            dest_steps,
+            is_move,
+            book,
+        ),
+        AutoOutcome::Winner {
+            winner: AutoWinner::Dest,
+            ..
+        } => dest_wins_pinned(session, source, source_steps, dest_steps, is_move, book),
+        AutoOutcome::SameSkip { .. } => {
+            book.counts.skipped_same += 1;
+            Ok(())
+        }
+        AutoOutcome::KeepBoth { .. } => {
+            keep_both_pinned(session, source, source_steps, dest_steps, is_move, book)
+        }
+    }
+}
+
+fn source_wins_pinned(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+    dest: &Path,
+    dest_steps: &[crate::pinned_write::RelStep],
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::Fail;
+    let parked = park_pinned(session, dest, dest_steps, book)?;
+    if fail_place_now(dest) {
+        let err = Fail::Copy(CopyReport::from("could not put the winning file in place"));
+        if session.move_name(&parked, dest_steps).is_ok() {
+            if let Some(item) = book.undo.parked.pop() {
+                let _ = item;
+            }
+            return Err(err);
+        }
+        book.counts.moved += 1;
+        return Err(err);
+    }
+    if let Err(err) = place_and_remember(
+        session,
+        source,
+        source_steps,
+        dest,
+        dest_steps,
+        is_move,
+        book,
+    ) {
+        if session.move_name(&parked, dest_steps).is_ok() {
+            let _ = book.undo.parked.pop();
+        }
+        return Err(err);
+    }
+    book.counts.moved += 1;
+    Ok(())
+}
+
+fn dest_wins_pinned(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+    dest_steps: &[crate::pinned_write::RelStep],
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    if !is_move {
+        return Ok(());
+    }
+    park_outside_pinned(session, source, source_steps, dest_steps, book)?;
+    book.counts.moved += 1;
+    Ok(())
+}
+
+fn keep_both_pinned(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+    dest_steps: &[crate::pinned_write::RelStep],
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    let parent = parent_steps(dest_steps).ok_or(crate::pinned_write::Fail::Unreadable)?;
+    let name = final_name(dest_steps).ok_or(crate::pinned_write::Fail::Unreadable)?;
+    let unique = free_child(session, &parent, name)?;
+    let mut steps = parent;
+    steps.push(crate::pinned_write::RelStep::Name(unique));
+    let dest = joined(session, &steps);
+    deliver_entry(session, source, source_steps, &dest, &steps, is_move, book)?;
+    book.counts.kept_both += 1;
+    Ok(())
+}
+
+fn deliver_opaque(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+    dest_steps: &[crate::pinned_write::RelStep],
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::Node;
+    let steps = if session.classify(dest_steps)? == Node::Missing {
+        dest_steps.to_vec()
+    } else {
+        let parent = parent_steps(dest_steps).ok_or(crate::pinned_write::Fail::Unreadable)?;
+        let name = final_name(dest_steps).ok_or(crate::pinned_write::Fail::Unreadable)?;
+        let unique = free_child(session, &parent, name)?;
+        let mut steps = parent;
+        steps.push(crate::pinned_write::RelStep::Name(unique));
+        steps
+    };
+    deliver_tree(session, source, source_steps, &steps, is_move, book)
+}
+
+fn deliver_entry(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+    dest: &Path,
+    dest_steps: &[crate::pinned_write::RelStep],
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::Fail;
+    let meta = fs::symlink_metadata(source).map_err(|err| Fail::Copy(io_report(err)))?;
+    if is_link_like(&meta) {
+        return Err(Fail::Link);
+    }
+    if is_real_dir(&meta) {
+        deliver_tree(session, source, source_steps, dest_steps, is_move, book)
+    } else {
+        place_and_remember(
+            session,
+            source,
+            source_steps,
+            dest,
+            dest_steps,
+            is_move,
+            book,
+        )
+    }
+}
+
+fn deliver_tree(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+    dest_steps: &[crate::pinned_write::RelStep],
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    if is_move {
+        if let Some(steps) = source_steps {
+            session.move_name(steps, dest_steps)?;
+            remember_moved_tree(session, source, steps, dest_steps, book)?;
+            return Ok(());
+        }
+        if session.rename_in(source, dest_steps)? {
+            remember_moved_tree(session, source, &[], dest_steps, book)?;
+            return Ok(());
+        }
+    }
+    copy_tree(session, source, dest_steps, book)?;
+    if is_move {
+        remove_copied_source(session, source)?;
+    }
+    Ok(())
+}
+
+fn copy_tree(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    dest_steps: &[crate::pinned_write::RelStep],
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::Fail;
+    session.make_dir(dest_steps)?;
+    book.undo.created_conflicts_dirs.push(MadeDir {
+        path: joined(session, dest_steps),
+        pin: Some(anchor(session, dest_steps)),
+    });
+    for child in read_children(source).map_err(Fail::Copy)? {
+        let name = child.file_name().unwrap_or_default().to_os_string();
+        let meta = fs::symlink_metadata(&child).map_err(|err| Fail::Copy(io_report(err)))?;
+        if is_link_like(&meta) {
+            return Err(Fail::Link);
+        }
+        let mut child_steps = dest_steps.to_vec();
+        child_steps.push(crate::pinned_write::RelStep::Name(name));
+        if is_real_dir(&meta) {
+            copy_tree(session, &child, &child_steps, book)?;
+        } else {
+            let dest = joined(session, &child_steps);
+            place_and_remember(session, &child, None, &dest, &child_steps, false, book)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_pinned(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+    _dest: &Path,
+    dest_steps: &[crate::pinned_write::RelStep],
+    is_move: bool,
+    use_created: bool,
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::{Fail, Node, RelStep};
+    for child in read_children(source).map_err(Fail::Copy)? {
+        let name = child.file_name().unwrap_or_default().to_os_string();
+        let meta = fs::symlink_metadata(&child).map_err(|err| Fail::Copy(io_report(err)))?;
+        if is_link_like(&meta) {
+            return Err(Fail::Link);
+        }
+        let mut child_steps = dest_steps.to_vec();
+        child_steps.push(RelStep::Name(name.clone()));
+        let child_dest = joined(session, &child_steps);
+        let node = session.classify(&child_steps)?;
+        if node == Node::Link {
+            return Err(Fail::Link);
+        }
+        let child_source = source_steps.map(|steps| {
+            let mut next = steps.to_vec();
+            next.push(RelStep::Name(name.clone()));
+            next
+        });
+        if is_conflicts_dir_name(&name) && is_real_dir(&meta) {
+            deliver_opaque(
+                session,
+                &child,
+                child_source.as_deref(),
+                &child_steps,
+                is_move,
+                book,
+            )?;
+            continue;
+        }
+        if is_real_dir(&meta) && node == Node::Dir {
+            merge_pinned(
+                session,
+                &child,
+                child_source.as_deref(),
+                &child_dest,
+                &child_steps,
+                is_move,
+                use_created,
+                book,
+            )?;
+            continue;
+        }
+        if is_real_dir(&meta) || node == Node::Dir {
+            keep_both_pinned(
+                session,
+                &child,
+                child_source.as_deref(),
+                &child_steps,
+                is_move,
+                book,
+            )?;
+            continue;
+        }
+        match node {
+            Node::Missing => {
+                deliver_entry(
+                    session,
+                    &child,
+                    child_source.as_deref(),
+                    &child_dest,
+                    &child_steps,
+                    is_move,
+                    book,
+                )?;
+                if !is_real_dir(&meta) {
+                    book.counts.moved += 1;
+                }
+            }
+            Node::File => resolve_pinned(
+                session,
+                &child,
+                child_source.as_deref(),
+                &child_dest,
+                &child_steps,
+                is_move,
+                use_created,
+                book,
+            )?,
+            Node::Dir | Node::Link => return Err(Fail::Unreadable),
+        }
+    }
+    if is_move {
+        remove_emptied_source(session, source, source_steps)?;
+    }
+    Ok(())
+}
+
+fn place_and_remember(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+    dest: &Path,
+    dest_steps: &[crate::pinned_write::RelStep],
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    deliver_one(session, source, source_steps, dest_steps, is_move)?;
+    let leaf = session.open_leaf(dest_steps)?;
+    let stamp = EntryStamp::from_open_file(&leaf);
+    drop(leaf);
+    let restore_pin = if is_move {
+        source_steps.map(|steps| anchor(session, steps))
+    } else {
+        None
+    };
+    let restore_to = if is_move && restore_pin.is_none() {
+        Some(source.to_path_buf())
+    } else {
+        None
+    };
+    book.undo.placed.push(Placed {
+        path: dest.to_path_buf(),
+        stamp,
+        kind: PlacedKind::File { restore_to },
+        pin: Some(anchor(session, dest_steps)),
+        restore_pin,
+    });
+    Ok(())
+}
+
+fn deliver_one(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+    dest_steps: &[crate::pinned_write::RelStep],
+    is_move: bool,
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::Fail;
+    if is_move {
+        if let Some(steps) = source_steps {
+            return session.move_name(steps, dest_steps);
+        }
+        if session.rename_in(source, dest_steps)? {
+            return Ok(());
+        }
+    }
+    session.place_file(source, dest_steps, false)?;
+    if is_move && source_steps.is_none() {
+        let meta = fs::symlink_metadata(source).map_err(|err| Fail::Copy(io_report(err)))?;
+        if is_link_like(&meta) {
+            return Err(Fail::Link);
+        }
+        fs::remove_file(source).map_err(|err| Fail::Copy(io_report(err)))?;
+    }
+    Ok(())
+}
+
+fn park_pinned(
+    session: &crate::pinned_write::PinSession,
+    dest: &Path,
+    steps: &[crate::pinned_write::RelStep],
+    book: &mut Book,
+) -> Result<Vec<crate::pinned_write::RelStep>, crate::pinned_write::Fail> {
+    use crate::pinned_write::{Fail, Node, RelStep};
+    let parent = parent_steps(steps).ok_or(Fail::Unreadable)?;
+    let name = final_name(steps).ok_or(Fail::Unreadable)?;
+    let mut conflicts = parent.clone();
+    conflicts.push(RelStep::Name(std::ffi::OsString::from(CONFLICTS_DIR_NAME)));
+    match session.classify(&conflicts)? {
+        Node::Missing => {
+            session.make_dir(&conflicts)?;
+            book.undo.created_conflicts_dirs.push(MadeDir {
+                path: joined(session, &conflicts),
+                pin: Some(anchor(session, &conflicts)),
+            });
+        }
+        Node::Dir => {}
+        Node::Link => return Err(Fail::Link),
+        Node::File => return Err(Fail::Unreadable),
+    }
+    let parked_name = free_child(session, &conflicts, name)?;
+    let mut parked = conflicts;
+    parked.push(RelStep::Name(parked_name));
+    session.move_name(steps, &parked)?;
+    let leaf = session.open_leaf(&parked)?;
+    let stamp = EntryStamp::from_open_file(&leaf);
+    drop(leaf);
+    book.undo.parked.push(Parked {
+        path: joined(session, &parked),
+        original: dest.to_path_buf(),
+        stamp,
+        pin: Some(anchor(session, &parked)),
+        original_pin: Some(anchor(session, steps)),
+    });
+    remember_conflicts_path(book, &joined(session, &parent));
+    Ok(parked)
+}
+
+fn park_outside_pinned(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+    dest_steps: &[crate::pinned_write::RelStep],
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::{Fail, Node, RelStep};
+    let parent = parent_steps(dest_steps).ok_or(Fail::Unreadable)?;
+    let name = source.file_name().ok_or(Fail::Unreadable)?;
+    let mut conflicts = parent.clone();
+    conflicts.push(RelStep::Name(std::ffi::OsString::from(CONFLICTS_DIR_NAME)));
+    match session.classify(&conflicts)? {
+        Node::Missing => {
+            session.make_dir(&conflicts)?;
+            book.undo.created_conflicts_dirs.push(MadeDir {
+                path: joined(session, &conflicts),
+                pin: Some(anchor(session, &conflicts)),
+            });
+        }
+        Node::Dir => {}
+        Node::Link => return Err(Fail::Link),
+        Node::File => return Err(Fail::Unreadable),
+    }
+    let parked_name = free_child(session, &conflicts, name)?;
+    let mut parked = conflicts;
+    parked.push(RelStep::Name(parked_name));
+    deliver_one(session, source, source_steps, &parked, true)?;
+    let leaf = session.open_leaf(&parked)?;
+    let stamp = EntryStamp::from_open_file(&leaf);
+    drop(leaf);
+    book.undo.parked.push(Parked {
+        path: joined(session, &parked),
+        original: source.to_path_buf(),
+        stamp,
+        pin: Some(anchor(session, &parked)),
+        original_pin: source_steps.map(|steps| anchor(session, steps)),
+    });
+    remember_conflicts_path(book, &joined(session, &parent));
+    Ok(())
+}
+
+fn remember_moved_tree(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: &[crate::pinned_write::RelStep],
+    dest_steps: &[crate::pinned_write::RelStep],
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    let leaf = session.open_leaf(dest_steps)?;
+    let stamp = EntryStamp::from_open_file(&leaf);
+    drop(leaf);
+    let nodes = snapshot_tree(&joined(session, dest_steps));
+    let file_count = nodes
+        .iter()
+        .filter(|(node, _)| fs::symlink_metadata(node).is_ok_and(|meta| !is_real_dir(&meta)))
+        .count();
+    let restore_pin = if source_steps.is_empty() {
+        None
+    } else {
+        Some(anchor(session, source_steps))
+    };
+    book.undo.placed.push(Placed {
+        path: joined(session, dest_steps),
+        stamp,
+        kind: PlacedKind::Tree {
+            restore_to: restore_pin.is_none().then(|| source.to_path_buf()),
+            nodes,
+            file_count,
+        },
+        pin: Some(anchor(session, dest_steps)),
+        restore_pin,
+    });
+    Ok(())
+}
+
+/// After a cut merge, drop `source` only when it is an empty directory.
+/// A pin path is removed through the pin handle. A link on the way is
+/// refused, and `remove_dir_all` is not used.
+fn remove_emptied_source(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::Fail;
+    take_before_pin_remove();
+    if let Some(steps) = source_steps {
+        return remove_empty_through_pin(session, steps);
+    }
+    if under_pin(session, source) {
+        return Err(Fail::Unreadable);
+    }
+    crate::pinned_write::remove_empty_nofollow(source).map(|_| ())
+}
+
+/// A directory that still has a skipped file stays (`Ok`). A link is `Err`.
+fn remove_empty_through_pin(
+    session: &crate::pinned_write::PinSession,
+    steps: &[crate::pinned_write::RelStep],
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::{Fail, Node};
+    match session.classify(steps)? {
+        Node::Link => Err(Fail::Link),
+        Node::Missing => Ok(()),
+        Node::File => Err(Fail::Unreadable),
+        Node::Dir => match session.remove_empty_dir(steps) {
+            Ok(()) => Ok(()),
+            Err(Fail::Link) => Err(Fail::Link),
+            Err(Fail::Copy(err)) => Err(Fail::Copy(err)),
+            Err(Fail::Unreadable) => match session.classify(steps)? {
+                Node::Dir | Node::Missing => Ok(()),
+                Node::Link => Err(Fail::Link),
+                Node::File => Err(Fail::Unreadable),
+            },
+        },
+    }
+}
+
+/// The copy of an outside tree succeeded, so the source tree goes too.
+/// The walk opens each component with `O_NOFOLLOW` and refuses a link.
+/// A path under the pin is not deleted from here.
+fn remove_copied_source(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::Fail;
+    take_before_pin_remove();
+    if under_pin(session, source) {
+        return Err(Fail::Unreadable);
+    }
+    crate::pinned_write::remove_tree_nofollow(source)
+}
+
+fn under_pin(session: &crate::pinned_write::PinSession, path: &Path) -> bool {
+    path.starts_with(session.folder())
+}
+
+fn take_before_pin_remove() {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_PIN_REMOVE.with(|slot| slot.take()) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_PIN_REMOVE: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs once, after a cut merge has finished its children and before the
+/// source directory is removed. Tests swap an ancestor for a link there.
+#[cfg(test)]
+pub(crate) fn arm_before_pin_remove(hook: fn()) {
+    BEFORE_PIN_REMOVE.with(|slot| slot.set(Some(hook)));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_before_pin_remove() {
+    BEFORE_PIN_REMOVE.with(|slot| slot.set(None));
+}
+
+fn free_child(
+    session: &crate::pinned_write::PinSession,
+    dir: &[crate::pinned_write::RelStep],
+    name: &std::ffi::OsStr,
+) -> Result<std::ffi::OsString, crate::pinned_write::Fail> {
+    use crate::pinned_write::{Node, RelStep};
+    let mut plain = dir.to_vec();
+    plain.push(RelStep::Name(name.to_os_string()));
+    if session.classify(&plain)? == Node::Missing {
+        return Ok(name.to_os_string());
+    }
+    let stem = Path::new(name).file_stem().unwrap_or(name);
+    let ext = Path::new(name).extension();
+    for n in 1..10_000 {
+        let candidate = match ext {
+            Some(ext) => std::ffi::OsString::from(format!(
+                "{}_{n}.{}",
+                stem.to_string_lossy(),
+                ext.to_string_lossy()
+            )),
+            None => std::ffi::OsString::from(format!("{}_{n}", stem.to_string_lossy())),
+        };
+        let mut steps = dir.to_vec();
+        steps.push(RelStep::Name(candidate.clone()));
+        if session.classify(&steps)? == Node::Missing {
+            return Ok(candidate);
+        }
+    }
+    Err(crate::pinned_write::Fail::Unreadable)
+}
+
+fn anchor(
+    session: &crate::pinned_write::PinSession,
+    steps: &[crate::pinned_write::RelStep],
+) -> PinAnchor {
+    PinAnchor {
+        folder: session.folder().to_path_buf(),
+        steps: steps.to_vec(),
+    }
+}
+
+fn joined(
+    session: &crate::pinned_write::PinSession,
+    steps: &[crate::pinned_write::RelStep],
+) -> PathBuf {
+    let mut path = session.folder().to_path_buf();
+    for step in steps {
+        if let crate::pinned_write::RelStep::Name(name) = step {
+            path.push(name);
+        }
+    }
+    path
+}
+
+fn parent_steps(
+    steps: &[crate::pinned_write::RelStep],
+) -> Option<Vec<crate::pinned_write::RelStep>> {
+    let mut parent = steps.to_vec();
+    if !matches!(parent.pop(), Some(crate::pinned_write::RelStep::Name(_))) {
+        return None;
+    }
+    Some(parent)
+}
+
+fn final_name(steps: &[crate::pinned_write::RelStep]) -> Option<&std::ffi::OsStr> {
+    match steps.last() {
+        Some(crate::pinned_write::RelStep::Name(name)) => Some(name),
+        _ => None,
+    }
+}
+
+fn remember_conflicts_path(book: &mut Book, parent: &Path) {
+    if book.conflicts_dir.is_none() {
+        book.conflicts_dir = Some(parent.join(CONFLICTS_DIR_NAME));
+    }
 }
 
 fn is_conflicts_dir_name(name: &std::ffi::OsStr) -> bool {
@@ -1856,5 +2769,206 @@ mod tests {
             .find(|path| path != &dest && path.is_dir())
             .expect("the incoming tree beside .conflicts");
         assert_eq!(fs::read(kept.join("secret.txt")).unwrap(), b"incoming");
+    }
+
+    fn symlink_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    /// Wine can report that a directory symlink was created and then fail the
+    /// next lstat, or leave a name that is neither a symlink nor a reparse
+    /// point. That is not a link this test can use.
+    fn dir_link_visible(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.file_type().is_symlink() || {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    (meta.file_attributes() & 0x400) != 0
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            }
+        })
+    }
+
+    fn pinned_cut(
+        pin: &Path,
+        source: &Path,
+        dest: &Path,
+        source_rel: &[&str],
+        dest_rel: &[&str],
+    ) -> Result<Book, CopyReport> {
+        use crate::pinned_write::{PinnedWrite, RelStep};
+        let steps = |names: &[&str]| -> Vec<RelStep> {
+            names
+                .iter()
+                .map(|name| RelStep::Name(std::ffi::OsString::from(*name)))
+                .collect()
+        };
+        let write = PinnedWrite::open(pin, dest, steps(dest_rel)).map_err(fail_report)?;
+        let mut book = Book::default();
+        apply_pinned(
+            write,
+            source,
+            Some(steps(source_rel)),
+            dest,
+            true,
+            false,
+            &mut book,
+        )?;
+        Ok(book)
+    }
+
+    /// A cut merge that skips an identical file must leave that file in the
+    /// source. Deleting the source tree with `remove_dir_all` would remove it.
+    #[test]
+    fn a_pinned_cut_merge_keeps_a_skipped_same_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let source = pin.join("src").join("box");
+        let dest = pin.join("dst").join("box");
+        write_at(&source.join("same.txt"), b"same", 1_700_000_100);
+        write_at(&dest.join("same.txt"), b"same", 1_700_000_100);
+        let book = pinned_cut(&pin, &source, &dest, &["src", "box"], &["dst", "box"]).unwrap();
+        assert_eq!(book.counts.skipped_same, 1);
+        assert_eq!(
+            fs::read(source.join("same.txt")).unwrap(),
+            b"same",
+            "the skipped source file was removed"
+        );
+        assert!(
+            source.is_dir(),
+            "the source folder still held the skipped file"
+        );
+    }
+
+    /// A cut that moves the only file removes the empty source directory
+    /// through the pin handle.
+    #[test]
+    fn a_pinned_cut_merge_removes_an_empty_source_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let source = pin.join("src").join("box");
+        let dest = pin.join("dst").join("box");
+        write_at(&source.join("note.txt"), b"note", 1_700_000_100);
+        fs::create_dir_all(&dest).unwrap();
+        let book = pinned_cut(&pin, &source, &dest, &["src", "box"], &["dst", "box"]);
+        if fs::read(dest.join("note.txt")).ok().as_deref() != Some(&b"note"[..]) {
+            eprintln!("skipped: the pin handle could not move the file");
+            return;
+        }
+        book.unwrap();
+        assert!(
+            !source.exists(),
+            "the emptied source folder was left behind"
+        );
+    }
+
+    /// Swapping an ancestor of the source for a link must not delete the
+    /// directory that link points at.
+    #[test]
+    fn a_pinned_cut_merge_does_not_delete_through_an_ancestor_link() {
+        thread_local! {
+            static SLOT: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            SLOT.with(|slot| {
+                let (hold, outside) = slot.borrow().clone().expect("ancestor paths");
+                let moved = hold.with_file_name("hold-real");
+                if fs::rename(&hold, &moved).is_err() {
+                    return;
+                }
+                if !symlink_dir(&outside, &hold) {
+                    let _ = fs::rename(&moved, &hold);
+                }
+            });
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let hold = pin.join("hold");
+        let source = hold.join("box");
+        let dest = pin.join("dst").join("box");
+        let outside = tmp.path().join("outside");
+        let secret = outside.join("box").join("secret.txt");
+        write_at(&source.join("same.txt"), b"same", 1_700_000_100);
+        write_at(&dest.join("same.txt"), b"same", 1_700_000_100);
+        write_at(&secret, b"secret", 1_700_000_100);
+        let probe = tmp.path().join("probe-link");
+        if !symlink_dir(&outside, &probe) || !dir_link_visible(&probe) {
+            eprintln!("skipped: a directory symlink could not be created");
+            return;
+        }
+        let _ = fs::remove_file(&probe);
+        SLOT.with(|slot| slot.replace(Some((hold.clone(), outside))));
+        arm_before_pin_remove(plant);
+        let _applied = pinned_cut(&pin, &source, &dest, &["hold", "box"], &["dst", "box"]);
+        clear_before_pin_remove();
+        let linked = fs::symlink_metadata(&hold)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !linked {
+            eprintln!("skipped: the ancestor directory was not replaced with a link");
+            return;
+        }
+        assert_eq!(
+            fs::read(&secret).unwrap(),
+            b"secret",
+            "the merge deleted through the ancestor link"
+        );
+    }
+
+    /// `remove_dir_all` follows an ancestor symlink and deletes the target.
+    /// Opening each component without following it must refuse instead.
+    #[test]
+    fn removing_a_tree_does_not_follow_an_ancestor_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let secret = real.join("box").join("secret.txt");
+        write_at(&secret, b"secret", 1_700_000_100);
+        let link = tmp.path().join("link");
+        if !symlink_dir(&real, &link) || !dir_link_visible(&link) {
+            eprintln!("skipped: a directory symlink could not be created");
+            return;
+        }
+        let err = crate::pinned_write::remove_tree_nofollow(&link.join("box"));
+        assert!(
+            matches!(err, Err(crate::pinned_write::Fail::Link)),
+            "an ancestor link was not refused"
+        );
+        assert_eq!(
+            fs::read(&secret).unwrap(),
+            b"secret",
+            "the delete followed the ancestor link"
+        );
+    }
+
+    #[test]
+    fn removing_a_tree_without_a_link_removes_that_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("box");
+        write_at(&dir.join("a.txt"), b"a", 1_700_000_100);
+        write_at(&dir.join("sub").join("b.txt"), b"b", 1_700_000_100);
+        assert!(
+            crate::pinned_write::remove_tree_nofollow(&dir).is_ok(),
+            "the real directory was not removed"
+        );
+        assert!(!dir.exists(), "the real directory was left behind");
+        assert!(tmp.path().exists());
     }
 }

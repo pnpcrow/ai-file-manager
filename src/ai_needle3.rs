@@ -1010,14 +1010,15 @@ impl Needle3Engine {
     /// True when moving these paths would not be the pinned folder, or the
     /// pinned folder is not the folder the window is showing.
     ///
-    /// A plan that was never opened from a window (no opener, no pin, and the
-    /// pin was not dropped) is the engine's own plan and is left alone.
+    /// No opener and no pin means the plan is not tied to a window. Execution
+    /// is refused. A root window sets the opener before it builds the plan, so
+    /// that path still has both.
     fn plan_left_the_hint(&self, paths: &[PathBuf]) -> bool {
         if paths.is_empty() {
             return false;
         }
-        if self.modal_opener.is_none() && self.plan_pin.is_none() && !self.plan_dropped {
-            return false;
+        if self.modal_opener.is_none() && self.plan_pin.is_none() {
+            return true;
         }
         let Some((id, folder)) = &self.plan_pin else {
             return true;
@@ -1087,13 +1088,15 @@ impl Needle3Engine {
         self.plan_dropped = false;
     }
 
-    fn pin_from_entries(&mut self, entries: &[FileEntry]) {
-        let folder = folder_of_entries(entries)
-            .map(Path::to_path_buf)
-            .or_else(|| self.shown_folder.clone());
-        if let Some(folder) = folder {
-            self.pin_plan(&folder);
-        }
+    /// Pins a plan the way a window does, including the folder on screen.
+    /// Unit tests that rename without drawing a window use this so the pin
+    /// check still has a folder to compare.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pin_plan_for_test(&mut self, window_id: usize, folder: &Path) {
+        self.note_modal_opener(window_id);
+        self.plan_pin = Some((window_id, folder.to_path_buf()));
+        self.plan_dropped = false;
+        self.shown_folder = Some(folder.to_path_buf());
     }
 
     /// A finished image naming may refresh the rename preview only while the
@@ -1976,26 +1979,50 @@ impl Needle3Engine {
     // ------------------------------------------------------------------------
     // Feature 2: Smart Batch Rename
     // ------------------------------------------------------------------------
+    /// The pinned folder, or the folder this listing was read from.
+    /// Entries outside that folder are not rename targets.
+    fn entries_in_rename_folder(&self, entries: &[FileEntry]) -> (Option<PathBuf>, Vec<FileEntry>) {
+        let folder = self
+            .plan_pin
+            .as_ref()
+            .map(|(_, folder)| folder.clone())
+            .or_else(|| folder_of_entries(entries).map(Path::to_path_buf))
+            .or_else(|| self.shown_folder.clone());
+        let kept = entries
+            .iter()
+            .filter(|entry| entry.category != FileCategory::ParentDir)
+            .filter(|entry| {
+                folder
+                    .as_ref()
+                    .is_none_or(|folder| entry_in_folder(entry, folder))
+            })
+            .cloned()
+            .collect();
+        (folder, kept)
+    }
+
     pub fn generate_rename_plan(&mut self, entries: &[FileEntry], is_ko: bool) {
         // Editing the preview drops a confirmation that was about the old rows.
         self.rename_apply_armed = false;
+        let (folder, actionable) = self.entries_in_rename_folder(entries);
         // Image names are the empty-stack bar only. A stored step, including
         // ImageContent, goes through `apply_step` (that mode keeps the stem).
         if self.rename_steps.is_empty() && self.rename_mode == SmartRenameMode::ImageContent {
-            self.rename_proposals =
-                image_name_plan(entries, &self.image_names, &self.rename_proposals, is_ko);
+            self.rename_proposals = image_name_plan(
+                &actionable,
+                &self.image_names,
+                &self.rename_proposals,
+                is_ko,
+            );
             self.stamp_session_priors();
-            self.pin_from_entries(entries);
+            if let Some(folder) = folder {
+                self.pin_plan(&folder);
+            }
             return;
         }
         self.rename_proposals.clear();
         let steps = self.steps_to_fold();
         let mut used_names = HashSet::new();
-
-        let actionable: Vec<&FileEntry> = entries
-            .iter()
-            .filter(|e| e.category != FileCategory::ParentDir)
-            .collect();
 
         for (idx, entry) in actionable.iter().enumerate() {
             // Steps fold onto the disk name. A collision suffix is decided once,
@@ -2042,7 +2069,9 @@ impl Needle3Engine {
                 prior_step_changed,
             });
         }
-        self.pin_from_entries(entries);
+        if let Some(folder) = folder {
+            self.pin_plan(&folder);
+        }
     }
 
     /// The steps a preview folds: the bar, or the stored list, and never more
@@ -2332,7 +2361,7 @@ impl Needle3Engine {
                             self.image_names_job = Some(job);
                             // The modal's opener, not the toolbar origin. A dropped
                             // plan must not keep a run that belongs to another window.
-                            self.image_names_window = self.modal_opener;
+                            self.image_names_window = self.image_names_owner();
                             self.image_names_note = None;
                             self.image_names_install_hint = false;
                         }
@@ -2343,6 +2372,12 @@ impl Needle3Engine {
             ImageNamesAsk::Install => self.runtime.ask_install(Feature::Vision),
             ImageNamesAsk::Nothing => {}
         }
+    }
+
+    /// Image names belong to the window that opened the tool.
+    fn image_names_owner(&self) -> Option<usize> {
+        let _ = self.origin;
+        self.modal_opener
     }
 
     fn paint_images(&mut self, out: vision::Outcome, entries: &[FileEntry], is_ko: bool) {
@@ -2886,6 +2921,92 @@ impl Needle3Engine {
         }
     }
 
+    /// The same pin and link check, immediately before the write, plus an open
+    /// of the last component that does not follow a link. On Windows that open
+    /// also sets `FILE_FLAG_BACKUP_SEMANTICS`: without it a directory, a
+    /// junction, or a directory symlink fails to open and is reported as an
+    /// ordinary name.
+    ///
+    /// A test hook runs once here so a path can become a link after the first
+    /// check. While the pin is live, an open error other than a missing name
+    /// is unreadable and is refused the same way an lstat that cannot be read
+    /// is refused. A missing name is not a link. A clear pin also keeps the
+    /// pin directory open. The copy or move then walks from that handle and
+    /// does not look the destination up from the root again.
+    /// Steps of `source` when it is inside the live pin. `..` is folded first
+    /// and a leftover parent step is not returned, so a later walk never
+    /// opens `..`.
+    fn source_pin_steps(&self, source: &Path) -> Option<Vec<crate::pinned_write::RelStep>> {
+        let (_, folder) = self.plan_pin.as_ref()?;
+        let folded = fold_lexical(source)?;
+        let raw = steps_after_pin(folder, &folded)?;
+        let steps: Vec<_> = raw
+            .into_iter()
+            .map(|step| match step {
+                PinStep::Dot => crate::pinned_write::RelStep::Dot,
+                PinStep::DotDot => crate::pinned_write::RelStep::Up,
+                PinStep::Name(name) => crate::pinned_write::RelStep::Name(name),
+            })
+            .collect();
+        if steps.is_empty()
+            || steps
+                .iter()
+                .any(|step| matches!(step, crate::pinned_write::RelStep::Up))
+        {
+            return None;
+        }
+        Some(steps)
+    }
+
+    fn recheck_scan_write(&self, item: &ConflictItemAnalysis, dest: &Path) -> Recheck {
+        if !item.tag.is_scan() {
+            return Recheck::Plain;
+        }
+        take_scan_write_recheck();
+        if let Some(block) = self.scan_overwrite_block(item) {
+            return Recheck::Refuse(block);
+        }
+        // Without a live pin, a symlink destination is still replaced as a
+        // link (the copy does not follow it). The no-follow open is only the
+        // last look on a path the pin check just called clear.
+        let pinned = matches!(
+            &self.plan_pin,
+            Some((id, _)) if self.modal_opener == Some(*id)
+        );
+        if !pinned {
+            return Recheck::Plain;
+        }
+        if let Some(block) = pinned_last_open_block(dest) {
+            return Recheck::Refuse(block);
+        }
+        let Some((_, folder)) = &self.plan_pin else {
+            return Recheck::Plain;
+        };
+        // `path_is_under` already folded `..` and allowed `pin/sub/../file`.
+        // Walk that folded path. Opening `..` from a directory fd follows the
+        // directory's real parent, which can be outside the pin if the
+        // directory was moved after it was opened.
+        let Some(folded) = fold_lexical(dest) else {
+            return Recheck::Refuse(PinBlock::Outside);
+        };
+        let Some(steps) = steps_after_pin(folder, &folded) else {
+            return Recheck::Refuse(PinBlock::Outside);
+        };
+        let steps = steps
+            .into_iter()
+            .map(|step| match step {
+                PinStep::Dot => crate::pinned_write::RelStep::Dot,
+                PinStep::DotDot => crate::pinned_write::RelStep::Up,
+                PinStep::Name(name) => crate::pinned_write::RelStep::Name(name),
+            })
+            .collect();
+        match crate::pinned_write::PinnedWrite::open(folder, &folded, steps) {
+            Ok(write) => Recheck::Pinned(write),
+            Err(crate::pinned_write::Fail::Link) => Recheck::Refuse(PinBlock::ThroughLink),
+            Err(_) => Recheck::Refuse(PinBlock::Outside),
+        }
+    }
+
     fn notice_overwrite_left_alone(&mut self, i18n: &I18n) {
         self.post_notice(Post {
             kind: NoticeKind::ConflictResolved,
@@ -2948,24 +3069,27 @@ impl Needle3Engine {
         let items = std::mem::take(&mut self.pending_conflicts);
 
         for mut item in items {
-            // A scan overwrite is judged before the stamp check. A link cycle
-            // cannot be stated, and that must be recorded as a link rather
-            // than as a missing file id. The check is still the last decision
-            // before the write. Links are not followed.
-            if item.chosen_decision == ConflictDecision::OverwriteWithSource {
-                match self.scan_overwrite_block(&item) {
-                    Some(PinBlock::ThroughLink) => {
-                        refused_link += 1;
-                        item.through_link = true;
-                        put_back.push(item);
-                        continue;
+            // A scan overwrite, keep-both, or later auto pass is judged before
+            // the stamp check. A link cycle cannot be stated, and that must be
+            // recorded as a link rather than as a missing file id. Copy and
+            // move rows are not this check. Links are not followed.
+            if matches!(
+                item.chosen_decision,
+                ConflictDecision::OverwriteWithSource | ConflictDecision::KeepBothWithSuffix
+            ) {
+                if let Some(block) = self.scan_overwrite_block(&item) {
+                    match block {
+                        PinBlock::ThroughLink => {
+                            refused_link += 1;
+                            item.through_link = true;
+                        }
+                        PinBlock::Outside => {
+                            refused_pin += 1;
+                            item.through_link = false;
+                        }
                     }
-                    Some(PinBlock::Outside) => {
-                        refused_pin += 1;
-                        put_back.push(item);
-                        continue;
-                    }
-                    None => {}
+                    put_back.push(item);
+                    continue;
                 }
             }
             // Skip was chosen on purpose. A file that changed while this dialog
@@ -3000,14 +3124,20 @@ impl Needle3Engine {
                     resolved += 1;
                 }
                 ConflictDecision::OverwriteWithSource => {
-                    let res = if item.is_move_op {
-                        move_path(&item.source_path, &item.dest_path)
-                    } else {
-                        copy_path_recursive(&item.source_path, &item.dest_path).map(|_| ())
-                    };
-                    match res {
+                    let recheck = self.recheck_scan_write(&item, &item.dest_path);
+                    match transfer_checked(
+                        &item.source_path,
+                        &item.dest_path,
+                        item.is_move_op,
+                        recheck,
+                    ) {
                         Ok(()) => resolved += 1,
-                        Err(err) => {
+                        Err(TransferErr::Block(block)) => {
+                            record_pin_block(&mut item, block, &mut refused_pin, &mut refused_link);
+                            put_back.push(item);
+                            continue;
+                        }
+                        Err(TransferErr::Copy(err)) => {
                             failures.push((item.file_name.clone(), err.clone()));
                             failed_names.push(conflict_failure_name(
                                 i18n,
@@ -3033,14 +3163,16 @@ impl Needle3Engine {
                             continue;
                         }
                     };
-                    let res = if item.is_move_op {
-                        move_path(&item.source_path, &unique_dst)
-                    } else {
-                        copy_path_recursive(&item.source_path, &unique_dst).map(|_| ())
-                    };
-                    match res {
+                    let recheck = self.recheck_scan_write(&item, &unique_dst);
+                    match transfer_checked(&item.source_path, &unique_dst, item.is_move_op, recheck)
+                    {
                         Ok(()) => resolved += 1,
-                        Err(err) => {
+                        Err(TransferErr::Block(block)) => {
+                            record_pin_block(&mut item, block, &mut refused_pin, &mut refused_link);
+                            put_back.push(item);
+                            continue;
+                        }
+                        Err(TransferErr::Copy(err)) => {
                             failures.push((item.file_name.clone(), err.clone()));
                             failed_names.push(conflict_failure_name(
                                 i18n,
@@ -3131,9 +3263,36 @@ impl Needle3Engine {
         let mut failed_names = Vec::new();
         let mut failures = Vec::new();
         let mut book = crate::conflict_auto::Book::default();
+        let mut put_back = Vec::new();
+        let mut refused_pin = 0usize;
+        let mut refused_link = 0usize;
         let items = std::mem::take(&mut self.pending_conflicts);
         let use_created = criterion == ConflictCriterion::Created;
-        for item in items {
+        for mut item in items {
+            if let Some(block) = self.scan_overwrite_block(&item) {
+                match block {
+                    PinBlock::ThroughLink => {
+                        refused_link += 1;
+                        item.through_link = true;
+                    }
+                    PinBlock::Outside => {
+                        refused_pin += 1;
+                        item.through_link = false;
+                    }
+                }
+                put_back.push(item);
+                continue;
+            }
+            let opened = match self.recheck_scan_write(&item, &item.dest_path) {
+                Recheck::Refuse(block) => {
+                    record_pin_block(&mut item, block, &mut refused_pin, &mut refused_link);
+                    put_back.push(item);
+                    continue;
+                }
+                // No live pin: resolve-for-me still parks and places by path.
+                Recheck::Plain => None,
+                Recheck::Pinned(write) => Some(write),
+            };
             match conflict_blocks_auto(&item) {
                 Some(ConflictSkip::Changed) => {
                     skipped_changed += 1;
@@ -3145,13 +3304,27 @@ impl Needle3Engine {
                 }
                 None => {}
             }
-            match crate::conflict_auto::apply_one(
-                &item.source_path,
-                &item.dest_path,
-                item.is_move_op,
-                use_created,
-                &mut book,
-            ) {
+            let applied = if let Some(write) = opened {
+                let source_steps = self.source_pin_steps(&item.source_path);
+                crate::conflict_auto::apply_pinned(
+                    write,
+                    &item.source_path,
+                    source_steps,
+                    &item.dest_path,
+                    item.is_move_op,
+                    use_created,
+                    &mut book,
+                )
+            } else {
+                crate::conflict_auto::apply_one(
+                    &item.source_path,
+                    &item.dest_path,
+                    item.is_move_op,
+                    use_created,
+                    &mut book,
+                )
+            };
+            match applied {
                 Ok(()) => resolved += 1,
                 Err(err) => {
                     failures.push((item.file_name.clone(), err.clone()));
@@ -3165,7 +3338,17 @@ impl Needle3Engine {
         if book.conflicts_dir.is_some() {
             self.auto_conflicts_dir = book.conflicts_dir;
         }
-        let (class, persist, text) = auto_result_notice(
+        self.pending_conflicts = put_back;
+        if (refused_pin > 0 || refused_link > 0)
+            && resolved == 0
+            && skipped_changed == 0
+            && skipped_unidentified == 0
+            && failures.is_empty()
+        {
+            self.notice_refused_overwrites(i18n, refused_pin, refused_link);
+            return 0;
+        }
+        let (mut class, persist, mut text) = auto_result_notice(
             i18n,
             &book.counts,
             resolved,
@@ -3173,6 +3356,24 @@ impl Needle3Engine {
             skipped_unidentified,
             &failed_names,
         );
+        if refused_pin > 0 {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&i18n.status_conflicts_outside_pin(refused_pin));
+            if failed_names.is_empty() {
+                class = NoticeClass::Attention;
+            }
+        }
+        if refused_link > 0 {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&i18n.status_conflicts_through_link(refused_link));
+            if failed_names.is_empty() {
+                class = NoticeClass::Attention;
+            }
+        }
         self.last_conflict = Some(ConflictOutcome {
             resolved,
             skipped_changed,
@@ -3268,6 +3469,10 @@ impl Needle3Engine {
         let tpl = &templates[template_idx];
 
         for item in &mut self.pending_conflicts {
+            // A copy or move row already has the decision the user chose.
+            if item.tag.is_copy_move() {
+                continue;
+            }
             let dec = match tpl.policy {
                 "strict_dedup" => {
                     if item.exact_sha256_match || item.content_similarity >= 0.85 {
@@ -3352,6 +3557,7 @@ impl Needle3Engine {
                 // next pin break would delete the copy.
                 if old.tag.is_scan() {
                     old.tag = item.tag;
+                    old.through_link = false;
                     old.is_move_op = item.is_move_op;
                     old.source_stamp = item.source_stamp;
                     old.dest_stamp = item.dest_stamp;
@@ -3457,6 +3663,9 @@ impl Needle3Engine {
         }
 
         let found = self.pending_conflicts.len();
+        // Put the copy and move rows back before the notice and the template.
+        // The count above is the scan only. The template skips these rows.
+        self.pending_conflicts.extend(kept_copy_moves);
         let (class, text) = if is_ko {
             if found == 0 {
                 (
@@ -3499,10 +3708,9 @@ impl Needle3Engine {
         });
         // The scan result is the notice the user came for. Applying the
         // current template is the follow-up, so its success line waits behind.
-        // Copy and move rows are not part of that count and are not retargeted.
+        // Copy and move rows are already back and the template leaves them.
         let tpl_idx = self.active_conflict_template_idx;
         self.apply_conflict_template(tpl_idx, is_ko);
-        self.pending_conflicts.extend(kept_copy_moves);
     }
 
     /// Renders the local organize tools window (rule-based organize, rename, conflict resolver, model downloads)
@@ -5528,6 +5736,63 @@ enum PinBlock {
     ThroughLink,
 }
 
+/// What the scan recheck allows the following copy or move to do.
+enum Recheck {
+    /// Pin or link refusal. Nothing is written.
+    Refuse(PinBlock),
+    /// No live pin. The existing path copy replaces a link itself.
+    Plain,
+    /// The pin directory is already open. Write from that handle.
+    Pinned(crate::pinned_write::PinnedWrite),
+}
+
+fn record_pin_block(
+    item: &mut ConflictItemAnalysis,
+    block: PinBlock,
+    refused_pin: &mut usize,
+    refused_link: &mut usize,
+) {
+    match block {
+        PinBlock::ThroughLink => {
+            *refused_link += 1;
+            item.through_link = true;
+        }
+        PinBlock::Outside => {
+            *refused_pin += 1;
+            item.through_link = false;
+        }
+    }
+}
+
+fn transfer_checked(
+    source: &Path,
+    dest: &Path,
+    is_move: bool,
+    recheck: Recheck,
+) -> Result<(), TransferErr> {
+    match recheck {
+        Recheck::Refuse(block) => Err(TransferErr::Block(block)),
+        Recheck::Plain => {
+            let copied = if is_move {
+                move_path(source, dest)
+            } else {
+                copy_path_recursive(source, dest).map(|_| ())
+            };
+            copied.map_err(TransferErr::Copy)
+        }
+        Recheck::Pinned(write) => write.commit(source, is_move).map_err(|err| match err {
+            crate::pinned_write::Fail::Link => TransferErr::Block(PinBlock::ThroughLink),
+            crate::pinned_write::Fail::Unreadable => TransferErr::Block(PinBlock::Outside),
+            crate::pinned_write::Fail::Copy(err) => TransferErr::Copy(err),
+        }),
+    }
+}
+
+enum TransferErr {
+    Block(PinBlock),
+    Copy(crate::fs_engine::CopyReport),
+}
+
 /// What `lstat` found between the pin and the destination.
 enum LinkOnPath {
     /// No link, and every component except a missing final name could be stated.
@@ -5600,11 +5865,214 @@ fn metadata_is_link(meta: &std::fs::Metadata) -> bool {
     }
 }
 
+/// `lstat` every component that sits in front of a `..` in `dest` as given.
+///
+/// The cursor never contains `..`: the kernel would resolve that `..` through
+/// a link and the check would look inside the pin. A link stops the walk, so
+/// a self-link or a cycle is not followed. A path with no `..` is not walked
+/// here. `lstat` failure is unreadable, which the caller treats as outside.
+fn link_before_parent_dir(dest: &Path) -> LinkOnPath {
+    let mut cursor = PathBuf::new();
+    for component in dest.components() {
+        match component {
+            Component::Prefix(prefix) => cursor.push(prefix.as_os_str()),
+            Component::RootDir => cursor.push(std::path::MAIN_SEPARATOR_STR),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                match lstat_chain(&cursor) {
+                    LinkOnPath::Clear => {}
+                    other => return other,
+                }
+                if !cursor.pop() {
+                    return LinkOnPath::Unreadable;
+                }
+            }
+            Component::Normal(name) => cursor.push(name),
+        }
+    }
+    LinkOnPath::Clear
+}
+
+/// `lstat` of `path` one component at a time. `path` must not contain `..`.
+fn lstat_chain(path: &Path) -> LinkOnPath {
+    let mut acc = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                acc.push(prefix.as_os_str());
+                continue;
+            }
+            Component::RootDir => {
+                acc.push(std::path::MAIN_SEPARATOR_STR);
+                continue;
+            }
+            Component::CurDir => continue,
+            Component::ParentDir => return LinkOnPath::Unreadable,
+            Component::Normal(name) => acc.push(name),
+        }
+        match std::fs::symlink_metadata(&acc) {
+            Err(_) => return LinkOnPath::Unreadable,
+            Ok(meta) if metadata_is_link(&meta) => return LinkOnPath::ThroughLink,
+            Ok(_) => {}
+        }
+    }
+    LinkOnPath::Clear
+}
+
+/// Opens the last component without following it.
+///
+/// Unix uses `O_NOFOLLOW` (a symlink fails with `ELOOP`). Windows sets
+/// `FILE_FLAG_OPEN_REPARSE_POINT` so the handle is the reparse point, and
+/// `FILE_FLAG_BACKUP_SEMANTICS` so a directory can be opened at all. A
+/// junction and a directory symlink are directories; without the backup flag
+/// `CreateFile` fails and the name would look like it is not a link. Access
+/// is 0, so the open does not ask to read the target. The kernel still walks
+/// earlier components, so this does not replace `lstat`.
+fn open_last_component(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(err) = forced_last_open_error() {
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no no-follow open on this platform",
+        ))
+    }
+}
+
+fn nofollow_means_link(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+/// `true` when the last component is a symlink, junction, or other reparse
+/// point. A missing name is not a link. The pinned recheck uses
+/// [`pinned_last_open_block`], which also refuses other open errors; this
+/// predicate is what the link tests call.
+#[cfg_attr(not(test), allow(dead_code))]
+fn last_component_is_link(path: &Path) -> bool {
+    matches!(classify_last_open(path), LastOpen::Link)
+}
+
+enum LastOpen {
+    Link,
+    Missing,
+    Unreadable,
+    Clear,
+}
+
+fn classify_last_open(path: &Path) -> LastOpen {
+    match open_last_component(path) {
+        Err(err) if nofollow_means_link(&err) => LastOpen::Link,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => LastOpen::Missing,
+        Err(_) => LastOpen::Unreadable,
+        Ok(file) => {
+            if file.metadata().is_ok_and(|meta| metadata_is_link(&meta)) {
+                LastOpen::Link
+            } else {
+                LastOpen::Clear
+            }
+        }
+    }
+}
+
+/// The no-follow open while a pin is live.
+///
+/// A missing last component is not a refusal. A link is a link. Any other
+/// open error is unreadable, which the caller records as outside the pin and
+/// does not write.
+fn pinned_last_open_block(path: &Path) -> Option<PinBlock> {
+    match classify_last_open(path) {
+        LastOpen::Link => Some(PinBlock::ThroughLink),
+        LastOpen::Missing | LastOpen::Clear => None,
+        LastOpen::Unreadable => Some(PinBlock::Outside),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCED_LAST_OPEN: std::cell::Cell<Option<std::io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The next no-follow open fails with `kind`, once, on this thread.
+#[cfg(test)]
+fn force_last_open_error(kind: std::io::ErrorKind) {
+    FORCED_LAST_OPEN.with(|slot| slot.set(Some(kind)));
+}
+
+fn forced_last_open_error() -> Option<std::io::Error> {
+    #[cfg(test)]
+    {
+        FORCED_LAST_OPEN
+            .with(|slot| slot.take())
+            .map(std::io::Error::from)
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCAN_WRITE_RECHECK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs once on the next scan write recheck, on this thread.
+#[cfg(test)]
+pub(crate) fn arm_scan_write_recheck(hook: fn()) {
+    SCAN_WRITE_RECHECK.with(|slot| slot.set(Some(hook)));
+}
+
+fn take_scan_write_recheck() {
+    #[cfg(test)]
+    {
+        if let Some(hook) = SCAN_WRITE_RECHECK.with(|slot| slot.take()) {
+            hook();
+        }
+    }
+}
+
 /// `lstat` each component from `folder` through `dest`.
 ///
 /// The next component is stated only after the one before it was a real
 /// directory. A link stops the walk, so a cycle is never opened.
 fn link_on_pin_path(folder: &Path, dest: &Path) -> LinkOnPath {
+    match link_before_parent_dir(dest) {
+        LinkOnPath::Clear => {}
+        other => return other,
+    }
     match std::fs::symlink_metadata(folder) {
         Err(_) => return LinkOnPath::Unreadable,
         Ok(meta) if metadata_is_link(&meta) => return LinkOnPath::ThroughLink,
@@ -6175,6 +6643,578 @@ fn free_name(
 mod tests {
     use super::*;
 
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_dir(target, link) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("directory symlink was not created: {err}");
+                    false
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    /// `mklink /J` needs no symlink privilege. Wine can report success and
+    /// still leave no name; lstat failure is "not created", same as the other
+    /// link tests.
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) -> bool {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status();
+        match status {
+            Ok(status) if status.success() && fs::symlink_metadata(link).is_ok() => true,
+            Ok(status) if status.success() => {
+                eprintln!("skipped: junction lstat failed right after mklink");
+                false
+            }
+            Ok(status) => {
+                eprintln!("skipped: mklink /J exited {status}");
+                false
+            }
+            Err(err) => {
+                eprintln!("skipped: mklink /J could not start: {err}");
+                false
+            }
+        }
+    }
+
+    fn assert_opened_as_link(path: &Path, what: &str) {
+        assert!(
+            last_component_is_link(path),
+            "{what} was not treated as a link"
+        );
+        match open_last_component(path) {
+            Ok(file) => {
+                let meta = file
+                    .metadata()
+                    .unwrap_or_else(|err| panic!("{what} metadata: {err}"));
+                assert!(
+                    metadata_is_link(&meta),
+                    "{what} was followed and opened as its target"
+                );
+            }
+            Err(err) if nofollow_means_link(&err) => {}
+            Err(err) => panic!("{what} did not open: {err}"),
+        }
+    }
+
+    /// A plain directory must open. On Windows that only works with
+    /// `FILE_FLAG_BACKUP_SEMANTICS`; without it a junction and a directory
+    /// symlink fail the open and look like ordinary names. When this
+    /// environment can create those links, they are reported as links and the
+    /// target file is left alone.
+    #[test]
+    fn a_directory_junction_and_symlink_are_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        let plain = dir.path().join("plain");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&plain).unwrap();
+        fs::write(folder.join("note.txt"), b"keep").unwrap();
+        let missing = dir.path().join("missing");
+
+        let opened = open_last_component(&plain).unwrap_or_else(|err| {
+            panic!("a directory did not open ({err}); a junction would be missed")
+        });
+        let meta = opened.metadata().unwrap();
+        assert!(!metadata_is_link(&meta));
+        assert!(!last_component_is_link(&plain));
+        assert!(!last_component_is_link(&missing));
+        assert_eq!(fs::read(folder.join("note.txt")).unwrap(), b"keep");
+
+        let link = dir.path().join("dir-link");
+        let created = make_dir_link(&folder, &link);
+        if !created || fs::symlink_metadata(&link).is_err() {
+            if created {
+                eprintln!("skipped: directory symlink lstat failed right after create");
+            } else {
+                eprintln!("skipped: this environment cannot create a directory symlink");
+            }
+        } else {
+            assert_opened_as_link(&link, "directory symlink");
+            assert_eq!(fs::read(folder.join("note.txt")).unwrap(), b"keep");
+        }
+
+        #[cfg(windows)]
+        {
+            let junction = dir.path().join("junction");
+            if !make_junction(&junction, &folder) {
+                eprintln!("skipped: this environment cannot create a junction");
+            } else {
+                assert_opened_as_link(&junction, "junction");
+                assert_eq!(fs::read(folder.join("note.txt")).unwrap(), b"keep");
+            }
+        }
+    }
+
+    #[test]
+    fn image_names_belong_to_the_window_that_opened_the_tool() {
+        let engine = Needle3Engine {
+            origin: Some(9),
+            modal_opener: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(engine.image_names_owner(), Some(4));
+    }
+
+    #[test]
+    fn a_template_leaves_a_copy_or_move_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.txt");
+        let dst = dir.path().join("b.txt");
+        fs::write(&src, b"same").unwrap();
+        fs::write(&dst, b"same").unwrap();
+        let mut copy = Needle3Engine::analyze_conflict(&src, &dst, true, true);
+        copy.tag = ConflictTag::CopyMove { queued_by: Some(1) };
+        copy.chosen_decision = ConflictDecision::OverwriteWithSource;
+        let mut scan = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        scan.chosen_decision = ConflictDecision::OverwriteWithSource;
+        let mut engine = Needle3Engine {
+            pending_conflicts: vec![copy, scan],
+            ..Default::default()
+        };
+        engine.apply_conflict_template(0, true);
+        assert_eq!(
+            engine.pending_conflicts[0].chosen_decision,
+            ConflictDecision::OverwriteWithSource,
+            "the template replaced the copy or move decision"
+        );
+        assert_eq!(
+            engine.pending_conflicts[1].chosen_decision,
+            ConflictDecision::Skip,
+            "the template did not run on the scan row"
+        );
+    }
+
+    #[test]
+    fn rename_plan_targets_only_the_pinned_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(a.join("notes.txt"), b"a").unwrap();
+        fs::write(b.join("notes.txt"), b"b").unwrap();
+        // B is first. A pin that is ignored would follow this listing and
+        // rename B, so the order cannot make the pin look like it worked.
+        let entries = vec![
+            FileEntry::from_path(b.join("notes.txt")).unwrap(),
+            FileEntry::from_path(a.join("notes.txt")).unwrap(),
+        ];
+        let mut engine = Needle3Engine {
+            rename_mode: SmartRenameMode::SnakeCase,
+            ..Default::default()
+        };
+        engine.pin_plan_for_test(1, &a);
+        engine.generate_rename_plan(&entries, true);
+        let names: Vec<_> = engine
+            .rename_proposals
+            .iter()
+            .map(|row| row.original_path.clone())
+            .collect();
+        assert_eq!(names, vec![a.join("notes.txt")]);
+        assert!(b.join("notes.txt").is_file());
+    }
+
+    /// A live pin refuses an open error that is not a missing name. NotFound
+    /// still writes. The forced error stands in for a failure between the
+    /// lstat and the open.
+    #[test]
+    fn a_pinned_open_error_other_than_not_found_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let src = folder.join("a.txt");
+        let dest = folder.join("b.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dest, b"old").unwrap();
+        let mut item = Needle3Engine::analyze_conflict(&src, &dest, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        let mut engine = Needle3Engine::default();
+        engine.pin_plan_for_test(1, folder);
+        engine.pending_conflicts = vec![item];
+        force_last_open_error(std::io::ErrorKind::PermissionDenied);
+        let _ = engine.apply_conflict_resolutions(&I18n::new(crate::config::Language::Korean));
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"old",
+            "an unreadable open was overwritten"
+        );
+        assert!(
+            engine.pending_conflicts.iter().all(|row| !row.through_link),
+            "an open error was recorded as a link"
+        );
+        assert!(
+            !engine.pending_conflicts.is_empty(),
+            "an unreadable open was applied"
+        );
+
+        let mut item = Needle3Engine::analyze_conflict(&src, &dest, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        force_last_open_error(std::io::ErrorKind::NotFound);
+        let _ = engine.apply_conflict_resolutions(&I18n::new(crate::config::Language::Korean));
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"new",
+            "a missing name was refused"
+        );
+    }
+
+    /// `pin/sub/../file` is inside the pin once `..` is folded. Moving `sub`
+    /// out of the pin after it was opened must not make `openat("..")` write
+    /// the file that now sits beside `sub`. The outside file stays.
+    #[test]
+    fn a_directory_moved_before_parent_open_does_not_leave_the_pin() {
+        thread_local! {
+            static SLOT: std::cell::RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            SLOT.with(|slot| {
+                let (sub, outside) = slot.borrow().clone().expect("parent-open paths");
+                fs::rename(&sub, outside.join("moved")).unwrap();
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("pin");
+        let sub = pin.join("sub");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let src = pin.join("a.txt");
+        let inside = pin.join("escaped.txt");
+        let escaped = outside.join("escaped.txt");
+        fs::write(&src, b"NEW").unwrap();
+        fs::write(&inside, b"old").unwrap();
+        fs::write(&escaped, b"safe").unwrap();
+        let dest = sub.join("..").join("escaped.txt");
+        let mut item = Needle3Engine::analyze_conflict(&src, &dest, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        let mut engine = Needle3Engine::default();
+        engine.pin_plan_for_test(1, &pin);
+        engine.pending_conflicts = vec![item];
+        SLOT.with(|slot| slot.replace(Some((sub, outside))));
+        crate::pinned_write::arm_before_parent_open(plant);
+        let _ = engine.apply_conflict_resolutions(&I18n::new(crate::config::Language::Korean));
+        assert_eq!(
+            fs::read(&escaped).unwrap(),
+            b"safe",
+            "the copy followed .. out of the pin"
+        );
+        assert_eq!(
+            fs::read(&inside).unwrap(),
+            b"NEW",
+            "the folded path inside the pin was not written"
+        );
+    }
+
+    /// Two names of one file. Truncating the destination before the source is
+    /// read would empty the only bytes and copy that emptiness back.
+    #[test]
+    fn a_hard_link_overwrite_keeps_the_only_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        let src = pin.join("a.txt");
+        let dst = pin.join("b.txt");
+        fs::write(&src, b"kept-bytes").unwrap();
+        if fs::hard_link(&src, &dst).is_err() {
+            eprintln!("skipped: hard links are not available");
+            return;
+        }
+        let mut item = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        let mut engine = Needle3Engine::default();
+        engine.pin_plan_for_test(1, &pin);
+        engine.pending_conflicts = vec![item];
+        let _ = engine.apply_conflict_resolutions(&I18n::new(crate::config::Language::Korean));
+        assert_eq!(
+            fs::read(&dst).unwrap(),
+            b"kept-bytes",
+            "the hard link was emptied"
+        );
+        assert_eq!(
+            fs::read(&src).unwrap(),
+            b"kept-bytes",
+            "the hard link was emptied"
+        );
+    }
+
+    /// During resolve-for-me the pin folder is moved aside and its name is
+    /// replaced with a link. The file outside that link stays as it was.
+    #[test]
+    fn an_auto_resolve_does_not_follow_a_folder_swapped_for_a_link() {
+        thread_local! {
+            static SLOT: std::cell::RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            SLOT.with(|slot| {
+                let (sub, outside) = slot.borrow().clone().expect("swap paths");
+                let moved = sub.with_file_name("sub-real");
+                if fs::rename(&sub, &moved).is_err() {
+                    return;
+                }
+                let linked = {
+                    #[cfg(unix)]
+                    {
+                        std::os::unix::fs::symlink(&outside, &sub).is_ok()
+                    }
+                    #[cfg(windows)]
+                    {
+                        std::os::windows::fs::symlink_dir(&outside, &sub).is_ok()
+                    }
+                    #[cfg(not(any(unix, windows)))]
+                    {
+                        false
+                    }
+                };
+                if !linked {
+                    let _ = fs::rename(&moved, &sub);
+                }
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("pin");
+        let sub = pin.join("sub");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let src = pin.join("a.txt");
+        let inside = sub.join("b.txt");
+        let escaped = outside.join("b.txt");
+        fs::write(&src, b"NEW").unwrap();
+        fs::write(&inside, b"old").unwrap();
+        fs::write(&escaped, b"safe").unwrap();
+        set_mtime(&src, 1_800_000_000);
+        set_mtime(&inside, 1_700_000_000);
+        let item = Needle3Engine::analyze_conflict(&src, &inside, false, true);
+        let mut engine = Needle3Engine::default();
+        engine.pin_plan_for_test(1, &pin);
+        engine.pending_conflicts = vec![item];
+        SLOT.with(|slot| slot.replace(Some((sub.clone(), outside))));
+        crate::pinned_write::arm_pinned_write_gap(plant);
+        let _ = engine.auto_resolve_conflicts(
+            &I18n::new(crate::config::Language::Korean),
+            ConflictCriterion::Modified,
+        );
+        let linked = fs::symlink_metadata(pin.join("sub"))
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !linked {
+            eprintln!("skipped: a directory symlink could not replace the pin folder");
+            return;
+        }
+        assert_eq!(
+            fs::read(&escaped).unwrap(),
+            b"safe",
+            "the auto resolve followed the link"
+        );
+        assert_eq!(
+            fs::read(pin.join("sub-real").join("b.txt")).unwrap(),
+            b"old",
+            "the folder that was moved out was changed"
+        );
+    }
+
+    /// Undo of a pinned resolve must not write through a link planted on the
+    /// folder after the resolve finished.
+    #[test]
+    fn an_auto_resolve_undo_does_not_follow_a_swapped_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("pin");
+        let sub = pin.join("sub");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let src = pin.join("a.txt");
+        let inside = sub.join("b.txt");
+        let escaped = outside.join("b.txt");
+        fs::write(&src, b"NEW").unwrap();
+        fs::write(&inside, b"old").unwrap();
+        fs::write(&escaped, b"safe").unwrap();
+        set_mtime(&src, 1_800_000_000);
+        set_mtime(&inside, 1_700_000_000);
+        let item = Needle3Engine::analyze_conflict(&src, &inside, false, true);
+        let mut engine = Needle3Engine::default();
+        engine.pin_plan_for_test(1, &pin);
+        engine.pending_conflicts = vec![item];
+        let _ = engine.auto_resolve_conflicts(
+            &I18n::new(crate::config::Language::Korean),
+            ConflictCriterion::Modified,
+        );
+        // Wine rejects `FileRenameInfo` for a directory (error 87), so the
+        // `.conflicts` folder is not created and the winner is not placed.
+        // Linux `mkdirat` does create it. A skip here is not the proof.
+        #[cfg(not(windows))]
+        assert_eq!(
+            fs::read(&inside).unwrap(),
+            b"NEW",
+            "the pinned resolve did not place the file"
+        );
+        #[cfg(windows)]
+        if fs::read(&inside).ok().as_deref() != Some(&b"NEW"[..]) {
+            eprintln!("skipped: the pin handle could not create the conflicts directory");
+            return;
+        }
+        let moved = pin.join("sub-real");
+        fs::rename(&sub, &moved).unwrap();
+        let linked = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &sub).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(&outside, &sub).is_ok()
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
+        if !linked
+            || !fs::symlink_metadata(&sub)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            eprintln!("skipped: a directory symlink could not replace the pin folder");
+            return;
+        }
+        let _ = engine.undo_last_conflict_auto(&I18n::new(crate::config::Language::Korean));
+        assert_eq!(
+            fs::read(&escaped).unwrap(),
+            b"safe",
+            "the undo followed the link"
+        );
+        assert_eq!(
+            fs::read(moved.join("b.txt")).unwrap(),
+            b"NEW",
+            "the undo changed the folder that was moved out"
+        );
+    }
+
+    /// After the recheck, a link planted on an earlier component must not be
+    /// followed. Copy and move both leave the file outside the pin alone.
+    #[test]
+    fn a_link_planted_after_recheck_does_not_leave_the_pin() {
+        thread_local! {
+            static PLANT: std::cell::RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            PLANT.with(|slot| {
+                let (sub, outside) = slot.borrow().clone().expect("plant paths");
+                let real = sub.parent().unwrap().join("sub-real");
+                fs::rename(&sub, &real).unwrap();
+                assert!(
+                    make_dir_link(&outside, &sub),
+                    "the earlier component could not be replaced with a link"
+                );
+            });
+        }
+        for is_move in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let pin = dir.path().join("pin");
+            let sub = pin.join("sub");
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&sub).unwrap();
+            fs::create_dir(&outside).unwrap();
+            let src = pin.join("a.txt");
+            let dest = sub.join("b.txt");
+            let escaped = outside.join("b.txt");
+            fs::write(&src, b"new").unwrap();
+            fs::write(&dest, b"old").unwrap();
+            fs::write(&escaped, b"safe").unwrap();
+            let probe = dir.path().join("probe-link");
+            if !make_dir_link(&outside, &probe) {
+                let _ = fs::rename(pin.join("sub-real"), &sub);
+                eprintln!("skipped: a directory link could not be planted");
+                return;
+            }
+            let visible = fs::symlink_metadata(&probe).is_ok_and(|meta| {
+                meta.file_type().is_symlink() || {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        (meta.file_attributes() & 0x400) != 0
+                    }
+                    #[cfg(not(windows))]
+                    false
+                }
+            });
+            let _ = fs::remove_file(&probe);
+            if !visible {
+                eprintln!("skipped: the planted directory link was not visible");
+                return;
+            }
+            let mut item = Needle3Engine::analyze_conflict(&src, &dest, is_move, true);
+            item.chosen_decision = ConflictDecision::OverwriteWithSource;
+            let mut engine = Needle3Engine::default();
+            engine.pin_plan_for_test(1, &pin);
+            engine.pending_conflicts = vec![item];
+            PLANT.with(|slot| slot.replace(Some((sub.clone(), outside.clone()))));
+            crate::pinned_write::arm_pinned_write_gap(plant);
+            let _ = engine.apply_conflict_resolutions(&I18n::new(crate::config::Language::Korean));
+            assert_eq!(
+                fs::read(&escaped).unwrap(),
+                b"safe",
+                "the {} followed the link",
+                if is_move { "move" } else { "copy" }
+            );
+            assert!(
+                engine.pending_conflicts.iter().any(|row| row.through_link),
+                "the planted link was not refused"
+            );
+            let real = pin.join("sub-real").join("b.txt");
+            assert_eq!(fs::read(&real).unwrap(), b"old");
+        }
+    }
+
+    #[test]
+    fn execute_without_a_window_does_not_move_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("notes.txt");
+        let dst = dir.path().join("notes-renamed.txt");
+        fs::write(&src, b"bytes").unwrap();
+        let mut engine = Needle3Engine {
+            rename_proposals: vec![RenameProposal {
+                original_path: src.clone(),
+                original_name: "notes.txt".into(),
+                proposed_name: "notes-renamed.txt".into(),
+                proposed_path: dst.clone(),
+                confidence: 1.0,
+                reason: String::new(),
+                selected: true,
+                never_overwrite: false,
+                prior_step_changed: false,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(engine.execute_rename_plan(true), 0);
+        assert_eq!(fs::read(&src).unwrap(), b"bytes");
+        assert!(!dst.exists());
+        let text = engine.queued_notice_texts().join("\n");
+        assert!(
+            text.contains("옮기지 않았습니다"),
+            "the refusal was not announced: {text}"
+        );
+    }
+
     fn folder(files: &[&str]) -> (tempfile::TempDir, Vec<FileEntry>) {
         let dir = tempfile::tempdir().unwrap();
         for f in files {
@@ -6301,6 +7341,7 @@ mod tests {
             p.selected = true;
         }
         fs::write(dir.path().join("Bus.jpg"), b"someone else's").unwrap();
+        n3.pin_plan_for_test(1, dir.path());
         assert_eq!(n3.execute_rename_plan(true), 1);
         assert!(dir.path().join("Dog.jpg").exists());
         assert!(dir.path().join("b.jpg").exists());
@@ -6607,6 +7648,7 @@ mod tests {
         n3.generate_rename_plan(&entries, true);
         let to = n3.rename_proposals[0].proposed_path.clone();
         assert_ne!(to, path);
+        n3.pin_plan_for_test(1, dir.path());
         assert_eq!(n3.execute_rename_plan(true), 1);
         let after = fs::metadata(&to).unwrap();
         assert_eq!(after.modified().unwrap(), then);
@@ -6761,6 +7803,7 @@ mod tests {
         assert_eq!(fs::read(&copy).unwrap(), b"COPY");
         assert_eq!(fs::read(&notes).unwrap(), b"ORIG");
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 2);
         let notes_2 = dir.path().join("notes_2.txt");
@@ -6791,6 +7834,7 @@ mod tests {
             rename_proposals: vec![planned_rename(&a, &b), planned_rename(&b, &a)],
             ..Default::default()
         };
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 2);
         assert_eq!(fs::read(&a).unwrap(), b"BBB");
@@ -6813,6 +7857,7 @@ mod tests {
             rename_proposals: vec![planned_rename(&notes, &taken)],
             ..Default::default()
         };
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 0);
         assert_eq!(fs::read(&notes).unwrap(), b"ORIG");
@@ -6839,6 +7884,7 @@ mod tests {
             rename_proposals: vec![planned_rename(&a, &a2), planned_rename(&b, &taken)],
             ..Default::default()
         };
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 1);
         assert_eq!(fs::read(&a2).unwrap(), b"AAA");
@@ -6900,6 +7946,7 @@ mod tests {
         let disk = dir.path().join("notes_2026.txt");
         assert_eq!(fs::read(&disk).unwrap(), b"x");
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(fs::read(&disk).unwrap(), b"x");
         assert!(!dir.path().join("notes_1999_2026.txt").exists());
@@ -6910,12 +7957,14 @@ mod tests {
         assert_eq!(fs::read(&disk).unwrap(), b"x");
 
         // Regenerating the preview is not a confirm.
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         n3.generate_rename_plan(&entries, true);
         assert_eq!(n3.confirm_rename_apply(true), 0);
         assert_eq!(fs::read(&disk).unwrap(), b"x");
         assert_eq!(proposal(&n3, "notes_2026.txt").proposed_name, planned);
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(true), 1);
         let once = dir.path().join("notes_1999_2026.txt");
@@ -6938,6 +7987,7 @@ mod tests {
         assert!(once.is_file());
         assert!(!dir.path().join("notes_1999_1999_2026.txt").exists());
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert!(once.is_file());
         assert_eq!(n3.confirm_rename_apply(true), 1);
@@ -6958,6 +8008,7 @@ mod tests {
         };
         n3.generate_rename_plan(&entries, false);
         assert!(!proposal(&n3, "notes_2026.txt").prior_step_changed);
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 1);
         assert_eq!(n3.undo_last_rename(false), 1);
@@ -7008,6 +8059,7 @@ mod tests {
             ..Default::default()
         };
         n3.generate_rename_plan(&entries, false);
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 1);
         let renamed = dir.path().join("shot_1999.jpg");
@@ -7157,6 +8209,7 @@ mod tests {
         assert!(!dir.path().join("notes_1999_1999_2026.txt").exists());
         assert!(n3.rename_undo_stack.is_empty());
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(fs::read(&src).unwrap(), b"x");
         assert_eq!(n3.confirm_rename_apply(false), 1);
@@ -7204,6 +8257,7 @@ mod tests {
         assert!(!dir.path().join("p_notes_1999.txt").exists());
         assert!(!dir.path().join("p_notes_2000.txt").exists());
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert!(n3.delete_rename_step(1, &entries, false));
         assert_eq!(n3.rename_steps.len(), 1);
@@ -7214,6 +8268,7 @@ mod tests {
         assert_eq!(n3.confirm_rename_apply(false), 0);
         assert_eq!(fs::read(&src).unwrap(), b"x");
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         n3.cancel_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 0);
@@ -7221,6 +8276,7 @@ mod tests {
             proposal(&n3, "notes_2026.txt").proposed_name,
             "notes_2000.txt"
         );
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         n3.generate_rename_plan(&entries, false);
         assert_eq!(n3.confirm_rename_apply(false), 0);
@@ -7251,6 +8307,7 @@ mod tests {
         assert_eq!(names_on_disk(dir.path()), ["notes_2026.txt"]);
         assert!(!dir.path().join("notes_2000.txt").exists());
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 1);
         assert_eq!(fs::read(dir.path().join("memo_2026.txt")).unwrap(), b"x");
@@ -7298,6 +8355,7 @@ mod tests {
         assert_eq!(fs::read(&same).unwrap(), b"ORIG");
         assert!(n3.rename_undo_stack.is_empty());
 
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(fs::read(&copy).unwrap(), b"COPY");
         assert_eq!(fs::read(&same).unwrap(), b"ORIG");
@@ -7328,6 +8386,7 @@ mod tests {
         };
         n3.generate_rename_plan(&entries, false);
         assert!(!proposal(&n3, "notes_2026.txt").prior_step_changed);
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 1);
         let renamed = dir.path().join("notes_1999.txt");
@@ -8470,6 +9529,7 @@ mod tests {
             rename_proposals: vec![skipped, planned_rename(&b, &dir.path().join("b2.txt"))],
             ..Default::default()
         };
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 1);
         assert_eq!(fs::read(&a).unwrap(), b"AAA");
@@ -8493,6 +9553,7 @@ mod tests {
             rename_proposals: vec![planned_rename(&a, &a2), planned_rename(&b, &b2)],
             ..Default::default()
         };
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 2);
         fs::write(&a, b"BLOCK").unwrap();
@@ -8545,6 +9606,7 @@ mod tests {
             rename_proposals: vec![planned_rename(&src, &done)],
             ..Default::default()
         };
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(n3.confirm_rename_apply(false), 1);
         assert_eq!(fs::read(&done).unwrap(), b"NOTES");
@@ -8630,6 +9692,7 @@ mod tests {
             rename_proposals: vec![planned_rename(&a, &b)],
             ..Default::default()
         };
+        n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert!(n3.status_line().is_none(), "confirm is not a notice");
         assert_eq!(n3.confirm_rename_apply(false), 1);

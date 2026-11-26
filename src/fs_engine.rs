@@ -5064,6 +5064,15 @@ impl EntryStamp {
         self.same_key(&now)
     }
 
+    /// The open handle is still this file, with the same size and modified time.
+    /// The path is not looked up again.
+    pub(crate) fn matches_handle(&self, file: &fs::File) -> bool {
+        let Some(now) = Self::from_open_file(file) else {
+            return false;
+        };
+        self.same_key(&now) && self.size == now.size && self.modified == now.modified
+    }
+
     /// [`Self::same_file`] and the size and modified time recorded here.
     pub(crate) fn unchanged(&self, path: &Path) -> bool {
         let Some(now) = Self::capture(path) else {

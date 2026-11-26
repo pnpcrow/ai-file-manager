@@ -25,6 +25,7 @@ pub mod model_download;
 pub mod notice_queue;
 pub mod notices;
 pub mod open_documents;
+mod pinned_write;
 pub mod preview;
 pub mod script_runs;
 pub mod script_safety;
