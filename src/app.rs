@@ -420,11 +420,36 @@ enum DeferredPaneAction {
     OpenAiSettings,
 }
 
+/// A non-root window's terminal dock.
+///
+/// The height belongs to this window. The root dock keeps using
+/// `config.layout.tty_height`, so one window still saves and restores that
+/// height. Dock position stays the one layout setting.
+pub struct WindowTerminal {
+    pub mgr: TtyManager,
+    pub height: f32,
+}
+
+impl WindowTerminal {
+    fn open(dir: PathBuf, height: f32, window_id: usize) -> Self {
+        let mut mgr = TtyManager::new(dir);
+        mgr.window_id = window_id;
+        Self {
+            mgr,
+            height: height.clamp(140.0, 520.0),
+        }
+    }
+}
+
 pub struct AiCommanderApp {
     pub config: AppConfig,
     pub window_mgr: WindowManager,
     pub preview: QuickLookPreview,
     pub tty_mgr: TtyManager,
+    /// Docks for windows that are not drawn at index 0, keyed by `window_id`.
+    /// Dropping an entry ends that window's shells. Root handover moves the
+    /// new root's entry into [`Self::tty_mgr`].
+    pub child_terminals: HashMap<usize, WindowTerminal>,
     pub needle3: Needle3Engine,
     pub large_ai: LargeAiAgent,
     pub ai_settings: crate::ai_settings::AiSettingsWindow,
@@ -849,6 +874,7 @@ impl AiCommanderApp {
             window_mgr,
             preview: QuickLookPreview::default(),
             tty_mgr,
+            child_terminals: HashMap::new(),
             needle3,
             large_ai,
             ai_settings: Default::default(),
@@ -971,7 +997,13 @@ impl AiCommanderApp {
         let show_hidden = self.config.layout.show_hidden_files;
         let visible = dir.unwrap_or_else(|| self.active_dir(from));
         let right = self.target_dir(from).unwrap_or_else(|| visible.clone());
-        let id = self.window_mgr.spawn_window(visible, right, show_hidden);
+        let id = self
+            .window_mgr
+            .spawn_window(visible.clone(), right, show_hidden);
+        self.child_terminals.insert(
+            id,
+            WindowTerminal::open(visible, self.config.layout.tty_height, id),
+        );
         self.focus_window = Some(id);
         self.window_mgr.windows.len() - 1
     }
@@ -3025,7 +3057,9 @@ impl AiCommanderApp {
             }
             ToolbarActionKind::OpenTerminal => {
                 let dir = self.active_dir(win_idx);
-                self.tty_mgr.active_session_mut().set_cwd(&dir);
+                self.terminal_mut(win_idx)
+                    .active_session_mut()
+                    .set_cwd(&dir);
                 self.config.layout.tty_position = match self.config.layout.tty_position {
                     DockPosition::Hidden => DockPosition::Bottom,
                     _ => DockPosition::Hidden,
@@ -3067,8 +3101,12 @@ impl AiCommanderApp {
             }
             CustomMenuCommandType::ShellCommand(shell_cmd) => {
                 let dir = self.active_dir(win_idx);
-                self.tty_mgr.active_session_mut().set_cwd(&dir);
-                self.tty_mgr.active_session_mut().execute_command(shell_cmd);
+                self.terminal_mut(win_idx)
+                    .active_session_mut()
+                    .set_cwd(&dir);
+                self.terminal_mut(win_idx)
+                    .active_session_mut()
+                    .execute_command(shell_cmd);
                 if self.config.layout.tty_position == DockPosition::Hidden {
                     self.config.layout.tty_position = DockPosition::Bottom;
                 }
@@ -3669,7 +3707,7 @@ impl AiCommanderApp {
                             ui.set_min_width(210.0);
                             if ui.button(i18n.tty_new_in_current_dir()).clicked() {
                                 let dir = self.active_dir(win_idx);
-                                self.tty_mgr.open_new_session_in_dir(dir);
+                                self.terminal_mut(win_idx).open_new_session_in_dir(dir);
                                 if self.config.layout.tty_position == DockPosition::Hidden {
                                     self.config.layout.tty_position = DockPosition::Bottom;
                                 }
@@ -3677,7 +3715,9 @@ impl AiCommanderApp {
                             }
                             if ui.button(i18n.tty_sync_dir()).clicked() {
                                 let dir = self.active_dir(win_idx);
-                                self.tty_mgr.active_session_mut().set_cwd(&dir);
+                                self.terminal_mut(win_idx)
+                                    .active_session_mut()
+                                    .set_cwd(&dir);
                                 ui.close_menu();
                             }
                             if ui
@@ -5751,7 +5791,7 @@ impl AiCommanderApp {
                     self.open_quick_look(ctx, win_idx, &entry, true);
                 }
                 DeferredPaneAction::OpenTtyInDir(dir) => {
-                    self.tty_mgr.open_new_session_in_dir(dir);
+                    self.terminal_mut(win_idx).open_new_session_in_dir(dir);
                     if self.config.layout.tty_position == DockPosition::Hidden {
                         self.config.layout.tty_position = DockPosition::Bottom;
                     }
@@ -6752,6 +6792,157 @@ impl AiCommanderApp {
         })
     }
 
+    /// The dock drawn for `win_idx`. Index 0 is the root dock. Any other window
+    /// uses the dock stored under its `window_id`.
+    fn terminal_mut(&mut self, win_idx: usize) -> &mut TtyManager {
+        if win_idx == 0 {
+            return &mut self.tty_mgr;
+        }
+        self.ensure_child_terminal(win_idx);
+        let id = self.window_mgr.windows[win_idx].window_id;
+        &mut self
+            .child_terminals
+            .get_mut(&id)
+            .expect("a window has a terminal dock")
+            .mgr
+    }
+
+    fn ensure_child_terminal(&mut self, win_idx: usize) {
+        if win_idx == 0 {
+            return;
+        }
+        let Some(id) = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .map(|win| win.window_id)
+        else {
+            return;
+        };
+        if self.child_terminals.contains_key(&id) {
+            return;
+        }
+        let dir = self.active_dir(win_idx);
+        let height = self.config.layout.tty_height;
+        self.child_terminals
+            .insert(id, WindowTerminal::open(dir, height, id));
+    }
+
+    /// Ends this window's shells. The root dock is not stored in the map.
+    fn release_terminal(&mut self, window_id: usize) {
+        self.child_terminals.remove(&window_id);
+    }
+
+    /// The window that becomes the root keeps its dock and its height.
+    /// The previous root dock is dropped here, which reaps its shells.
+    fn adopt_root_terminal(&mut self, new_root: usize) {
+        let incoming = self.child_terminals.remove(&new_root).unwrap_or_else(|| {
+            WindowTerminal::open(self.active_dir(0), self.config.layout.tty_height, new_root)
+        });
+        self.config.layout.tty_height = incoming.height;
+        self.tty_mgr = incoming.mgr;
+        self.tty_mgr.window_id = new_root;
+    }
+
+    fn poll_terminals(&mut self, ctx: &egui::Context) {
+        self.tty_mgr.poll_all(ctx);
+        for dock in self.child_terminals.values_mut() {
+            dock.mgr.poll_all(ctx);
+        }
+    }
+
+    fn dock_height(&self, win_idx: usize) -> f32 {
+        let height = if win_idx == 0 {
+            self.config.layout.tty_height
+        } else {
+            let id = self.window_mgr.windows[win_idx].window_id;
+            self.child_terminals
+                .get(&id)
+                .map(|dock| dock.height)
+                .unwrap_or(self.config.layout.tty_height)
+        };
+        height.clamp(140.0, 520.0)
+    }
+
+    fn store_dock_height(&mut self, win_idx: usize, height: f32) {
+        let height = height.clamp(140.0, 520.0);
+        if win_idx == 0 {
+            self.config.layout.tty_height = height;
+            return;
+        }
+        let Some(id) = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .map(|win| win.window_id)
+        else {
+            return;
+        };
+        if let Some(dock) = self.child_terminals.get_mut(&id) {
+            dock.height = height;
+        }
+    }
+
+    /// The built-in terminal for one window. Position is the shared layout
+    /// setting. Height, sessions, and the text field belong to the window.
+    fn render_tty_dock(&mut self, ctx: &egui::Context, win_idx: usize, inert: bool) {
+        if win_idx != 0 {
+            self.ensure_child_terminal(win_idx);
+        }
+        let window_id = self.window_mgr.windows[win_idx].window_id;
+        let active_dir = self.active_dir(win_idx);
+        let i18n = I18n::new(self.config.language);
+        let is_ko = self.config.language == Language::Korean;
+        let mut height = self.dock_height(win_idx);
+        let mut hide = false;
+        match self.config.layout.tty_position {
+            DockPosition::Bottom => {
+                egui::TopBottomPanel::bottom(chrome_id("tty_bottom_dock", window_id))
+                    .exact_height(height)
+                    .show(ctx, |ui| {
+                        crate::ui_kit::inert_behind_modal(ui, inert);
+                        let mgr = self.terminal_mut(win_idx);
+                        mgr.window_id = window_id;
+                        mgr.render_ui(ui, &active_dir, &mut height, true, &i18n, is_ko);
+                    });
+            }
+            DockPosition::Top => {
+                egui::TopBottomPanel::top(chrome_id("tty_top_dock", window_id))
+                    .exact_height(height)
+                    .show(ctx, |ui| {
+                        crate::ui_kit::inert_behind_modal(ui, inert);
+                        let mgr = self.terminal_mut(win_idx);
+                        mgr.window_id = window_id;
+                        mgr.render_ui(ui, &active_dir, &mut height, true, &i18n, is_ko);
+                    });
+            }
+            DockPosition::Floating => {
+                let mut open = true;
+                // The id follows this window, so a handover does not keep the
+                // previous root's floating position and size.
+                egui::Window::new(i18n.menu_terminal())
+                    .id(egui::Id::new(chrome_id("tty_floating", window_id)))
+                    .open(&mut open)
+                    .resizable(true)
+                    .default_size([720.0, 340.0])
+                    .enabled(!inert)
+                    .show(ctx, |ui| {
+                        let mgr = self.terminal_mut(win_idx);
+                        mgr.window_id = window_id;
+                        mgr.render_ui(ui, &active_dir, &mut height, false, &i18n, is_ko);
+                    });
+                if !open {
+                    hide = true;
+                }
+            }
+            _ => {}
+        }
+        self.store_dock_height(win_idx, height);
+        if hide {
+            self.config.layout.tty_position = DockPosition::Hidden;
+        }
+    }
+
     /// Children the user closed in this same frame, marked before the root is handed
     /// over. `close_window` then skips a closed window when it picks the new root,
     /// and the app ends when none remain open.
@@ -6764,7 +6955,10 @@ impl AiCommanderApp {
             })
             .collect();
         for idx in closing {
+            let id = self.window_mgr.windows[idx].window_id;
             self.end_searches_in_window(idx);
+            // Handover can drop this window before the secondary cleanup runs.
+            self.release_terminal(id);
             self.window_mgr.close_window(idx);
         }
     }
@@ -6796,6 +6990,7 @@ impl AiCommanderApp {
         // children are dropped. Forget those ids before the vec changes.
         self.forget_leaving_secondary_touches();
         if let Closed::RootHandedOver { new_root } = self.window_mgr.close_window(0) {
+            self.adopt_root_terminal(new_root);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             let (outer, inner) = ctx.input_for(Self::secondary_viewport(new_root), |i| {
                 (i.viewport().outer_rect, i.viewport().inner_rect)
@@ -6910,6 +7105,7 @@ impl AiCommanderApp {
                     crate::ui_kit::inert_behind_modal(ui, inert);
                     self.render_bottom_bars(ui, ctx, win_idx);
                 });
+                self.render_tty_dock(ctx, win_idx, inert);
                 self.render_side_panels(ctx, win_idx, inert);
                 egui::CentralPanel::default().show(ctx, |ui| {
                     crate::ui_kit::inert_behind_modal(ui, inert);
@@ -6939,6 +7135,7 @@ impl AiCommanderApp {
             idx -= 1;
             if !self.window_mgr.windows[idx].open {
                 let window_id = self.window_mgr.windows[idx].window_id;
+                self.release_terminal(window_id);
                 self.forget_viewport_touches(Self::secondary_viewport(window_id));
                 self.window_mgr.windows.remove(idx);
             }
@@ -8155,7 +8352,7 @@ impl AiCommanderApp {
             self.fonts_initialized = true;
         }
 
-        self.tty_mgr.poll_all(ctx);
+        self.poll_terminals(ctx);
         self.publish_purpose_models();
         self.content_search
             .sync(&self.config, &mut self.needle3.runtime);
@@ -8220,68 +8417,8 @@ impl AiCommanderApp {
             },
         );
 
-        // Built-in TTY Terminal Dock (Bottom, Top, or Floating)
-        // Uses .exact_height(self.config.layout.tty_height) when docked so the panel never auto-expands
-        let active_dir_0 = self.active_dir(0);
-        let mut tty_height = self.config.layout.tty_height.clamp(140.0, 520.0);
-        match self.config.layout.tty_position {
-            DockPosition::Bottom => {
-                egui::TopBottomPanel::bottom(chrome_id("tty_bottom_dock", root_id))
-                    .exact_height(tty_height)
-                    .show(ctx, |ui| {
-                        crate::ui_kit::inert_behind_modal(ui, inert);
-                        self.tty_mgr.render_ui(
-                            ui,
-                            &active_dir_0,
-                            &mut tty_height,
-                            true,
-                            &i18n,
-                            is_ko,
-                        );
-                    });
-            }
-            DockPosition::Top => {
-                egui::TopBottomPanel::top(chrome_id("tty_top_dock", root_id))
-                    .exact_height(tty_height)
-                    .show(ctx, |ui| {
-                        crate::ui_kit::inert_behind_modal(ui, inert);
-                        self.tty_mgr.render_ui(
-                            ui,
-                            &active_dir_0,
-                            &mut tty_height,
-                            true,
-                            &i18n,
-                            is_ko,
-                        );
-                    });
-            }
-            DockPosition::Floating => {
-                let mut open = true;
-                // One terminal for the app. Its id still follows the root window, so a
-                // handover does not keep the old root's position and size.
-                egui::Window::new(i18n.menu_terminal())
-                    .id(egui::Id::new(chrome_id("tty_floating", root_id)))
-                    .open(&mut open)
-                    .resizable(true)
-                    .default_size([720.0, 340.0])
-                    .enabled(!inert)
-                    .show(ctx, |ui| {
-                        self.tty_mgr.render_ui(
-                            ui,
-                            &active_dir_0,
-                            &mut tty_height,
-                            false,
-                            &i18n,
-                            is_ko,
-                        );
-                    });
-                if !open {
-                    self.config.layout.tty_position = DockPosition::Hidden;
-                }
-            }
-            _ => {}
-        }
-        self.config.layout.tty_height = tty_height;
+        // This window's terminal. A child draws its own dock in its viewport.
+        self.render_tty_dock(ctx, 0, inert);
 
         // Explorer side panels: navigation on the left; on the right the AI panel
         // (only while an AI task is open) and the preview of the selected file.
@@ -23953,7 +24090,7 @@ mod drag_selection_tests {
         }
     }
 
-    fn secondary_viewport_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn secondary_viewport_test_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|err| err.into_inner())
     }
@@ -28011,5 +28148,760 @@ mod conflict_pin_tests {
             .iter()
             .all(|item| !item.through_link));
         let _ = dirs.tmp;
+    }
+}
+
+/// Each window has its own terminal dock. These tests drive the docks the way
+/// a click does, and on Linux they check that a closed window's shell is gone.
+#[cfg(test)]
+mod window_terminal_tests {
+    use super::drag_selection_tests::secondary_viewport_test_lock;
+    use super::AiCommanderApp;
+    use crate::config::{AppConfig, DockPosition, PaneOrientation};
+    use crate::i18n::I18n;
+    use crate::tty::TtyManager;
+    use eframe::egui;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    const SCREEN: egui::Vec2 = egui::vec2(1400.0, 900.0);
+
+    struct Folders {
+        tmp: tempfile::TempDir,
+        root: PathBuf,
+        child: PathBuf,
+        picked: PathBuf,
+    }
+
+    #[derive(Clone)]
+    struct Hit {
+        name: String,
+        role: egui::accesskit::Role,
+        at: egui::Pos2,
+    }
+
+    struct Probe {
+        events: Vec<egui::Event>,
+        time: f64,
+        hits: Vec<Hit>,
+    }
+
+    fn folders() -> Folders {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root-folder");
+        let child = tmp.path().join("child-folder");
+        let picked = child.join("picked");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&child).unwrap();
+        std::fs::create_dir(&picked).unwrap();
+        std::fs::write(root.join("root.txt"), b"r").unwrap();
+        std::fs::write(child.join("child.txt"), b"c").unwrap();
+        Folders {
+            tmp,
+            root,
+            child,
+            picked,
+        }
+    }
+
+    fn canon(path: &Path) -> PathBuf {
+        crate::tabs_windows::strip_windows_unc_prefix(
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        )
+    }
+
+    fn app_on(folders: &Folders, dock: DockPosition) -> AiCommanderApp {
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.tty_position = dock;
+        cfg.layout.tty_height = 200.0;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        let mut app = AiCommanderApp::with_config(folders.root.clone(), cfg);
+        app.open_window(0, Some(folders.child.clone()));
+        app
+    }
+
+    fn hits_of(update: &egui::accesskit::TreeUpdate) -> Vec<Hit> {
+        update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                let name = node.name()?.to_string();
+                let bounds = node.bounds()?;
+                Some(Hit {
+                    name,
+                    role: node.role(),
+                    at: egui::pos2(
+                        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                    ),
+                })
+            })
+            .collect()
+    }
+
+    fn describe(hits: &[Hit]) -> String {
+        hits.iter()
+            .map(|hit| format!("{:?} {}", hit.role, hit.name))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn named<'a>(hits: &'a [Hit], role: egui::accesskit::Role, name: &str) -> &'a Hit {
+        hits.iter()
+            .find(|hit| hit.role == role && hit.name == name)
+            .unwrap_or_else(|| panic!("no {role:?} named {name}\n{}", describe(hits)))
+    }
+
+    fn command_field(hits: &[Hit]) -> &Hit {
+        hits.iter()
+            .find(|hit| hit.role == egui::accesskit::Role::TextInput && hit.name.contains("명령"))
+            .unwrap_or_else(|| panic!("no command field\n{}", describe(hits)))
+    }
+
+    fn install(probe: &Arc<Mutex<Probe>>) {
+        let probe = Arc::clone(probe);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let (events, time) = {
+                let slot = probe.lock().expect("child probe");
+                (slot.events.clone(), slot.time)
+            };
+            let mut raw = egui::RawInput {
+                viewport_id: viewport.ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            raw.viewports.entry(viewport.ids.this).or_default().focused = Some(true);
+            ctx.enable_accesskit();
+            let output = ctx.run(raw, |ctx| {
+                (viewport.viewport_ui_cb)(ctx);
+            });
+            let hits = output
+                .platform_output
+                .accesskit_update
+                .map(|update| hits_of(&update))
+                .unwrap_or_default();
+            probe.lock().expect("child probe").hits = hits;
+        });
+    }
+
+    fn step(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        probe: &Mutex<Probe>,
+        child_events: Vec<egui::Event>,
+        root_events: Vec<egui::Event>,
+        time: f64,
+    ) -> Vec<Hit> {
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.events = child_events;
+            slot.time = time;
+        }
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            time: Some(time),
+            predicted_dt: 1.0 / 60.0,
+            focused: true,
+            events: root_events,
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .focused = Some(true);
+        ctx.enable_accesskit();
+        let output = ctx.run(raw, |ctx| app.frame(ctx));
+        output
+            .platform_output
+            .accesskit_update
+            .map(|update| hits_of(&update))
+            .unwrap_or_default()
+    }
+
+    fn warm(app: &mut AiCommanderApp, ctx: &egui::Context, probe: &Mutex<Probe>) -> f64 {
+        let mut time = 1.0;
+        for _ in 0..4 {
+            step(app, ctx, probe, Vec::new(), Vec::new(), time);
+            time += 0.1;
+        }
+        time
+    }
+
+    fn child_hits(probe: &Mutex<Probe>) -> Vec<Hit> {
+        probe.lock().expect("child probe").hits.clone()
+    }
+
+    fn click(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        probe: &Mutex<Probe>,
+        at: egui::Pos2,
+        button: egui::PointerButton,
+        mut time: f64,
+        child: bool,
+    ) -> f64 {
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![egui::Event::PointerMoved(at), press(true)],
+            vec![egui::Event::PointerMoved(at), press(false)],
+        ] {
+            time += 0.2;
+            let (child_events, root_events) = if child {
+                (events, Vec::new())
+            } else {
+                (Vec::new(), events)
+            };
+            step(app, ctx, probe, child_events, root_events, time);
+        }
+        time
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn child_dock(app: &AiCommanderApp) -> &TtyManager {
+        let id = app.window_mgr.windows[1].window_id;
+        &app.child_terminals
+            .get(&id)
+            .expect("the child has a dock")
+            .mgr
+    }
+
+    fn input_line(mgr: &TtyManager) -> String {
+        mgr.sessions[mgr.active_session].input_line.clone()
+    }
+
+    fn history(mgr: &TtyManager) -> Vec<String> {
+        mgr.sessions[mgr.active_session].history.clone()
+    }
+
+    fn echoes(mgr: &TtyManager, cmd: &str) -> usize {
+        let needle = format!("> {cmd}");
+        mgr.sessions
+            .iter()
+            .map(|session| {
+                session
+                    .lines
+                    .iter()
+                    .filter(|line| line.spans.iter().any(|span| span.text.contains(&needle)))
+                    .count()
+            })
+            .sum()
+    }
+
+    fn with_child_viewport(body: fn()) {
+        let result = std::thread::spawn(move || {
+            let _guard = secondary_viewport_test_lock();
+            body();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn prepare(dock: DockPosition) -> (Folders, AiCommanderApp, egui::Context, Arc<Mutex<Probe>>) {
+        let folders = folders();
+        let app = app_on(&folders, dock);
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let probe = Arc::new(Mutex::new(Probe {
+            events: Vec::new(),
+            time: 0.0,
+            hits: Vec::new(),
+        }));
+        install(&probe);
+        (folders, app, ctx, probe)
+    }
+
+    fn installs_the_child_renderer() {
+        let probe = Arc::new(Mutex::new(Probe {
+            events: Vec::new(),
+            time: 0.0,
+            hits: Vec::new(),
+        }));
+        install(&probe);
+    }
+
+    /// The child renderer is installed on the worker thread. The next frame
+    /// on this thread has no renderer. A leaked renderer that does not forward
+    /// Close runs the viewport as immediate and drops the close.
+    #[test]
+    fn a_renderer_that_drops_close_does_not_leak_into_the_next_frame() {
+        with_child_viewport(installs_the_child_renderer);
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let saw = std::cell::Cell::new((egui::ViewportClass::Embedded, false));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("close_leak_probe"),
+                egui::ViewportBuilder::default(),
+                |vp_ctx, class| {
+                    let close = vp_ctx.input(|input| input.viewport().close_requested());
+                    saw.set((class, close));
+                },
+            );
+        });
+        let (class, close) = saw.get();
+        assert!(
+            class == egui::ViewportClass::Embedded || close,
+            "a renderer that does not forward Close leaked (immediate {}, close {close})",
+            class == egui::ViewportClass::Immediate
+        );
+    }
+
+    /// The new-terminal button in the child dock starts in the child's folder.
+    /// The root dock does not gain that session.
+    #[test]
+    fn a_child_terminal_opens_in_that_windows_folder() {
+        with_child_viewport(child_terminal_opens_in_that_windows_folder);
+    }
+
+    fn child_terminal_opens_in_that_windows_folder() {
+        let (folders, mut app, ctx, probe) = prepare(DockPosition::Bottom);
+        let time = warm(&mut app, &ctx, &probe);
+        assert_eq!(child_dock(&app).sessions[0].cwd, canon(&folders.child));
+        assert_eq!(app.tty_mgr.sessions.len(), 1);
+        assert_eq!(app.tty_mgr.sessions[0].cwd, canon(&folders.root));
+        let hits = child_hits(&probe);
+        let open = named(
+            &hits,
+            egui::accesskit::Role::Button,
+            I18n::new(app.config.language).tty_new_in_current_dir(),
+        );
+        click(
+            &mut app,
+            &ctx,
+            &probe,
+            open.at,
+            egui::PointerButton::Primary,
+            time,
+            true,
+        );
+        assert_eq!(child_dock(&app).sessions.len(), 2);
+        assert_eq!(
+            child_dock(&app).sessions.last().unwrap().cwd,
+            canon(&folders.child)
+        );
+        assert_eq!(app.tty_mgr.sessions.len(), 1);
+        assert_eq!(app.tty_mgr.sessions[0].cwd, canon(&folders.root));
+        let _ = folders.tmp;
+    }
+
+    /// Right-clicking a folder in the child opens the terminal there, not in
+    /// the folder the root is showing.
+    #[test]
+    fn a_clicked_folder_opens_the_child_terminal_there() {
+        with_child_viewport(clicked_folder_opens_the_child_terminal_there);
+    }
+
+    fn clicked_folder_opens_the_child_terminal_there() {
+        let (folders, mut app, ctx, probe) = prepare(DockPosition::Hidden);
+        let time = warm(&mut app, &ctx, &probe);
+        let hits = child_hits(&probe);
+        let row = named(&hits, egui::accesskit::Role::Button, "picked");
+        let time = click(
+            &mut app,
+            &ctx,
+            &probe,
+            row.at,
+            egui::PointerButton::Secondary,
+            time,
+            true,
+        );
+        let hits = child_hits(&probe);
+        let open = named(
+            &hits,
+            egui::accesskit::Role::Button,
+            I18n::new(app.config.language).tty_new_in_current_dir(),
+        );
+        click(
+            &mut app,
+            &ctx,
+            &probe,
+            open.at,
+            egui::PointerButton::Primary,
+            time,
+            true,
+        );
+        assert_eq!(child_dock(&app).sessions.len(), 2);
+        assert_eq!(
+            child_dock(&app).sessions.last().unwrap().cwd,
+            canon(&folders.picked)
+        );
+        assert_ne!(
+            child_dock(&app).sessions.last().unwrap().cwd,
+            canon(&folders.root)
+        );
+        assert_eq!(app.tty_mgr.sessions.len(), 1);
+        let _ = folders.tmp;
+    }
+
+    /// Text typed into one window's command field stays there.
+    #[test]
+    fn typing_in_one_windows_terminal_does_not_reach_the_other() {
+        with_child_viewport(typing_does_not_cross_windows);
+    }
+
+    fn typing_does_not_cross_windows() {
+        let (folders, mut app, ctx, probe) = prepare(DockPosition::Bottom);
+        let time = warm(&mut app, &ctx, &probe);
+        let child_at = command_field(&child_hits(&probe)).at;
+        let time = click(
+            &mut app,
+            &ctx,
+            &probe,
+            child_at,
+            egui::PointerButton::Primary,
+            time,
+            true,
+        );
+        let mut time = time + 0.2;
+        step(
+            &mut app,
+            &ctx,
+            &probe,
+            vec![egui::Event::Text("pwd".into())],
+            Vec::new(),
+            time,
+        );
+        assert_eq!(input_line(child_dock(&app)), "pwd");
+        assert_eq!(input_line(&app.tty_mgr), "");
+        time += 0.2;
+        step(
+            &mut app,
+            &ctx,
+            &probe,
+            vec![key(egui::Key::Enter)],
+            Vec::new(),
+            time,
+        );
+        assert_eq!(history(child_dock(&app)), ["pwd"]);
+        assert!(history(&app.tty_mgr).is_empty());
+        assert_eq!(echoes(child_dock(&app), "pwd"), 1);
+        assert_eq!(echoes(&app.tty_mgr, "pwd"), 0);
+        assert!(
+            child_dock(&app).sessions[child_dock(&app).active_session]
+                .lines
+                .iter()
+                .any(|line| {
+                    line.spans.iter().any(|span| {
+                        span.text
+                            .contains(&canon(&folders.child).display().to_string())
+                    })
+                }),
+            "pwd did not print the child folder"
+        );
+
+        let root_hits = step(&mut app, &ctx, &probe, Vec::new(), Vec::new(), time + 0.2);
+        let root_at = command_field(&root_hits).at;
+        let time = click(
+            &mut app,
+            &ctx,
+            &probe,
+            root_at,
+            egui::PointerButton::Primary,
+            time + 0.4,
+            false,
+        );
+        let mut time = time + 0.2;
+        step(
+            &mut app,
+            &ctx,
+            &probe,
+            Vec::new(),
+            vec![egui::Event::Text("pwd".into())],
+            time,
+        );
+        assert_eq!(input_line(&app.tty_mgr), "pwd");
+        assert_eq!(input_line(child_dock(&app)), "");
+        time += 0.2;
+        step(
+            &mut app,
+            &ctx,
+            &probe,
+            Vec::new(),
+            vec![key(egui::Key::Enter)],
+            time,
+        );
+        assert_eq!(history(&app.tty_mgr), ["pwd"]);
+        assert_eq!(history(child_dock(&app)), ["pwd"]);
+        assert_eq!(echoes(child_dock(&app), "pwd"), 1);
+        assert_eq!(echoes(&app.tty_mgr, "pwd"), 1);
+        let _ = folders.tmp;
+    }
+
+    /// Growing the child dock does not change the height the root saves.
+    #[test]
+    fn one_windows_terminal_height_does_not_change_the_other() {
+        with_child_viewport(terminal_height_does_not_cross_windows);
+    }
+
+    fn terminal_height_does_not_cross_windows() {
+        let (folders, mut app, ctx, probe) = prepare(DockPosition::Bottom);
+        let time = warm(&mut app, &ctx, &probe);
+        let id = app.window_mgr.windows[1].window_id;
+        assert!((app.child_terminals[&id].height - 200.0).abs() < 0.1);
+        assert!((app.config.layout.tty_height - 200.0).abs() < 0.1);
+        let hits = child_hits(&probe);
+        let grow = named(&hits, egui::accesskit::Role::Button, "터미널 높이 확대");
+        click(
+            &mut app,
+            &ctx,
+            &probe,
+            grow.at,
+            egui::PointerButton::Primary,
+            time,
+            true,
+        );
+        assert!(
+            (app.child_terminals[&id].height - 230.0).abs() < 0.1,
+            "child height {}",
+            app.child_terminals[&id].height
+        );
+        assert!(
+            (app.config.layout.tty_height - 200.0).abs() < 0.1,
+            "root height {}",
+            app.config.layout.tty_height
+        );
+        let _ = folders.tmp;
+    }
+
+    fn frame_close(app: &mut AiCommanderApp, ctx: &egui::Context, close: &[egui::ViewportId]) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            ..Default::default()
+        };
+        for id in close {
+            input
+                .viewports
+                .entry(*id)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn proc_state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = stat.rsplit_once(')')?.1.trim_start();
+        rest.chars().next()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_reaped(pids: &[u32]) {
+        // The signal is sent before the frame returns. The wait that collects
+        // the zombie runs on another thread, so it can finish just after close.
+        for pid in pids {
+            let mut state = proc_state(*pid);
+            for _ in 0..40 {
+                if state.is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                state = proc_state(*pid);
+            }
+            assert!(state.is_none(), "shell {pid} is still {state:?}");
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn assert_reaped(pids: &[u32]) {
+        let _ = pids;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_running(pids: &[u32]) {
+        for pid in pids {
+            let state = proc_state(*pid);
+            assert_ne!(state, Some('Z'), "shell {pid} is a zombie");
+            assert!(state.is_some(), "shell {pid} is gone");
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn assert_running(pids: &[u32]) {
+        let _ = pids;
+    }
+
+    /// Closing the child ends its shells, including a second session, and
+    /// leaves the root shell running.
+    #[test]
+    fn closing_a_window_reaps_only_its_shells() {
+        let folders = folders();
+        let mut app = app_on(&folders, DockPosition::Hidden);
+        let id = app.window_mgr.windows[1].window_id;
+        let dir = child_dock(&app).sessions[0].cwd.clone();
+        app.child_terminals
+            .get_mut(&id)
+            .unwrap()
+            .mgr
+            .open_new_session_in_dir(dir);
+        let child_pids = child_dock(&app).live_shell_pids();
+        let root_pids = app.tty_mgr.live_shell_pids();
+        assert!(
+            child_pids.len() >= 2,
+            "the child did not start its shells: {child_pids:?}"
+        );
+        assert!(!root_pids.is_empty());
+        assert_running(&child_pids);
+        assert_running(&root_pids);
+        let ctx = egui::Context::default();
+        frame_close(&mut app, &ctx, &[]);
+        frame_close(&mut app, &ctx, &[AiCommanderApp::secondary_viewport(id)]);
+        assert_eq!(app.window_mgr.windows.len(), 1);
+        assert!(app.child_terminals.is_empty());
+        assert_reaped(&child_pids);
+        assert_running(&root_pids);
+        // Wine's PowerShell exits during the frame, so the same pid is only
+        // required where the shell stays up.
+        #[cfg(target_os = "linux")]
+        assert_eq!(app.tty_mgr.live_shell_pids(), root_pids);
+        let _ = folders.tmp;
+    }
+
+    /// The window that becomes the root keeps its shell and its height.
+    /// The closed root's shell is reaped.
+    #[test]
+    fn handing_over_the_root_keeps_the_survivor_shell() {
+        let folders = folders();
+        let mut app = app_on(&folders, DockPosition::Bottom);
+        let id = app.window_mgr.windows[1].window_id;
+        app.child_terminals.get_mut(&id).unwrap().height = 310.0;
+        let child_cwd = child_dock(&app).sessions[0].cwd.clone();
+        let child_pids = child_dock(&app).live_shell_pids();
+        let root_pids = app.tty_mgr.live_shell_pids();
+        assert!(!child_pids.is_empty());
+        assert!(!root_pids.is_empty());
+        let ctx = egui::Context::default();
+        frame_close(&mut app, &ctx, &[]);
+        frame_close(&mut app, &ctx, &[egui::ViewportId::ROOT]);
+        assert_eq!(app.window_mgr.windows[0].window_id, id);
+        assert!(app.child_terminals.is_empty());
+        assert_eq!(app.tty_mgr.sessions[0].cwd, child_cwd);
+        // Same as the close test: pid identity is checked on Linux.
+        #[cfg(target_os = "linux")]
+        assert_eq!(app.tty_mgr.live_shell_pids(), child_pids);
+        assert!((app.config.layout.tty_height - 310.0).abs() < 0.1);
+        assert_running(&child_pids);
+        assert_reaped(&root_pids);
+        let _ = folders.tmp;
+    }
+
+    fn root_hits(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> Vec<Hit> {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            time: Some(time),
+            predicted_dt: 1.0 / 60.0,
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .focused = Some(true);
+        ctx.enable_accesskit();
+        let output = ctx.run(raw, |ctx| app.frame(ctx));
+        output
+            .platform_output
+            .accesskit_update
+            .map(|update| hits_of(&update))
+            .unwrap_or_default()
+    }
+
+    fn click_root(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        at: egui::Pos2,
+        mut time: f64,
+    ) -> f64 {
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![egui::Event::PointerMoved(at), press(true)],
+            vec![egui::Event::PointerMoved(at), press(false)],
+        ] {
+            time += 0.2;
+            root_hits(app, ctx, events, time);
+        }
+        time
+    }
+
+    /// One window still opens terminals on the root dock, and a height change
+    /// is still the saved height. No second dock is created.
+    #[test]
+    fn one_window_still_uses_the_root_dock() {
+        let folders = folders();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.tty_position = DockPosition::Bottom;
+        cfg.layout.tty_height = 200.0;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        let mut app = AiCommanderApp::with_config(folders.root.clone(), cfg);
+        assert!(app.child_terminals.is_empty());
+        let ctx = egui::Context::default();
+        let mut time = 1.0;
+        let mut hits = Vec::new();
+        for _ in 0..4 {
+            hits = root_hits(&mut app, &ctx, Vec::new(), time);
+            time += 0.1;
+        }
+        let open = named(
+            &hits,
+            egui::accesskit::Role::Button,
+            I18n::new(app.config.language).tty_new_in_current_dir(),
+        );
+        time = click_root(&mut app, &ctx, open.at, time);
+        assert_eq!(app.tty_mgr.sessions.len(), 2);
+        assert_eq!(
+            app.tty_mgr.sessions.last().unwrap().cwd,
+            canon(&folders.root)
+        );
+        assert!(app.child_terminals.is_empty());
+        hits = root_hits(&mut app, &ctx, Vec::new(), time + 0.2);
+        let grow = named(&hits, egui::accesskit::Role::Button, "터미널 높이 확대");
+        click_root(&mut app, &ctx, grow.at, time + 0.4);
+        assert!((app.config.layout.tty_height - 230.0).abs() < 0.1);
+        assert!(app.child_terminals.is_empty());
+        let _ = folders.tmp;
     }
 }
