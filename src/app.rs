@@ -1228,8 +1228,9 @@ impl AiCommanderApp {
 
     /// The window that opened the theme studio is gone, so the studio closes.
     ///
-    /// Drafts that were not applied are dropped. Saved settings are left as
-    /// they are. A studio with no opener is a test's and is left alone.
+    /// Drafts that were not applied are dropped. A theme already stored in
+    /// `custom_themes` and written to `config.json` is left as it is. A studio
+    /// with no opener is a test's and is left alone.
     fn drop_theme_editor_if_opener_gone(&mut self) {
         let Some(opener) = self.theme_editor.opener else {
             return;
@@ -6948,7 +6949,14 @@ impl AiCommanderApp {
             // The root already wrote its own delay. This viewport's begin_pass
             // copies whatever is current, so the child gets its own value here.
             self.sync_touch_menu_delay_for(ctx, vp_id);
-            ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
+            ctx.show_viewport_immediate(vp_id, builder, |ctx, class| {
+                // `embed_viewports` is false and this thread has no immediate
+                // renderer. egui still runs this callback inside the root pass.
+                // Drawing the child there would mix it into the root, so this
+                // pass stays the root window only.
+                if class == egui::ViewportClass::Embedded && !ctx.embed_viewports() {
+                    return;
+                }
                 // Focus can arrive in this pass, after the copy above.
                 self.sync_touch_menu_delay(ctx);
                 // This viewport's own input. The root pass already stored its
@@ -28622,7 +28630,18 @@ mod theme_editor_pin_tests {
         // instead of leaving the process. It is opened after the studio, so
         // the toolbar click is the root's own button.
         ui.app.open_window(0, Some(other));
-        ui.app.config.theme.name = "Kept Theme".to_string();
+        ui.app.theme_editor.custom_theme_name_input = "Kept Theme".into();
+        let shown = named_from(&ui.frame());
+        let save_id = find_id(&shown, "💾 테마 저장");
+        ui.run(vec![action(save_id)], &[]);
+        assert_eq!(ui.app.config.theme.name, "Kept Theme");
+        let saved_themes = serde_json::to_value(&ui.app.config.custom_themes).unwrap();
+        assert_eq!(
+            saved_themes.as_array().map(|themes| themes.len()),
+            Some(1),
+            "saving did not keep the theme: {saved_themes}"
+        );
+        assert_eq!(saved_themes[0]["name"], "Kept Theme");
         ui.app.theme_editor.font_request = Some(Some(font));
         fill_drafts(&mut ui.app);
         assert!(ui.app.config.ui_font.is_none());
@@ -28634,6 +28653,21 @@ mod theme_editor_pin_tests {
             "the unapplied font was applied"
         );
         assert_eq!(ui.app.config.theme.name, "Kept Theme");
+        assert_eq!(
+            serde_json::to_value(&ui.app.config.custom_themes).unwrap(),
+            saved_themes,
+            "closing the opener dropped the saved theme"
+        );
+        let path = AppConfig::config_file_path();
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["theme"]["name"], "Kept Theme");
+        assert_eq!(
+            on_disk["custom_themes"],
+            saved_themes,
+            "config.json lost the saved theme at {}",
+            path.display()
+        );
         drafts_gone(&ui.app);
         ui.frame();
         assert!(
@@ -28645,10 +28679,63 @@ mod theme_editor_pin_tests {
         let _ = tmp;
     }
 
+    /// `embed_viewports(false)` with no immediate renderer. The child is not
+    /// drawn into the root pass. This runs on the test thread and does not
+    /// take the renderer lock: a renderer installed on another thread does
+    /// not cover this one.
+    fn child_is_absent_from_the_root_without_a_renderer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root-win");
+        let child = tmp.path().join("child-win");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&child).unwrap();
+        write_font(&root, "root-only.otf");
+        write_font(&child, "child-only.otf");
+        let mut app = AiCommanderApp::with_config(root, AppConfig::default());
+        select(&mut app, 0, "root-only.otf");
+        let child_at = app.open_window(0, Some(child));
+        select(&mut app, child_at, "child-only.otf");
+        assert_ne!(child_at, 0);
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.set_embed_viewports(false);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen()),
+                time: Some(1.0),
+                predicted_dt: 1.0 / 60.0,
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| app.frame(ctx),
+        );
+        ctx.set_embed_viewports(true);
+        let names = named_from(&out);
+        let has_root = names.iter().any(|node| node.name == "root-only.otf");
+        let has_child = names.iter().any(|node| node.name == "child-only.otf");
+        assert!(
+            has_root && !has_child,
+            "root file present: {has_root}, child file in the root pass: {has_child}"
+        );
+        let theme_buttons = names
+            .iter()
+            .filter(|node| {
+                node.name == "테마 및 레이아웃" && node.role == egui::accesskit::Role::Button
+            })
+            .count();
+        assert_eq!(
+            theme_buttons, 1,
+            "the child's toolbar leaked into the root pass"
+        );
+        let _ = tmp;
+    }
+
     /// Opened from a window that is not at index 0. The studio uses that
     /// window's font, follows a later selection, and closes with that window.
     #[test]
     fn a_child_studio_uses_that_windows_font_and_closes_with_it() {
+        child_is_absent_from_the_root_without_a_renderer();
         on_renderer_thread(child_studio_body);
     }
 
