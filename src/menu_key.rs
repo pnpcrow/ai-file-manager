@@ -590,7 +590,21 @@ mod x11 {
 
     pub fn poll(frame: &eframe::Frame, windows: &[(usize, &str)]) -> Option<usize> {
         let mut state = STATE.lock().unwrap_or_else(|err| err.into_inner());
+        poll_state(&mut state, Some(frame), windows)
+    }
+
+    /// One poll after the listener mode is known.
+    ///
+    /// `Hold` returns without dialing. `Dial` dials once. A test passes no
+    /// frame and a stand-in clock so this match runs without an X socket.
+    /// Product polls always pass the real frame and the real clock.
+    fn poll_state(
+        state: &mut Option<Mode>,
+        frame: Option<&eframe::Frame>,
+        windows: &[(usize, &str)],
+    ) -> Option<usize> {
         if state.is_none() {
+            let frame = frame?;
             match surface(frame) {
                 // The handle is not ready yet. Try again next frame.
                 Surface::Unknown => return None,
@@ -603,17 +617,16 @@ mod x11 {
         let (waiting, elapsed) = match state.as_ref() {
             Some(Mode::Wait { failed_at }) => (
                 true,
-                Instant::now()
-                    .saturating_duration_since(*failed_at)
-                    .as_millis(),
+                mono_now().saturating_duration_since(*failed_at).as_millis(),
             ),
             _ => (false, 0),
         };
         match x11_wait_step(waiting, elapsed, X11_RETRY_PAUSE_MS) {
             X11Wait::Hold => return None,
-            X11Wait::Dial => *state = Some(connect().unwrap_or_else(wait_mode)),
+            X11Wait::Dial => *state = Some(redial()),
             X11Wait::Ready => {}
         }
+        let frame = frame?;
         let outcome = live_poll(state.as_mut()?, frame, windows);
         match outcome {
             Ok(found) => found,
@@ -630,6 +643,64 @@ mod x11 {
     fn wait_mode() -> Mode {
         Mode::Wait {
             failed_at: Instant::now(),
+        }
+    }
+
+    /// Product polls read the real clock. A test pins one instant so the pause
+    /// can be in the past without sleeping or opening a display.
+    fn mono_now() -> Instant {
+        #[cfg(test)]
+        if let Some(now) = NOW.with(std::cell::Cell::get) {
+            return now;
+        }
+        Instant::now()
+    }
+
+    /// The retry dial. Tests count it and return `Off` instead of `connect`.
+    /// The first X surface still uses `connect` directly.
+    fn redial() -> Mode {
+        #[cfg(test)]
+        if COUNT_DIALS.with(std::cell::Cell::get) {
+            DIALS.with(|count| count.set(count.get().saturating_add(1)));
+            return Mode::Off;
+        }
+        connect().unwrap_or_else(wait_mode)
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+        static COUNT_DIALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static DIALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Runs `poll`'s wait match for a socket that failed `elapsed_ms` ago.
+    /// Returns how many times that match dialed. No X connection.
+    #[cfg(test)]
+    pub(super) fn poll_dials_after(elapsed_ms: u128) -> u32 {
+        let now = Instant::now();
+        let elapsed = u64::try_from(elapsed_ms).unwrap_or(u64::MAX);
+        let failed_at = now
+            .checked_sub(Duration::from_millis(elapsed))
+            .unwrap_or(now);
+        NOW.with(|clock| clock.set(Some(now)));
+        COUNT_DIALS.with(|flag| flag.set(true));
+        DIALS.with(|count| count.set(0));
+        let _clear = ClearDials;
+        let mut state = Some(Mode::Wait { failed_at });
+        let _ = poll_state(&mut state, None, &[]);
+        DIALS.with(std::cell::Cell::get)
+    }
+
+    #[cfg(test)]
+    struct ClearDials;
+
+    #[cfg(test)]
+    impl Drop for ClearDials {
+        fn drop(&mut self) {
+            NOW.with(|clock| clock.set(None));
+            COUNT_DIALS.with(|flag| flag.set(false));
+            DIALS.with(|count| count.set(0));
         }
     }
 
@@ -1139,6 +1210,34 @@ mod tests {
         assert_eq!(x11_wait_step(true, pause - 1, pause), X11Wait::Hold);
         assert_eq!(x11_wait_step(true, pause, pause), X11Wait::Dial);
         assert_eq!(x11_wait_step(true, pause + 1, pause), X11Wait::Dial);
+    }
+
+    /// `poll` itself, not only `x11_wait_step`. Hold must not dial. Dial must.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_waiting_poll_dials_only_after_the_pause() {
+        use super::x11::poll_dials_after;
+        let pause = X11_RETRY_PAUSE_MS;
+        assert_eq!(
+            poll_dials_after(0),
+            0,
+            "a poll still inside the pause dialed again"
+        );
+        assert_eq!(
+            poll_dials_after(pause - 1),
+            0,
+            "a poll still inside the pause dialed again"
+        );
+        assert_eq!(
+            poll_dials_after(pause),
+            1,
+            "a poll past the pause did not dial"
+        );
+        assert_eq!(
+            poll_dials_after(pause + 1),
+            1,
+            "a poll past the pause did not dial"
+        );
     }
 
     #[test]
