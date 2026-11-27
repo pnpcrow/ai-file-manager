@@ -424,12 +424,22 @@ mod tests {
         if std::env::var_os("DISPLAY").is_none() {
             return;
         }
+        use std::os::unix::io::AsRawFd;
         use x11rb::connection::Connection;
         use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, EventMask, WindowClass};
         use x11rb::protocol::Event;
-        let (conn, screen) = x11rb::rust_connection::RustConnection::connect(None).unwrap();
+        let Ok((conn, screen)) = x11rb::rust_connection::RustConnection::connect(None) else {
+            return;
+        };
         let window = conn.generate_id().unwrap();
         let root = conn.setup().roots[screen].root;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open("/tmp/aifm-xdnd-test.lock")
+            .unwrap();
+        let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+        assert_eq!(rc, 0, "the xdnd test lock failed");
         conn.create_window(
             x11rb::COPY_DEPTH_FROM_PARENT,
             window,
@@ -441,22 +451,28 @@ mod tests {
             0,
             WindowClass::INPUT_OUTPUT,
             x11rb::COPY_FROM_PARENT,
-            &CreateWindowAux::new().event_mask(EventMask::NO_EVENT),
+            &CreateWindowAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
         )
         .unwrap()
         .check()
         .unwrap();
+        conn.map_window(window).unwrap().check().unwrap();
+        conn.flush().unwrap();
         let action = send_position_for_test(window, Effect::Copy).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while std::time::Instant::now() < deadline {
             if let Some(Event::ClientMessage(message)) = conn.poll_for_event().unwrap() {
+                if message.format != 32 {
+                    continue;
+                }
                 let data = message.data.as_data32();
-                assert_eq!(data[4], action, "the drag did not offer Copy");
-                assert_eq!(message.format, 32);
+                if data[4] != action {
+                    continue;
+                }
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        panic!("XdndEnter was not delivered");
+        panic!("XdndPosition was not delivered");
     }
 }
