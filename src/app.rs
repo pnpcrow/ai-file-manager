@@ -817,12 +817,15 @@ struct AiUiFlight {
 }
 
 /// The notice a secondary window shows while a dialog is open in the main window.
-fn handoff_notice(is_ko: bool) -> &'static str {
-    if is_ko {
-        "메인 창에서 확인하세요 (Esc: 취소)"
-    } else {
-        "Confirm in the main window (Esc: cancel)"
-    }
+fn handoff_notice(lang: Language) -> &'static str {
+    I18n::new(lang).pick([
+        "메인 창에서 확인하세요 (Esc: 취소)",
+        "Confirm in the main window (Esc: cancel)",
+        "メインウィンドウで確認してください (Esc: キャンセル)",
+        "请在主窗口中确认 (Esc: 取消)",
+        "Confirme en la ventana principal (Esc: cancelar)",
+        "Im Hauptfenster bestätigen (Esc: Abbrechen)",
+    ])
 }
 
 impl AiCommanderApp {
@@ -2629,12 +2632,16 @@ impl AiCommanderApp {
         let mut asked_move = false;
         let mut pane_right_after_keys: Option<usize> = None;
         let mut trigger_mkdir = false;
+        let mut trigger_new_file = false;
         let mut trigger_new_tab = false;
         let mut trigger_new_win = false;
         let mut trigger_toggle_preview = false;
         let mut trigger_open_preview = false;
         let mut trigger_edit_preview = false;
         let mut trigger_row_menu = false;
+        let mut trigger_refresh = false;
+        let mut trigger_search = false;
+        let mut trigger_pack = false;
 
         // One Space, Delete, F8, or Ctrl+Z for the whole frame. Embedded windows
         // share this input, so a later window must not act on the same press.
@@ -2668,8 +2675,25 @@ impl AiCommanderApp {
             if i.key_pressed(egui::Key::F3) {
                 trigger_open_preview = true;
             }
-            if i.key_pressed(egui::Key::F4) {
-                trigger_edit_preview = true;
+            // Plain F4 edits. Shift+F4 is the new-file command on the menu.
+            // `key_pressed` is true for both, so Shift has to be split here.
+            let plain_key =
+                !i.modifiers.shift && !i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command;
+            let alt_only =
+                i.modifiers.alt && !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.command;
+            if i.key_pressed(egui::Key::F2) && plain_key {
+                trigger_refresh = true;
+            }
+            if i.key_pressed(egui::Key::F4)
+                && !i.modifiers.alt
+                && !i.modifiers.ctrl
+                && !i.modifiers.command
+            {
+                if i.modifiers.shift {
+                    trigger_new_file = true;
+                } else {
+                    trigger_edit_preview = true;
+                }
             }
             // Shift+F10 opens the shortcut menu for the selected item, or the
             // folder background menu when nothing is selected. Plain F10 does
@@ -2705,8 +2729,16 @@ impl AiCommanderApp {
                     _ => {}
                 }
             }
-            if i.key_pressed(egui::Key::F7) {
+            // Plain F7 makes a folder. Alt+F7 is the search command. Alt+F5
+            // packs, and `pane_action` already leaves Alt+F5 alone.
+            if i.key_pressed(egui::Key::F7) && plain_key {
                 trigger_mkdir = true;
+            }
+            if i.key_pressed(egui::Key::F7) && alt_only {
+                trigger_search = true;
+            }
+            if i.key_pressed(egui::Key::F5) && alt_only {
+                trigger_pack = true;
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::T) {
                 trigger_new_tab = true;
@@ -2771,11 +2803,25 @@ impl AiCommanderApp {
                 } else if i.key_pressed(egui::Key::Backspace) {
                     tab.go_up(show_hidden);
                 } else if i.key_pressed(egui::Key::ArrowLeft) {
-                    if !single {
+                    // Alt+Left is Back on the navigation button. Plain Left
+                    // still switches panes.
+                    if i.modifiers.alt
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.shift
+                        && !i.modifiers.command
+                    {
+                        tab.go_back(show_hidden);
+                    } else if !single && !i.modifiers.alt {
                         win.active_pane = 0;
                     }
                 } else if i.key_pressed(egui::Key::ArrowRight) {
-                    if !single {
+                    if i.modifiers.alt
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.shift
+                        && !i.modifiers.command
+                    {
+                        tab.go_forward(show_hidden);
+                    } else if !single && !i.modifiers.alt {
                         win.active_pane = 1;
                     }
                 } else if i.key_pressed(egui::Key::Tab) && !i.modifiers.ctrl {
@@ -2854,6 +2900,18 @@ impl AiCommanderApp {
                 parent_dir: self.active_dir(win_idx),
                 folder_name: "New_Folder".to_string(),
             };
+        }
+        if trigger_new_file {
+            self.execute_toolbar_action(ToolbarActionKind::NewFile, ctx, win_idx);
+        }
+        if trigger_refresh {
+            self.window_mgr.refresh_all_windows(show_hidden);
+        }
+        if trigger_search {
+            self.execute_toolbar_action(ToolbarActionKind::SearchFiles, ctx, win_idx);
+        }
+        if trigger_pack {
+            self.execute_toolbar_action(ToolbarActionKind::PackZip, ctx, win_idx);
         }
         if trigger_permanent {
             if let Some(win) = self.window_mgr.windows.get(win_idx) {
@@ -4781,11 +4839,14 @@ impl AiCommanderApp {
                             ui,
                             VectorIcon::DriveDisk,
                             &label,
-                            if is_ko {
-                                "드라이브로 이동"
-                            } else {
-                                "Switch to drive"
-                            },
+                            i18n.pick([
+                                "드라이브로 이동",
+                                "Switch to drive",
+                                "ドライブに移動",
+                                "切换到驱动器",
+                                "Cambiar a la unidad",
+                                "Zum Laufwerk wechseln",
+                            ]),
                             "",
                             true,
                             borderless,
@@ -4935,7 +4996,14 @@ impl AiCommanderApp {
                 if explorer_action_button(
                     ui,
                     VectorIcon::Plus,
-                    if is_ko { "새 탭" } else { "New Tab" },
+                    i18n.pick([
+                        "새 탭",
+                        "New Tab",
+                        "新しいタブ",
+                        "新建标签页",
+                        "Nueva pestaña",
+                        "Neuer Tab",
+                    ]),
                     i18n.menu_new_tab(),
                     "Ctrl+T",
                     show_labels,
@@ -5001,12 +5069,15 @@ impl AiCommanderApp {
                 if explorer_action_button(
                     ui,
                     VectorIcon::Back,
-                    if is_ko { "뒤로" } else { "Back" },
-                    if is_ko {
-                        "이전 폴더로 이동"
-                    } else {
-                        "Go back to previous directory"
-                    },
+                    i18n.pick(["뒤로", "Back", "戻る", "后退", "Atrás", "Zurück"]),
+                    i18n.pick([
+                        "이전 폴더로 이동",
+                        "Go back to previous directory",
+                        "前のフォルダーに戻る",
+                        "返回上一个文件夹",
+                        "Volver a la carpeta anterior",
+                        "Zum vorherigen Ordner",
+                    ]),
                     "Alt+Left",
                     show_labels,
                     borderless,
@@ -5020,12 +5091,15 @@ impl AiCommanderApp {
                 if explorer_action_button(
                     ui,
                     VectorIcon::Forward,
-                    if is_ko { "앞으로" } else { "Forward" },
-                    if is_ko {
-                        "다음 폴더로 이동"
-                    } else {
-                        "Go forward to next directory"
-                    },
+                    i18n.pick(["앞으로", "Forward", "進む", "前进", "Adelante", "Vor"]),
+                    i18n.pick([
+                        "다음 폴더로 이동",
+                        "Go forward to next directory",
+                        "次のフォルダーに進む",
+                        "前往下一个文件夹",
+                        "Ir a la carpeta siguiente",
+                        "Zum nächsten Ordner",
+                    ]),
                     "Alt+Right",
                     show_labels,
                     borderless,
@@ -5039,12 +5113,15 @@ impl AiCommanderApp {
                 if explorer_action_button(
                     ui,
                     VectorIcon::UpDir,
-                    if is_ko { "상위" } else { "Up" },
-                    if is_ko {
-                        "상위 폴더로 이동"
-                    } else {
-                        "Go to parent directory"
-                    },
+                    i18n.pick(["상위", "Up", "上位", "上级", "Subir", "Hoch"]),
+                    i18n.pick([
+                        "상위 폴더로 이동",
+                        "Go to parent directory",
+                        "親フォルダーに移動",
+                        "转到上级文件夹",
+                        "Ir a la carpeta superior",
+                        "Zum übergeordneten Ordner",
+                    ]),
                     "Backspace",
                     show_labels,
                     borderless,
@@ -5058,13 +5135,23 @@ impl AiCommanderApp {
                 if explorer_action_button(
                     ui,
                     VectorIcon::Refresh,
-                    if is_ko { "새로고침" } else { "Refresh" },
-                    if is_ko {
-                        "폴더 목록 새로고침"
-                    } else {
-                        "Refresh folder contents"
-                    },
-                    "",
+                    i18n.pick([
+                        "새로고침",
+                        "Refresh",
+                        "更新",
+                        "刷新",
+                        "Actualizar",
+                        "Aktualisieren",
+                    ]),
+                    i18n.pick([
+                        "폴더 목록 새로고침",
+                        "Refresh folder contents",
+                        "フォルダーの一覧を更新",
+                        "刷新文件夹列表",
+                        "Actualizar el contenido de la carpeta",
+                        "Ordnerinhalt aktualisieren",
+                    ]),
+                    "F2",
                     show_labels,
                     borderless,
                     None,
@@ -5964,13 +6051,17 @@ impl AiCommanderApp {
         if !self.legacy_key_prompt_open {
             return;
         }
-        let is_ko = self.config.language == Language::Korean;
+        let i18n = I18n::new(self.config.language);
+        let is_ko = i18n.is_ko();
         let mut choice = None;
-        egui::Window::new(if is_ko {
-            "🔑 API 키 저장"
-        } else {
-            "🔑 API key storage"
-        })
+        egui::Window::new(i18n.pick([
+            "🔑 API 키 저장",
+            "🔑 API key storage",
+            "🔑 API キーの保存",
+            "🔑 API 密钥存储",
+            "🔑 Guardar la clave de API",
+            "🔑 API-Schlüssel speichern",
+        ]))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -5979,19 +6070,25 @@ impl AiCommanderApp {
                 ui.label(notice);
             }
             ui.horizontal(|ui| {
-                let this_run = if is_ko {
-                    "이번 실행만 쓰고 파일에서 지우기(권장)"
-                } else {
-                    "Use it this run only and remove it from the file (recommended)"
-                };
+                let this_run = i18n.pick([
+                    "이번 실행만 쓰고 파일에서 지우기(권장)",
+                    "Use it this run only and remove it from the file (recommended)",
+                    "この実行だけで使い、ファイルからは削除する（推奨）",
+                    "仅本次运行使用，并从文件中删除（推荐）",
+                    "Usarla solo en esta ejecución y quitarla del archivo (recomendado)",
+                    "Nur für diesen Start verwenden und aus der Datei entfernen (empfohlen)",
+                ]);
                 if ui.button(this_run).clicked() {
                     choice = Some(LegacyKeyChoice::ThisRunOnly);
                 }
-                let later = if is_ko {
-                    "나중에(파일에 그대로 두고 경고 계속 표시)"
-                } else {
-                    "Later (keep it in the file and keep warning)"
-                };
+                let later = i18n.pick([
+                    "나중에(파일에 그대로 두고 경고 계속 표시)",
+                    "Later (keep it in the file and keep warning)",
+                    "後で（ファイルに残し、警告も出し続ける）",
+                    "稍后（留在文件中并继续警告）",
+                    "Más tarde (dejarla en el archivo y seguir avisando)",
+                    "Später (in der Datei lassen und weiter warnen)",
+                ]);
                 if ui.button(later).clicked() {
                     choice = Some(LegacyKeyChoice::Later);
                 }
@@ -7140,7 +7237,6 @@ impl AiCommanderApp {
             let border_color = ThemeEngine::to_color32(self.config.theme.border);
             let window_id = self.window_mgr.windows[win_idx].window_id;
             let focus = self.focus_window == Some(window_id);
-            let is_ko = self.config.language == Language::Korean;
             // The root already wrote its own delay. This viewport's begin_pass
             // copies whatever is current, so the child gets its own value here.
             self.sync_touch_menu_delay_for(ctx, vp_id);
@@ -7201,7 +7297,10 @@ impl AiCommanderApp {
                         .interactable(false)
                         .show(ctx, |ui| {
                             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                ui.label(egui::RichText::new(handoff_notice(is_ko)).strong());
+                                ui.label(
+                                    egui::RichText::new(handoff_notice(self.config.language))
+                                        .strong(),
+                                );
                             });
                         });
                 }
@@ -9328,6 +9427,118 @@ mod shortcut_guard_tests {
         assert!(file.exists());
     }
 
+    fn alt() -> egui::Modifiers {
+        egui::Modifiers {
+            alt: true,
+            ctrl: false,
+            shift: false,
+            mac_cmd: false,
+            command: false,
+        }
+    }
+
+    fn shift() -> egui::Modifiers {
+        egui::Modifiers {
+            alt: false,
+            ctrl: false,
+            shift: true,
+            mac_cmd: false,
+            command: false,
+        }
+    }
+
+    /// Shift+F4 opens the new-file dialog. Plain F4 still edits.
+    #[test]
+    fn shift_f4_opens_a_new_file_and_plain_f4_still_edits() {
+        let (_tmp, _file, mut app) = app_with_a_selected_file();
+        press_mods(&mut app, egui::Key::F4, shift());
+        assert!(
+            matches!(app.modal, ModalDialog::CreateFile { .. }),
+            "Shift+F4 did not open a new file"
+        );
+        app.modal = ModalDialog::None;
+        press(&mut app, &[egui::Key::F4]);
+        assert!(app.preview.open, "plain F4 no longer edits the selection");
+        assert!(
+            !matches!(app.modal, ModalDialog::CreateFile { .. }),
+            "plain F4 opened a new file"
+        );
+    }
+
+    /// F2 re-reads the folder. A file written after the listing is shown.
+    #[test]
+    fn f2_refreshes_the_folder() {
+        let (_tmp, file, mut app) = app_with_a_selected_file();
+        let extra = file.parent().unwrap().join("d.txt");
+        std::fs::write(&extra, "d").unwrap();
+        press(&mut app, &[egui::Key::F2]);
+        let names: Vec<_> = app.window_mgr.windows[0]
+            .active_pane()
+            .active_tab()
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"d.txt"),
+            "F2 left the new file out: {names:?}"
+        );
+    }
+
+    /// Alt+F7 opens search. Alt+F5 packs the selection. Neither is a plain F key.
+    #[test]
+    fn alt_f7_searches_and_alt_f5_packs() {
+        let (tmp, _file, mut app) = app_with_a_selected_file();
+        press_mods(&mut app, egui::Key::F7, alt());
+        assert!(
+            matches!(app.modal, ModalDialog::FileSearchModal { .. }),
+            "Alt+F7 did not open search"
+        );
+        assert!(
+            !matches!(app.modal, ModalDialog::CreateFolder { .. }),
+            "Alt+F7 also created a folder"
+        );
+        app.modal = ModalDialog::None;
+        press_mods(&mut app, egui::Key::F5, alt());
+        let zip = std::fs::read_dir(tmp.path().join("files"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "zip"));
+        assert!(zip, "Alt+F5 did not pack a zip");
+        let copied = crate::file_clipboard::files()
+            .ok()
+            .flatten()
+            .is_some_and(|clip| !clip.paths.is_empty());
+        assert!(!copied, "Alt+F5 copied onto the clipboard");
+    }
+
+    /// Alt+Left goes back in the active pane. It does not switch panes.
+    #[test]
+    fn alt_left_goes_back_and_does_not_switch_panes() {
+        let (_tmp, _file, mut app) = app_with_a_selected_file();
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        app.window_mgr.windows[0].active_pane = 1;
+        let before = app.window_mgr.windows[0].panes[1]
+            .active_tab()
+            .current_dir
+            .clone();
+        let child = before.join("sub");
+        std::fs::create_dir(&child).unwrap();
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(child, false);
+        press_mods(&mut app, egui::Key::ArrowLeft, alt());
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane, 1,
+            "Alt+Left switched panes"
+        );
+        assert_eq!(
+            app.window_mgr.windows[0].panes[1].active_tab().current_dir,
+            before,
+            "Alt+Left did not go back"
+        );
+    }
+
     #[test]
     fn f8_does_nothing_while_the_remove_files_dialog_is_open() {
         let (_tmp, _file, mut app) = app_with_a_selected_file();
@@ -10128,7 +10339,7 @@ mod legacy_key_prompt_tests {
 #[cfg(test)]
 mod dialog_handoff_tests {
     use super::{AiCommanderApp, ModalDialog, HANDOFF_FOCUS_TIMEOUT};
-    use crate::config::AppConfig;
+    use crate::config::{AppConfig, Language};
     use eframe::egui::{self, ViewportCommand};
     use std::path::PathBuf;
 
@@ -10287,8 +10498,13 @@ mod dialog_handoff_tests {
         frame(&mut app, &ctx, &[], false);
         assert!(ctx.memory(|m| m.area_rect(notice)).is_some());
         assert_eq!(
-            super::handoff_notice(true),
+            super::handoff_notice(Language::Korean),
             "메인 창에서 확인하세요 (Esc: 취소)"
+        );
+        assert_ne!(
+            super::handoff_notice(Language::Japanese),
+            super::handoff_notice(Language::English),
+            "the handoff notice was left in English"
         );
     }
 
@@ -11686,14 +11902,15 @@ mod quick_look_cursor_tests {
         assert_eq!(app.preview.current_path, shown);
     }
 
-    /// The close test joins its viewport thread. This frame is the check
-    /// that the renderer did not stay on this thread. Removing
-    /// `thread::spawn` inside the close test installs the renderer here,
-    /// and this frame then closes the preview.
+    /// The close test joins its viewport thread and then runs the frame
+    /// that checks this thread. Removing `thread::spawn` inside the close
+    /// test installs the renderer here, and that frame closes the preview.
+    /// This test does not run that frame a second time.
     #[test]
     fn the_next_frame_does_not_inherit_a_viewport_renderer() {
+        // The close test already runs the frame that checks this thread.
+        // Calling that frame again here repeated the same check.
         a_quick_look_viewport_close_request_closes_it();
-        a_frame_with_no_renderer_leaves_quick_look_open();
     }
 
     /// `embed_viewports` is off and this thread installs no renderer. A

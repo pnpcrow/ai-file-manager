@@ -479,10 +479,12 @@ fn rename_noreplace(
         }
         unsafe { libc::close(fd) };
         // Replace the empty file this call just created. This is not an
-        // exchange: `renameat` unlinks that empty inode. The empty file is
-        // visible between `O_EXCL` and `renameat`, and a name that appears
-        // in that window makes `O_EXCL` fail instead of being swapped.
-        // Linux uses `renameat2` above and does not open this window.
+        // exchange: `renameat` unlinks that empty inode. A name that appears
+        // after the missing check and before this `O_EXCL` makes `O_EXCL`
+        // fail, so it is not overwritten. The empty file is visible only
+        // after `O_EXCL` has succeeded and before `renameat`. A name that
+        // shows up in that later window is not what `O_EXCL` rejects.
+        // Linux uses `renameat2` above and does not open either window.
         let rc = unsafe { libc::renameat(from_dir, from_name.as_ptr(), to_dir, to_name.as_ptr()) };
         if rc == 0 {
             return Ok(());
@@ -1161,6 +1163,60 @@ pub(crate) fn directory_record_past_the_buffer_is_rejected() -> bool {
     buf[at..at + 4].copy_from_slice(&100u32.to_ne_bytes());
     let mut names = Vec::new();
     parse_id_both(&buf, &mut names).is_err()
+}
+
+/// A directory record whose file id is zero is not opened or deleted by path.
+/// Removing the zero-id refusal, or opening that name from `parent`, makes
+/// this false.
+#[cfg(all(test, windows))]
+pub(crate) fn directory_without_a_file_id_is_not_opened_by_path() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ID_BOTH_DIR_INFO,
+    };
+    let name = std::ffi::OsStr::new("box");
+    let wide: Vec<u16> = name.encode_wide().collect();
+    let name_field = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+    let mut buf = vec![0u8; name_field + wide.len() * 2];
+    let attr_at = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileAttributes);
+    buf[attr_at..attr_at + 4].copy_from_slice(&FILE_ATTRIBUTE_DIRECTORY.to_ne_bytes());
+    let len_at = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength);
+    buf[len_at..len_at + 4].copy_from_slice(&((wide.len() * 2) as u32).to_ne_bytes());
+    for (index, unit) in wide.iter().enumerate() {
+        let at = name_field + index * 2;
+        buf[at..at + 2].copy_from_slice(&unit.to_ne_bytes());
+    }
+    let mut names = Vec::new();
+    if parse_id_both(&buf, &mut names).is_err() {
+        return false;
+    }
+    if !matches!(
+        names.iter().find(|(found, _)| found == name),
+        Some((_, Listed::Dir { id: None }))
+    ) {
+        return false;
+    }
+    let Ok(tmp) = tempfile::tempdir() else {
+        return false;
+    };
+    let parent = tmp.path().join("parent");
+    let child = parent.join("box");
+    if fs::create_dir_all(child.join("keep")).is_err() {
+        return false;
+    }
+    if fs::write(child.join("keep.txt"), b"keep").is_err() {
+        return false;
+    }
+    let Ok(dir) = open_directory(&parent) else {
+        return false;
+    };
+    if reopen_listed(&dir, &parent, name, None, true).is_ok() {
+        return false;
+    }
+    if delete_named(&dir, &parent, name, None).is_ok() {
+        return false;
+    }
+    fs::read(child.join("keep.txt")).ok().as_deref() == Some(b"keep".as_slice())
 }
 
 #[cfg(windows)]
@@ -2394,12 +2450,9 @@ impl PinSession {
         }
         // Each component is opened from the previous handle, so a junction
         // that replaces an ancestor is the reparse point itself and is
-        // refused. A path with no drive root still uses the checked path.
-        let parent_file = match open_parent_by_handle(parent) {
-            Ok(file) => file,
-            Err(Fail::Link) => return Err(Fail::Link),
-            Err(_) => open_directory(parent)?,
-        };
+        // refused. A handle that cannot be opened is not replaced by a path
+        // open: that path open would follow a component the walk refused.
+        let parent_file = open_parent_by_handle(parent)?;
         match rename_opened(&file, &parent_file, dest_name, dest, false) {
             Ok(()) => Ok(true),
             Err(Fail::Copy(_)) if fs::symlink_metadata(dest).is_err() => Ok(false),
