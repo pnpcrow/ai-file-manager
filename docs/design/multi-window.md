@@ -801,8 +801,8 @@ What a screen reader sees:
 | Window | Tree |
 |---|---|
 | Root viewport | Yes, once a screen reader asks. `InitialTreeRequested` calls `enable_accesskit` on the shared context. |
-| Child commander window | No adapter, so Orca, NVDA, and Narrator do not get that window's tree. |
-| Quick Look viewport | Same as a child: drawn with `show_viewport_immediate`, no adapter. |
+| Child commander window | The vendored glow patch attaches an adapter before the first show. |
+| Quick Look viewport | Same path. `show_viewport_immediate` creates a child window, and that patch attaches the adapter. |
 | Delete and other modals | Drawn in the root, so they are in the one tree that exists. |
 
 `AccessibilityDeactivated` calls `disable_accesskit` on the whole context.
@@ -816,20 +816,29 @@ show that a child viewport has an adapter.
 
 The README already says that, with screen-reader support on, other programs
 in the same desktop session can see paths and preview text (AT-SPI on Linux,
-UI Automation on Windows). That exposure is the root window's tree. A child
-window's file list is on screen and is not in that tree.
+UI Automation on Windows). With the vendored patch, a child window's file
+list is in that window's own tree, not only on screen.
 
 Dialogs stay in the root so the destructive confirm (delete) remains in the
 tree a screen reader can reach. The child shows `handoff_notice` ("메인 창에서
 확인하세요" / "Confirm in the main window"). That notice is drawn in the
-child, so it is not in the root tree either. Keyboard focus moving to the
-root, which already happens, is what puts the reader on the dialog.
+child, so it is in the child tree, not the root tree. The dialog itself
+stays on the root. Keyboard focus moving to the root, which already happens,
+is what puts the reader on the dialog.
 
 Child windows and Quick Look get their own adapters. That is a decision,
 not a limit we keep. The app cannot call `init_accesskit` itself: the
-`egui_winit::State` lives inside eframe. PR 7 changes eframe 0.29.1.
+`egui_winit::State` lives inside eframe. The vendored patch
+`vendor/eframe-0.29.1-patched` does the hide, `init_accesskit`, then show
+steps on glow. The reader-id set described further down is not in that patch.
+`AccessibilityDeactivated` still turns tree generation off for the whole
+shared context.
 
 ### How a child window gets a tree
+
+The line numbers in this subsection are upstream eframe 0.29.1. The vendored
+copy follows the chosen split below, so `initialize_window` there hides a
+new child, calls `init_accesskit`, then shows it.
 
 `egui_winit::State::init_accesskit` (`crates/egui-winit/src/lib.rs` in
 0.29.1, around line 163) builds `accesskit_winit::Adapter` for one window.

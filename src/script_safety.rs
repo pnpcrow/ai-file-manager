@@ -12,6 +12,23 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
+use crate::config::Language;
+
+/// One sentence in Korean, English, Japanese, Simplified Chinese, Spanish, German.
+/// Each arm is a real format string, so `{name}` and `{:04X}` stay as written.
+macro_rules! say {
+    ($lang:expr, [$ko:literal, $en:literal, $ja:literal, $zh:literal, $es:literal, $de:literal $(,)?] $(, $arg:expr)* $(,)?) => {
+        match $lang {
+            Language::Korean => format!($ko $(, $arg)*),
+            Language::English => format!($en $(, $arg)*),
+            Language::Japanese => format!($ja $(, $arg)*),
+            Language::ChineseSimplified => format!($zh $(, $arg)*),
+            Language::Spanish => format!($es $(, $arg)*),
+            Language::German => format!($de $(, $arg)*),
+        }
+    };
+}
+
 /// The language the script is run with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shell {
@@ -99,106 +116,212 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub fn message(&self, is_ko: bool) -> String {
-        match (self, is_ko) {
-            (Self::Network(x), true) => format!("네트워크를 쓰는 명령입니다: {x}"),
-            (Self::Network(x), false) => format!("Uses the network: {x}"),
-            (Self::Dynamic(x), true) => {
-                format!("무엇을 바꿀지 미리 알 수 없는 명령입니다: {x}")
-            }
-            (Self::Dynamic(x), false) => {
-                format!("What this changes cannot be known before it runs: {x}")
-            }
-            (Self::UnknownCommand(x), true) => {
-                format!("이 앱이 모르는 명령이라 무엇을 바꿀지 알 수 없습니다: {x}")
-            }
-            (Self::UnknownCommand(x), false) => {
-                format!("A command this app does not know, so its changes are unknown: {x}")
-            }
-            (Self::UnknownPath(x), true) => format!(
-                "어느 파일인지 미리 알 수 없습니다: {x} (경로를 따옴표 안에 직접 적어 주세요)"
+    pub fn message(&self, lang: Language) -> String {
+        match self {
+            Self::Network(x) => say!(
+                lang,
+                [
+                    "네트워크를 쓰는 명령입니다: {x}",
+                    "Uses the network: {x}",
+                    "ネットワークを使うコマンドです: {x}",
+                    "这是使用网络的命令: {x}",
+                    "Usa la red: {x}",
+                    "Verwendet das Netzwerk: {x}",
+                ]
             ),
-            (Self::UnknownPath(x), false) => format!(
-                "Which file this is cannot be known beforehand: {x} (write the path in quotes)"
+            Self::Dynamic(x) => say!(
+                lang,
+                [
+                    "무엇을 바꿀지 미리 알 수 없는 명령입니다: {x}",
+                    "What this changes cannot be known before it runs: {x}",
+                    "何を変えるか実行前には分からないコマンドです: {x}",
+                    "这条命令在运行前无法知道会改什么: {x}",
+                    "No se puede saber qué cambia esto antes de que se ejecute: {x}",
+                    "Was dies ändert, lässt sich vor dem Ausführen nicht wissen: {x}",
+                ]
             ),
-            (Self::Wildcard(x), true) => {
-                format!("와일드카드(*, ?)로 고르는 파일은 미리 알 수 없습니다: {x}")
-            }
-            (Self::Wildcard(x), false) => {
-                format!("Files picked by a wildcard (*, ?) cannot be known beforehand: {x}")
-            }
-            (Self::ParentDir(x), true) => format!("'..'로 위 폴더를 가리킵니다: {x}"),
-            (Self::ParentDir(x), false) => format!("Points up with '..': {x}"),
-            (Self::Outside(x), true) => format!("작업 폴더 밖입니다: {x}"),
-            (Self::Outside(x), false) => format!("Outside the working folder: {x}"),
-            (Self::Escape(x), true) => {
-                format!("링크(심볼릭 링크·정션)를 따라가면 작업 폴더 밖입니다: {x}")
-            }
-            (Self::Escape(x), false) => {
-                format!("Leads outside the working folder through a symlink or junction: {x}")
-            }
-            (Self::Special(x), true) => {
-                format!("네트워크·장치·홈(~) 경로는 쓸 수 없습니다: {x}")
-            }
-            (Self::Special(x), false) => {
-                format!("Network, device and home (~) paths are not allowed: {x}")
-            }
-            (Self::WorkingFolder, true) => "작업 폴더 자체는 지우거나 옮길 수 없습니다".to_string(),
-            (Self::WorkingFolder, false) => {
-                "The working folder itself cannot be deleted or moved".to_string()
-            }
-            (Self::Link, true) => "링크(바로가기)를 만드는 명령은 쓸 수 없습니다".to_string(),
-            (Self::Link, false) => "Commands that make links are not allowed".to_string(),
-            (Self::Option(cmd, opt), true) => {
-                format!("{cmd}의 '{opt}'은(는) 미리 볼 수 없습니다")
-            }
-            (Self::Option(cmd, opt), false) => {
-                format!("'{opt}' of {cmd} cannot be previewed")
-            }
-            (Self::Unclosed, true) => {
-                "여러 줄에 걸친 문자열이나 괄호는 미리 볼 수 없습니다".to_string()
-            }
-            (Self::Unclosed, false) => {
-                "Strings or brackets that go over lines cannot be previewed".to_string()
-            }
-            (Self::DeleteNotAlone, true) => {
-                "삭제 명령은 한 줄에 하나만, 다른 명령 없이 써 주세요".to_string()
-            }
-            (Self::DeleteNotAlone, false) => {
-                "Write each delete on a line of its own, with nothing else".to_string()
-            }
-            (Self::DeleteThenChange(x), true) => {
-                format!("지울 경로에 다른 명령도 씁니다: {x}")
-            }
-            (Self::DeleteThenChange(x), false) => {
-                format!("Another command also writes where this deletes: {x}")
-            }
-            (Self::Background, true) => {
-                "명령을 백그라운드로 실행하는 '&'는 쓸 수 없습니다".to_string()
-            }
-            (Self::Background, false) => {
-                "'&' (running a command in the background) is not allowed".to_string()
-            }
-            (Self::LoopChange, true) => {
-                "파일을 바꾸는 스크립트에는 반복문을 쓸 수 없습니다. 파일마다 한 줄씩 써 주세요"
-                    .to_string()
-            }
-            (Self::LookAlike(c), true) => format!(
-                "PowerShell이 따옴표·대시·공백으로 읽는 문자 U+{:04X}('{c}')는 쓸 수 없습니다. ' \" - 와 일반 공백을 써 주세요",
-                *c as u32
+            Self::UnknownCommand(x) => say!(
+                lang,
+                [
+                    "이 앱이 모르는 명령이라 무엇을 바꿀지 알 수 없습니다: {x}",
+                    "A command this app does not know, so its changes are unknown: {x}",
+                    "このアプリが知らないコマンドなので、何を変えるか分かりません: {x}",
+                    "本应用不认识这条命令，因此不知道会改什么: {x}",
+                    "Un comando que esta aplicación no conoce, así que sus cambios son desconocidos: {x}",
+                    "Ein Befehl, den diese App nicht kennt, daher sind seine Änderungen unbekannt: {x}",
+                ]
             ),
-            (Self::LookAlike(c), false) => format!(
-                "U+{:04X} ('{c}') is read by PowerShell as a quote, dash or space; use ' \" - and plain spaces",
-                *c as u32
+            Self::UnknownPath(x) => say!(
+                lang,
+                [
+                    "어느 파일인지 미리 알 수 없습니다: {x} (경로를 따옴표 안에 직접 적어 주세요)",
+                    "Which file this is cannot be known beforehand: {x} (write the path in quotes)",
+                    "どのファイルか事前に分かりません: {x}（パスを引用符の中に直接書いてください）",
+                    "事先无法知道是哪个文件: {x}（请把路径直接写在引号里）",
+                    "No se puede saber de antemano qué archivo es: {x} (escriba la ruta entre comillas)",
+                    "Welche Datei das ist, lässt sich vorher nicht wissen: {x} (schreiben Sie den Pfad in Anführungszeichen)",
+                ]
             ),
-            (Self::LoopChange, false) => {
-                "A script that changes files cannot use loops; write one line per file".to_string()
-            }
-            (Self::CommandPath(x), true) => format!(
-                "경로나 따옴표·이스케이프로 적은 명령은 실행하지 않습니다: {x}. 명령 이름만 적어 주세요 (예: /bin/ls나 \\ls가 아니라 ls)"
+            Self::Wildcard(x) => say!(
+                lang,
+                [
+                    "와일드카드(*, ?)로 고르는 파일은 미리 알 수 없습니다: {x}",
+                    "Files picked by a wildcard (*, ?) cannot be known beforehand: {x}",
+                    "ワイルドカード（*、?）で選ぶファイルは事前に分かりません: {x}",
+                    "用通配符（*、?）选出的文件无法事先知道: {x}",
+                    "Los archivos elegidos con un comodín (*, ?) no se pueden conocer de antemano: {x}",
+                    "Dateien, die ein Platzhalter (*, ?) auswählt, lassen sich vorher nicht kennen: {x}",
+                ]
             ),
-            (Self::CommandPath(x), false) => format!(
-                "A command written as a path, or with quotes or escapes, is not run: {x}. Write the bare command name instead (for example `ls`, not `/bin/ls` or `\\ls`)"
+            Self::ParentDir(x) => say!(
+                lang,
+                [
+                    "'..'로 위 폴더를 가리킵니다: {x}",
+                    "Points up with '..': {x}",
+                    "'..' で上のフォルダーを指しています: {x}",
+                    "用 '..' 指向上级文件夹: {x}",
+                    "Apunta hacia arriba con '..': {x}",
+                    "Zeigt mit '..' nach oben: {x}",
+                ]
+            ),
+            Self::Outside(x) => say!(
+                lang,
+                [
+                    "작업 폴더 밖입니다: {x}",
+                    "Outside the working folder: {x}",
+                    "作業フォルダーの外です: {x}",
+                    "在工作文件夹之外: {x}",
+                    "Fuera de la carpeta de trabajo: {x}",
+                    "Außerhalb des Arbeitsordners: {x}",
+                ]
+            ),
+            Self::Escape(x) => say!(
+                lang,
+                [
+                    "링크(심볼릭 링크·정션)를 따라가면 작업 폴더 밖입니다: {x}",
+                    "Leads outside the working folder through a symlink or junction: {x}",
+                    "リンク（シンボリックリンク・ジャンクション）をたどると作業フォルダーの外です: {x}",
+                    "顺着链接（符号链接或联接）会到工作文件夹之外: {x}",
+                    "Sale de la carpeta de trabajo a través de un enlace simbólico o una unión: {x}",
+                    "Führt über einen symbolischen Link oder eine Junction aus dem Arbeitsordner hinaus: {x}",
+                ]
+            ),
+            Self::Special(x) => say!(
+                lang,
+                [
+                    "네트워크·장치·홈(~) 경로는 쓸 수 없습니다: {x}",
+                    "Network, device and home (~) paths are not allowed: {x}",
+                    "ネットワーク・デバイス・ホーム（~）のパスは使えません: {x}",
+                    "不能使用网络、设备或主目录（~）路径: {x}",
+                    "No se permiten rutas de red, de dispositivo ni de inicio (~): {x}",
+                    "Netzwerk-, Geräte- und Home-Pfade (~) sind nicht erlaubt: {x}",
+                ]
+            ),
+            Self::WorkingFolder => lang
+                .pick([
+                    "작업 폴더 자체는 지우거나 옮길 수 없습니다",
+                    "The working folder itself cannot be deleted or moved",
+                    "作業フォルダー自体は削除も移動もできません",
+                    "不能删除或移动工作文件夹本身",
+                    "La carpeta de trabajo en sí no se puede eliminar ni mover",
+                    "Der Arbeitsordner selbst kann nicht gelöscht oder verschoben werden",
+                ])
+                .to_string(),
+            Self::Link => lang
+                .pick([
+                    "링크(바로가기)를 만드는 명령은 쓸 수 없습니다",
+                    "Commands that make links are not allowed",
+                    "リンク（ショートカット）を作るコマンドは使えません",
+                    "不能使用创建链接（快捷方式）的命令",
+                    "No se permiten los comandos que crean enlaces",
+                    "Befehle, die Links erzeugen, sind nicht erlaubt",
+                ])
+                .to_string(),
+            // Korean names the command first; English names the option first.
+            Self::Option(cmd, opt) => say!(
+                lang,
+                [
+                    "{cmd}의 '{opt}'은(는) 미리 볼 수 없습니다",
+                    "'{opt}' of {cmd} cannot be previewed",
+                    "{cmd} の '{opt}' は事前に見られません",
+                    "{cmd} 的 '{opt}' 无法预先查看",
+                    "'{opt}' de {cmd} no se puede previsualizar",
+                    "'{opt}' von {cmd} kann nicht vorher angezeigt werden",
+                ]
+            ),
+            Self::Unclosed => lang
+                .pick([
+                    "여러 줄에 걸친 문자열이나 괄호는 미리 볼 수 없습니다",
+                    "Strings or brackets that go over lines cannot be previewed",
+                    "複数行にまたがる文字列や括弧は事前に見られません",
+                    "跨行的字符串或括号无法预先查看",
+                    "Las cadenas o los paréntesis que ocupan varias líneas no se pueden previsualizar",
+                    "Zeichenfolgen oder Klammern über mehrere Zeilen können nicht vorher angezeigt werden",
+                ])
+                .to_string(),
+            Self::DeleteNotAlone => lang
+                .pick([
+                    "삭제 명령은 한 줄에 하나만, 다른 명령 없이 써 주세요",
+                    "Write each delete on a line of its own, with nothing else",
+                    "削除コマンドは一行に一つだけ、ほかのコマンドなしで書いてください",
+                    "删除命令请每行只写一条，不要带其他命令",
+                    "Escriba cada eliminación en una línea propia, sin nada más",
+                    "Schreiben Sie jedes Löschen in eine eigene Zeile, ohne etwas anderes",
+                ])
+                .to_string(),
+            Self::DeleteThenChange(x) => say!(
+                lang,
+                [
+                    "지울 경로에 다른 명령도 씁니다: {x}",
+                    "Another command also writes where this deletes: {x}",
+                    "削除するパスに別のコマンドも書き込みます: {x}",
+                    "另一条命令也会写入这个要删除的路径: {x}",
+                    "Otro comando también escribe donde esto elimina: {x}",
+                    "Ein anderer Befehl schreibt ebenfalls dorthin, wo dies löscht: {x}",
+                ]
+            ),
+            Self::Background => lang
+                .pick([
+                    "명령을 백그라운드로 실행하는 '&'는 쓸 수 없습니다",
+                    "'&' (running a command in the background) is not allowed",
+                    "コマンドをバックグラウンドで実行する '&' は使えません",
+                    "不能使用在后台运行命令的 '&'",
+                    "No se permite '&' (ejecutar un comando en segundo plano)",
+                    "'&' (einen Befehl im Hintergrund ausführen) ist nicht erlaubt",
+                ])
+                .to_string(),
+            Self::LoopChange => lang
+                .pick([
+                    "파일을 바꾸는 스크립트에는 반복문을 쓸 수 없습니다. 파일마다 한 줄씩 써 주세요",
+                    "A script that changes files cannot use loops; write one line per file",
+                    "ファイルを変えるスクリプトに繰り返しは使えません。ファイルごとに一行ずつ書いてください",
+                    "会改动文件的脚本不能使用循环。请每个文件写一行",
+                    "Un script que cambia archivos no puede usar bucles; escriba una línea por archivo",
+                    "Ein Skript, das Dateien ändert, darf keine Schleifen verwenden; schreiben Sie eine Zeile je Datei",
+                ])
+                .to_string(),
+            Self::LookAlike(c) => say!(
+                lang,
+                [
+                    "PowerShell이 따옴표·대시·공백으로 읽는 문자 U+{:04X}('{c}')는 쓸 수 없습니다. ' \" - 와 일반 공백을 써 주세요",
+                    "U+{:04X} ('{c}') is read by PowerShell as a quote, dash or space; use ' \" - and plain spaces",
+                    "PowerShell が引用符・ダッシュ・空白として読む文字 U+{:04X}（'{c}'）は使えません。' \" - と普通の空白を使ってください",
+                    "PowerShell 会把字符 U+{:04X}（'{c}'）读成引号、破折号或空格，不能使用。请使用 ' \" - 和普通空格",
+                    "U+{:04X} ('{c}') lo lee PowerShell como comilla, raya o espacio; use ' \" - y espacios normales",
+                    "U+{:04X} ('{c}') liest PowerShell als Anführungszeichen, Gedankenstrich oder Leerzeichen; verwenden Sie ' \" - und normale Leerzeichen",
+                ],
+                *c as u32,
+            ),
+            Self::CommandPath(x) => say!(
+                lang,
+                [
+                    "경로나 따옴표·이스케이프로 적은 명령은 실행하지 않습니다: {x}. 명령 이름만 적어 주세요 (예: /bin/ls나 \\ls가 아니라 ls)",
+                    "A command written as a path, or with quotes or escapes, is not run: {x}. Write the bare command name instead (for example `ls`, not `/bin/ls` or `\\ls`)",
+                    "パスや引用符・エスケープで書いたコマンドは実行しません: {x}。コマンド名だけ書いてください（例: /bin/ls や \\ls ではなく ls）",
+                    "不会执行写成路径或带引号、转义的命令: {x}。请只写命令名（例如写 ls，而不是 /bin/ls 或 \\ls）",
+                    "No se ejecuta un comando escrito como ruta, o con comillas o escapes: {x}. Escriba solo el nombre del comando (por ejemplo `ls`, no `/bin/ls` ni `\\ls`)",
+                    "Ein Befehl, der als Pfad oder mit Anführungszeichen oder Escapes geschrieben ist, wird nicht ausgeführt: {x}. Schreiben Sie nur den Befehlsnamen (zum Beispiel `ls`, nicht `/bin/ls` oder `\\ls`)",
+                ]
             ),
         }
     }
@@ -212,12 +335,20 @@ pub struct Problem {
 }
 
 impl Problem {
-    pub fn message(&self, is_ko: bool) -> String {
-        if is_ko {
-            format!("{}번째 줄: {}", self.line, self.reason.message(true))
-        } else {
-            format!("Line {}: {}", self.line, self.reason.message(false))
-        }
+    pub fn message(&self, lang: Language) -> String {
+        say!(
+            lang,
+            [
+                "{}번째 줄: {}",
+                "Line {}: {}",
+                "{} 行目: {}",
+                "第 {} 行: {}",
+                "Línea {}: {}",
+                "Zeile {}: {}",
+            ],
+            self.line,
+            self.reason.message(lang),
+        )
     }
 }
 
@@ -249,7 +380,7 @@ impl Plan {
 
 impl Change {
     /// The change in plain words, paths shown relative to `root`.
-    pub fn describe(&self, root: &Path, is_ko: bool) -> String {
+    pub fn describe(&self, root: &Path, lang: Language) -> String {
         let to = shown(&self.to, root);
         let from = self
             .from
@@ -262,29 +393,73 @@ impl Change {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        match (self.kind, is_ko) {
-            (ChangeKind::CreateDir, true) => format!("새 폴더 '{to}'을(를) 만듭니다."),
-            (ChangeKind::CreateDir, false) => format!("Creates the folder '{to}'."),
-            (ChangeKind::Write, true) => format!(
-                "'{to}' 파일을 만들거나 덮어씁니다. 원래 있던 파일은 먼저 앱 휴지통에 보관합니다."
+        match self.kind {
+            ChangeKind::CreateDir => say!(
+                lang,
+                [
+                    "새 폴더 '{to}'을(를) 만듭니다.",
+                    "Creates the folder '{to}'.",
+                    "新しいフォルダー '{to}' を作ります。",
+                    "创建文件夹 '{to}'。",
+                    "Crea la carpeta '{to}'.",
+                    "Erstellt den Ordner '{to}'.",
+                ]
             ),
-            (ChangeKind::Write, false) => format!(
-                "Creates or overwrites the file '{to}'. A file already there is kept in the app trash first."
+            ChangeKind::Write => say!(
+                lang,
+                [
+                    "'{to}' 파일을 만들거나 덮어씁니다. 원래 있던 파일은 먼저 앱 휴지통에 보관합니다.",
+                    "Creates or overwrites the file '{to}'. A file already there is kept in the app trash first.",
+                    "ファイル '{to}' を作るか上書きします。もともとあったファイルは先にアプリのゴミ箱へ保管します。",
+                    "创建或覆盖文件 '{to}'。原有文件会先放进应用回收站。",
+                    "Crea o sobrescribe el archivo '{to}'. Un archivo que ya esté ahí se guarda primero en la papelera de la aplicación.",
+                    "Erstellt oder überschreibt die Datei '{to}'. Eine bereits vorhandene Datei wird zuerst im App-Papierkorb aufbewahrt.",
+                ]
             ),
-            (ChangeKind::Copy, true) => format!("'{from}'을(를) '{to}'(으)로 복사합니다."),
-            (ChangeKind::Copy, false) => format!("Copies '{from}' to '{to}'."),
-            (ChangeKind::Move, true) if renamed => {
-                format!("'{from}'의 이름을 '{name}'(으)로 바꿉니다.")
-            }
-            (ChangeKind::Move, false) if renamed => format!("Renames '{from}' to '{name}'."),
-            (ChangeKind::Move, true) => format!("'{from}'을(를) '{to}'(으)로 옮깁니다."),
-            (ChangeKind::Move, false) => format!("Moves '{from}' to '{to}'."),
-            (ChangeKind::Delete, true) => {
-                format!("'{to}'을(를) 앱 휴지통으로 옮깁니다 (되돌릴 수 있음).")
-            }
-            (ChangeKind::Delete, false) => {
-                format!("Moves '{to}' to the app trash (can be undone).")
-            }
+            ChangeKind::Copy => say!(
+                lang,
+                [
+                    "'{from}'을(를) '{to}'(으)로 복사합니다.",
+                    "Copies '{from}' to '{to}'.",
+                    "'{from}' を '{to}' へコピーします。",
+                    "把 '{from}' 复制到 '{to}'。",
+                    "Copia '{from}' en '{to}'.",
+                    "Kopiert '{from}' nach '{to}'.",
+                ]
+            ),
+            ChangeKind::Move if renamed => say!(
+                lang,
+                [
+                    "'{from}'의 이름을 '{name}'(으)로 바꿉니다.",
+                    "Renames '{from}' to '{name}'.",
+                    "'{from}' の名前を '{name}' に変えます。",
+                    "把 '{from}' 重命名为 '{name}'。",
+                    "Cambia el nombre de '{from}' a '{name}'.",
+                    "Benennt '{from}' in '{name}' um.",
+                ]
+            ),
+            ChangeKind::Move => say!(
+                lang,
+                [
+                    "'{from}'을(를) '{to}'(으)로 옮깁니다.",
+                    "Moves '{from}' to '{to}'.",
+                    "'{from}' を '{to}' へ移します。",
+                    "把 '{from}' 移动到 '{to}'。",
+                    "Mueve '{from}' a '{to}'.",
+                    "Verschiebt '{from}' nach '{to}'.",
+                ]
+            ),
+            ChangeKind::Delete => say!(
+                lang,
+                [
+                    "'{to}'을(를) 앱 휴지통으로 옮깁니다 (되돌릴 수 있음).",
+                    "Moves '{to}' to the app trash (can be undone).",
+                    "'{to}' をアプリのゴミ箱へ移します（元に戻せます）。",
+                    "把 '{to}' 移到应用回收站（可以撤销）。",
+                    "Mueve '{to}' a la papelera de la aplicación (se puede deshacer).",
+                    "Verschiebt '{to}' in den App-Papierkorb (kann rückgängig gemacht werden).",
+                ]
+            ),
         }
     }
 }
@@ -3856,6 +4031,7 @@ fn comp(c: &Component) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Language;
 
     fn folder() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -4536,9 +4712,9 @@ mod tests {
             );
         }
         let why = Reason::CommandPath("/bin/ls".into());
-        assert!(why.message(false).contains("bare command name"));
-        assert!(why.message(false).contains("`ls`"));
-        assert!(why.message(true).contains("명령 이름만"));
+        assert!(why.message(Language::English).contains("bare command name"));
+        assert!(why.message(Language::English).contains("`ls`"));
+        assert!(why.message(Language::Korean).contains("명령 이름만"));
         // A computed name is not a spelling the model can fix by writing `ls`.
         let r = reasons(&sh("$C a.txt", &root));
         assert!(
@@ -5349,32 +5525,35 @@ mod tests {
             to: root.join(to),
         };
         assert_eq!(
-            c(ChangeKind::CreateDir, None, "out").describe(root, true),
+            c(ChangeKind::CreateDir, None, "out").describe(root, Language::Korean),
             "새 폴더 'out'을(를) 만듭니다."
         );
         assert_eq!(
-            c(ChangeKind::Move, Some("a.txt"), "b.txt").describe(root, true),
+            c(ChangeKind::Move, Some("a.txt"), "b.txt").describe(root, Language::Korean),
             "'a.txt'의 이름을 'b.txt'(으)로 바꿉니다."
         );
         assert_eq!(
-            c(ChangeKind::Move, Some("a.txt"), "docs/a.txt").describe(root, true),
+            c(ChangeKind::Move, Some("a.txt"), "docs/a.txt").describe(root, Language::Korean),
             "'a.txt'을(를) 'docs/a.txt'(으)로 옮깁니다."
         );
         assert_eq!(
-            c(ChangeKind::Copy, Some("a.txt"), "docs/a.txt").describe(root, true),
+            c(ChangeKind::Copy, Some("a.txt"), "docs/a.txt").describe(root, Language::Korean),
             "'a.txt'을(를) 'docs/a.txt'(으)로 복사합니다."
         );
         assert_eq!(
-            c(ChangeKind::Delete, None, "a.txt").describe(root, true),
+            c(ChangeKind::Delete, None, "a.txt").describe(root, Language::Korean),
             "'a.txt'을(를) 앱 휴지통으로 옮깁니다 (되돌릴 수 있음)."
         );
         assert!(c(ChangeKind::Write, None, "n.txt")
-            .describe(root, true)
+            .describe(root, Language::Korean)
             .contains("앱 휴지통에 보관"));
         let p = Problem {
             line: 3,
             reason: Reason::Outside("/etc/x".into()),
         };
-        assert_eq!(p.message(true), "3번째 줄: 작업 폴더 밖입니다: /etc/x");
+        assert_eq!(
+            p.message(Language::Korean),
+            "3번째 줄: 작업 폴더 밖입니다: /etc/x"
+        );
     }
 }

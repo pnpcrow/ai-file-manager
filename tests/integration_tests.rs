@@ -234,30 +234,35 @@ fn test_needle3_local_ai_organize_rename_and_conflict_resolution() {
 
     // 1. Smart Batch Rename + Undo
     needle3.rename_mode = SmartRenameMode::SnakeCase;
-    needle3.generate_rename_plan(&entries, true);
+    needle3.generate_rename_plan(&entries, ai_file_manager::config::Language::Korean);
     assert!(!needle3.rename_proposals.is_empty());
     needle3.pin_plan_for_test(1, dir);
-    let renamed_cnt = needle3.execute_rename_plan(true);
+    let renamed_cnt = needle3.execute_rename_plan(ai_file_manager::config::Language::Korean);
     assert!(renamed_cnt >= 1);
-    let reverted_cnt = needle3.undo_last_rename(true);
+    let reverted_cnt = needle3.undo_last_rename(ai_file_manager::config::Language::Korean);
     assert_eq!(reverted_cnt, renamed_cnt);
     assert!(f1.exists());
 
     // 2. Auto Folder Classification + Undo
     let entries = read_directory_entries(dir, SortSpec::default(), "", false).unwrap();
     needle3.organize_strategy = OrganizeStrategy::TemplateRules;
-    needle3.generate_organize_plan(dir, &entries, true);
+    needle3.generate_organize_plan(dir, &entries, ai_file_manager::config::Language::Korean);
     assert_eq!(needle3.organize_proposals.len(), 3);
-    let org_cnt = needle3.execute_organize_plan(true);
+    let org_cnt = needle3.execute_organize_plan(ai_file_manager::config::Language::Korean);
     assert_eq!(org_cnt, 3);
-    let undo_org_cnt = needle3.undo_last_organize(true);
+    let undo_org_cnt = needle3.undo_last_organize(ai_file_manager::config::Language::Korean);
     assert_eq!(undo_org_cnt, 3);
     assert!(f1.exists() && f2.exists() && f3.exists());
 
     // 3. Conflict Resolution Analysis
     let dup_same = dir.join("main_service_identical.rs");
     fs::write(&dup_same, b"pub fn run() {}").unwrap();
-    let analysis_identical = Needle3Engine::analyze_conflict(&f3, &dup_same, false, true);
+    let analysis_identical = Needle3Engine::analyze_conflict(
+        &f3,
+        &dup_same,
+        false,
+        ai_file_manager::config::Language::Korean,
+    );
     assert!(analysis_identical.exact_sha256_match);
     assert_eq!(
         analysis_identical.recommended_decision,
@@ -270,7 +275,12 @@ fn test_needle3_local_ai_organize_rename_and_conflict_resolution() {
         b"struct DatabaseConnectionPool { url: String, max_conns: usize }",
     )
     .unwrap();
-    let analysis_diff = Needle3Engine::analyze_conflict(&f3, &different_file, false, true);
+    let analysis_diff = Needle3Engine::analyze_conflict(
+        &f3,
+        &different_file,
+        false,
+        ai_file_manager::config::Language::Korean,
+    );
     assert!(!analysis_diff.exact_sha256_match);
     assert_eq!(
         analysis_diff.recommended_decision,
@@ -285,19 +295,34 @@ fn test_large_ai_agent_and_script_security_gate() {
 
     // 1. Safe read-only script
     let safe_script = "Get-ChildItem -LiteralPath '.' | Format-Table";
-    let audit_safe = audit_script_security(safe_script, ws, true, true);
+    let audit_safe = audit_script_security(
+        safe_script,
+        ws,
+        true,
+        ai_file_manager::config::Language::Korean,
+    );
     assert_eq!(audit_safe.overall_risk, SecurityRiskLevel::LowSafe);
     assert!(!audit_safe.blocked_by_policy);
 
     // 2. Critical recursive forced delete
     let dangerous_script = "Remove-Item -Path './*' -Recurse -Force";
-    let audit_crit = audit_script_security(dangerous_script, ws, true, true);
+    let audit_crit = audit_script_security(
+        dangerous_script,
+        ws,
+        true,
+        ai_file_manager::config::Language::Korean,
+    );
     assert_eq!(audit_crit.overall_risk, SecurityRiskLevel::CriticalDanger);
     assert!(!audit_crit.findings.is_empty());
 
     // 3. Outside workspace access blocked by policy
     let outside_script = "Get-ChildItem C:\\Windows\\System32";
-    let audit_out = audit_script_security(outside_script, ws, true, true);
+    let audit_out = audit_script_security(
+        outside_script,
+        ws,
+        true,
+        ai_file_manager::config::Language::Korean,
+    );
     assert!(audit_out.touches_outside_workspace);
     assert!(audit_out.blocked_by_policy);
 
@@ -305,7 +330,14 @@ fn test_large_ai_agent_and_script_security_gate() {
     let cfg = AppConfig::default();
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "현재 폴더의 확장자별 통계를 보여줘".to_string();
-    agent.request_script_generation(&cfg.ai, ws, Some(ws), &[], &[], true);
+    agent.request_script_generation(
+        &cfg.ai,
+        ws,
+        Some(ws),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
     assert!(agent.pending_review.is_some());
     let rev = agent.pending_review.as_ref().unwrap();
     assert_eq!(rev.audit.overall_risk, SecurityRiskLevel::LowSafe);
@@ -453,7 +485,7 @@ fn test_builtin_templates_and_rule_classification() {
     for tpl_idx in 0..builtin_organize_templates().len() {
         needle3.organize_strategy = OrganizeStrategy::TemplateRules;
         needle3.active_organize_template_idx = tpl_idx;
-        needle3.generate_organize_plan(dir, &entries, true);
+        needle3.generate_organize_plan(dir, &entries, ai_file_manager::config::Language::Korean);
         assert_eq!(needle3.organize_proposals.len(), 6);
         // Every result is rule-based and says which rule matched.
         for p in &needle3.organize_proposals {
@@ -464,7 +496,7 @@ fn test_builtin_templates_and_rule_classification() {
 
     // Standard template: keyword rule for the screenshot, extension rule for the code file.
     needle3.active_organize_template_idx = 0;
-    needle3.generate_organize_plan(dir, &entries, true);
+    needle3.generate_organize_plan(dir, &entries, ai_file_manager::config::Language::Korean);
     let find = |name: &str| {
         needle3
             .organize_proposals
@@ -482,7 +514,7 @@ fn test_builtin_templates_and_rule_classification() {
 
     // Test SemanticTaggedClean rename mode from built-in rename templates
     needle3.rename_mode = SmartRenameMode::SemanticTaggedClean;
-    needle3.generate_rename_plan(&entries, true);
+    needle3.generate_rename_plan(&entries, ai_file_manager::config::Language::Korean);
     assert!(needle3
         .rename_proposals
         .iter()
@@ -492,7 +524,7 @@ fn test_builtin_templates_and_rule_classification() {
     // The date + tag template adds a real keyword tag after the date, not a fixed marker.
     needle3.rename_mode = SmartRenameMode::DateTaggedClean;
     needle3.rename_custom_prefix.clear();
-    needle3.generate_rename_plan(&entries, true);
+    needle3.generate_rename_plan(&entries, ai_file_manager::config::Language::Korean);
     assert!(!needle3.rename_proposals.is_empty());
     for p in &needle3.rename_proposals {
         let name = &p.proposed_name;
@@ -510,10 +542,10 @@ fn test_builtin_templates_and_rule_classification() {
             || p.proposed_name.contains("_[Screenshot]_")));
 
     // Test folder conflict scanner and built-in conflict templates
-    needle3.scan_folder_for_conflicts(&entries, true);
+    needle3.scan_folder_for_conflicts(&entries, ai_file_manager::config::Language::Korean);
     assert!(!needle3.pending_conflicts.is_empty());
     for c_idx in 0..builtin_conflict_templates().len() {
-        needle3.apply_conflict_template(c_idx, true);
+        needle3.apply_conflict_template(c_idx, ai_file_manager::config::Language::Korean);
     }
 }
 
@@ -693,9 +725,20 @@ fn test_external_ai_failure_does_not_fall_back_to_rule_template() {
     let ai_cfg = script_connection_config("http://127.0.0.1:9/v1", true);
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "Move all PDFs into a Documents folder".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], false);
+    agent.request_script_generation(
+        &ai_cfg,
+        tmp.path(),
+        Some(tmp.path()),
+        &[],
+        &[],
+        ai_file_manager::config::Language::English,
+    );
     assert!(agent.is_busy(), "the request runs in the background");
-    agent.wait(&ai_cfg, false, std::time::Duration::from_secs(20));
+    agent.wait(
+        &ai_cfg,
+        ai_file_manager::config::Language::English,
+        std::time::Duration::from_secs(20),
+    );
     assert!(
         agent.pending_review.is_none(),
         "must not produce a script on failure"
@@ -712,7 +755,14 @@ fn test_external_ai_failure_does_not_fall_back_to_rule_template() {
     );
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "Move all PDFs into a Documents folder".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], false);
+    agent.request_script_generation(
+        &ai_cfg,
+        tmp.path(),
+        Some(tmp.path()),
+        &[],
+        &[],
+        ai_file_manager::config::Language::English,
+    );
     assert!(agent.pending_review.is_none());
     assert!(agent.can_retry);
 
@@ -720,7 +770,14 @@ fn test_external_ai_failure_does_not_fall_back_to_rule_template() {
     let ai_cfg = AppConfig::default().ai;
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "Move all PDFs into a Documents folder".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], true);
+    agent.request_script_generation(
+        &ai_cfg,
+        tmp.path(),
+        Some(tmp.path()),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
     let review = agent.pending_review.expect("rule template script expected");
     assert_eq!(review.provider_used, "Rule template script");
     assert!(review.explanation.starts_with("[규칙 템플릿]"));
@@ -738,8 +795,19 @@ fn test_external_ai_error_text_never_shows_api_key() {
     *ai_cfg.script_key_mut() = SECRET.into();
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "List files".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], false);
-    agent.wait(&ai_cfg, false, std::time::Duration::from_secs(20));
+    agent.request_script_generation(
+        &ai_cfg,
+        tmp.path(),
+        Some(tmp.path()),
+        &[],
+        &[],
+        ai_file_manager::config::Language::English,
+    );
+    agent.wait(
+        &ai_cfg,
+        ai_file_manager::config::Language::English,
+        std::time::Duration::from_secs(20),
+    );
     let msg = agent.status_message.unwrap_or_default();
     assert!(msg.contains("failed"), "{}", msg);
     assert!(
@@ -764,7 +832,14 @@ fn test_nothing_is_sent_before_consent() {
     let mut ai_cfg = script_connection_config(&base, false);
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "List files".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], true);
+    agent.request_script_generation(
+        &ai_cfg,
+        tmp.path(),
+        Some(tmp.path()),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
     let ask = agent.pending_consent.clone().expect("consent asked first");
     assert_eq!(ask.origin, base.trim_end_matches("/v1"));
     assert!(!agent.is_busy());
@@ -772,17 +847,39 @@ fn test_nothing_is_sent_before_consent() {
     assert_eq!(count.load(Ordering::SeqCst), 0, "sent before consent");
 
     // Declining sends nothing.
-    assert!(!agent.answer_consent(&mut ai_cfg, false, true));
+    assert!(!agent.answer_consent(
+        &mut ai_cfg,
+        false,
+        ai_file_manager::config::Language::Korean
+    ));
     assert!(agent.pending_consent.is_none());
-    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], true);
+    agent.request_script_generation(
+        &ai_cfg,
+        tmp.path(),
+        Some(tmp.path()),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
     assert!(agent.pending_consent.is_some());
     assert_eq!(count.load(Ordering::SeqCst), 0, "sent after a no");
 
     // After agreeing, the script comes from the server and goes to review.
-    assert!(agent.answer_consent(&mut ai_cfg, true, true));
+    assert!(agent.answer_consent(&mut ai_cfg, true, ai_file_manager::config::Language::Korean));
     assert!(agent.save_requested);
-    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], true);
-    agent.wait(&ai_cfg, true, std::time::Duration::from_secs(20));
+    agent.request_script_generation(
+        &ai_cfg,
+        tmp.path(),
+        Some(tmp.path()),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
+    agent.wait(
+        &ai_cfg,
+        ai_file_manager::config::Language::Korean,
+        std::time::Duration::from_secs(20),
+    );
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let review = agent.pending_review.take().expect("script for review");
     assert_eq!(review.script_code, "# list\nGet-ChildItem");
@@ -794,7 +891,14 @@ fn test_nothing_is_sent_before_consent() {
 
     // Taking consent back stops sending again.
     ai_cfg.revoke_consent(&ask.connection_id, ask.feature);
-    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], true);
+    agent.request_script_generation(
+        &ai_cfg,
+        tmp.path(),
+        Some(tmp.path()),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
     assert!(agent.pending_consent.is_some());
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
@@ -816,7 +920,18 @@ fn test_an_address_without_a_scheme_is_reported_before_consent() {
         for is_ko in [true, false] {
             let mut agent = LargeAiAgent::default();
             agent.prompt_input = "List files".to_string();
-            agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], is_ko);
+            agent.request_script_generation(
+                &ai_cfg,
+                tmp.path(),
+                Some(tmp.path()),
+                &[],
+                &[],
+                if is_ko {
+                    ai_file_manager::config::Language::Korean
+                } else {
+                    ai_file_manager::config::Language::English
+                },
+            );
             assert!(
                 agent.pending_consent.is_none(),
                 "{} asked for consent",
@@ -847,7 +962,14 @@ fn test_a_changed_address_asks_for_consent_again() {
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "List files".to_string();
     let ask_again = |agent: &mut LargeAiAgent, ai_cfg: &AiConfig| {
-        agent.request_script_generation(ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], false);
+        agent.request_script_generation(
+            ai_cfg,
+            tmp.path(),
+            Some(tmp.path()),
+            &[],
+            &[],
+            ai_file_manager::config::Language::English,
+        );
         assert!(!agent.is_busy());
         agent.pending_consent.clone().expect("asked")
     };
@@ -864,7 +986,14 @@ fn test_a_changed_address_asks_for_consent_again() {
     ] {
         ai_cfg.connection_mut(&id).unwrap().base_url = moved.to_string();
         agent.save_requested = false;
-        assert!(agent.answer_consent(&mut ai_cfg, true, false), "sent again");
+        assert!(
+            agent.answer_consent(
+                &mut ai_cfg,
+                true,
+                ai_file_manager::config::Language::English
+            ),
+            "sent again"
+        );
         assert!(!agent.save_requested, "{}", moved);
         assert!(
             ai_cfg.connection(&id).unwrap().consent.is_empty(),
@@ -877,7 +1006,11 @@ fn test_a_changed_address_asks_for_consent_again() {
 
     // Agreed for the current address, then the port changes: asked again. Another
     // path on the same origin keeps the consent.
-    assert!(agent.answer_consent(&mut ai_cfg, true, false));
+    assert!(agent.answer_consent(
+        &mut ai_cfg,
+        true,
+        ai_file_manager::config::Language::English
+    ));
     assert!(agent.save_requested);
     let conn = ai_cfg.connection_mut(&id).unwrap();
     assert!(conn.has_consent(AiFeature::Script));
@@ -899,9 +1032,20 @@ fn test_a_server_on_this_computer_is_used_without_a_consent_question() {
     let ai_cfg = script_connection_config(&base, false);
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "List files".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], false);
+    agent.request_script_generation(
+        &ai_cfg,
+        tmp.path(),
+        Some(tmp.path()),
+        &[],
+        &[],
+        ai_file_manager::config::Language::English,
+    );
     assert!(agent.pending_consent.is_none());
-    agent.wait(&ai_cfg, false, std::time::Duration::from_secs(20));
+    agent.wait(
+        &ai_cfg,
+        ai_file_manager::config::Language::English,
+        std::time::Duration::from_secs(20),
+    );
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert!(agent.pending_review.is_some());
 }
@@ -919,8 +1063,19 @@ fn test_an_external_model_writes_a_plan_by_default() {
     ai_cfg.script_execution_experimental = false;
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "Move PDFs into Documents".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], false);
-    agent.wait(&ai_cfg, false, std::time::Duration::from_secs(20));
+    agent.request_script_generation(
+        &ai_cfg,
+        tmp.path(),
+        Some(tmp.path()),
+        &[],
+        &[],
+        ai_file_manager::config::Language::English,
+    );
+    agent.wait(
+        &ai_cfg,
+        ai_file_manager::config::Language::English,
+        std::time::Duration::from_secs(20),
+    );
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert!(
         agent.pending_review.is_none(),
@@ -943,20 +1098,34 @@ fn test_only_the_first_connection_takes_over_scripts() {
 
     let mut app = AppConfig::default();
     assert_eq!(app.ai.routes.script, FeatureRoute::Off);
-    let notice = add_connection(&mut app, ConnectionPreset::Ollama, false).expect("notice");
+    let notice = add_connection(
+        &mut app,
+        ConnectionPreset::Ollama,
+        ai_file_manager::config::Language::English,
+    )
+    .expect("notice");
     let cfg = &app.ai;
     let first = cfg.connections[0].id.clone();
     assert_eq!(cfg.routes.script, FeatureRoute::External(first.clone()));
     assert!(notice.contains(&cfg.connections[0].name), "{}", notice);
     let ko = {
         let mut c = AppConfig::default();
-        add_connection(&mut c, ConnectionPreset::Ollama, true).unwrap()
+        add_connection(
+            &mut c,
+            ConnectionPreset::Ollama,
+            ai_file_manager::config::Language::Korean,
+        )
+        .unwrap()
     };
     assert!(ko.contains("스크립트"), "{}", ko);
 
     // A second connection changes nothing and says nothing.
     assert_eq!(
-        add_connection(&mut app, ConnectionPreset::OpenAi, false),
+        add_connection(
+            &mut app,
+            ConnectionPreset::OpenAi,
+            ai_file_manager::config::Language::English
+        ),
         None
     );
     assert_eq!(app.ai.routes.script, FeatureRoute::External(first));
@@ -964,7 +1133,11 @@ fn test_only_the_first_connection_takes_over_scripts() {
     // Scripts were turned off on purpose while a connection exists: left off.
     app.ai.set_route(AiFeature::Script, FeatureRoute::Off);
     assert_eq!(
-        add_connection(&mut app, ConnectionPreset::LmStudio, false),
+        add_connection(
+            &mut app,
+            ConnectionPreset::LmStudio,
+            ai_file_manager::config::Language::English
+        ),
         None
     );
     assert_eq!(app.ai.routes.script, FeatureRoute::Off);
@@ -1249,7 +1422,7 @@ fn test_config_is_not_overwritten_when_backup_fails() {
 
 #[test]
 fn test_user_visible_ai_text_makes_no_inflated_claims() {
-    use ai_file_manager::config::{BuiltInMenuSection, ToolbarActionKind};
+    use ai_file_manager::config::{BuiltInMenuSection, Language, ToolbarActionKind};
     use ai_file_manager::llm::installer::Blocked;
     use ai_file_manager::llm::legacy::{notice, LegacyModels};
     use ai_file_manager::llm::manifest::{license_summary, Feature};
@@ -1292,25 +1465,25 @@ fn test_user_visible_ai_text_makes_no_inflated_claims() {
     for t in builtin_conflict_templates() {
         texts.extend([t.name_ko, t.name_en, t.desc_ko, t.desc_en].map(String::from));
     }
-    for is_ko in [true, false] {
+    for lang in [Language::Korean, Language::English] {
         for f in Feature::ALL {
-            texts.push(f.label(is_ko).to_string());
+            texts.push(f.label(lang).to_string());
         }
-        texts.push(license_summary(is_ko).to_string());
-        texts.push(ai_file_manager::llm::lock::busy_message(is_ko).to_string());
+        texts.push(license_summary(lang).to_string());
+        texts.push(ai_file_manager::llm::lock::busy_message(lang).to_string());
         for b in [
             Blocked::UnsupportedPlatform,
             Blocked::NotEnoughSpace { needed: 3, free: 2 },
             Blocked::StateUnreadable,
         ] {
-            texts.push(b.message(is_ko));
+            texts.push(b.message(lang));
         }
         let found = [LegacyModels {
             dir: "models".into(),
             files: 1,
             bytes: 1,
         }];
-        texts.push(notice(&found, is_ko).unwrap());
+        texts.push(notice(&found, lang).unwrap());
     }
     for lang in Language::all() {
         let i18n = I18n::new(*lang);

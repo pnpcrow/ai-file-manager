@@ -4,9 +4,34 @@ use crate::ai_connection::{
     OpenAiCompatClient, SendGuard,
 };
 use crate::ai_runtime::{LocalModelLine, ModelInstallerHub};
-use crate::config::{AiConfig, ConnectionProfile, FeatureRoute};
+use crate::config::{AiConfig, ConnectionProfile, FeatureRoute, Language};
 use crate::fs_engine::FileEntry;
 use crate::i18n::I18n;
+
+/// `format!` requires a string literal. A literal still uses the standard macro.
+/// A runtime template (from [`I18n::pick`]) is filled like
+/// [`crate::config::fill_in`]: each `{}` is cut from the template that is left,
+/// never from text an earlier argument already wrote. An argument that itself
+/// contains `{}` must not swallow the next argument.
+macro_rules! format {
+    ($tpl:literal $(, $arg:expr)* $(,)?) => {
+        ::std::format!($tpl $(, $arg)*)
+    };
+    ($tpl:expr $(, $arg:expr)* $(,)?) => {{
+        let template = ::std::string::ToString::to_string(&($tpl));
+        let mut rest = template.as_str();
+        let mut out = ::std::string::String::new();
+        $(
+            if let Some((head, tail)) = rest.split_once("{}") {
+                out.push_str(head);
+                out.push_str(&::std::format!("{}", $arg));
+                rest = tail;
+            }
+        )*
+        out.push_str(rest);
+        out
+    }};
+}
 use crate::llm::launch::Role;
 use crate::llm::manifest::Feature;
 use crate::llm::store::Layout;
@@ -457,31 +482,64 @@ impl Drop for CancelOnDrop {
 }
 
 /// What the consent prompt says about sending `feature` to `conn`.
-pub fn consent_text(conn: &ConnectionProfile, feature: AiFeature, is_ko: bool) -> String {
+pub fn consent_text(conn: &ConnectionProfile, feature: AiFeature, lang: Language) -> String {
     let host = crate::ai_connection::url_host(&conn.base_url);
-    let what = feature.sent_fields(is_ko);
+    let what = feature.sent_fields(lang);
+    let feature_label = feature.label(lang);
     if conn.is_external() {
-        if is_ko {
-            format!(
+        match lang {
+            Language::Korean => format!(
                 "🌐 외부 전송: '{}' ({}) 서버로 {} 기능의 데이터를 보냅니다.\n보내는 내용: {}.\n이 서버의 운영자는 보낸 내용을 보관하거나 학습에 쓸 수 있습니다.",
-                conn.name, host, feature.label(true), what
-            )
-        } else {
-            format!(
+                conn.name, host, feature_label, what
+            ),
+            Language::English => format!(
                 "🌐 External: data for {} is sent to '{}' ({}).\nWhat is sent: {}.\nThe operator of this server may keep it or train on it.",
-                feature.label(false), conn.name, host, what
-            )
+                feature_label, conn.name, host, what
+            ),
+            Language::Japanese => format!(
+                "🌐 外部送信: '{}' ({}) サーバーへ {} 機能のデータを送ります。\n送信内容: {}。\nこのサーバーの運営者は送信内容を保存したり学習に使ったりできます。",
+                conn.name, host, feature_label, what
+            ),
+            Language::ChineseSimplified => format!(
+                "🌐 外部传输: 将向 '{}' ({}) 服务器发送 {} 功能的数据。\n发送内容: {}。\n该服务器的运营者可能会保存发送内容或将其用于训练。",
+                conn.name, host, feature_label, what
+            ),
+            Language::Spanish => format!(
+                "🌐 Envío externo: los datos de {} se envían a '{}' ({}).\nQué se envía: {}.\nEl operador de este servidor puede conservarlos o usarlos para entrenar.",
+                feature_label, conn.name, host, what
+            ),
+            Language::German => format!(
+                "🌐 Externe Übertragung: Daten für {} werden an '{}' ({}) gesendet.\nGesendet wird: {}.\nDer Betreiber dieses Servers kann sie speichern oder zum Training verwenden.",
+                feature_label, conn.name, host, what
+            ),
         }
-    } else if is_ko {
-        format!(
-            "🖥 내 PC의 서버: '{}' ({})로 {}을(를) 보냅니다. 이 서버가 설정에 따라 다른 곳으로 다시 보낼 수도 있습니다.",
-            conn.name, host, what
-        )
     } else {
-        format!(
-            "🖥 Server on this PC: {} goes to '{}' ({}). That server may forward it elsewhere, depending on its setup.",
-            what, conn.name, host
-        )
+        match lang {
+            Language::Korean => format!(
+                "🖥 내 PC의 서버: '{}' ({})로 {}을(를) 보냅니다. 이 서버가 설정에 따라 다른 곳으로 다시 보낼 수도 있습니다.",
+                conn.name, host, what
+            ),
+            Language::English => format!(
+                "🖥 Server on this PC: {} goes to '{}' ({}). That server may forward it elsewhere, depending on its setup.",
+                what, conn.name, host
+            ),
+            Language::Japanese => format!(
+                "🖥 この PC のサーバー: '{}' ({}) へ {} を送ります。設定によっては、このサーバーが別の場所へ転送することもあります。",
+                conn.name, host, what
+            ),
+            Language::ChineseSimplified => format!(
+                "🖥 本机服务器: 向 '{}' ({}) 发送 {}。该服务器可能按其设置再转发到别处。",
+                conn.name, host, what
+            ),
+            Language::Spanish => format!(
+                "🖥 Servidor en este PC: {} se envía a '{}' ({}). Ese servidor puede reenviarlo a otro sitio, según su configuración.",
+                what, conn.name, host
+            ),
+            Language::German => format!(
+                "🖥 Server auf diesem PC: {} geht an '{}' ({}). Dieser Server kann es je nach Einrichtung woandershin weiterleiten.",
+                what, conn.name, host
+            ),
+        }
     }
 }
 
@@ -617,7 +675,7 @@ impl LargeAiAgent {
             "test".into(),
             String::new(),
             (script.into(), Shell::current()),
-            true,
+            Language::Korean,
         );
         let review = self.pending_review.take().expect("rm is reviewable");
         assert!(review.plan.can_run(), "{:?}", review.plan.problems);
@@ -630,7 +688,7 @@ impl LargeAiAgent {
         }))
         .unwrap();
         let plan = review.plan.clone();
-        let progress = script_running_line(true).to_string();
+        let progress = script_running_line(Language::Korean).to_string();
         self.execution = Some(ExecJob {
             rx,
             review,
@@ -661,7 +719,13 @@ impl LargeAiAgent {
             "{\"summary\":\"make keep\",\"actions\":[",
             "{\"op\":\"mkdir\",\"path\":\"keep\"}]}"
         );
-        self.queue_plan_review("plan".into(), work, "test".into(), answer.into(), true);
+        self.queue_plan_review(
+            "plan".into(),
+            work,
+            "test".into(),
+            answer.into(),
+            Language::Korean,
+        );
         let review = self.plan_review.take().expect("mkdir plan reviews");
         let (tx, rx) = mpsc::channel();
         tx.send(Ok(action_plan::Outcome {
@@ -678,7 +742,7 @@ impl LargeAiAgent {
             },
         }))
         .unwrap();
-        let progress = plan_running_line(true).to_string();
+        let progress = plan_running_line(Language::Korean).to_string();
         self.plan_execution = Some(PlanJob {
             rx,
             review,
@@ -699,24 +763,38 @@ impl LargeAiAgent {
         target_dir: Option<&Path>,
         selected_paths: &[PathBuf],
         entries: &[FileEntry],
-        is_ko: bool,
+        lang: Language,
     ) {
         let prompt = self.prompt_input.trim().to_string();
         if prompt.is_empty() {
-            self.status_message = Some(if is_ko {
-                "프롬프트를 입력해주세요.".to_string()
-            } else {
-                "Please enter a prompt first.".to_string()
-            });
+            self.status_message = Some(
+                I18n::new(lang)
+                    .pick([
+                        "프롬프트를 입력해주세요.",
+                        "Please enter a prompt first.",
+                        "プロンプトを入力してください。",
+                        "请先输入提示词。",
+                        "Introduce un prompt primero.",
+                        "Bitte zuerst einen Prompt eingeben.",
+                    ])
+                    .to_string(),
+            );
             return;
         }
 
         if self.job.is_some() {
-            self.status_message = Some(if is_ko {
-                "⏳ 이전 요청을 처리하는 중입니다.".to_string()
-            } else {
-                "⏳ The previous request is still running.".to_string()
-            });
+            self.status_message = Some(
+                I18n::new(lang)
+                    .pick([
+                        "⏳ 이전 요청을 처리하는 중입니다.",
+                        "⏳ The previous request is still running.",
+                        "⏳ 前のリクエストを処理しています。",
+                        "⏳ 正在处理上一个请求。",
+                        "⏳ La solicitud anterior sigue en curso.",
+                        "⏳ Die vorherige Anfrage läuft noch.",
+                    ])
+                    .to_string(),
+            );
             return;
         }
         self.can_retry = false;
@@ -729,7 +807,7 @@ impl LargeAiAgent {
             // The built-in model; when it cannot answer, never the rule template.
             FeatureRoute::Local => {
                 let ask = Ask::of(ai_cfg);
-                self.start_local(ask, prompt, active_dir, target_dir, selected_paths, is_ko);
+                self.start_local(ask, prompt, active_dir, target_dir, selected_paths, lang);
                 return;
             }
             FeatureRoute::Off => {
@@ -739,13 +817,16 @@ impl LargeAiAgent {
                     target_dir,
                     selected_paths,
                     entries,
-                    is_ko,
+                    lang,
                 );
-                let tag = if is_ko {
-                    "[규칙 템플릿]"
-                } else {
-                    "[Rule template]"
-                };
+                let tag = I18n::new(lang).pick([
+                    "[규칙 템플릿]",
+                    "[Rule template]",
+                    "[ルールテンプレート]",
+                    "[规则模板]",
+                    "[Plantilla de reglas]",
+                    "[Regelvorlage]",
+                ]);
                 // The templates are PowerShell.
                 self.queue_review(
                     ai_cfg,
@@ -754,24 +835,29 @@ impl LargeAiAgent {
                     "Rule template script".to_string(),
                     format!("{} {}", tag, exp),
                     (code, Shell::PowerShell),
-                    is_ko,
+                    lang,
                 );
                 return;
             }
         };
         let Some(target) = ai_cfg.connection_target(&id) else {
             self.fail(
-                if is_ko {
-                    "❌ 스크립트 생성 실패: 설정한 AI 연결이 없습니다. [AI 연결 설정]에서 다시 고르세요.".to_string()
-                } else {
-                    "❌ Script generation failed: the chosen AI connection no longer exists. Pick one in [AI Connection Settings].".to_string()
-                },
+                I18n::new(lang)
+                    .pick([
+                        "❌ 스크립트 생성 실패: 설정한 AI 연결이 없습니다. [AI 연결 설정]에서 다시 고르세요.",
+                        "❌ Script generation failed: the chosen AI connection no longer exists. Pick one in [AI Connection Settings].",
+                        "❌ スクリプトの生成に失敗しました: 設定した AI 接続がありません。[AI 接続設定] で選び直してください。",
+                        "❌ 脚本生成失败: 所选的 AI 连接已不存在。请在 [AI 连接设置] 中重新选择。",
+                        "❌ Error al generar el script: la conexión de IA elegida ya no existe. Elige una en [Ajustes de conexión de IA].",
+                        "❌ Skript konnte nicht erzeugt werden: Die gewählte KI-Verbindung gibt es nicht mehr. Wähle eine unter [KI-Verbindungseinstellungen].",
+                    ])
+                    .to_string(),
             );
             return;
         };
         // A bad address is reported before consent is asked: there is nothing to agree
         // to sending to.
-        if let Some(problem) = crate::ai_connection::base_url_problem(&target.base_url, is_ko) {
+        if let Some(problem) = crate::ai_connection::base_url_problem(&target.base_url, lang) {
             self.fail(problem);
             return;
         }
@@ -784,11 +870,18 @@ impl LargeAiAgent {
                 feature: AiFeature::Script,
                 origin: conn.map(|c| c.origin()).unwrap_or_default(),
             });
-            self.status_message = Some(if is_ko {
-                "보내기 전에 아래 내용을 확인하고 동의해 주세요.".to_string()
-            } else {
-                "Please review and agree below before anything is sent.".to_string()
-            });
+            self.status_message = Some(
+                I18n::new(lang)
+                    .pick([
+                        "보내기 전에 아래 내용을 확인하고 동의해 주세요.",
+                        "Please review and agree below before anything is sent.",
+                        "送信する前に、下の内容を確認して同意してください。",
+                        "发送前请查看下方内容并同意。",
+                        "Revisa y acepta lo de abajo antes de que se envíe nada.",
+                        "Bitte prüfe den Text unten und stimme zu, bevor etwas gesendet wird.",
+                    ])
+                    .to_string(),
+            );
             return;
         }
 
@@ -825,7 +918,7 @@ impl LargeAiAgent {
             consent,
             stop,
             window_id: self.origin,
-            progress: Some(writing(ask, false, is_ko).to_string()),
+            progress: Some(writing(ask, false, lang).to_string()),
         });
         self.pending_review = None;
         self.plan_review = None;
@@ -842,14 +935,21 @@ impl LargeAiAgent {
         active_dir: &Path,
         target_dir: Option<&Path>,
         selected_paths: &[PathBuf],
-        is_ko: bool,
+        lang: Language,
     ) {
         let Some(layout) = self.runtime_layout.clone() else {
-            self.fail(if is_ko {
-                "❌ 이 컴퓨터에서는 로컬 스크립트 모델을 쓸 수 없습니다. [AI 연결 설정]에서 연결이나 규칙 템플릿을 고르세요.".to_string()
-            } else {
-                "❌ The local script model cannot be used on this computer. Pick a connection or the rule template in [AI Connection Settings].".to_string()
-            });
+            self.fail(
+                I18n::new(lang)
+                    .pick([
+                        "❌ 이 컴퓨터에서는 로컬 스크립트 모델을 쓸 수 없습니다. [AI 연결 설정]에서 연결이나 규칙 템플릿을 고르세요.",
+                        "❌ The local script model cannot be used on this computer. Pick a connection or the rule template in [AI Connection Settings].",
+                        "❌ このコンピューターではローカルのスクリプトモデルを使えません。[AI 接続設定] で接続かルールテンプレートを選んでください。",
+                        "❌ 这台电脑无法使用本地脚本模型。请在 [AI 连接设置] 中选择连接或规则模板。",
+                        "❌ El modelo local de scripts no se puede usar en este equipo. Elige una conexión o la plantilla de reglas en [Ajustes de conexión de IA].",
+                        "❌ Das lokale Skriptmodell kann auf diesem Computer nicht verwendet werden. Wähle unter [KI-Verbindungseinstellungen] eine Verbindung oder die Regelvorlage.",
+                    ])
+                    .to_string(),
+            );
             return;
         };
         let payload = ScriptPayload::new(ask, &prompt, active_dir, target_dir, selected_paths);
@@ -880,7 +980,7 @@ impl LargeAiAgent {
             consent: None,
             stop,
             window_id: self.origin,
-            progress: Some(writing(ask, true, is_ko).to_string()),
+            progress: Some(writing(ask, true, lang).to_string()),
         });
         self.pending_review = None;
         self.plan_review = None;
@@ -898,16 +998,23 @@ impl LargeAiAgent {
     /// the origin that was shown: if the address moved meanwhile, nothing is recorded
     /// and the request, sent again, asks again. Returns whether to send the request
     /// again.
-    pub fn answer_consent(&mut self, ai_cfg: &mut AiConfig, agree: bool, is_ko: bool) -> bool {
+    pub fn answer_consent(&mut self, ai_cfg: &mut AiConfig, agree: bool, lang: Language) -> bool {
         let Some(req) = self.pending_consent.take() else {
             return false;
         };
         if !agree {
-            self.status_message = Some(if is_ko {
-                "보내지 않았습니다.".to_string()
-            } else {
-                "Nothing was sent.".to_string()
-            });
+            self.status_message = Some(
+                I18n::new(lang)
+                    .pick([
+                        "보내지 않았습니다.",
+                        "Nothing was sent.",
+                        "送信しませんでした。",
+                        "未发送。",
+                        "No se envió nada.",
+                        "Es wurde nichts gesendet.",
+                    ])
+                    .to_string(),
+            );
             return false;
         }
         if ai_cfg.grant_consent(&req.connection_id, req.feature, &req.origin) {
@@ -922,7 +1029,7 @@ impl LargeAiAgent {
     }
 
     /// Takes the answer of a running request, if it has arrived.
-    pub fn poll(&mut self, ai_cfg: &AiConfig, is_ko: bool) {
+    pub fn poll(&mut self, ai_cfg: &AiConfig, lang: Language) {
         let Some(job) = &self.job else {
             return;
         };
@@ -957,11 +1064,18 @@ impl LargeAiAgent {
             Ok(text) if job.ask == Ask::Plan => {
                 let answer = strip_think(&text).trim().to_string();
                 if answer.is_empty() {
-                    self.fail(if is_ko {
-                        "❌ 모델이 작업 계획 없이 답했습니다. 다시 시도해 보세요.".to_string()
-                    } else {
-                        "❌ The model answered without a plan. Try again.".to_string()
-                    });
+                    self.fail(
+                        I18n::new(lang)
+                            .pick([
+                                "❌ 모델이 작업 계획 없이 답했습니다. 다시 시도해 보세요.",
+                                "❌ The model answered without a plan. Try again.",
+                                "❌ モデルが作業計画なしで答えました。もう一度試してください。",
+                                "❌ 模型的回答里没有操作计划。请再试一次。",
+                                "❌ El modelo respondió sin un plan. Inténtalo de nuevo.",
+                                "❌ Das Modell hat ohne Plan geantwortet. Versuche es erneut.",
+                            ])
+                            .to_string(),
+                    );
                     return;
                 }
                 let checked =
@@ -969,26 +1083,36 @@ impl LargeAiAgent {
                 // A plan the model itself says cannot be made is shown, not asked again.
                 let declined = checked.plan.as_ref().is_some_and(|p| p.actions.is_empty());
                 if !checked.problems.is_empty() && !declined {
-                    let why: Vec<String> =
-                        checked.problems.iter().map(|p| p.message(false)).collect();
-                    let job = match self.ask_again(job, &answer, &why, agreed, is_ko) {
+                    let why: Vec<String> = checked
+                        .problems
+                        .iter()
+                        .map(|p| p.message(crate::config::Language::English))
+                        .collect();
+                    let job = match self.ask_again(job, &answer, &why, agreed, lang) {
                         Ok(()) => return,
                         Err(job) => *job,
                     };
-                    self.queue_plan_review(job.prompt, job.working_dir, job.label, answer, is_ko);
+                    self.queue_plan_review(job.prompt, job.working_dir, job.label, answer, lang);
                     return;
                 }
-                self.queue_plan_review(job.prompt, job.working_dir, job.label, answer, is_ko);
+                self.queue_plan_review(job.prompt, job.working_dir, job.label, answer, lang);
             }
             Ok(text) => {
                 let code = strip_code_fences(&strip_think(&text));
                 if code.trim().is_empty() {
                     // Only thinking, or nothing: never fill in another script.
-                    self.fail(if is_ko {
-                        "❌ 모델이 스크립트 없이 답했습니다. 다시 시도해 보세요.".to_string()
-                    } else {
-                        "❌ The model answered without a script. Try again.".to_string()
-                    });
+                    self.fail(
+                        I18n::new(lang)
+                            .pick([
+                                "❌ 모델이 스크립트 없이 답했습니다. 다시 시도해 보세요.",
+                                "❌ The model answered without a script. Try again.",
+                                "❌ モデルがスクリプトなしで答えました。もう一度試してください。",
+                                "❌ 模型的回答里没有脚本。请再试一次。",
+                                "❌ El modelo respondió sin un script. Inténtalo de nuevo.",
+                                "❌ Das Modell hat ohne Skript geantwortet. Versuche es erneut.",
+                            ])
+                            .to_string(),
+                    );
                     return;
                 }
                 // The model was asked for this computer's shell.
@@ -1001,19 +1125,30 @@ impl LargeAiAgent {
                     .iter()
                     .any(|p| matches!(p.reason, script_safety::Reason::CommandPath(_)))
                 {
-                    let why: Vec<String> = plan.problems.iter().map(|p| p.message(false)).collect();
-                    match self.ask_again(job, &code, &why, agreed, is_ko) {
+                    let why: Vec<String> = plan
+                        .problems
+                        .iter()
+                        .map(|p| p.message(crate::config::Language::English))
+                        .collect();
+                    match self.ask_again(job, &code, &why, agreed, lang) {
                         Ok(()) => return,
                         Err(job) => *job,
                     }
                 } else {
                     job
                 };
-                let explanation = if is_ko {
-                    format!("{}이(가) 만든 스크립트입니다.", job.label)
-                } else {
-                    format!("Generated by {}.", job.label)
-                };
+                let explanation = crate::config::fill(
+                    lang,
+                    [
+                        "{}이(가) 만든 스크립트입니다.",
+                        "Generated by {}.",
+                        "{} が作成したスクリプトです。",
+                        "由 {} 生成的脚本。",
+                        "Script generado por {}.",
+                        "Von {} erzeugtes Skript.",
+                    ],
+                    &[&job.label],
+                );
                 self.queue_review(
                     ai_cfg,
                     job.prompt,
@@ -1021,41 +1156,70 @@ impl LargeAiAgent {
                     job.label,
                     explanation,
                     (code, shell),
-                    is_ko,
+                    lang,
                 );
             }
             Err(err) => {
-                // `AiError` texts are already redacted.
+                // `AiError` texts are already redacted. The runtime texts take a language.
                 let why = match &err {
-                    ScriptError::Ai(e) => e.message(is_ko),
-                    ScriptError::Runtime(e) => e.message(is_ko),
+                    ScriptError::Ai(e) => e.message(lang),
+                    ScriptError::Runtime(e) => e.message(lang),
                 };
-                let source = match (job.local, is_ko) {
-                    (true, true) => "로컬 AI",
-                    (true, false) => "local AI",
-                    (false, true) => "외부 AI 연결",
-                    (false, false) => "external AI connection",
+                let source = if job.local {
+                    I18n::new(lang).pick([
+                        "로컬 AI",
+                        "local AI",
+                        "ローカル AI",
+                        "本地 AI",
+                        "IA local",
+                        "lokale KI",
+                    ])
+                } else {
+                    I18n::new(lang).pick([
+                        "외부 AI 연결",
+                        "external AI connection",
+                        "外部 AI 接続",
+                        "外部 AI 连接",
+                        "conexión de IA externa",
+                        "externe KI-Verbindung",
+                    ])
                 };
-                self.fail(match (job.ask, is_ko) {
-                    (Ask::Script, true) => format!("❌ 스크립트 생성 실패 ({}): {}", source, why),
-                    (Ask::Script, false) => {
-                        format!("❌ Script generation failed ({}): {}", source, why)
-                    }
-                    (Ask::Plan, true) => format!("❌ 작업 계획 생성 실패 ({}): {}", source, why),
-                    (Ask::Plan, false) => {
-                        format!("❌ Plan generation failed ({}): {}", source, why)
-                    }
+                self.fail(match job.ask {
+                    Ask::Script => crate::config::fill(
+                        lang,
+                        [
+                            "❌ 스크립트 생성 실패 ({}): {}",
+                            "❌ Script generation failed ({}): {}",
+                            "❌ スクリプトの生成に失敗しました ({}): {}",
+                            "❌ 脚本生成失败 ({}): {}",
+                            "❌ Error al generar el script ({}): {}",
+                            "❌ Skript konnte nicht erzeugt werden ({}): {}",
+                        ],
+                        &[&source, &why],
+                    ),
+                    Ask::Plan => crate::config::fill(
+                        lang,
+                        [
+                            "❌ 작업 계획 생성 실패 ({}): {}",
+                            "❌ Plan generation failed ({}): {}",
+                            "❌ 作業計画の生成に失敗しました ({}): {}",
+                            "❌ 操作计划生成失败 ({}): {}",
+                            "❌ Error al generar el plan ({}): {}",
+                            "❌ Plan konnte nicht erzeugt werden ({}): {}",
+                        ],
+                        &[&source, &why],
+                    ),
                 });
             }
         }
     }
 
     /// Waits up to `limit` for a running request (tests and scripts without a UI).
-    pub fn wait(&mut self, ai_cfg: &AiConfig, is_ko: bool, limit: Duration) {
+    pub fn wait(&mut self, ai_cfg: &AiConfig, lang: Language, limit: Duration) {
         let end = std::time::Instant::now() + limit;
         while self.job.is_some() && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
-            self.poll(ai_cfg, is_ko);
+            self.poll(ai_cfg, lang);
         }
     }
 
@@ -1068,7 +1232,7 @@ impl LargeAiAgent {
         answer: &str,
         why: &[String],
         agreed: bool,
-        is_ko: bool,
+        lang: Language,
     ) -> Result<(), Box<ScriptJob>> {
         if job.retried || !agreed || job.stop.0.cancel.load(Ordering::SeqCst) {
             return Err(Box::new(job));
@@ -1085,17 +1249,23 @@ impl LargeAiAgent {
             preparing.clone(),
         );
         let ask = job.ask;
-        let progress = match (ask, is_ko) {
-            (Ask::Plan, true) => {
-                "⏳ 작업 계획에 문제가 있어 모델에게 한 번 더 고쳐 달라고 하는 중입니다…"
-            }
-            (Ask::Plan, false) => "⏳ The plan had problems; asking the model once more to fix it…",
-            (Ask::Script, true) => {
-                "⏳ 스크립트에 문제가 있어 모델에게 한 번 더 고쳐 달라고 하는 중입니다…"
-            }
-            (Ask::Script, false) => {
-                "⏳ The script had problems; asking the model once more to fix it…"
-            }
+        let progress = match ask {
+            Ask::Plan => I18n::new(lang).pick([
+                "⏳ 작업 계획에 문제가 있어 모델에게 한 번 더 고쳐 달라고 하는 중입니다…",
+                "⏳ The plan had problems; asking the model once more to fix it…",
+                "⏳ 作業計画に問題があるため、モデルにもう一度修正を頼んでいます…",
+                "⏳ 操作计划有问题，正在请模型再改一次…",
+                "⏳ El plan tenía problemas; se le pide al modelo que lo corrija una vez más…",
+                "⏳ Der Plan hatte Probleme; das Modell wird noch einmal um eine Korrektur gebeten…",
+            ]),
+            Ask::Script => I18n::new(lang).pick([
+                "⏳ 스크립트에 문제가 있어 모델에게 한 번 더 고쳐 달라고 하는 중입니다…",
+                "⏳ The script had problems; asking the model once more to fix it…",
+                "⏳ スクリプトに問題があるため、モデルにもう一度修正を頼んでいます…",
+                "⏳ 脚本有问题，正在请模型再改一次…",
+                "⏳ El script tenía problemas; se le pide al modelo que lo corrija una vez más…",
+                "⏳ Das Skript hatte Probleme; das Modell wird noch einmal um eine Korrektur gebeten…",
+            ]),
         }
         .to_string();
         self.job = Some(ScriptJob {
@@ -1116,7 +1286,7 @@ impl LargeAiAgent {
         working_dir: PathBuf,
         provider_used: String,
         answer: String,
-        is_ko: bool,
+        lang: Language,
     ) {
         let checked = action_plan::check_in(&answer, &working_dir, self.runs_dir.as_deref());
         let summary = checked
@@ -1124,11 +1294,18 @@ impl LargeAiAgent {
             .as_ref()
             .map(|p| p.summary.trim().to_string())
             .unwrap_or_default();
-        let by = if is_ko {
-            format!("{provider_used}이(가) 만든 작업 계획입니다.")
-        } else {
-            format!("A plan by {provider_used}.")
-        };
+        let by = crate::config::fill(
+            lang,
+            [
+                "{}이(가) 만든 작업 계획입니다.",
+                "A plan by {}.",
+                "{} が作成した作業計画です。",
+                "由 {} 制定的操作计划。",
+                "Un plan de {}.",
+                "Ein Plan von {}.",
+            ],
+            &[&provider_used],
+        );
         let explanation = if summary.is_empty() {
             by
         } else {
@@ -1144,25 +1321,36 @@ impl LargeAiAgent {
             checked,
             user_confirmed_trash: false,
         });
-        self.status_message = Some(if is_ko {
-            "🔒 아래 변경 목록을 확인한 뒤 [승인 및 실행]을 눌러 주세요. 목록에 있는 것만 바뀝니다."
-        } else {
-            "🔒 Check the change list below, then approve. Only what it lists changes."
-        }.to_string());
+        self.status_message = Some(
+            I18n::new(lang)
+                .pick([
+                    "🔒 아래 변경 목록을 확인한 뒤 [승인 및 실행]을 눌러 주세요. 목록에 있는 것만 바뀝니다.",
+                    "🔒 Check the change list below, then approve. Only what it lists changes.",
+                    "🔒 下の変更一覧を確認してから承認してください。一覧にあるものだけが変わります。",
+                    "🔒 请查看下方的更改列表，然后批准。只会更改列表中的内容。",
+                    "🔒 Revisa la lista de cambios de abajo y luego aprueba. Solo cambia lo que aparece en ella.",
+                    "🔒 Prüfe die Änderungsliste unten und genehmige sie dann. Es ändert sich nur, was dort steht.",
+                ])
+                .to_string(),
+        );
     }
 
     /// Runs the reviewed plan on a worker thread; [`Self::poll_execution`] takes its
     /// result. The plan is checked again first: it runs only when its change list,
     /// hash and folder are still what the user was shown. Returns whether it started.
-    pub fn approve_plan(&mut self, is_ko: bool) -> bool {
+    pub fn approve_plan(&mut self, lang: Language) -> bool {
         if self.is_running() {
             self.status_message = Some(
-                if is_ko {
-                    "⛔ 다른 작업이 아직 실행 중입니다."
-                } else {
-                    "⛔ Something else is still running."
-                }
-                .to_string(),
+                I18n::new(lang)
+                    .pick([
+                        "⛔ 다른 작업이 아직 실행 중입니다.",
+                        "⛔ Something else is still running.",
+                        "⛔ 別の作業がまだ実行中です。",
+                        "⛔ 还有其他任务正在运行。",
+                        "⛔ Hay otra tarea en ejecución.",
+                        "⛔ Etwas anderes läuft noch.",
+                    ])
+                    .to_string(),
             );
             return false;
         }
@@ -1180,11 +1368,18 @@ impl LargeAiAgent {
             || now.steps != shown.steps
             || now.problems != shown.problems
         {
-            self.status_message = Some(if is_ko {
-                "⛔ 실행하지 않았습니다: 검토한 뒤 폴더 상태가 바뀌어 변경 목록이 달라졌습니다. 바뀐 목록을 확인하고 다시 승인해 주세요."
-            } else {
-                "⛔ Not run: the folder changed after the review, so the change list did. Check the new list and approve again."
-            }.to_string());
+            self.status_message = Some(
+                I18n::new(lang)
+                    .pick([
+                        "⛔ 실행하지 않았습니다: 검토한 뒤 폴더 상태가 바뀌어 변경 목록이 달라졌습니다. 바뀐 목록을 확인하고 다시 승인해 주세요.",
+                        "⛔ Not run: the folder changed after the review, so the change list did. Check the new list and approve again.",
+                        "⛔ 実行しませんでした: 確認のあとフォルダーの状態が変わり、変更一覧が違います。新しい一覧を確認して、もう一度承認してください。",
+                        "⛔ 未执行: 审查之后文件夹状态变了，更改列表也变了。请查看新列表并再次批准。",
+                        "⛔ No se ejecutó: la carpeta cambió tras la revisión y la lista de cambios también. Revisa la nueva lista y aprueba de nuevo.",
+                        "⛔ Nicht ausgeführt: Der Ordner hat sich nach der Prüfung geändert, und damit die Änderungsliste. Prüfe die neue Liste und genehmige erneut.",
+                    ])
+                    .to_string(),
+            );
             // Show what it is now; the next approval is for that.
             review.checked = now;
             review.user_confirmed_trash = false;
@@ -1193,27 +1388,36 @@ impl LargeAiAgent {
         }
         // Held to what runs now (the same as what was shown, checked above).
         let refused = if !review.approves(&now) {
-            Some(if is_ko {
-                "⛔ 실행하지 않았습니다: 작업 계획이 안전 규칙에 맞지 않거나 휴지통 이동을 확인하지 않았습니다."
-            } else {
-                "⛔ Not run: the plan breaks the safety rules or the move to the trash was not confirmed."
-            })
+            Some(I18n::new(lang).pick([
+                "⛔ 실행하지 않았습니다: 작업 계획이 안전 규칙에 맞지 않거나 휴지통 이동을 확인하지 않았습니다.",
+                "⛔ Not run: the plan breaks the safety rules or the move to the trash was not confirmed.",
+                "⛔ 実行しませんでした: 作業計画が安全規則に合わないか、ごみ箱への移動が確認されていません。",
+                "⛔ 未执行: 操作计划不符合安全规则，或未确认移到回收站。",
+                "⛔ No se ejecutó: el plan incumple las reglas de seguridad o no se confirmó el traslado a la papelera.",
+                "⛔ Nicht ausgeführt: Der Plan verstößt gegen die Sicherheitsregeln oder das Verschieben in den Papierkorb wurde nicht bestätigt.",
+            ]))
         } else if self.runs_dir.is_none() {
-            Some(if is_ko {
-                "⛔ 실행하지 않았습니다: 되돌리기 기록을 둘 앱 데이터 폴더가 없습니다."
-            } else {
-                "⛔ Not run: there is no app data folder for the undo log."
-            })
+            Some(I18n::new(lang).pick([
+                "⛔ 실행하지 않았습니다: 되돌리기 기록을 둘 앱 데이터 폴더가 없습니다.",
+                "⛔ Not run: there is no app data folder for the undo log.",
+                "⛔ 実行しませんでした: 元に戻す記録を置くアプリデータフォルダーがありません。",
+                "⛔ 未执行: 没有可存放撤销记录的应用数据文件夹。",
+                "⛔ No se ejecutó: no hay una carpeta de datos de la app para el registro de deshacer.",
+                "⛔ Nicht ausgeführt: Es gibt keinen App-Datenordner für das Rückgängig-Protokoll.",
+            ]))
         } else if self
             .runs_dir
             .as_deref()
             .is_some_and(|runs| overlaps(runs, &review.working_dir))
         {
-            Some(if is_ko {
-                "⛔ 실행하지 않았습니다: 작업 폴더가 되돌리기 기록을 두는 앱 데이터 폴더와 겹칩니다."
-            } else {
-                "⛔ Not run: the folder overlaps the app data folder that keeps the undo log."
-            })
+            Some(I18n::new(lang).pick([
+                "⛔ 실행하지 않았습니다: 작업 폴더가 되돌리기 기록을 두는 앱 데이터 폴더와 겹칩니다.",
+                "⛔ Not run: the folder overlaps the app data folder that keeps the undo log.",
+                "⛔ 実行しませんでした: 作業フォルダーが、元に戻す記録を置くアプリデータフォルダーと重なります。",
+                "⛔ 未执行: 工作文件夹与存放撤销记录的应用数据文件夹重叠。",
+                "⛔ No se ejecutó: la carpeta se solapa con la carpeta de datos de la app que guarda el registro de deshacer.",
+                "⛔ Nicht ausgeführt: Der Ordner überlappt den App-Datenordner, in dem das Rückgängig-Protokoll liegt.",
+            ]))
         } else {
             None
         };
@@ -1228,9 +1432,9 @@ impl LargeAiAgent {
         let flags = Arc::clone(&stop.0);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(action_plan::execute(&checked, &runs, &flags.cancel, is_ko));
+            let _ = tx.send(action_plan::execute(&checked, &runs, &flags.cancel, lang));
         });
-        let progress = plan_running_line(is_ko).to_string();
+        let progress = plan_running_line(lang).to_string();
         self.plan_execution = Some(PlanJob {
             rx,
             review,
@@ -1244,7 +1448,7 @@ impl LargeAiAgent {
     }
 
     /// Takes the result of the running plan once it has ended.
-    fn poll_plan_execution(&mut self, is_ko: bool) -> bool {
+    fn poll_plan_execution(&mut self, lang: Language) -> bool {
         let Some(job) = &self.plan_execution else {
             return false;
         };
@@ -1272,11 +1476,17 @@ impl LargeAiAgent {
             Ok(out) => out,
             Err(e) => {
                 if show {
-                    self.status_message = Some(if is_ko {
-                        format!("❌ 작업 계획을 실행하지 못했습니다: {e}")
-                    } else {
-                        format!("❌ Could not run the plan: {e}")
-                    });
+                    self.status_message = Some(format!(
+                        I18n::new(lang).pick([
+                            "❌ 작업 계획을 실행하지 못했습니다: {}",
+                            "❌ Could not run the plan: {}",
+                            "❌ 作業計画を実行できませんでした: {}",
+                            "❌ 无法执行操作计划: {}",
+                            "❌ No se pudo ejecutar el plan: {}",
+                            "❌ Der Plan konnte nicht ausgeführt werden: {}",
+                        ]),
+                        e
+                    ));
                 }
                 return false;
             }
@@ -1285,7 +1495,7 @@ impl LargeAiAgent {
             .checked
             .changes()
             .iter()
-            .map(|c| c.describe(&review.working_dir, is_ko))
+            .map(|c| c.describe(&review.working_dir, lang))
             .collect();
         let notes = out.log.notes.clone();
         let undo_notes = out
@@ -1301,24 +1511,58 @@ impl LargeAiAgent {
             .rolled_back
             .as_ref()
             .is_some_and(|u| u.left > u.other_drive);
-        let next = match (retry, is_ko) {
-            (true, true) => "기록에서 남은 항목을 확인하고 [되돌리기]를 다시 눌러 주세요.",
-            (true, false) => "Check what is left in the record and press Undo again.",
-            (false, true) => "다른 드라이브에 있어 되돌리지 못한 항목은 다시 시도해도 같으니, 기록을 보고 직접 정리해 주세요.",
-            (false, false) => "What is on another drive cannot be undone by trying again; check the record and tidy it up yourself.",
+        let next = if retry {
+            I18n::new(lang).pick([
+                "기록에서 남은 항목을 확인하고 [되돌리기]를 다시 눌러 주세요.",
+                "Check what is left in the record and press Undo again.",
+                "記録に残っている項目を確認し、[元に戻す] をもう一度押してください。",
+                "请查看记录中剩余的项目，并再次按 [撤销]。",
+                "Revisa lo que queda en el registro y pulsa Deshacer otra vez.",
+                "Prüfe, was im Protokoll übrig ist, und drücke erneut Rückgängig.",
+            ])
+        } else {
+            I18n::new(lang).pick([
+                "다른 드라이브에 있어 되돌리지 못한 항목은 다시 시도해도 같으니, 기록을 보고 직접 정리해 주세요.",
+                "What is on another drive cannot be undone by trying again; check the record and tidy it up yourself.",
+                "別のドライブにあるため元に戻せなかった項目は、やり直しても同じです。記録を見て自分で整理してください。",
+                "位于其他驱动器上、未能撤销的项目再试也一样。请查看记录并自行整理。",
+                "Lo que está en otra unidad no se deshace al intentarlo de nuevo; revisa el registro y ordénalo tú.",
+                "Was auf einem anderen Laufwerk liegt, lässt sich durch einen neuen Versuch nicht rückgängig machen; sieh im Protokoll nach und räume es selbst auf.",
+            ])
         };
-        let message = match (&out.error, rolled_back, is_ko) {
-            (None, _, true) => format!("✅ 승인한 작업 계획을 마쳤습니다 ({}단계).", out.done),
-            (None, _, false) => format!("✅ The approved plan is done ({} step(s)).", out.done),
-            (Some(e), true, true) => format!("⚠ 작업 계획을 멈추고 한 일을 되돌렸습니다: {e}"),
-            (Some(e), true, false) => {
-                format!("⚠ The plan stopped and what it did was rolled back: {e}")
-            }
-            (Some(e), false, true) => {
-                format!("❌ 작업 계획이 멈췄고, 한 일을 모두 되돌리지는 못했습니다: {e}. {next}")
-            }
-            (Some(e), false, false) => format!(
-                "❌ The plan stopped, and not everything it did could be rolled back: {e}. {next}"
+        let message = match (&out.error, rolled_back) {
+            (None, _) => format!(
+                I18n::new(lang).pick([
+                    "✅ 승인한 작업 계획을 마쳤습니다 ({}단계).",
+                    "✅ The approved plan is done ({} step(s)).",
+                    "✅ 承認した作業計画が完了しました ({} 段階)。",
+                    "✅ 已完成批准的操作计划 ({} 步)。",
+                    "✅ El plan aprobado ha terminado ({} paso(s)).",
+                    "✅ Der genehmigte Plan ist fertig ({} Schritt(e)).",
+                ]),
+                out.done
+            ),
+            (Some(e), true) => format!(
+                I18n::new(lang).pick([
+                    "⚠ 작업 계획을 멈추고 한 일을 되돌렸습니다: {}",
+                    "⚠ The plan stopped and what it did was rolled back: {}",
+                    "⚠ 作業計画を止め、行った操作を元に戻しました: {}",
+                    "⚠ 操作计划已停止，已撤销已做的更改: {}",
+                    "⚠ El plan se detuvo y lo que hizo se revirtió: {}",
+                    "⚠ Der Plan wurde angehalten und das, was er getan hat, wurde zurückgesetzt: {}",
+                ]),
+                e
+            ),
+            (Some(e), false) => format!(
+                I18n::new(lang).pick([
+                    "❌ 작업 계획이 멈췄고, 한 일을 모두 되돌리지는 못했습니다: {}. {}",
+                    "❌ The plan stopped, and not everything it did could be rolled back: {}. {}",
+                    "❌ 作業計画が止まり、行った操作をすべて元に戻すことはできませんでした: {}。{}",
+                    "❌ 操作计划已停止，未能撤销全部已做的更改: {}。{}",
+                    "❌ El plan se detuvo y no se pudo revertir todo lo que hizo: {}. {}",
+                    "❌ Der Plan wurde angehalten, und nicht alles, was er getan hat, konnte zurückgesetzt werden: {}. {}",
+                ]),
+                e, next
             ),
         };
         if show {
@@ -1367,23 +1611,17 @@ impl LargeAiAgent {
         provider_used: String,
         explanation: String,
         (script_code, shell): (String, Shell),
-        is_ko: bool,
+        lang: Language,
     ) {
         let audit = audit_script_security(
             &script_code,
             &working_dir,
             ai_cfg.block_outside_workspace,
-            is_ko,
+            lang,
         );
         let plan = script_safety::plan(&script_code, &working_dir, shell);
         let mut audit = audit;
-        add_exec_risks(
-            &mut audit,
-            (&script_code, shell),
-            &plan,
-            &working_dir,
-            is_ko,
-        );
+        add_exec_risks(&mut audit, (&script_code, shell), &plan, &working_dir, lang);
         let shown = Shown::of(&script_code, &plan, &working_dir, shell);
         self.plan_review = None;
         self.pending_review = Some(PendingScriptReview {
@@ -1399,22 +1637,27 @@ impl LargeAiAgent {
             shown,
             block_outside_workspace: ai_cfg.block_outside_workspace,
         });
-        self.status_message = Some(if is_ko {
-            "🔒 보안 검토 게이트: 생성된 스크립트를 아래에서 검토한 후 [승인 및 실행]을 눌러주세요."
-                .to_string()
-        } else {
-            "🔒 Security Gate: Please review the generated script below before approving execution."
-                .to_string()
-        });
+        self.status_message = Some(
+            I18n::new(lang)
+                .pick([
+                    "🔒 보안 검토 게이트: 생성된 스크립트를 아래에서 검토한 후 [승인 및 실행]을 눌러주세요.",
+                    "🔒 Security Gate: Please review the generated script below before approving execution.",
+                    "🔒 セキュリティ確認ゲート: 生成されたスクリプトを下で確認してから、実行を承認してください。",
+                    "🔒 安全审查关卡: 请先在下方审查生成的脚本，再批准执行。",
+                    "🔒 Control de seguridad: revisa abajo el script generado antes de aprobar la ejecución.",
+                    "🔒 Sicherheitsprüfung: Bitte prüfe das erzeugte Skript unten, bevor du die Ausführung genehmigst.",
+                ])
+                .to_string(),
+        );
     }
 
-    pub fn re_audit_pending(&mut self, block_outside_workspace: bool, is_ko: bool) {
+    pub fn re_audit_pending(&mut self, block_outside_workspace: bool, lang: Language) {
         if let Some(rev) = &mut self.pending_review {
             rev.audit = audit_script_security(
                 &rev.script_code,
                 &rev.working_dir,
                 block_outside_workspace,
-                is_ko,
+                lang,
             );
             rev.plan = script_safety::plan(&rev.script_code, &rev.working_dir, rev.shell);
             add_exec_risks(
@@ -1422,7 +1665,7 @@ impl LargeAiAgent {
                 (&rev.script_code, rev.shell),
                 &rev.plan,
                 &rev.working_dir,
-                is_ko,
+                lang,
             );
             rev.block_outside_workspace = block_outside_workspace;
             let shown = Shown::of(&rev.script_code, &rev.plan, &rev.working_dir, rev.shell);
@@ -1436,23 +1679,30 @@ impl LargeAiAgent {
 
     /// Starts the reviewed script on a worker thread; [`Self::poll_execution`] takes
     /// its result. Returns whether it started.
-    pub fn approve_and_execute_pending(&mut self, is_ko: bool) -> bool {
+    pub fn approve_and_execute_pending(&mut self, lang: Language) -> bool {
         if !self.execution_enabled {
-            self.status_message = Some(format!("⛔ {}", experimental_note(&I18n::ko_or_en(is_ko))));
+            self.status_message = Some(format!("⛔ {}", experimental_note(&I18n::new(lang))));
             return false;
         }
         if self.is_running() {
-            self.status_message = Some(if is_ko {
-                "⛔ 다른 스크립트가 아직 실행 중입니다.".to_string()
-            } else {
-                "⛔ Another script is still running.".to_string()
-            });
+            self.status_message = Some(
+                I18n::new(lang)
+                    .pick([
+                        "⛔ 다른 스크립트가 아직 실행 중입니다.",
+                        "⛔ Another script is still running.",
+                        "⛔ 別のスクリプトがまだ実行中です。",
+                        "⛔ 还有另一个脚本正在运行。",
+                        "⛔ Otro script sigue en ejecución.",
+                        "⛔ Ein anderes Skript läuft noch.",
+                    ])
+                    .to_string(),
+            );
             return false;
         }
         let Some(review) = self.pending_review.take() else {
             return false;
         };
-        if let Some(message) = review.shell_mismatch(is_ko) {
+        if let Some(message) = review.shell_mismatch(lang) {
             self.status_message = Some(message);
             self.pending_review = Some(review);
             return false;
@@ -1462,31 +1712,44 @@ impl LargeAiAgent {
         let here = Shell::current();
         let now = Shown::of(&review.script_code, &plan, &review.working_dir, here);
         if now != review.shown {
-            self.status_message = Some(if is_ko {
-                "⛔ 실행하지 않았습니다: 검토한 뒤 스크립트, 변경 목록, 작업 폴더 또는 셸이 바뀌었습니다. 바뀐 내용을 확인하고 다시 승인해 주세요."
-            } else {
-                "⛔ Not run: the script, its change list, the folder or the shell changed after the review. Check what changed and approve again."
-            }.to_string());
+            self.status_message = Some(
+                I18n::new(lang)
+                    .pick([
+                        "⛔ 실행하지 않았습니다: 검토한 뒤 스크립트, 변경 목록, 작업 폴더 또는 셸이 바뀌었습니다. 바뀐 내용을 확인하고 다시 승인해 주세요.",
+                        "⛔ Not run: the script, its change list, the folder or the shell changed after the review. Check what changed and approve again.",
+                        "⛔ 実行しませんでした: 確認のあと、スクリプト、変更一覧、作業フォルダー、またはシェルが変わりました。変わった内容を確認して、もう一度承認してください。",
+                        "⛔ 未执行: 审查之后脚本、更改列表、工作文件夹或 shell 发生了变化。请查看变化并再次批准。",
+                        "⛔ No se ejecutó: el script, su lista de cambios, la carpeta o el shell cambiaron tras la revisión. Revisa qué cambió y aprueba de nuevo.",
+                        "⛔ Nicht ausgeführt: Das Skript, seine Änderungsliste, der Ordner oder die Shell hat sich nach der Prüfung geändert. Prüfe die Änderung und genehmige erneut.",
+                    ])
+                    .to_string(),
+            );
             let rule = review.block_outside_workspace;
             self.pending_review = Some(review);
             // Show what it is now; the next approval is for that.
-            self.re_audit_pending(rule, is_ko);
+            self.re_audit_pending(rule, lang);
             return false;
         }
         // `plan` is the shown one (checked above); it may still break the rules, and
         // the button's checks (policy, confirmed high risk) hold here too.
         let refused = if !plan.can_run() || !review.can_approve() {
-            Some(if is_ko {
-                "⛔ 실행하지 않았습니다: 스크립트가 검토한 변경 목록과 다르거나 안전 규칙에 맞지 않습니다."
-            } else {
-                "⛔ Not run: the script differs from the reviewed change list or breaks the safety rules."
-            })
+            Some(I18n::new(lang).pick([
+                "⛔ 실행하지 않았습니다: 스크립트가 검토한 변경 목록과 다르거나 안전 규칙에 맞지 않습니다.",
+                "⛔ Not run: the script differs from the reviewed change list or breaks the safety rules.",
+                "⛔ 実行しませんでした: スクリプトが確認した変更一覧と違うか、安全規則に合いません。",
+                "⛔ 未执行: 脚本与审查过的更改列表不一致，或不符合安全规则。",
+                "⛔ No se ejecutó: el script no coincide con la lista de cambios revisada o incumple las reglas de seguridad.",
+                "⛔ Nicht ausgeführt: Das Skript weicht von der geprüften Änderungsliste ab oder verstößt gegen die Sicherheitsregeln.",
+            ]))
         } else if self.runs_dir.is_none() && !plan.changes.is_empty() {
-            Some(if is_ko {
-                "⛔ 실행하지 않았습니다: 되돌리기 기록을 둘 앱 데이터 폴더가 없습니다."
-            } else {
-                "⛔ Not run: there is no app data folder for the undo log."
-            })
+            Some(I18n::new(lang).pick([
+                "⛔ 실행하지 않았습니다: 되돌리기 기록을 둘 앱 데이터 폴더가 없습니다.",
+                "⛔ Not run: there is no app data folder for the undo log.",
+                "⛔ 実行しませんでした: 元に戻す記録を置くアプリデータフォルダーがありません。",
+                "⛔ 未执行: 没有可存放撤销记录的应用数据文件夹。",
+                "⛔ No se ejecutó: no hay una carpeta de datos de la app para el registro de deshacer.",
+                "⛔ Nicht ausgeführt: Es gibt keinen App-Datenordner für das Rückgängig-Protokoll.",
+            ]))
         } else if !plan.changes.is_empty()
             && self
                 .runs_dir
@@ -1494,11 +1757,14 @@ impl LargeAiAgent {
                 .is_some_and(|runs| overlaps(runs, &review.working_dir))
         {
             // The script could change its own backups and undo log.
-            Some(if is_ko {
-                "⛔ 실행하지 않았습니다: 작업 폴더가 되돌리기 기록을 두는 앱 데이터 폴더와 겹칩니다."
-            } else {
-                "⛔ Not run: the folder overlaps the app data folder that keeps the undo log."
-            })
+            Some(I18n::new(lang).pick([
+                "⛔ 실행하지 않았습니다: 작업 폴더가 되돌리기 기록을 두는 앱 데이터 폴더와 겹칩니다.",
+                "⛔ Not run: the folder overlaps the app data folder that keeps the undo log.",
+                "⛔ 実行しませんでした: 作業フォルダーが、元に戻す記録を置くアプリデータフォルダーと重なります。",
+                "⛔ 未执行: 工作文件夹与存放撤销记录的应用数据文件夹重叠。",
+                "⛔ No se ejecutó: la carpeta se solapa con la carpeta de datos de la app que guarda el registro de deshacer.",
+                "⛔ Nicht ausgeführt: Der Ordner überlappt den App-Datenordner, in dem das Rückgängig-Protokoll liegt.",
+            ]))
         } else {
             None
         };
@@ -1511,11 +1777,17 @@ impl LargeAiAgent {
             Some(dir) => match script_runs::prepare(&plan, &review.working_dir, dir) {
                 Ok(run) => Some(run),
                 Err(e) => {
-                    self.status_message = Some(if is_ko {
-                        format!("⛔ 실행하지 않았습니다: 덮어쓸 파일을 보관하지 못했습니다 ({e})")
-                    } else {
-                        format!("⛔ Not run: could not keep the files it overwrites ({e})")
-                    });
+                    self.status_message = Some(format!(
+                        I18n::new(lang).pick([
+                            "⛔ 실행하지 않았습니다: 덮어쓸 파일을 보관하지 못했습니다 ({})",
+                            "⛔ Not run: could not keep the files it overwrites ({})",
+                            "⛔ 実行しませんでした: 上書きするファイルを保管できませんでした ({})",
+                            "⛔ 未执行: 未能保存将被覆盖的文件 ({})",
+                            "⛔ No se ejecutó: no se pudieron conservar los archivos que se sobrescriben ({})",
+                            "⛔ Nicht ausgeführt: Die Dateien, die überschrieben werden, konnten nicht aufbewahrt werden ({})",
+                        ]),
+                        e
+                    ));
                     self.pending_review = Some(review);
                     return false;
                 }
@@ -1531,7 +1803,7 @@ impl LargeAiAgent {
         std::thread::spawn(move || {
             let _ = tx.send(run_limited(cmd, limit, &flags.cancel));
         });
-        let progress = script_running_line(is_ko).to_string();
+        let progress = script_running_line(lang).to_string();
         self.execution = Some(ExecJob {
             rx,
             review,
@@ -1564,8 +1836,8 @@ impl LargeAiAgent {
 
     /// Takes the result of the running script or plan once it has ended. Returns
     /// whether it did (the panes show the changes).
-    pub fn poll_execution(&mut self, is_ko: bool) -> bool {
-        if self.poll_plan_execution(is_ko) {
+    pub fn poll_execution(&mut self, lang: Language) -> bool {
+        if self.poll_plan_execution(lang) {
             return true;
         }
         let Some(job) = &self.execution else {
@@ -1597,7 +1869,7 @@ impl LargeAiAgent {
         let changes = plan
             .changes
             .iter()
-            .map(|c| c.describe(&review.working_dir, is_ko))
+            .map(|c| c.describe(&review.working_dir, lang))
             .collect();
         match output_res {
             Ok(out) => {
@@ -1612,33 +1884,55 @@ impl LargeAiAgent {
                         let dir = run.dir.clone();
                         (
                             Some(dir),
-                            script_runs::finish(run, &plan, ended_well, is_ko).notes,
+                            script_runs::finish(run, &plan, ended_well, lang).notes,
                         )
                     }
                     None => (None, Vec::new()),
                 };
-                let message = match (out.stopped, is_ko) {
-                    (Some(Stopped::TimedOut), true) => format!(
-                        "⏱ 시간 제한({}초)을 넘어 스크립트를 멈췄습니다. 삭제는 하지 않았습니다.",
-                        self.script_timeout.as_secs()
+                let secs = self.script_timeout.as_secs();
+                let message = match out.stopped {
+                    Some(Stopped::TimedOut) => format!(
+                        I18n::new(lang).pick([
+                            "⏱ 시간 제한({}초)을 넘어 스크립트를 멈췄습니다. 삭제는 하지 않았습니다.",
+                            "⏱ The script ran over its time limit ({} s) and was stopped. Nothing was deleted.",
+                            "⏱ 制限時間 ({} 秒) を超えたためスクリプトを止めました。削除はしていません。",
+                            "⏱ 脚本超过了时间限制 ({} 秒) 并已停止。没有删除任何内容。",
+                            "⏱ El script superó su límite de tiempo ({} s) y se detuvo. No se borró nada.",
+                            "⏱ Das Skript hat sein Zeitlimit ({} s) überschritten und wurde angehalten. Es wurde nichts gelöscht.",
+                        ]),
+                        secs
                     ),
-                    (Some(Stopped::TimedOut), false) => format!(
-                        "⏱ The script ran over its time limit ({} s) and was stopped. Nothing was deleted.",
-                        self.script_timeout.as_secs()
+                    Some(Stopped::Cancelled) => I18n::new(lang)
+                        .pick([
+                            "⏹ 스크립트를 멈췄습니다. 삭제는 하지 않았습니다.",
+                            "⏹ The script was stopped. Nothing was deleted.",
+                            "⏹ スクリプトを止めました。削除はしていません。",
+                            "⏹ 脚本已停止。没有删除任何内容。",
+                            "⏹ El script se detuvo. No se borró nada.",
+                            "⏹ Das Skript wurde angehalten. Es wurde nichts gelöscht.",
+                        ])
+                        .to_string(),
+                    None if code == 0 => I18n::new(lang)
+                        .pick([
+                            "✅ 검토된 스크립트가 성공적으로 실행되었습니다.",
+                            "✅ Approved script executed successfully.",
+                            "✅ 確認済みのスクリプトが正常に実行されました。",
+                            "✅ 已审查的脚本已成功执行。",
+                            "✅ El script aprobado se ejecutó correctamente.",
+                            "✅ Das genehmigte Skript wurde erfolgreich ausgeführt.",
+                        ])
+                        .to_string(),
+                    None => format!(
+                        I18n::new(lang).pick([
+                            "⚠ 스크립트가 종료 코드 {}로 끝났습니다.",
+                            "⚠ Script exited with code {}",
+                            "⚠ スクリプトが終了コード {} で終了しました。",
+                            "⚠ 脚本以退出码 {} 结束。",
+                            "⚠ El script terminó con el código {}.",
+                            "⚠ Skript wurde mit Code {} beendet.",
+                        ]),
+                        code
                     ),
-                    (Some(Stopped::Cancelled), true) => {
-                        "⏹ 스크립트를 멈췄습니다. 삭제는 하지 않았습니다.".to_string()
-                    }
-                    (Some(Stopped::Cancelled), false) => {
-                        "⏹ The script was stopped. Nothing was deleted.".to_string()
-                    }
-                    (None, true) if code == 0 => {
-                        "✅ 검토된 스크립트가 성공적으로 실행되었습니다.".to_string()
-                    }
-                    (None, false) if code == 0 => {
-                        "✅ Approved script executed successfully.".to_string()
-                    }
-                    (None, _) => format!("⚠ Script exited with code {}", code),
                 };
                 if out.stopped.is_some() {
                     notes.insert(0, message.clone());
@@ -1666,10 +1960,20 @@ impl LargeAiAgent {
             }
             Err(e) => {
                 if let Some(run) = run {
-                    script_runs::finish(run, &plan, false, is_ko);
+                    script_runs::finish(run, &plan, false, lang);
                 }
                 if show {
-                    self.status_message = Some(format!("❌ Failed to execute script: {}", e));
+                    self.status_message = Some(format!(
+                        I18n::new(lang).pick([
+                            "❌ 스크립트를 실행하지 못했습니다: {}",
+                            "❌ Failed to execute script: {}",
+                            "❌ スクリプトを実行できませんでした: {}",
+                            "❌ 未能执行脚本: {}",
+                            "❌ No se pudo ejecutar el script: {}",
+                            "❌ Skript konnte nicht ausgeführt werden: {}",
+                        ]),
+                        e
+                    ));
                 }
                 false
             }
@@ -1678,10 +1982,10 @@ impl LargeAiAgent {
 
     /// Waits up to `limit` for the running script (tests and scripts without a UI).
     /// Returns whether it ended within it.
-    pub fn wait_execution(&mut self, is_ko: bool, limit: Duration) -> bool {
+    pub fn wait_execution(&mut self, lang: Language, limit: Duration) -> bool {
         let end = Instant::now() + limit;
         while self.is_running() && Instant::now() < end {
-            if self.poll_execution(is_ko) {
+            if self.poll_execution(lang) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -1690,7 +1994,7 @@ impl LargeAiAgent {
     }
 
     /// Undoes the run of `execution_history[index]`.
-    pub fn undo_run(&mut self, index: usize, is_ko: bool) -> bool {
+    pub fn undo_run(&mut self, index: usize, lang: Language) -> bool {
         if self.is_running() {
             return false;
         }
@@ -1700,7 +2004,7 @@ impl LargeAiAgent {
         let Some(dir) = rec.run_dir.clone().filter(|_| !rec.undone) else {
             return false;
         };
-        match script_runs::undo(&dir, is_ko) {
+        match script_runs::undo(&dir, lang) {
             Ok(done) => {
                 rec.undone = done.complete;
                 // Replaced, not added to: trying again says what is left now.
@@ -1712,25 +2016,49 @@ impl LargeAiAgent {
                     .collect();
                 let (n, left) = (done.restored, done.left);
                 // "Undone" only when every step is.
-                self.status_message = Some(match (done.complete, is_ko) {
-                    (true, true) => format!("↩ 되돌렸습니다: {n}건"),
-                    (true, false) => format!("↩ Undone: {n} item(s)"),
-                    (false, true) => format!(
-                        "⚠ 모두 되돌리지는 못했습니다: {n}건은 되돌렸고 {left}건은 그대로입니다. {}",
-                        if left > done.other_drive {
-                            "기록을 확인하고 다시 시도해 주세요."
-                        } else {
-                            "다른 드라이브에 있어 다시 시도해도 같으니, 기록을 보고 직접 정리해 주세요."
-                        }
-                    ),
-                    (false, false) => format!(
-                        "⚠ Not everything was undone: {n} item(s) undone, {left} left as they are. {}",
-                        if left > done.other_drive {
-                            "Check the record and try again."
-                        } else {
-                            "They are on another drive, so trying again will not help; tidy them up yourself."
-                        }
-                    ),
+                let extra = if left > done.other_drive {
+                    I18n::new(lang).pick([
+                        "기록을 확인하고 다시 시도해 주세요.",
+                        "Check the record and try again.",
+                        "記録を確認して、もう一度試してください。",
+                        "请查看记录并再试一次。",
+                        "Revisa el registro e inténtalo de nuevo.",
+                        "Prüfe das Protokoll und versuche es erneut.",
+                    ])
+                } else {
+                    I18n::new(lang).pick([
+                        "다른 드라이브에 있어 다시 시도해도 같으니, 기록을 보고 직접 정리해 주세요.",
+                        "They are on another drive, so trying again will not help; tidy them up yourself.",
+                        "別のドライブにあるためやり直しても同じです。自分で整理してください。",
+                        "它们在其他驱动器上，再试也没有用。请自行整理。",
+                        "Están en otra unidad, así que intentarlo de nuevo no servirá; ordénalos tú.",
+                        "Sie liegen auf einem anderen Laufwerk, ein neuer Versuch hilft also nicht; räume sie selbst auf.",
+                    ])
+                };
+                self.status_message = Some(if done.complete {
+                    format!(
+                        I18n::new(lang).pick([
+                            "↩ 되돌렸습니다: {}건",
+                            "↩ Undone: {} item(s)",
+                            "↩ 元に戻しました: {} 件",
+                            "↩ 已撤销: {} 项",
+                            "↩ Deshecho: {} elemento(s)",
+                            "↩ Rückgängig gemacht: {} Element(e)",
+                        ]),
+                        n
+                    )
+                } else {
+                    format!(
+                        I18n::new(lang).pick([
+                            "⚠ 모두 되돌리지는 못했습니다: {}건은 되돌렸고 {}건은 그대로입니다. {}",
+                            "⚠ Not everything was undone: {} item(s) undone, {} left as they are. {}",
+                            "⚠ すべてを元に戻すことはできませんでした: {} 件は戻し、{} 件はそのままです。{}",
+                            "⚠ 未能全部撤销: 已撤销 {} 项，还有 {} 项保持原样。{}",
+                            "⚠ No se deshizo todo: {} elemento(s) deshecho(s), {} se quedan como están. {}",
+                            "⚠ Nicht alles wurde rückgängig gemacht: {} Element(e) zurückgesetzt, {} bleiben unverändert. {}",
+                        ]),
+                        n, left, extra
+                    )
                 });
                 true
             }
@@ -1754,12 +2082,12 @@ impl LargeAiAgent {
         entries: &[FileEntry],
         i18n: &I18n,
     ) -> bool {
-        let is_ko = i18n.is_ko();
+        let lang = i18n.lang;
         let mut executed = false;
         self.execution_enabled = ai_cfg.script_execution_experimental;
         self.runtime_layout = hub.layout.clone();
-        self.poll(ai_cfg, is_ko);
-        if self.poll_execution(is_ko) {
+        self.poll(ai_cfg, lang);
+        if self.poll_execution(lang) {
             executed = true;
         }
         if self.is_busy() || self.is_running() {
@@ -1830,12 +2158,12 @@ impl LargeAiAgent {
                     let line = local.as_ref().expect("checked above");
                     ui.horizontal_wrapped(|ui| {
                         crate::ui_kit::chip(ui, i18n.ai_route_local(), Tone::Accent);
-                        let (tone, text) = line.chip(is_ko);
+                        let (tone, text) = line.chip(lang);
                         crate::ui_kit::chip(ui, text, tone);
                     });
                     if blocked {
                         ui.horizontal_wrapped(|ui| {
-                            crate::ui_kit::hint(ui, line.detail(is_ko));
+                            crate::ui_kit::hint(ui, line.detail(lang));
                             if line.can_install()
                                 && ui.button(i18n.ai_install_script_model()).clicked()
                             {
@@ -1930,7 +2258,7 @@ impl LargeAiAgent {
             let mut answer = None;
             if let Some(conn) = ai_cfg.connection(&req.connection_id) {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.label(consent_text(conn, req.feature, is_ko));
+                    ui.label(consent_text(conn, req.feature, lang));
                     egui::CollapsingHeader::new(i18n.pick([
                         "보낼 내용 미리보기",
                         "Preview what is sent",
@@ -1993,7 +2321,7 @@ impl LargeAiAgent {
                 answer = Some(false);
             }
             if let Some(agree) = answer {
-                generate = self.answer_consent(ai_cfg, agree, is_ko);
+                generate = self.answer_consent(ai_cfg, agree, lang);
             }
         }
 
@@ -2004,7 +2332,7 @@ impl LargeAiAgent {
                 target_dir,
                 selected_paths,
                 entries,
-                is_ko,
+                lang,
             );
         }
 
@@ -2054,23 +2382,23 @@ impl LargeAiAgent {
                         }
                         let changes = &review.plan.changes;
                         for (i, c) in changes.iter().enumerate() {
-                            let line = format!("• {}", c.describe(&review.working_dir, is_ko));
+                            let line = format!("• {}", c.describe(&review.working_dir, lang));
                             let (dir, code) = (&review.working_dir, &review.script_code);
                             match exec_risk(c, &changes[..i], code, dir) {
                                 Some(why) => ui.colored_label(
                                     SecurityRiskLevel::HighWarning.color(&crate::ui_kit::Palette::of(ui)),
-                                    format!("{line}  🟠 HIGH: {}", why.text(is_ko)),
+                                    format!("{line}  🟠 HIGH: {}", why.text(lang)),
                                 ),
                                 None => ui.label(line),
                             };
                         }
-                        if let Some(why) = review.shell_mismatch(is_ko) {
+                        if let Some(why) = review.shell_mismatch(lang) {
                             ui.colored_label(crate::ui_kit::Palette::of(ui).danger, why);
                         }
                         for p in &review.plan.problems {
                             ui.colored_label(
                                 crate::ui_kit::Palette::of(ui).danger,
-                                format!("⛔ {}", p.message(is_ko)),
+                                format!("⛔ {}", p.message(lang)),
                             );
                         }
 
@@ -2151,15 +2479,15 @@ impl LargeAiAgent {
                         ui.separator();
                         ui.strong(i18n.pick(["실행하면 바뀌는 것 (이 목록 그대로만 실행):", "What running it changes (exactly this list):", "実行すると変わるもの (この一覧どおりに実行):", "执行后会改变的内容 (严格按此列表执行):", "Qué cambia al ejecutarlo (exactamente esta lista):", "Was das Ausführen ändert (genau diese Liste):"]));
                         for c in review.checked.changes() {
-                            ui.label(format!("• {}", c.describe(&review.working_dir, is_ko)));
+                            ui.label(format!("• {}", c.describe(&review.working_dir, lang)));
                         }
                         for p in &review.checked.problems {
                             ui.colored_label(
                                 crate::ui_kit::Palette::of(ui).danger,
-                                format!("⛔ {}", p.message(is_ko)),
+                                format!("⛔ {}", p.message(lang)),
                             );
                         }
-                        for note in review.checked.notes(is_ko) {
+                        for note in review.checked.notes(lang) {
                             ui.weak(note);
                         }
                         egui::CollapsingHeader::new(i18n.pick(["모델이 쓴 계획 (JSON, 읽기 전용)", "The plan as written (JSON, read only)", "モデルが書いた計画 (JSON、読み取り専用)", "模型编写的计划 (JSON，只读)", "El plan tal como se escribió (JSON, solo lectura)", "Der Plan im Wortlaut (JSON, nur lesen)"]))
@@ -2207,7 +2535,7 @@ impl LargeAiAgent {
                 self.status_message = Some(i18n.pick(["✖ 작업 계획을 버렸습니다.", "✖ Plan rejected and discarded.", "✖ 作業計画を破棄しました。", "✖ 已放弃该操作计划。", "✖ Plan rechazado y descartado.", "✖ Plan abgelehnt und verworfen."]).to_string());
             }
             if approve_plan {
-                self.approve_plan(is_ko);
+                self.approve_plan(lang);
             }
             if let Some(job) = &self.plan_execution {
                 let secs = job.started.elapsed().as_secs();
@@ -2228,14 +2556,14 @@ impl LargeAiAgent {
             }
 
             if script_edited {
-                self.re_audit_pending(ai_cfg.block_outside_workspace, is_ko);
+                self.re_audit_pending(ai_cfg.block_outside_workspace, lang);
             }
             if trigger_reject {
                 self.pending_review = None;
                 self.status_message = Some(i18n.pick(["✖ 스크립트 실행이 취소 및 폐기되었습니다.", "✖ Script rejected and discarded.", "✖ スクリプトの実行を取り消し、破棄しました。", "✖ 已取消并放弃脚本执行。", "✖ Script rechazado y descartado.", "✖ Skript abgelehnt und verworfen."]).to_string());
             }
             if trigger_execute {
-                self.approve_and_execute_pending(is_ko);
+                self.approve_and_execute_pending(lang);
             }
             if let Some(job) = &self.execution {
                 let secs = job.started.elapsed().as_secs();
@@ -2294,7 +2622,7 @@ impl LargeAiAgent {
                     });
                 }
                 if let Some(i) = undo {
-                    if self.undo_run(i, is_ko) {
+                    if self.undo_run(i, lang) {
                         executed = true;
                     }
                 }
@@ -2502,15 +2830,21 @@ fn end_group(_pid: u32) {}
 impl PendingScriptReview {
     /// Why it cannot run here: it was written for another shell than this computer
     /// runs scripts with.
-    pub fn shell_mismatch(&self, is_ko: bool) -> Option<String> {
+    pub fn shell_mismatch(&self, lang: Language) -> Option<String> {
         let here = Shell::current();
         (self.shell != here).then(|| {
             let (wrote, runs) = (shell_name(self.shell), shell_name(here));
-            if is_ko {
-                format!("⛔ 실행하지 않았습니다: {wrote} 스크립트인데 이 컴퓨터는 스크립트를 {runs}로 실행합니다.")
-            } else {
-                format!("⛔ Not run: this is a {wrote} script, and this computer runs scripts with {runs}.")
-            }
+            format!(
+                I18n::new(lang).pick([
+                    "⛔ 실행하지 않았습니다: {} 스크립트인데 이 컴퓨터는 스크립트를 {}로 실행합니다.",
+                    "⛔ Not run: this is a {} script, and this computer runs scripts with {}.",
+                    "⛔ 実行しませんでした: これは {} のスクリプトですが、このコンピューターはスクリプトを {} で実行します。",
+                    "⛔ 未执行: 这是 {} 脚本，而这台电脑用 {} 运行脚本。",
+                    "⛔ No se ejecutó: esto es un script de {}, y este equipo ejecuta los scripts con {}.",
+                    "⛔ Nicht ausgeführt: Dies ist ein {}-Skript, und dieser Computer führt Skripte mit {} aus.",
+                ]),
+                wrote, runs
+            )
         })
     }
 
@@ -2581,7 +2915,7 @@ pub fn audit_script_security(
     script: &str,
     workspace_dir: &Path,
     block_outside_workspace: bool,
-    is_ko: bool,
+    lang: Language,
 ) -> ScriptSecurityAudit {
     let mut findings = Vec::new();
     let mut max_risk = SecurityRiskLevel::LowSafe;
@@ -2608,11 +2942,16 @@ pub fn audit_script_security(
                 line_number: line_no,
                 severity: SecurityRiskLevel::CriticalDanger,
                 rule_name: "RECURSIVE_FORCE_DELETE".to_string(),
-                description: if is_ko {
-                    "강제 또는 하위 폴더 일괄 삭제 명령이 포함되어 있습니다.".to_string()
-                } else {
-                    "Recursive or forced deletion command detected.".to_string()
-                },
+                description: I18n::new(lang)
+                    .pick([
+                        "강제 또는 하위 폴더 일괄 삭제 명령이 포함되어 있습니다.",
+                        "Recursive or forced deletion command detected.",
+                        "強制削除、または下位フォルダーの一括削除コマンドが含まれています。",
+                        "包含强制删除或递归删除子文件夹的命令。",
+                        "Se detectó un comando de borrado recursivo o forzado.",
+                        "Ein Befehl zum rekursiven oder erzwungenen Löschen ist enthalten.",
+                    ])
+                    .to_string(),
             });
         }
         // 2. Standard File Deletion (HIGH)
@@ -2626,11 +2965,16 @@ pub fn audit_script_security(
                 line_number: line_no,
                 severity: SecurityRiskLevel::HighWarning,
                 rule_name: "FILE_DELETION".to_string(),
-                description: if is_ko {
-                    "파일 또는 컨텐츠 삭제 명령이 감지되었습니다.".to_string()
-                } else {
-                    "File or content deletion command detected.".to_string()
-                },
+                description: I18n::new(lang)
+                    .pick([
+                        "파일 또는 컨텐츠 삭제 명령이 감지되었습니다.",
+                        "File or content deletion command detected.",
+                        "ファイルまたは内容を削除するコマンドが検出されました。",
+                        "检测到删除文件或内容的命令。",
+                        "Se detectó un comando que borra archivos o contenido.",
+                        "Ein Befehl zum Löschen von Dateien oder Inhalt wurde erkannt.",
+                    ])
+                    .to_string(),
             });
         }
 
@@ -2647,11 +2991,16 @@ pub fn audit_script_security(
                 line_number: line_no,
                 severity: SecurityRiskLevel::HighWarning,
                 rule_name: "NETWORK_ACCESS".to_string(),
-                description: if is_ko {
-                    "외부 네트워크 통신/다운로드 명령이 포함되어 있습니다.".to_string()
-                } else {
-                    "External network request or download command detected.".to_string()
-                },
+                description: I18n::new(lang)
+                    .pick([
+                        "외부 네트워크 통신/다운로드 명령이 포함되어 있습니다.",
+                        "External network request or download command detected.",
+                        "外部ネットワークへの通信またはダウンロードのコマンドが含まれています。",
+                        "包含外部网络通信或下载命令。",
+                        "Se detectó un comando de red externa o de descarga.",
+                        "Ein Befehl für eine externe Netzwerkanfrage oder einen Download ist enthalten.",
+                    ])
+                    .to_string(),
             });
         }
 
@@ -2668,12 +3017,16 @@ pub fn audit_script_security(
                 line_number: line_no,
                 severity: SecurityRiskLevel::CriticalDanger,
                 rule_name: "SYSTEM_PRIVILEGE_ESCALATION".to_string(),
-                description: if is_ko {
-                    "관리자 권한 실행 또는 시스템/레지스트리 변경 시도가 감지되었습니다."
-                        .to_string()
-                } else {
-                    "System privilege escalation or registry modification detected.".to_string()
-                },
+                description: I18n::new(lang)
+                    .pick([
+                        "관리자 권한 실행 또는 시스템/레지스트리 변경 시도가 감지되었습니다.",
+                        "System privilege escalation or registry modification detected.",
+                        "管理者権限での実行、またはシステムやレジストリの変更が検出されました。",
+                        "检测到提权运行或修改系统/注册表的尝试。",
+                        "Se detectó un intento de elevar privilegios o de modificar el sistema o el registro.",
+                        "Ausführung mit erhöhten Rechten oder eine Änderung am System oder der Registrierung wurde erkannt.",
+                    ])
+                    .to_string(),
             });
         }
 
@@ -2689,11 +3042,16 @@ pub fn audit_script_security(
                 line_number: line_no,
                 severity: SecurityRiskLevel::MediumCaution,
                 rule_name: "FILE_MUTATION".to_string(),
-                description: if is_ko {
-                    "파일 이동, 이름 변경 또는 덮어쓰기 작업입니다.".to_string()
-                } else {
-                    "File move, rename, or write operation.".to_string()
-                },
+                description: I18n::new(lang)
+                    .pick([
+                        "파일 이동, 이름 변경 또는 덮어쓰기 작업입니다.",
+                        "File move, rename, or write operation.",
+                        "ファイルの移動、名前の変更、または上書きです。",
+                        "这是移动、重命名或覆盖文件的操作。",
+                        "Es una operación de mover, renombrar o escribir archivos.",
+                        "Vorgang zum Verschieben, Umbenennen oder Überschreiben von Dateien.",
+                    ])
+                    .to_string(),
             });
         }
 
@@ -2710,17 +3068,17 @@ pub fn audit_script_security(
                 line_number: line_no,
                 severity: SecurityRiskLevel::HighWarning,
                 rule_name: "OUTSIDE_WORKSPACE_PATH".to_string(),
-                description: if is_ko {
-                    format!(
+                description: format!(
+                    I18n::new(lang).pick([
                         "현재 작업 폴더({}) 외부 또는 시스템 경로 참조가 감지되었습니다.",
-                        workspace_dir.display()
-                    )
-                } else {
-                    format!(
                         "Reference outside current workspace ({}) or system path detected.",
-                        workspace_dir.display()
-                    )
-                },
+                        "現在の作業フォルダー ({}) の外、またはシステムパスへの参照が検出されました。",
+                        "检测到当前工作文件夹 ({}) 之外或系统路径的引用。",
+                        "Se detectó una referencia fuera de la carpeta de trabajo ({}) o a una ruta del sistema.",
+                        "Ein Verweis außerhalb des aktuellen Arbeitsordners ({}) oder auf einen Systempfad wurde erkannt.",
+                    ]),
+                    workspace_dir.display()
+                ),
             });
         }
     }
@@ -2754,18 +3112,33 @@ pub enum ExecRisk {
 }
 
 impl ExecRisk {
-    fn text(self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Self::OverwritesProgram, true) => "실행 파일을 덮어씁니다",
-            (Self::OverwritesProgram, false) => "overwrites an executable file",
-            (Self::MakesProgram, true) => "실행될 수 있는 위치/이름의 파일입니다",
-            (Self::MakesProgram, false) => "a file that can be run as a program",
-            (Self::CopiesProgram, true) => {
-                "실행 파일(또는 상태를 알 수 없는 파일)을 복사/이동합니다"
-            }
-            (Self::CopiesProgram, false) => {
-                "copies or moves a file that can run (or one of unknown state)"
-            }
+    fn text(self, lang: Language) -> &'static str {
+        let i18n = I18n::new(lang);
+        match self {
+            Self::OverwritesProgram => i18n.pick([
+                "실행 파일을 덮어씁니다",
+                "overwrites an executable file",
+                "実行ファイルを上書きします",
+                "会覆盖可执行文件",
+                "sobrescribe un archivo ejecutable",
+                "überschreibt eine ausführbare Datei",
+            ]),
+            Self::MakesProgram => i18n.pick([
+                "실행될 수 있는 위치/이름의 파일입니다",
+                "a file that can be run as a program",
+                "プログラムとして実行できる場所または名前のファイルです",
+                "这是位于可被运行的位置或使用可被运行的名称的文件",
+                "un archivo en un lugar o con un nombre que puede ejecutarse",
+                "eine Datei an einem Ort oder mit einem Namen, der ausgeführt werden kann",
+            ]),
+            Self::CopiesProgram => i18n.pick([
+                "실행 파일(또는 상태를 알 수 없는 파일)을 복사/이동합니다",
+                "copies or moves a file that can run (or one of unknown state)",
+                "実行できるファイル (または状態が不明なファイル) をコピーまたは移動します",
+                "会复制或移动可执行文件 (或状态不明的文件)",
+                "copia o mueve un archivo que puede ejecutarse (o uno de estado desconocido)",
+                "kopiert oder verschiebt eine Datei, die ausgeführt werden kann (oder eine mit unbekanntem Zustand)",
+            ]),
         }
     }
 }
@@ -3050,7 +3423,7 @@ fn add_exec_risks(
     (script, shell): (&str, Shell),
     plan: &Plan,
     root: &Path,
-    is_ko: bool,
+    lang: Language,
 ) {
     for (i, c) in plan.changes.iter().enumerate() {
         if let Some(why) = exec_risk(c, &plan.changes[..i], script, root) {
@@ -3059,7 +3432,7 @@ fn add_exec_risks(
                 line_number: c.line,
                 severity: SecurityRiskLevel::HighWarning,
                 rule_name: "EXECUTABLE_TARGET".to_string(),
-                description: format!("{}: {}", c.describe(root, is_ko), why.text(is_ko)),
+                description: format!("{}: {}", c.describe(root, lang), why.text(lang)),
             });
         }
     }
@@ -3069,13 +3442,16 @@ fn add_exec_risks(
             line_number: 0,
             severity: SecurityRiskLevel::HighWarning,
             rule_name: "RUNS_FOLDER_PROGRAM".to_string(),
-            description: if is_ko {
-                "작업 폴더에 파일을 쓰고, 경로로 이름을 준 명령이나 PATH를 바꾼 뒤의 명령을 실행합니다."
-                    .to_string()
-            } else {
-                "Writes into the work folder and runs a command by its path or after changing PATH."
-                    .to_string()
-            },
+            description: I18n::new(lang)
+                .pick([
+                    "작업 폴더에 파일을 쓰고, 경로로 이름을 준 명령이나 PATH를 바꾼 뒤의 명령을 실행합니다.",
+                    "Writes into the work folder and runs a command by its path or after changing PATH.",
+                    "作業フォルダーにファイルを書き、パスで名前を指定したコマンド、または PATH を変えたあとのコマンドを実行します。",
+                    "向工作文件夹写入文件，并运行以路径命名的命令，或在更改 PATH 之后运行命令。",
+                    "Escribe en la carpeta de trabajo y ejecuta un comando por su ruta o después de cambiar PATH.",
+                    "Schreibt in den Arbeitsordner und führt einen Befehl über seinen Pfad oder nach einer Änderung von PATH aus.",
+                ])
+                .to_string(),
         });
     }
     for (idx, line) in script.lines().enumerate() {
@@ -3085,11 +3461,16 @@ fn add_exec_risks(
                 line_number: idx + 1,
                 severity: SecurityRiskLevel::HighWarning,
                 rule_name: "EXEC_PERMISSION".to_string(),
-                description: if is_ko {
-                    "파일에 실행 권한을 줍니다.".to_string()
-                } else {
-                    "Grants a file permission to run.".to_string()
-                },
+                description: I18n::new(lang)
+                    .pick([
+                        "파일에 실행 권한을 줍니다.",
+                        "Grants a file permission to run.",
+                        "ファイルに実行権限を与えます。",
+                        "授予文件运行权限。",
+                        "Da a un archivo permiso de ejecución.",
+                        "Gibt einer Datei die Berechtigung zum Ausführen.",
+                    ])
+                    .to_string(),
             });
         }
     }
@@ -3105,7 +3486,7 @@ pub(crate) fn synthesize_local_agent_script(
     target_dir: Option<&Path>,
     selected_paths: &[PathBuf],
     entries: &[FileEntry],
-    is_ko: bool,
+    lang: Language,
 ) -> (String, String) {
     let lower = prompt.to_lowercase();
     let cwd_str = active_dir.to_string_lossy();
@@ -3119,11 +3500,16 @@ pub(crate) fn synthesize_local_agent_script(
         || lower.contains("stat")
         || lower.contains("summary")
     {
-        let exp = if is_ko {
-            "현재 폴더의 파일들을 확장자별로 그룹화하여 파일 수와 합계 크기를 계산하는 읽기 전용 스크립트입니다.".to_string()
-        } else {
-            "Read-only script grouping files in the active directory by extension with counts and total sizes.".to_string()
-        };
+        let exp = I18n::new(lang)
+            .pick([
+                "현재 폴더의 파일들을 확장자별로 그룹화하여 파일 수와 합계 크기를 계산하는 읽기 전용 스크립트입니다.",
+                "Read-only script grouping files in the active directory by extension with counts and total sizes.",
+                "現在のフォルダーのファイルを拡張子ごとにまとめ、ファイル数と合計サイズを計算する読み取り専用スクリプトです。",
+                "只读脚本: 按扩展名分组当前文件夹中的文件，并计算文件数量和总大小。",
+                "Script de solo lectura que agrupa los archivos de la carpeta activa por extensión, con recuentos y tamaños totales.",
+                "Nur-Lese-Skript, das die Dateien im aktiven Ordner nach Endung gruppiert und Anzahl sowie Gesamtgröße berechnet.",
+            ])
+            .to_string();
         let code = format!(
             "# AI Agent Script: Extension Statistics in '{}'\n\
              Get-ChildItem -LiteralPath {} -File | \n\
@@ -3141,12 +3527,16 @@ pub(crate) fn synthesize_local_agent_script(
         || lower.contains("백업")
         || lower.contains("backup")
     {
-        let exp = if is_ko {
-            "현재 폴더의 파일들을 수정일(YYYY-MM-DD) 하위 폴더로 안전하게 복사(백업)하는 스크립트입니다.".to_string()
-        } else {
-            "Copies files in the current directory into date-based (YYYY-MM-DD) backup subfolders."
-                .to_string()
-        };
+        let exp = I18n::new(lang)
+            .pick([
+                "현재 폴더의 파일들을 수정일(YYYY-MM-DD) 하위 폴더로 안전하게 복사(백업)하는 스크립트입니다.",
+                "Copies files in the current directory into date-based (YYYY-MM-DD) backup subfolders.",
+                "現在のフォルダーのファイルを、更新日 (YYYY-MM-DD) のサブフォルダーへ安全にコピー (バックアップ) するスクリプトです。",
+                "将当前文件夹中的文件按修改日期 (YYYY-MM-DD) 安全复制 (备份) 到子文件夹的脚本。",
+                "Script que copia de forma segura (copia de seguridad) los archivos de la carpeta actual en subcarpetas por fecha de modificación (YYYY-MM-DD).",
+                "Skript, das die Dateien im aktuellen Ordner sicher in Unterordner nach Änderungsdatum (YYYY-MM-DD) kopiert (Sicherung).",
+            ])
+            .to_string();
         // Every path written out, so the review can list each copy.
         let mut code = format!("# AI Agent Script: Date-Organized Backup in '{}'", cwd_str);
         let mut folders = Vec::new();
@@ -3189,11 +3579,16 @@ pub(crate) fn synthesize_local_agent_script(
         || lower.contains("top")
         || lower.contains("size")
     {
-        let exp = if is_ko {
-            "현재 폴더 및 하위 폴더에서 가장 용량이 큰 상위 10개 파일을 탐색하는 읽기 전용 스크립트입니다.".to_string()
-        } else {
-            "Read-only script finding the top 10 largest files recursively.".to_string()
-        };
+        let exp = I18n::new(lang)
+            .pick([
+                "현재 폴더 및 하위 폴더에서 가장 용량이 큰 상위 10개 파일을 탐색하는 읽기 전용 스크립트입니다.",
+                "Read-only script finding the top 10 largest files recursively.",
+                "現在のフォルダーと下位フォルダーから、サイズが最も大きい上位 10 件のファイルを探す読み取り専用スクリプトです。",
+                "只读脚本: 在当前文件夹及子文件夹中查找体积最大的 10 个文件。",
+                "Script de solo lectura que busca los 10 archivos más grandes en la carpeta actual y sus subcarpetas.",
+                "Nur-Lese-Skript, das die 10 größten Dateien im aktuellen Ordner und in Unterordnern sucht.",
+            ])
+            .to_string();
         let code = format!(
             "# AI Agent Script: Find Top 10 Largest Files\n\
              Get-ChildItem -LiteralPath {} -File -Recurse -ErrorAction SilentlyContinue | \n\
@@ -3207,11 +3602,16 @@ pub(crate) fn synthesize_local_agent_script(
 
     // Case 4: Archive / Zip
     if lower.contains("압축") || lower.contains("zip") || lower.contains("archive") {
-        let exp = if is_ko {
-            "선택된 파일(또는 현재 폴더 파일)을 타임스탬프가 포함된 ZIP 압축 파일로 묶는 스크립트입니다.".to_string()
-        } else {
-            "Creates a timestamped ZIP archive of the current files.".to_string()
-        };
+        let exp = I18n::new(lang)
+            .pick([
+                "선택된 파일(또는 현재 폴더 파일)을 타임스탬프가 포함된 ZIP 압축 파일로 묶는 스크립트입니다.",
+                "Creates a timestamped ZIP archive of the current files.",
+                "選択したファイル (または現在のフォルダーのファイル) を、タイムスタンプ付きの ZIP 圧縮ファイルにまとめるスクリプトです。",
+                "将所选文件 (或当前文件夹中的文件) 打包为带时间戳的 ZIP 压缩文件的脚本。",
+                "Script que empaqueta los archivos seleccionados (o los de la carpeta actual) en un archivo ZIP con marca de tiempo.",
+                "Skript, das die ausgewählten Dateien (oder die des aktuellen Ordners) in ein ZIP-Archiv mit Zeitstempel packt.",
+            ])
+            .to_string();
         // The name is fixed now, so the review shows the file it creates.
         let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
         let code = format!(
@@ -3231,11 +3631,16 @@ pub(crate) fn synthesize_local_agent_script(
         || lower.contains("temp")
         || lower.contains("clean")
     {
-        let exp = if is_ko {
-            "현재 폴더 내 비어 있는 하위 폴더 및 임시 파일(.tmp, .bak, .log)을 검색하여 보고하는 스크립트입니다.".to_string()
-        } else {
-            "Scans for empty subdirectories and temporary (.tmp, .bak, .log) files.".to_string()
-        };
+        let exp = I18n::new(lang)
+            .pick([
+                "현재 폴더 내 비어 있는 하위 폴더 및 임시 파일(.tmp, .bak, .log)을 검색하여 보고하는 스크립트입니다.",
+                "Scans for empty subdirectories and temporary (.tmp, .bak, .log) files.",
+                "現在のフォルダー内の空のサブフォルダーと一時ファイル (.tmp、.bak、.log) を検索して報告するスクリプトです。",
+                "搜索并报告当前文件夹中的空子文件夹和临时文件 (.tmp、.bak、.log) 的脚本。",
+                "Script que busca y muestra las subcarpetas vacías y los archivos temporales (.tmp, .bak, .log) de la carpeta actual.",
+                "Skript, das leere Unterordner und temporäre Dateien (.tmp, .bak, .log) im aktuellen Ordner sucht und meldet.",
+            ])
+            .to_string();
         let code = format!(
             "# AI Agent Script: Inspect Empty Folders & Temp Files\n\
              Write-Output '--- Empty Directories ---'\n\
@@ -3254,12 +3659,16 @@ pub(crate) fn synthesize_local_agent_script(
         || lower.contains("duplicate")
         || lower.contains("해시")
     {
-        let exp = if is_ko {
-            "현재 폴더 내 파일들의 SHA-256 해시를 계산하여 완전히 동일한 중복 파일 그룹을 탐색하는 읽기 전용 스크립트입니다.".to_string()
-        } else {
-            "Read-only script computing SHA-256 hashes to find identical duplicate file groups."
-                .to_string()
-        };
+        let exp = I18n::new(lang)
+            .pick([
+                "현재 폴더 내 파일들의 SHA-256 해시를 계산하여 완전히 동일한 중복 파일 그룹을 탐색하는 읽기 전용 스크립트입니다.",
+                "Read-only script computing SHA-256 hashes to find identical duplicate file groups.",
+                "現在のフォルダー内のファイルの SHA-256 ハッシュを計算し、完全に同じ重複ファイルのグループを探す読み取り専用スクリプトです。",
+                "只读脚本: 计算当前文件夹中文件的 SHA-256 哈希，以找出完全相同的重复文件组。",
+                "Script de solo lectura que calcula hashes SHA-256 de los archivos de la carpeta actual para encontrar grupos de duplicados idénticos.",
+                "Nur-Lese-Skript, das SHA-256-Hashes der Dateien im aktuellen Ordner berechnet, um Gruppen identischer Duplikate zu finden.",
+            ])
+            .to_string();
         let code = format!(
             "# AI Agent Script: SHA-256 Duplicate File Finder\n\
              $dups = Get-ChildItem -LiteralPath {} -File | Get-FileHash -Algorithm SHA256 | Group-Object Hash | Where-Object {{ $_.Count -gt 1 }}\n\
@@ -3282,12 +3691,16 @@ pub(crate) fn synthesize_local_agent_script(
         || lower.contains("inventory")
         || lower.contains("리포트")
     {
-        let exp = if is_ko {
-            "현재 폴더의 모든 파일 목록(이름, 크기, 수정일, 확장자)을 file_inventory.csv로 내보내는 스크립트입니다.".to_string()
-        } else {
-            "Exports an inventory of all files in the current folder to file_inventory.csv."
-                .to_string()
-        };
+        let exp = I18n::new(lang)
+            .pick([
+                "현재 폴더의 모든 파일 목록(이름, 크기, 수정일, 확장자)을 file_inventory.csv로 내보내는 스크립트입니다.",
+                "Exports an inventory of all files in the current folder to file_inventory.csv.",
+                "現在のフォルダーのすべてのファイル一覧 (名前、サイズ、更新日、拡張子) を file_inventory.csv に書き出すスクリプトです。",
+                "将当前文件夹中所有文件的清单 (名称、大小、修改日期、扩展名) 导出为 file_inventory.csv 的脚本。",
+                "Script que exporta un inventario de todos los archivos de la carpeta actual (nombre, tamaño, fecha de modificación, extensión) a file_inventory.csv.",
+                "Skript, das eine Liste aller Dateien im aktuellen Ordner (Name, Größe, Änderungsdatum, Endung) nach file_inventory.csv exportiert.",
+            ])
+            .to_string();
         let code = format!(
             "# AI Agent Script: Export File Inventory to CSV\n\
              $csvPath = Join-Path {} 'file_inventory.csv'\n\
@@ -3310,17 +3723,17 @@ pub(crate) fn synthesize_local_agent_script(
         format!("$SelectedFiles = @({})", items.join(", "))
     };
 
-    let exp = if is_ko {
-        format!(
+    let exp = format!(
+        I18n::new(lang).pick([
             "요청하신 프롬프트({})를 수행하기 위해 생성된 맞춤 스크립트입니다. 실행 전 아래 코드를 검토하거나 필요에 맞게 수정할 수 있습니다.",
-            prompt
-        )
-    } else {
-        format!(
             "Synthesized script for prompt ({}). Review or customize the code below before approving execution.",
-            prompt
-        )
-    };
+            "依頼されたプロンプト ({}) を行うために生成された専用スクリプトです。実行前に下のコードを確認し、必要に応じて修正できます。",
+            "为完成所请求的提示 ({}) 而生成的定制脚本。执行前可在下方审查代码，或按需要修改。",
+            "Script a medida generado para el prompt ({}). Revisa o adapta el código de abajo antes de aprobar la ejecución.",
+            "Angepasstes Skript für den Prompt ({}). Prüfe den Code unten oder passe ihn an, bevor du die Ausführung genehmigst.",
+        ]),
+        prompt
+    );
 
     // One pane has no other folder, so the script does not name one.
     let target_line = match target_dir {
@@ -3343,33 +3756,64 @@ pub(crate) fn synthesize_local_agent_script(
     (exp, code)
 }
 
-fn plan_running_line(is_ko: bool) -> &'static str {
-    if is_ko {
-        "⏳ 승인한 작업 계획을 실행하는 중입니다…"
-    } else {
-        "⏳ Running the approved plan…"
-    }
+fn plan_running_line(lang: Language) -> &'static str {
+    I18n::new(lang).pick([
+        "⏳ 승인한 작업 계획을 실행하는 중입니다…",
+        "⏳ Running the approved plan…",
+        "⏳ 承認した作業計画を実行しています…",
+        "⏳ 正在执行已批准的操作计划…",
+        "⏳ Ejecutando el plan aprobado…",
+        "⏳ Der genehmigte Plan wird ausgeführt…",
+    ])
 }
 
-fn script_running_line(is_ko: bool) -> &'static str {
-    if is_ko {
-        "⏳ 승인한 스크립트를 실행하는 중입니다…"
-    } else {
-        "⏳ Running the approved script…"
-    }
+fn script_running_line(lang: Language) -> &'static str {
+    I18n::new(lang).pick([
+        "⏳ 승인한 스크립트를 실행하는 중입니다…",
+        "⏳ Running the approved script…",
+        "⏳ 承認したスクリプトを実行しています…",
+        "⏳ 正在运行已批准的脚本…",
+        "⏳ Ejecutando el script aprobado…",
+        "⏳ Das genehmigte Skript wird ausgeführt…",
+    ])
 }
 
 /// The status line while a request runs.
-fn writing(ask: Ask, local: bool, is_ko: bool) -> &'static str {
-    match (ask, local, is_ko) {
-        (Ask::Plan, false, true) => "⏳ AI가 작업 계획을 만드는 중입니다…",
-        (Ask::Plan, false, false) => "⏳ The AI is writing the plan…",
-        (Ask::Plan, true, true) => "⏳ 로컬 AI가 작업 계획을 만드는 중입니다…",
-        (Ask::Plan, true, false) => "⏳ The local AI is writing the plan…",
-        (Ask::Script, false, true) => "⏳ AI가 스크립트를 만드는 중입니다…",
-        (Ask::Script, false, false) => "⏳ The AI is writing the script…",
-        (Ask::Script, true, true) => "⏳ 로컬 AI가 스크립트를 만드는 중입니다…",
-        (Ask::Script, true, false) => "⏳ The local AI is writing the script…",
+fn writing(ask: Ask, local: bool, lang: Language) -> &'static str {
+    let i18n = I18n::new(lang);
+    match (ask, local) {
+        (Ask::Plan, false) => i18n.pick([
+            "⏳ AI가 작업 계획을 만드는 중입니다…",
+            "⏳ The AI is writing the plan…",
+            "⏳ AI が作業計画を作成しています…",
+            "⏳ AI 正在编写操作计划…",
+            "⏳ La IA está escribiendo el plan…",
+            "⏳ Die KI schreibt den Plan…",
+        ]),
+        (Ask::Plan, true) => i18n.pick([
+            "⏳ 로컬 AI가 작업 계획을 만드는 중입니다…",
+            "⏳ The local AI is writing the plan…",
+            "⏳ ローカル AI が作業計画を作成しています…",
+            "⏳ 本地 AI 正在编写操作计划…",
+            "⏳ La IA local está escribiendo el plan…",
+            "⏳ Die lokale KI schreibt den Plan…",
+        ]),
+        (Ask::Script, false) => i18n.pick([
+            "⏳ AI가 스크립트를 만드는 중입니다…",
+            "⏳ The AI is writing the script…",
+            "⏳ AI がスクリプトを作成しています…",
+            "⏳ AI 正在编写脚本…",
+            "⏳ La IA está escribiendo el script…",
+            "⏳ Die KI schreibt das Skript…",
+        ]),
+        (Ask::Script, true) => i18n.pick([
+            "⏳ 로컬 AI가 스크립트를 만드는 중입니다…",
+            "⏳ The local AI is writing the script…",
+            "⏳ ローカル AI がスクリプトを作成しています…",
+            "⏳ 本地 AI 正在编写脚本…",
+            "⏳ La IA local está escribiendo el script…",
+            "⏳ Die lokale KI schreibt das Skript…",
+        ]),
     }
 }
 
@@ -3875,6 +4319,15 @@ fn escaped_json_string_end(b: &[u8], start: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// The two-slot status line at the plan-stop match fills a runtime template.
+    /// A `{}` inside the first argument used to become the next placeholder.
+    #[test]
+    fn a_brace_inside_an_argument_is_not_the_next_placeholder() {
+        let template = "left {} right {}".to_string();
+        let filled = format!(template, "a {} b", "second");
+        assert_eq!(filled, "left a {} b right second");
+    }
+
     fn job(rx: mpsc::Receiver<Result<String, ScriptError>>, local: bool) -> ScriptJob {
         ScriptJob {
             rx,
@@ -3896,8 +4349,8 @@ mod tests {
 
     /// Approves the pending script and waits for it; whether it ran.
     fn run(agent: &mut LargeAiAgent) -> bool {
-        agent.approve_and_execute_pending(true)
-            && agent.wait_execution(true, Duration::from_secs(60))
+        agent.approve_and_execute_pending(Language::Korean)
+            && agent.wait_execution(Language::Korean, Duration::from_secs(60))
     }
 
     #[cfg(unix)]
@@ -3923,7 +4376,7 @@ mod tests {
             "test".into(),
             String::new(),
             (script.into(), Shell::current()),
-            true,
+            Language::Korean,
         );
         (agent, work)
     }
@@ -3955,7 +4408,10 @@ mod tests {
             let (mut agent, work) = reviewed(&tmp, script);
             let queued = agent.pending_review.as_ref().unwrap().can_approve();
             // Checked again (the rule changed), the marks stay.
-            agent.re_audit_pending(AiConfig::default().block_outside_workspace, true);
+            agent.re_audit_pending(
+                AiConfig::default().block_outside_workspace,
+                Language::Korean,
+            );
             let review = agent.pending_review.unwrap();
             assert_eq!(queued, review.can_approve(), "{script}");
             let problems = &review.plan.problems;
@@ -4062,8 +4518,8 @@ mod tests {
         let in_root = format!("cp tool.sh docs/x\n{}/docs/y", root.display());
         let high = |script: &str, shell: Shell| {
             let plan = script_safety::plan(script, &root, shell);
-            let mut audit = audit_script_security(script, &root, false, false);
-            add_exec_risks(&mut audit, (script, shell), &plan, &root, false);
+            let mut audit = audit_script_security(script, &root, false, Language::English);
+            add_exec_risks(&mut audit, (script, shell), &plan, &root, Language::English);
             let marked = (audit.findings.iter()).any(|f| f.rule_name == "RUNS_FOLDER_PROGRAM");
             assert_eq!(
                 marked,
@@ -4163,10 +4619,16 @@ mod tests {
             assert!(!grants_exec(line), "{line}");
         }
         let (script, root) = ("chmod +x a", Path::new("/w"));
-        let audit = audit_script_security(script, root, false, false);
+        let audit = audit_script_security(script, root, false, Language::English);
         let mut marked = audit.clone();
         let plan = script_safety::plan(script, root, Shell::Sh);
-        add_exec_risks(&mut marked, (script, Shell::Sh), &plan, root, false);
+        add_exec_risks(
+            &mut marked,
+            (script, Shell::Sh),
+            &plan,
+            root,
+            Language::English,
+        );
         assert_eq!(audit.overall_risk, SecurityRiskLevel::LowSafe);
         assert_eq!(marked.overall_risk, SecurityRiskLevel::HighWarning);
         let rules: Vec<_> = marked.findings.iter().map(|f| &f.rule_name).collect();
@@ -4205,11 +4667,11 @@ mod tests {
             std::fs::read_to_string(run_dir.join("trash/1/a.txt")).unwrap(),
             "a"
         );
-        assert!(agent.undo_run(0, true));
+        assert!(agent.undo_run(0, Language::Korean));
         assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "a");
         assert!(!work.join("n.txt").exists());
         assert!(agent.execution_history[0].undone);
-        assert!(!agent.undo_run(0, true), "once only");
+        assert!(!agent.undo_run(0, Language::Korean), "once only");
     }
 
     #[cfg(unix)]
@@ -4310,7 +4772,7 @@ mod tests {
         assert!(!run(&mut agent));
         assert!(!work.join("made.txt").exists());
         // Made again, it runs.
-        agent.re_audit_pending(false, true);
+        agent.re_audit_pending(false, Language::Korean);
         assert!(run(&mut agent));
         assert!(work.join("b.txt").exists());
     }
@@ -4351,10 +4813,10 @@ mod tests {
         confirm_risk(&mut agent);
         agent.script_timeout = Duration::from_millis(300);
         let start = Instant::now();
-        assert!(agent.approve_and_execute_pending(true));
+        assert!(agent.approve_and_execute_pending(Language::Korean));
         assert!(agent.is_running(), "the panel does not wait for it");
-        assert!(!agent.poll_execution(true));
-        assert!(agent.wait_execution(true, Duration::from_secs(20)));
+        assert!(!agent.poll_execution(Language::Korean));
+        assert!(agent.wait_execution(Language::Korean, Duration::from_secs(20)));
         assert!(start.elapsed() < Duration::from_secs(15));
         assert!(work.join("a.txt").exists());
         assert!(!work.join("after.txt").exists());
@@ -4373,16 +4835,16 @@ mod tests {
         );
         // Deletes are a high risk the user confirms.
         confirm_risk(&mut agent);
-        assert!(agent.approve_and_execute_pending(true));
+        assert!(agent.approve_and_execute_pending(Language::Korean));
         // One run at a time, and no undo meanwhile.
         agent.pending_review = reviewed(tmp.path(), "ls").0.pending_review;
-        assert!(!agent.approve_and_execute_pending(true));
+        assert!(!agent.approve_and_execute_pending(Language::Korean));
         let busy = agent.status_message.clone().unwrap();
         assert!(busy.contains("아직 실행 중"), "{busy}");
-        assert!(!agent.undo_run(0, true));
+        assert!(!agent.undo_run(0, Language::Korean));
         std::thread::sleep(Duration::from_millis(500));
         agent.cancel_execution();
-        assert!(agent.wait_execution(true, Duration::from_secs(20)));
+        assert!(agent.wait_execution(Language::Korean, Duration::from_secs(20)));
         let rec = &agent.execution_history[0];
         assert!(rec.notes[0].contains("멈췄습니다"), "{:?}", rec.notes);
         // `sleep` was ended too: it no longer held the output open.
@@ -4464,7 +4926,7 @@ mod tests {
         assert!(run(&mut agent));
         assert!(work.join("n.txt").exists());
         assert!(!work.join("a.txt").exists());
-        assert!(agent.undo_run(0, true));
+        assert!(agent.undo_run(0, Language::Korean));
         assert!(work.join("a.txt").exists());
     }
 
@@ -4478,8 +4940,8 @@ mod tests {
             "Remove-Item -LiteralPath 'a.txt'\nStart-Sleep -Seconds 60\nNew-Item -ItemType File -Path 'after.txt'",
         );
         agent.script_timeout = Duration::from_secs(5);
-        assert!(agent.approve_and_execute_pending(true));
-        assert!(agent.wait_execution(true, Duration::from_secs(40)));
+        assert!(agent.approve_and_execute_pending(Language::Korean));
+        assert!(agent.wait_execution(Language::Korean, Duration::from_secs(40)));
         assert!(work.join("a.txt").exists());
         assert!(!work.join("after.txt").exists());
         assert!(agent.execution_history[0].notes[0].contains("시간 제한"));
@@ -4537,7 +4999,7 @@ mod tests {
         assert!(agent.pending_review.is_some(), "kept for review");
         // Read-only scripts still run; a folder beside it is fine.
         agent.pending_review.as_mut().unwrap().script_code = "ls".into();
-        agent.re_audit_pending(false, true);
+        agent.re_audit_pending(false, Language::Korean);
         assert!(run(&mut agent));
         let (mut agent, work) = reviewed(tmp.path(), "touch made.txt");
         agent.runs_dir = Some(tmp.path().join("work-runs"));
@@ -4554,7 +5016,7 @@ mod tests {
         assert!(!run(&mut agent));
         assert!(!work.join("made.txt").exists());
         agent.pending_review.as_mut().unwrap().script_code = "ls".into();
-        agent.re_audit_pending(false, true);
+        agent.re_audit_pending(false, Language::Korean);
         assert!(run(&mut agent));
     }
 
@@ -4579,8 +5041,14 @@ mod tests {
             "csv",
             "안녕",
         ] {
-            let (_, code) =
-                synthesize_local_agent_script(prompt, &work, Some(&work), &[], &entries, true);
+            let (_, code) = synthesize_local_agent_script(
+                prompt,
+                &work,
+                Some(&work),
+                &[],
+                &entries,
+                Language::Korean,
+            );
             let plan = script_safety::plan(&code, &work, Shell::PowerShell);
             assert!(plan.can_run(), "{prompt}: {:?}\n{code}", plan.problems);
             let kinds: Vec<_> = plan.changes.iter().map(|c| c.kind).collect();
@@ -4592,8 +5060,14 @@ mod tests {
             };
             assert_eq!(kinds, want, "{prompt}");
         }
-        let (_, code) =
-            synthesize_local_agent_script("백업", &work, Some(&work), &[], &entries, true);
+        let (_, code) = synthesize_local_agent_script(
+            "백업",
+            &work,
+            Some(&work),
+            &[],
+            &entries,
+            Language::Korean,
+        );
         let plan = script_safety::plan(&code, &work, Shell::PowerShell);
         let day = plan.changes[0].to.clone();
         assert_eq!(plan.changes[2].to, day.join("o'neil.txt"));
@@ -4640,7 +5114,7 @@ mod tests {
         // Generated and listed, but not run.
         let review = agent.pending_review.as_ref().unwrap();
         assert!(review.can_approve() && review.plan.changes.len() == 1);
-        assert!(!agent.approve_and_execute_pending(true));
+        assert!(!agent.approve_and_execute_pending(Language::Korean));
         let said = agent.status_message.clone().unwrap();
         assert!(said.contains("실험 기능"), "{said}");
         assert!(agent.pending_review.is_some() && !agent.is_running());
@@ -4658,7 +5132,7 @@ mod tests {
         review.user_confirmed_high_risk = true;
         review.script_code.push_str("\n# note");
         let plan = review.plan.clone();
-        assert!(!agent.approve_and_execute_pending(true));
+        assert!(!agent.approve_and_execute_pending(Language::Korean));
         let said = agent.status_message.clone().unwrap();
         assert!(said.contains("다시 승인"), "{said}");
         assert!(!work.join("made").exists());
@@ -4677,7 +5151,7 @@ mod tests {
         let tmp = dunce::canonicalize(tmp.path()).unwrap();
         let (mut agent, work) = reviewed(&tmp, "mkdir made");
         agent.pending_review.as_mut().unwrap().working_dir = work.join("docs");
-        assert!(!agent.approve_and_execute_pending(true));
+        assert!(!agent.approve_and_execute_pending(Language::Korean));
         let said = agent.status_message.clone().unwrap();
         assert!(said.contains("다시 승인"), "{said}");
         assert!(!work.join("docs/made").exists());
@@ -4692,14 +5166,14 @@ mod tests {
         let review = agent.pending_review.as_mut().unwrap();
         assert!(review.plan.can_run() && review.plan.changes.is_empty());
         review.working_dir = work.join("docs");
-        assert!(!agent.approve_and_execute_pending(true));
+        assert!(!agent.approve_and_execute_pending(Language::Korean));
         let said = agent.status_message.clone().unwrap();
         assert!(said.contains("다시 승인"), "{said}");
 
         // Another change list for the same script.
         let (mut agent, _) = reviewed(&tmp, "mkdir other");
         agent.pending_review.as_mut().unwrap().shown.plan = Plan::default();
-        assert!(!agent.approve_and_execute_pending(false));
+        assert!(!agent.approve_and_execute_pending(Language::English));
         let said = agent.status_message.clone().unwrap();
         assert!(said.contains("approve again"), "{said}");
 
@@ -4707,7 +5181,7 @@ mod tests {
         let (mut agent, _) = reviewed(&tmp, "mkdir third");
         let review = agent.pending_review.as_mut().unwrap();
         review.user_confirmed_high_risk = true;
-        agent.re_audit_pending(true, true);
+        agent.re_audit_pending(true, Language::Korean);
         let review = agent.pending_review.as_ref().unwrap();
         assert!(review.user_confirmed_high_risk);
     }
@@ -4723,12 +5197,12 @@ mod tests {
         // Reads the same in both languages.
         let (mut agent, work) = reviewed(&tmp, "mkdir made");
         agent.pending_review.as_mut().unwrap().shell = other;
-        agent.re_audit_pending(true, true);
+        agent.re_audit_pending(true, Language::Korean);
         let review = agent.pending_review.as_ref().unwrap();
         assert!(review.plan.can_run(), "{:?}", review.plan.problems);
         assert!(!review.can_approve());
-        assert!(review.shell_mismatch(true).is_some());
-        assert!(!agent.approve_and_execute_pending(true));
+        assert!(review.shell_mismatch(Language::Korean).is_some());
+        assert!(!agent.approve_and_execute_pending(Language::Korean));
         let said = agent.status_message.clone().unwrap();
         assert!(said.contains("이 컴퓨터는"), "{said}");
         assert!(agent.pending_review.is_some());
@@ -4742,7 +5216,7 @@ mod tests {
             "Rule template script".into(),
             String::new(),
             ("Get-ChildItem".into(), Shell::PowerShell),
-            true,
+            Language::Korean,
         );
         let review = agent.pending_review.as_ref().unwrap();
         assert_eq!(review.can_approve(), Shell::current() == Shell::PowerShell);
@@ -4752,7 +5226,7 @@ mod tests {
             prompt_input: "백업".into(),
             ..LargeAiAgent::default()
         };
-        agent.request_script_generation(&cfg, &work, Some(&work), &[], &[], true);
+        agent.request_script_generation(&cfg, &work, Some(&work), &[], &[], Language::Korean);
         let review = agent.pending_review.as_ref().unwrap();
         assert_eq!(review.shell, Shell::PowerShell);
     }
@@ -4815,7 +5289,14 @@ mod tests {
                 job: Some(job(rx, local)),
                 ..LargeAiAgent::default()
             };
-            agent.poll(&AiConfig::default(), is_ko);
+            agent.poll(
+                &AiConfig::default(),
+                if is_ko {
+                    Language::Korean
+                } else {
+                    Language::English
+                },
+            );
             let msg = agent.status_message.clone().unwrap_or_default();
             assert!(msg.contains(source), "{}", msg);
             assert!(
@@ -4837,7 +5318,7 @@ mod tests {
             prompt_input: "Move all PDFs into a Documents folder".to_string(),
             ..LargeAiAgent::default()
         };
-        agent.request_script_generation(&cfg, &dir, Some(&dir), &[], &[], true);
+        agent.request_script_generation(&cfg, &dir, Some(&dir), &[], &[], Language::Korean);
         assert!(!agent.is_busy());
         assert!(agent.pending_review.is_none());
         assert!(agent.can_retry);
@@ -4857,7 +5338,14 @@ mod tests {
                 job: Some(job(rx, false)),
                 ..LargeAiAgent::default()
             };
-            agent.poll(&AiConfig::default(), is_ko);
+            agent.poll(
+                &AiConfig::default(),
+                if is_ko {
+                    Language::Korean
+                } else {
+                    Language::English
+                },
+            );
             assert!(!agent.is_busy());
             assert!(agent.pending_review.is_none());
             assert!(agent.can_retry);
@@ -4908,7 +5396,14 @@ mod tests {
                 job: Some(job(rx, true)),
                 ..LargeAiAgent::default()
             };
-            agent.poll(&AiConfig::default(), is_ko);
+            agent.poll(
+                &AiConfig::default(),
+                if is_ko {
+                    Language::Korean
+                } else {
+                    Language::English
+                },
+            );
             assert!(agent.pending_review.is_none(), "{:?}", answer);
             assert!(agent.can_retry);
             let msg = agent.status_message.clone().unwrap_or_default();
@@ -4946,12 +5441,13 @@ mod tests {
             job: Some(plan_job(&work, answer, None)),
             ..LargeAiAgent::default()
         };
-        agent.poll(&AiConfig::default(), true);
+        agent.poll(&AiConfig::default(), Language::Korean);
         (agent, work)
     }
 
     fn approve(agent: &mut LargeAiAgent) -> bool {
-        agent.approve_plan(true) && agent.wait_execution(true, Duration::from_secs(60))
+        agent.approve_plan(Language::Korean)
+            && agent.wait_execution(Language::Korean, Duration::from_secs(60))
     }
 
     const MOVE_PLAN: &str = "<think>sort</think>\n```json\n{\"summary\": \"Files into folders\", \"actions\": [{\"op\": \"mkdir\", \"path\": \"keep\"}, {\"op\": \"move\", \"from\": \"a.txt\", \"to\": \"keep/a.txt\"}]}\n```";
@@ -5006,7 +5502,7 @@ mod tests {
         assert_eq!((rec.exit_code, rec.undone), (0, false));
         assert_eq!(rec.changes.len(), 2);
         assert!(rec.run_dir.as_ref().unwrap().starts_with(tmp.join("runs")));
-        assert!(agent.undo_run(0, true));
+        assert!(agent.undo_run(0, Language::Korean));
         assert!(agent.execution_history[0].undone);
         assert!(work.join("a.txt").exists() && !work.join("keep").exists());
     }
@@ -5018,7 +5514,7 @@ mod tests {
         let (mut agent, work) = planned(&tmp, r#"{"actions": [{"op": "trash", "path": "a.txt"}]}"#);
         let review = agent.plan_review.as_ref().unwrap();
         assert!(review.has_trash() && !review.can_approve());
-        assert!(!agent.approve_plan(true));
+        assert!(!agent.approve_plan(Language::Korean));
         assert!(work.join("a.txt").exists());
         agent.plan_review.as_mut().unwrap().user_confirmed_trash = true;
         assert!(approve(&mut agent));
@@ -5029,7 +5525,7 @@ mod tests {
             .unwrap()
             .join("trash");
         assert!(trash.exists());
-        assert!(agent.undo_run(0, true));
+        assert!(agent.undo_run(0, Language::Korean));
         assert!(work.join("a.txt").exists());
     }
 
@@ -5041,13 +5537,13 @@ mod tests {
         // Something appears where the plan puts a file.
         std::fs::create_dir(work.join("keep")).unwrap();
         std::fs::write(work.join("keep/a.txt"), "mine").unwrap();
-        assert!(!agent.approve_plan(true));
+        assert!(!agent.approve_plan(Language::Korean));
         let said = agent.status_message.clone().unwrap();
         assert!(said.contains("바뀌어"), "{said}");
         // The new list is shown, and it cannot run.
         let review = agent.plan_review.as_ref().unwrap();
         assert!(!review.can_approve());
-        assert!(!agent.approve_plan(true));
+        assert!(!agent.approve_plan(Language::Korean));
         assert_eq!(
             std::fs::read_to_string(work.join("keep/a.txt")).unwrap(),
             "mine"
@@ -5066,14 +5562,14 @@ mod tests {
         agent.plan_review.as_mut().unwrap().user_confirmed_trash = true;
         // `keep` now exists: one folder fewer is made, and nothing is wrong.
         std::fs::create_dir(work.join("keep")).unwrap();
-        assert!(!agent.approve_plan(true));
+        assert!(!agent.approve_plan(Language::Korean));
         assert!(agent.status_message.clone().unwrap().contains("바뀌어"));
         let review = agent.plan_review.as_ref().unwrap();
         assert_eq!(review.checked.steps.len(), 2);
         assert!(review.checked.can_run());
         // The trash is confirmed again for the new list.
         assert!(!review.user_confirmed_trash && !review.can_approve());
-        assert!(!agent.approve_plan(true));
+        assert!(!agent.approve_plan(Language::Korean));
         assert!(work.join("a.txt").exists() && !work.join("keep/sub").exists());
         agent.plan_review.as_mut().unwrap().user_confirmed_trash = true;
         assert!(approve(&mut agent));
@@ -5095,7 +5591,9 @@ mod tests {
         let (mut agent, work) = planned(&tmp, plan);
         let review = agent.plan_review.as_ref().unwrap();
         assert!(review.checked.problems.is_empty() && review.can_approve());
-        assert!(review.checked.notes(true)[0].contains("실행 권한 제거됨"));
+        assert!(
+            review.checked.notes(crate::config::Language::Korean)[0].contains("실행 권한 제거됨")
+        );
         assert!(approve(&mut agent));
         let mode = std::fs::metadata(work.join("docs/run.sh"))
             .unwrap()
@@ -5115,7 +5613,7 @@ mod tests {
         std::fs::remove_file(work.join("a.txt")).unwrap();
         std::fs::create_dir(work.join("a.txt")).unwrap();
         std::fs::write(work.join("a.txt/in.txt"), "in").unwrap();
-        assert!(!agent.approve_plan(true));
+        assert!(!agent.approve_plan(Language::Korean));
         assert!(agent.status_message.clone().unwrap().contains("바뀌어"));
         let review = agent.plan_review.as_ref().unwrap();
         assert!(review.checked.steps[0].dir && !review.can_approve());
@@ -5132,7 +5630,7 @@ mod tests {
         let moved = tmp.join("elsewhere");
         std::fs::rename(&work, &moved).unwrap();
         std::os::unix::fs::symlink(&moved, &work).unwrap();
-        assert!(!agent.approve_plan(true));
+        assert!(!agent.approve_plan(Language::Korean));
         assert!(agent.status_message.clone().unwrap().contains("바뀌어"));
         assert!(moved.join("a.txt").exists() && !moved.join("keep").exists());
         assert_eq!(agent.plan_review.as_ref().unwrap().checked.root, moved);
@@ -5144,9 +5642,9 @@ mod tests {
         let tmp = dunce::canonicalize(tmp.path()).unwrap();
         let (mut agent, work) = planned(&tmp, MOVE_PLAN);
         agent.runs_dir = None;
-        assert!(!agent.approve_plan(true));
+        assert!(!agent.approve_plan(Language::Korean));
         agent.runs_dir = Some(work.join("docs/runs"));
-        assert!(!agent.approve_plan(true));
+        assert!(!agent.approve_plan(Language::Korean));
         assert!(agent.status_message.clone().unwrap().contains("겹칩니다"));
         assert!(work.join("a.txt").exists() && !work.join("keep").exists());
         assert!(agent.plan_review.is_some());
@@ -5166,7 +5664,7 @@ mod tests {
             let review = agent.plan_review.as_ref().expect(answer);
             assert!(!review.checked.problems.is_empty(), "{answer}");
             assert!(!review.can_approve());
-            assert!(!agent.approve_plan(true));
+            assert!(!agent.approve_plan(Language::Korean));
             assert!(work.join("a.txt").exists() && work.join("docs").exists());
         }
     }
@@ -5187,7 +5685,7 @@ mod tests {
             job: Some(plan_job(&work, answer, Some(asker))),
             ..LargeAiAgent::default()
         };
-        agent.poll(&AiConfig::default(), true);
+        agent.poll(&AiConfig::default(), Language::Korean);
         assert!(!agent.is_busy());
         let review = agent.plan_review.as_ref().unwrap();
         assert!(review.explanation.contains("not possible"));
@@ -5211,13 +5709,17 @@ mod tests {
             job: Some(plan_job(&work, bad, Some(asker.clone()))),
             ..LargeAiAgent::default()
         };
-        agent.poll(&AiConfig::default(), true);
+        agent.poll(&AiConfig::default(), Language::Korean);
         assert!(agent.is_busy(), "asked again");
         assert!(agent.plan_review.is_none());
         let job = agent.job.as_ref().unwrap();
         assert!(job.retried);
         assert!(agent.status_message.clone().unwrap().contains("한 번 더"));
-        agent.wait(&AiConfig::default(), true, Duration::from_secs(10));
+        agent.wait(
+            &AiConfig::default(),
+            Language::Korean,
+            Duration::from_secs(10),
+        );
         assert!(!agent.is_busy());
         assert!(agent.can_retry);
         assert!(agent
@@ -5233,7 +5735,7 @@ mod tests {
             }),
             ..LargeAiAgent::default()
         };
-        agent.poll(&AiConfig::default(), true);
+        agent.poll(&AiConfig::default(), Language::Korean);
         assert!(!agent.is_busy());
         assert!(!agent.plan_review.as_ref().unwrap().can_approve());
         // A connection whose consent is gone is not asked again.
@@ -5244,7 +5746,7 @@ mod tests {
             }),
             ..LargeAiAgent::default()
         };
-        agent.poll(&AiConfig::default(), true);
+        agent.poll(&AiConfig::default(), Language::Korean);
         assert!(!agent.is_busy());
         assert!(agent.plan_review.is_some());
     }
@@ -5270,7 +5772,7 @@ mod tests {
             ..LargeAiAgent::default()
         };
         agent.set_open_windows(&[3]);
-        agent.poll(&AiConfig::default(), true);
+        agent.poll(&AiConfig::default(), Language::Korean);
         assert!(agent.is_busy(), "asked again");
         let retry = agent.status_message.clone().unwrap();
         assert!(retry.contains("한 번 더"), "{retry}");
@@ -5281,7 +5783,7 @@ mod tests {
         .unwrap();
         agent.job.as_mut().unwrap().rx = rx;
         agent.set_open_windows(&[]);
-        agent.poll(&AiConfig::default(), true);
+        agent.poll(&AiConfig::default(), Language::Korean);
         assert!(
             agent.status_message.is_none(),
             "the retry line stayed: {:?}",
@@ -5303,7 +5805,10 @@ mod tests {
         let written = agent.status_message.clone().unwrap();
         assert!(written.contains("스크립트"));
         agent.set_open_windows(&[]);
-        assert!(agent.poll_execution(false), "the run still finishes");
+        assert!(
+            agent.poll_execution(Language::English),
+            "the run still finishes"
+        );
         assert!(!file.exists(), "finish did not move the delete");
         assert_eq!(agent.execution_history.len(), 1);
         assert!(agent.execution_history[0].run_dir.is_some());
@@ -5330,7 +5835,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let tmp = dunce::canonicalize(tmp.path()).unwrap();
         let (mut agent, _work) = planned(&tmp, MOVE_PLAN);
-        assert!(agent.approve_plan(true));
+        assert!(agent.approve_plan(Language::Korean));
         assert!(agent.is_running());
         agent.execution_history.push(AgentExecutionRecord {
             timestamp: String::new(),
@@ -5345,7 +5850,7 @@ mod tests {
             undo_notes: Vec::new(),
             undone: false,
         });
-        assert!(!agent.undo_run(0, true));
+        assert!(!agent.undo_run(0, Language::Korean));
         agent.execution_enabled = true;
         agent.queue_review(
             &AiConfig::default(),
@@ -5354,10 +5859,10 @@ mod tests {
             "t".into(),
             String::new(),
             ("mkdir made".into(), Shell::current()),
-            true,
+            Language::Korean,
         );
-        assert!(!agent.approve_and_execute_pending(true));
-        assert!(agent.wait_execution(true, Duration::from_secs(60)));
+        assert!(!agent.approve_and_execute_pending(Language::Korean));
+        assert!(agent.wait_execution(Language::Korean, Duration::from_secs(60)));
     }
 
     #[test]
@@ -5369,8 +5874,13 @@ mod tests {
         // Stopped before its first step.
         let stop = CancelOnDrop::default();
         stop.0.cancel.store(true, Ordering::SeqCst);
-        let out =
-            action_plan::execute(&review.checked, &tmp.join("runs"), &stop.0.cancel, true).unwrap();
+        let out = action_plan::execute(
+            &review.checked,
+            &tmp.join("runs"),
+            &stop.0.cancel,
+            crate::config::Language::Korean,
+        )
+        .unwrap();
         let (tx, rx) = mpsc::channel();
         tx.send(Ok(out)).unwrap();
         agent.plan_execution = Some(PlanJob {
@@ -5381,7 +5891,7 @@ mod tests {
             window_id: None,
             progress: None,
         });
-        assert!(agent.poll_execution(true));
+        assert!(agent.poll_execution(Language::Korean));
         let rec = &agent.execution_history[0];
         assert!(rec.undone && rec.exit_code == 1);
         assert!(agent
@@ -5412,7 +5922,7 @@ mod tests {
             job: Some(plan_job(&work, trash, None)),
             ..LargeAiAgent::default()
         };
-        agent.poll(&AiConfig::default(), true);
+        agent.poll(&AiConfig::default(), Language::Korean);
         let review = agent.plan_review.as_mut().unwrap();
         review.user_confirmed_trash = true;
         assert!(!review.can_approve());
@@ -5420,7 +5930,7 @@ mod tests {
             review.checked.problems[0].why,
             action_plan::Why::TrashOtherDrive(_)
         ));
-        assert!(!agent.approve_plan(true));
+        assert!(!agent.approve_plan(Language::Korean));
         assert!(work.join("a.txt").exists());
         assert!(!other.path().join("runs").exists());
     }
@@ -5442,10 +5952,10 @@ mod tests {
             job: Some(plan_job(&work, mkdir, None)),
             ..LargeAiAgent::default()
         };
-        agent.poll(&AiConfig::default(), true);
+        agent.poll(&AiConfig::default(), Language::Korean);
         let review = agent.plan_review.as_ref().unwrap();
         assert!(review.can_approve(), "{:?}", review.checked.problems);
-        let notes = review.checked.notes(true);
+        let notes = review.checked.notes(crate::config::Language::Korean);
         assert!(
             notes[0].contains("새로 만든 항목") && notes[0].contains("되돌릴 수 없습니다"),
             "{notes:?}"
@@ -5497,7 +6007,7 @@ mod tests {
             window_id: None,
             progress: None,
         });
-        assert!(agent.poll_execution(true));
+        assert!(agent.poll_execution(Language::Korean));
         let rec = &agent.execution_history[0];
         assert!(!rec.undone && rec.exit_code == 1);
         assert!(rec.undo_notes.contains(&"left".to_string()));
@@ -5506,7 +6016,7 @@ mod tests {
         assert!(!msg.contains("되돌렸습니다"), "{msg}");
         assert!(msg.contains("[되돌리기]를 다시 눌러"), "{msg}");
         // Undo can be pressed again, and says what it did.
-        assert!(agent.undo_run(0, true));
+        assert!(agent.undo_run(0, Language::Korean));
         assert!(agent.execution_history[0].undone);
         assert_eq!(agent.status_message.clone().unwrap(), "↩ 되돌렸습니다: 1건");
     }
@@ -5555,7 +6065,7 @@ mod tests {
             window_id: None,
             progress: None,
         });
-        assert!(agent.poll_execution(true));
+        assert!(agent.poll_execution(Language::Korean));
         let rec = &agent.execution_history[0];
         assert!(!rec.undone && rec.exit_code == 1);
         assert!(rec.undo_notes.contains(&"left".to_string()));
@@ -5603,13 +6113,13 @@ mod tests {
             undo_notes: Vec::new(),
             undone: false,
         });
-        assert!(agent.undo_run(0, true));
+        assert!(agent.undo_run(0, Language::Korean));
         assert!(!agent.execution_history[0].undone);
         let msg = agent.status_message.clone().unwrap();
         assert!(msg.contains("모두 되돌리지는 못했습니다"), "{msg}");
         assert!(work.join("made").is_file());
         // Trying again says what is left now, not once more on top.
-        assert!(agent.undo_run(0, false));
+        assert!(agent.undo_run(0, Language::English));
         assert_eq!(agent.execution_history[0].undo_notes.len(), 1);
         let msg = agent.status_message.clone().unwrap();
         assert!(msg.contains("0 item(s) undone, 1 left"), "{msg}");
@@ -5654,7 +6164,7 @@ mod tests {
             undo_notes: Vec::new(),
             undone: false,
         });
-        assert!(agent.undo_run(0, true));
+        assert!(agent.undo_run(0, Language::Korean));
         assert!(!agent.execution_history[0].undone);
         let msg = agent.status_message.clone().unwrap();
         assert!(msg.contains("모두 되돌리지는 못했습니다"), "{msg}");
@@ -5679,7 +6189,11 @@ mod tests {
                 Some(&dir),
                 &[],
                 &[],
-                is_ko,
+                if is_ko {
+                    Language::Korean
+                } else {
+                    Language::English
+                },
             );
             let review = agent.pending_review.expect("rule template script");
             assert!(

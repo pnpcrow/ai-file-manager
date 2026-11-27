@@ -1562,13 +1562,18 @@ fn remember_moved_tree(
     } else {
         Some(anchor(session, source_steps))
     };
+    // The directory is already at the destination. A child snapshot that
+    // fails (a link, or a handle that will not stamp) must not drop this
+    // record: undo is the only way back. Children that were not stamped are
+    // absent. Undo still moves the directory when the root stamp matches.
+    let pin_nodes = snapshot_pin(session, dest_steps).unwrap_or_default();
     book.undo.placed.push(Placed {
         path: joined(session, dest_steps),
         stamp,
         kind: PlacedKind::Tree {
             restore_to: restore_pin.is_none().then(|| source.to_path_buf()),
             nodes,
-            pin_nodes: snapshot_pin(session, dest_steps)?,
+            pin_nodes,
             file_count,
         },
         pin: Some(anchor(session, dest_steps)),
@@ -3374,13 +3379,31 @@ mod tests {
         );
     }
 
+    /// Open a directory so its modified time can be set. Windows `File::open`
+    /// does not pass `FILE_FLAG_BACKUP_SEMANTICS`, and the stamp needs
+    /// `FILE_WRITE_ATTRIBUTES`.
+    fn open_directory_for_stamp(path: &Path) -> fs::File {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+            };
+            fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            fs::File::open(path).unwrap()
+        }
+    }
+
     /// Changing a child, then putting the directory mtime back, must still
     /// refuse the undo. The root stamp alone would allow it.
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "wine이 디렉터리의 수정 시각을 되돌리면 접근이 거부된다"
-    )]
     fn a_changed_child_blocks_undo_of_a_moved_tree() {
         let tmp = tempfile::tempdir().unwrap();
         let pin = tmp.path().join("pin");
@@ -3406,12 +3429,87 @@ mod tests {
         .unwrap();
         let dir_time = fs::metadata(&dest).unwrap().modified().unwrap();
         fs::write(dest.join("child.txt"), b"changed").unwrap();
-        let dir = fs::File::open(&dest).unwrap();
+        // `File::open` on Windows opens a directory without
+        // `FILE_FLAG_BACKUP_SEMANTICS` and returns access denied (os error 5).
+        // The stamp is written through a handle that has that flag and
+        // `FILE_WRITE_ATTRIBUTES`, which `SetFileTime` requires.
+        let dir = open_directory_for_stamp(&dest);
         dir.set_modified(dir_time).unwrap();
         let outcome = undo_pass(book.undo);
         assert_eq!(outcome.restored, 0, "the changed tree was moved back");
         assert!(!outcome.skipped_names.is_empty());
         assert_eq!(fs::read(dest.join("child.txt")).unwrap(), b"changed");
+    }
+
+    /// Two names of one pin file. Dropping the read-before-truncate branch
+    /// empties that inode and copies the emptiness back.
+    #[test]
+    fn a_same_inode_copy_reads_the_bytes_before_it_truncates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        let a = pin.join("a.txt");
+        let b = pin.join("b.txt");
+        fs::write(&a, b"kept-bytes").unwrap();
+        #[cfg(unix)]
+        fs::hard_link(&a, &b).unwrap();
+        #[cfg(not(unix))]
+        if fs::hard_link(&a, &b).is_err() {
+            eprintln!("skipped: hard links are not available");
+            return;
+        }
+        let session = crate::pinned_write::PinSession::open(&pin).unwrap();
+        session
+            .copy_between(
+                &[crate::pinned_write::RelStep::Name("a.txt".into())],
+                &[crate::pinned_write::RelStep::Name("b.txt".into())],
+            )
+            .unwrap();
+        assert_eq!(fs::read(&a).unwrap(), b"kept-bytes");
+        assert_eq!(fs::read(&b).unwrap(), b"kept-bytes");
+    }
+
+    /// The directory was renamed before the child snapshot. A link inside it
+    /// makes that snapshot fail, and the undo record still has to be there.
+    #[test]
+    fn a_moved_tree_keeps_its_undo_when_the_child_snapshot_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let src = pin.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("child.txt"), b"old").unwrap();
+        if !symlink_file(Path::new("child.txt"), &src.join("link")) {
+            eprintln!("skipped: this environment cannot create a file symlink");
+            return;
+        }
+        let dest = pin.join("dst");
+        let write = crate::pinned_write::PinnedWrite::open(
+            &pin,
+            &dest,
+            vec![crate::pinned_write::RelStep::Name("dst".into())],
+        )
+        .unwrap();
+        let mut book = Book::default();
+        apply_pinned(
+            write,
+            &src,
+            Some(vec![crate::pinned_write::RelStep::Name("src".into())]),
+            &dest,
+            true,
+            false,
+            &mut book,
+        )
+        .unwrap();
+        assert!(
+            book.undo.has_work(),
+            "the moved tree left no undo after the child snapshot failed"
+        );
+        assert!(!src.exists(), "the directory was not moved");
+        assert_eq!(fs::read(dest.join("child.txt")).unwrap(), b"old");
+        let outcome = undo_pass(book.undo);
+        assert!(outcome.restored > 0, "undo did not put the tree back");
+        assert_eq!(fs::read(src.join("child.txt")).unwrap(), b"old");
+        assert!(!dest.exists(), "the destination was left behind");
     }
 
     /// A directory this pass created is undo work even when no file was
@@ -3807,5 +3905,48 @@ mod tests {
     #[test]
     fn a_directory_record_name_past_the_buffer_is_unreadable() {
         assert!(crate::pinned_write::directory_record_past_the_buffer_is_rejected());
+    }
+
+    /// A directory entry with no file id is not opened or deleted by its path.
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_entry_without_a_file_id_is_not_opened_by_path() {
+        assert!(crate::pinned_write::directory_without_a_file_id_is_not_opened_by_path());
+    }
+
+    /// The parent handle could not be walked (no drive root). The path open
+    /// that used to run instead would still move the file.
+    #[cfg(windows)]
+    #[test]
+    fn a_rename_out_does_not_fall_back_to_a_path_open() {
+        struct RemoveDir(PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let name = format!(
+            "aifm-rel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let rel = PathBuf::from(&name);
+        fs::create_dir(&rel).unwrap();
+        let _cleanup = RemoveDir(rel.clone());
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        fs::write(pin.join("a.txt"), b"a").unwrap();
+        let session = crate::pinned_write::PinSession::open(&pin).unwrap();
+        let err = session.rename_out(
+            &[crate::pinned_write::RelStep::Name("a.txt".into())],
+            &rel.join("a.txt"),
+        );
+        assert!(err.is_err(), "the path open moved the file: {err:?}");
+        assert_eq!(fs::read(pin.join("a.txt")).unwrap(), b"a");
+        assert!(!rel.join("a.txt").exists());
     }
 }

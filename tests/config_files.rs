@@ -246,9 +246,16 @@ fn a_leftover_in_place_backup_is_reported_with_the_key_notice_after_load() {
         Some(data.clone()),
     );
     assert_eq!(cfg.in_place_backup_left.as_deref(), Some(backup.as_path()));
-    let recovery_notice = cfg.in_place_backup_notice(false).unwrap();
-    let key_notice = cfg.ai.key_notice(false).unwrap();
-    let both = cfg.startup_notice(false).unwrap();
+    let recovery_notice = cfg
+        .in_place_backup_notice(ai_file_manager::config::Language::English)
+        .unwrap();
+    let key_notice = cfg
+        .ai
+        .key_notice(ai_file_manager::config::Language::English)
+        .unwrap();
+    let both = cfg
+        .startup_notice(ai_file_manager::config::Language::English)
+        .unwrap();
     assert!(
         both.contains(&recovery_notice) && both.contains(&key_notice),
         "{}",

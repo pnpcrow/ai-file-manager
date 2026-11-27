@@ -1249,8 +1249,14 @@ fn every_change_waits_for_the_one_lock() {
         st.launches + 1,
         "the launch is counted once the lock is free"
     );
-    assert_eq!(lock::localize(lock::BUSY, true), lock::busy_message(true));
-    assert_eq!(lock::localize("other", true), "other");
+    assert_eq!(
+        lock::localize(lock::BUSY, ai_file_manager::config::Language::Korean),
+        lock::busy_message(ai_file_manager::config::Language::Korean)
+    );
+    assert_eq!(
+        lock::localize("other", ai_file_manager::config::Language::Korean),
+        "other"
+    );
 }
 
 /// A window that opens while another one installs counts its launch once the other

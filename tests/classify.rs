@@ -848,7 +848,7 @@ impl Window {
         engine.runtime = ModelInstallerHub::new(Some(w.layout.clone()));
         engine.open_modal = true;
         let files = window_files(&dir, n);
-        engine.generate_organize_plan(&dir, &files, true);
+        engine.generate_organize_plan(&dir, &files, ai_file_manager::config::Language::Korean);
         // The real rules are confident (96–98%) and would win over the AI; these
         // tests are about the AI's part, so the rule results are made weak.
         for p in &mut engine.organize_proposals {
@@ -965,7 +965,8 @@ fn a_new_plan_or_closing_the_window_drops_the_running_classification() {
     let mut win = Window::open(&w, 3);
     win.frame(&mut cfg);
     let (dir, files) = (win.dir.clone(), win.files.clone());
-    win.engine.generate_organize_plan(&dir, &files, true);
+    win.engine
+        .generate_organize_plan(&dir, &files, ai_file_manager::config::Language::Korean);
     assert!(!win.engine.organize_classifying());
     assert_eq!(win.folders(), rules_plan(3));
 }
@@ -980,7 +981,11 @@ fn nothing_moves_while_the_ai_may_still_change_the_plan() {
     let mut win = Window::open(&w, 3);
     win.frame(&mut cfg);
     assert!(win.engine.organize_classifying());
-    assert_eq!(win.engine.execute_organize_plan(true), 0);
+    assert_eq!(
+        win.engine
+            .execute_organize_plan(ai_file_manager::config::Language::Korean),
+        0
+    );
     assert_eq!(win.folders(), rules_plan(3));
     assert!(win.engine.organize_classifying());
 }
@@ -1013,7 +1018,8 @@ fn only_template_plans_are_sent_to_the_ai() {
     let mut win = Window::open(&w, 3);
     win.engine.organize_strategy = OrganizeStrategy::ByFileCategory;
     let (dir, files) = (win.dir.clone(), win.files.clone());
-    win.engine.generate_organize_plan(&dir, &files, true);
+    win.engine
+        .generate_organize_plan(&dir, &files, ai_file_manager::config::Language::Korean);
     win.frame(&mut cfg);
     assert!(!win.engine.organize_classifying());
     assert_eq!(win.engine.organize_note, None);

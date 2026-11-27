@@ -96,33 +96,77 @@ impl FileCategory {
         }
     }
 
-    pub fn label(&self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Self::ParentDir, true) => "상위 폴더",
-            (Self::ParentDir, false) => "Parent Dir",
-            (Self::Directory, true) => "폴더",
-            (Self::Directory, false) => "Folder",
-            (Self::Image, true) => "이미지",
-            (Self::Image, false) => "Image",
-            (Self::Video, true) => "동영상",
-            (Self::Video, false) => "Video",
-            (Self::Audio, true) => "오디오",
-            (Self::Audio, false) => "Audio",
-            (Self::Pdf, true) => "PDF 문서",
-            (Self::Pdf, false) => "PDF Doc",
-            (Self::Document, true) => "오피스/문서",
-            (Self::Document, false) => "Document",
-            (Self::Text, true) => "텍스트",
-            (Self::Text, false) => "Text",
-            (Self::Code, true) => "소스 코드",
-            (Self::Code, false) => "Source Code",
-            (Self::Archive, true) => "압축 파일",
-            (Self::Archive, false) => "Archive",
-            (Self::Executable, true) => "실행 파일",
-            (Self::Executable, false) => "Executable",
-            (Self::Binary, true) => "일반/바이너리",
-            (Self::Binary, false) => "Binary",
-        }
+    pub fn label(&self, lang: crate::config::Language) -> &'static str {
+        lang.pick(match self {
+            Self::ParentDir => [
+                "상위 폴더",
+                "Parent Dir",
+                "親フォルダー",
+                "上级文件夹",
+                "Carpeta superior",
+                "Übergeordneter Ordner",
+            ],
+            Self::Directory => [
+                "폴더",
+                "Folder",
+                "フォルダー",
+                "文件夹",
+                "Carpeta",
+                "Ordner",
+            ],
+            Self::Image => ["이미지", "Image", "画像", "图像", "Imagen", "Bild"],
+            Self::Video => ["동영상", "Video", "動画", "视频", "Vídeo", "Video"],
+            Self::Audio => ["오디오", "Audio", "オーディオ", "音频", "Audio", "Audio"],
+            Self::Pdf => [
+                "PDF 문서",
+                "PDF Doc",
+                "PDF 文書",
+                "PDF 文档",
+                "Documento PDF",
+                "PDF-Dokument",
+            ],
+            Self::Document => [
+                "오피스/문서",
+                "Document",
+                "オフィス/文書",
+                "办公/文档",
+                "Documento",
+                "Dokument",
+            ],
+            Self::Text => ["텍스트", "Text", "テキスト", "文本", "Texto", "Text"],
+            Self::Code => [
+                "소스 코드",
+                "Source Code",
+                "ソースコード",
+                "源代码",
+                "Código fuente",
+                "Quellcode",
+            ],
+            Self::Archive => [
+                "압축 파일",
+                "Archive",
+                "アーカイブ",
+                "压缩文件",
+                "Archivo comprimido",
+                "Archiv",
+            ],
+            Self::Executable => [
+                "실행 파일",
+                "Executable",
+                "実行ファイル",
+                "可执行文件",
+                "Ejecutable",
+                "Programmdatei",
+            ],
+            Self::Binary => [
+                "일반/바이너리",
+                "Binary",
+                "バイナリ",
+                "二进制",
+                "Binario",
+                "Binärdatei",
+            ],
+        })
     }
 
     /// The design's colour kind of this category, as the file list colours its icons.

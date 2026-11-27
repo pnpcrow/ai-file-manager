@@ -102,7 +102,7 @@ impl Models for LocalModels {
         } else {
             sup.endpoint(Role::Embed)
         }
-        .map_err(|e| e.message(true))?;
+        .map_err(|e| e.message(crate::config::Language::Korean))?;
         let started = ep.model_file();
         // A file of the user's, and the server was started on one. A failed
         // attribute open kept the size and modified time. This request reads
@@ -187,7 +187,7 @@ impl Models for LocalModels {
                 if stop.load(Ordering::SeqCst) {
                     "the question reader was stopped".into()
                 } else {
-                    e.message(true)
+                    e.message(crate::config::Language::Korean)
                 }
             })?;
         if stop.load(Ordering::SeqCst) {

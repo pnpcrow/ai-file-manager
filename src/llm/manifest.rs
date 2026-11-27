@@ -103,27 +103,81 @@ impl Feature {
         Feature::ALL.into_iter().find(|f| f.id() == id)
     }
 
-    pub fn label(self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Feature::Classify, true) => "AI 분류",
-            (Feature::Classify, false) => "AI classification",
-            (Feature::ClassifyImages, true) => "AI 분류 (이미지도 보기)",
-            (Feature::ClassifyImages, false) => "AI classification (also look at images)",
-            (Feature::Vision, true) => "이미지 이해",
-            (Feature::Vision, false) => "Image understanding",
-            (Feature::Script, true) => "스크립트 생성",
-            (Feature::Script, false) => "Script generation",
-            (Feature::EmbedGemma2, true) => "의미 검색 (EmbeddingGemma 2 270M)",
-            (Feature::EmbedGemma2, false) => "Meaning search (EmbeddingGemma 2 270M)",
-            (Feature::EmbedQwen3, true) => "의미 검색 (Qwen3-Embedding 0.6B)",
-            (Feature::EmbedQwen3, false) => "Meaning search (Qwen3-Embedding 0.6B)",
-            (Feature::EmbedLfm, true) => "의미 검색 (LFM2.5-Embedding 350M)",
-            (Feature::EmbedLfm, false) => "Meaning search (LFM2.5-Embedding 350M)",
-            (Feature::QueryQwen3, true) => "검색 질문 이해 (Qwen3-4B-Instruct-2507)",
-            (Feature::QueryQwen3, false) => "Search question reading (Qwen3-4B-Instruct-2507)",
-            (Feature::QueryGemma4, true) => "검색 질문 이해 (Gemma 4 E4B)",
-            (Feature::QueryGemma4, false) => "Search question reading (Gemma 4 E4B)",
-        }
+    pub fn label(self, lang: crate::config::Language) -> &'static str {
+        lang.pick(match self {
+            Feature::Classify => [
+                "AI 분류",
+                "AI classification",
+                "AI 分類",
+                "AI 分类",
+                "clasificación con IA",
+                "KI-Klassifikation",
+            ],
+            Feature::ClassifyImages => [
+                "AI 분류 (이미지도 보기)",
+                "AI classification (also look at images)",
+                "AI 分類（画像も見る）",
+                "AI 分类（也看图像）",
+                "clasificación con IA (también mira imágenes)",
+                "KI-Klassifikation (sieht auch Bilder)",
+            ],
+            Feature::Vision => [
+                "이미지 이해",
+                "Image understanding",
+                "画像の理解",
+                "图像理解",
+                "comprensión de imágenes",
+                "Bildverstehen",
+            ],
+            Feature::Script => [
+                "스크립트 생성",
+                "Script generation",
+                "スクリプト生成",
+                "脚本生成",
+                "generación de scripts",
+                "Skripterzeugung",
+            ],
+            Feature::EmbedGemma2 => [
+                "의미 검색 (EmbeddingGemma 2 270M)",
+                "Meaning search (EmbeddingGemma 2 270M)",
+                "意味検索 (EmbeddingGemma 2 270M)",
+                "语义搜索 (EmbeddingGemma 2 270M)",
+                "búsqueda por significado (EmbeddingGemma 2 270M)",
+                "Bedeutungssuche (EmbeddingGemma 2 270M)",
+            ],
+            Feature::EmbedQwen3 => [
+                "의미 검색 (Qwen3-Embedding 0.6B)",
+                "Meaning search (Qwen3-Embedding 0.6B)",
+                "意味検索 (Qwen3-Embedding 0.6B)",
+                "语义搜索 (Qwen3-Embedding 0.6B)",
+                "búsqueda por significado (Qwen3-Embedding 0.6B)",
+                "Bedeutungssuche (Qwen3-Embedding 0.6B)",
+            ],
+            Feature::EmbedLfm => [
+                "의미 검색 (LFM2.5-Embedding 350M)",
+                "Meaning search (LFM2.5-Embedding 350M)",
+                "意味検索 (LFM2.5-Embedding 350M)",
+                "语义搜索 (LFM2.5-Embedding 350M)",
+                "búsqueda por significado (LFM2.5-Embedding 350M)",
+                "Bedeutungssuche (LFM2.5-Embedding 350M)",
+            ],
+            Feature::QueryQwen3 => [
+                "검색 질문 이해 (Qwen3-4B-Instruct-2507)",
+                "Search question reading (Qwen3-4B-Instruct-2507)",
+                "検索質問の理解 (Qwen3-4B-Instruct-2507)",
+                "理解搜索问题 (Qwen3-4B-Instruct-2507)",
+                "lectura de la pregunta (Qwen3-4B-Instruct-2507)",
+                "Lesart der Suchfrage (Qwen3-4B-Instruct-2507)",
+            ],
+            Feature::QueryGemma4 => [
+                "검색 질문 이해 (Gemma 4 E4B)",
+                "Search question reading (Gemma 4 E4B)",
+                "検索質問の理解 (Gemma 4 E4B)",
+                "理解搜索问题 (Gemma 4 E4B)",
+                "lectura de la pregunta (Gemma 4 E4B)",
+                "Lesart der Suchfrage (Gemma 4 E4B)",
+            ],
+        })
     }
 
     /// Whether the model is under the LFM Open License (commercial use limited);
@@ -548,28 +602,33 @@ fn pinned_features() -> Vec<FeatureSpec> {
 }
 
 /// Name and one-paragraph summary of `feature`'s model license.
-pub fn license_of(feature: Feature, is_ko: bool) -> (&'static str, &'static str) {
+pub fn license_of(feature: Feature, lang: crate::config::Language) -> (&'static str, &'static str) {
     if feature.is_lfm_licensed() {
-        ("LFM Open License v1.0", license_summary(is_ko))
-    } else if is_ko {
-        (
-            "Apache License 2.0",
-            "모델 라이선스: Apache-2.0. 상업 이용을 포함해 자유롭게 쓸 수 있고, 재배포할 때는 라이선스와 고지를 함께 넣어야 합니다.",
-        )
+        ("LFM Open License v1.0", license_summary(lang))
     } else {
         (
             "Apache License 2.0",
-            "Model license: Apache-2.0. Free to use, including commercially; redistribution must include the license and notices.",
+            lang.pick([
+                "모델 라이선스: Apache-2.0. 상업 이용을 포함해 자유롭게 쓸 수 있고, 재배포할 때는 라이선스와 고지를 함께 넣어야 합니다.",
+                "Model license: Apache-2.0. Free to use, including commercially; redistribution must include the license and notices.",
+                "モデルのライセンス: Apache-2.0。商用を含めて自由に使え、再配布するときはライセンスと表示を同梱します。",
+                "模型许可: Apache-2.0。可以自由使用（包括商业用途），再分发时必须附上许可证和声明。",
+                "Licencia del modelo: Apache-2.0. Se puede usar libremente, también con fines comerciales; al redistribuir hay que incluir la licencia y los avisos.",
+                "Modelllizenz: Apache-2.0. Frei verwendbar, auch kommerziell; eine Weitergabe muss die Lizenz und die Hinweise enthalten.",
+            ]),
         )
     }
 }
 
 /// One-paragraph summary of the LFM Open License v1.0 for the consent screen. The full
 /// text is the pinned `LICENSE` file, which is downloaded with the model.
-pub fn license_summary(is_ko: bool) -> &'static str {
-    if is_ko {
-        "모델 라이선스: LFM Open License v1.0. 연 매출 1천만 달러 이상인 법인은 상업 이용이 허락되지 않습니다(5조). 재배포할 때는 고지를 유지해야 합니다(4조)."
-    } else {
-        "Model license: LFM Open License v1.0. Entities with annual revenue of USD 10 million or more are not licensed for commercial use (section 5). Redistribution must keep the notices (section 4)."
-    }
+pub fn license_summary(lang: crate::config::Language) -> &'static str {
+    lang.pick([
+        "모델 라이선스: LFM Open License v1.0. 연 매출 1천만 달러 이상인 법인은 상업 이용이 허락되지 않습니다(5조). 재배포할 때는 고지를 유지해야 합니다(4조).",
+        "Model license: LFM Open License v1.0. Entities with annual revenue of USD 10 million or more are not licensed for commercial use (section 5). Redistribution must keep the notices (section 4).",
+        "モデルのライセンス: LFM Open License v1.0。年間売上 1,000 万米ドル以上の法人は商用利用が許されません（第5条）。再配布するときは表示を残します（第4条）。",
+        "模型许可: LFM Open License v1.0。年收入 1000 万美元及以上的法人不得商业使用（第 5 条）。再分发时必须保留声明（第 4 条）。",
+        "Licencia del modelo: LFM Open License v1.0. Las entidades con ingresos anuales de 10 millones de USD o más no tienen licencia de uso comercial (sección 5). Al redistribuir hay que conservar los avisos (sección 4).",
+        "Modelllizenz: LFM Open License v1.0. Juristische Personen mit einem Jahresumsatz von 10 Millionen USD oder mehr dürfen es nicht kommerziell nutzen (Abschnitt 5). Eine Weitergabe muss die Hinweise behalten (Abschnitt 4).",
+    ])
 }

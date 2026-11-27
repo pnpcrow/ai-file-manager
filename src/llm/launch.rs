@@ -43,19 +43,49 @@ impl Role {
         }
     }
 
-    pub fn label(self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Role::Classify, true) => "분류",
-            (Role::Classify, false) => "classification",
-            (Role::Vision, true) => "이미지 이해",
-            (Role::Vision, false) => "image understanding",
-            (Role::Script, true) => "스크립트 생성",
-            (Role::Script, false) => "script generation",
-            (Role::Embed, true) => "의미 검색",
-            (Role::Embed, false) => "meaning search",
-            (Role::Extract, true) => "검색 질문 이해",
-            (Role::Extract, false) => "search question reading",
-        }
+    pub fn label(self, lang: crate::config::Language) -> &'static str {
+        lang.pick(match self {
+            Role::Classify => [
+                "분류",
+                "classification",
+                "分類",
+                "分类",
+                "clasificación",
+                "Klassifikation",
+            ],
+            Role::Vision => [
+                "이미지 이해",
+                "image understanding",
+                "画像の理解",
+                "图像理解",
+                "comprensión de imágenes",
+                "Bildverstehen",
+            ],
+            Role::Script => [
+                "스크립트 생성",
+                "script generation",
+                "スクリプト生成",
+                "脚本生成",
+                "generación de scripts",
+                "Skripterzeugung",
+            ],
+            Role::Embed => [
+                "의미 검색",
+                "meaning search",
+                "意味検索",
+                "语义搜索",
+                "búsqueda por significado",
+                "Bedeutungssuche",
+            ],
+            Role::Extract => [
+                "검색 질문 이해",
+                "search question reading",
+                "検索質問の理解",
+                "理解搜索问题",
+                "lectura de la pregunta",
+                "Lesart der Suchfrage",
+            ],
+        })
     }
 
     /// The installed features that can serve this role, best first.

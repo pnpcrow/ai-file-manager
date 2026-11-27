@@ -47,6 +47,44 @@ impl Language {
         }
     }
 
+    /// Korean, English, Japanese, Simplified Chinese, Spanish, German.
+    pub fn pick<'a>(self, texts: [&'a str; 6]) -> &'a str {
+        texts[match self {
+            Self::Korean => 0,
+            Self::English => 1,
+            Self::Japanese => 2,
+            Self::ChineseSimplified => 3,
+            Self::Spanish => 4,
+            Self::German => 5,
+        }]
+    }
+}
+
+/// Substitutes `{}` placeholders, in order. A placeholder with nothing left
+/// to put in it stays as `{}`.
+pub fn fill_in(template: &str, args: &[&dyn std::fmt::Display]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    for arg in args {
+        match rest.split_once("{}") {
+            Some((head, tail)) => {
+                out.push_str(head);
+                out.push_str(&arg.to_string());
+                rest = tail;
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The sentence for `lang`, with `{}` filled in order.
+pub fn fill(lang: Language, texts: [&str; 6], args: &[&dyn std::fmt::Display]) -> String {
+    fill_in(lang.pick(texts), args)
+}
+
+impl Language {
     pub fn all() -> &'static [Language] {
         &[
             Language::Korean,
@@ -1308,16 +1346,34 @@ impl ConnectionPreset {
     }
 
     /// A short note shown under the preset in the settings.
-    pub fn note(self, is_ko: bool) -> Option<&'static str> {
-        match (self, is_ko) {
-            (Self::Anthropic, true) => Some("Anthropic의 OpenAI 호환 API는 시험·비교용이라고 안내됩니다. JSON 형식 지정과 reasoning_effort는 무시되고 임베딩은 없습니다."),
-            (Self::Anthropic, false) => Some("Anthropic describes its OpenAI-compatible API as meant for testing and comparison. response_format and reasoning_effort are ignored, and there are no embeddings."),
-            (Self::Ollama, true) => Some("Ollama의 OpenAI 호환 API로는 문맥 길이를 바꿀 수 없습니다(Modelfile의 num_ctx). 파일 목록이 길면 잘릴 수 있습니다."),
-            (Self::Ollama, false) => Some("Ollama's OpenAI-compatible API cannot change the context length (num_ctx in the Modelfile). Long file lists may be cut."),
-            (Self::LlamaServer, true) => Some("기본 포트는 9931입니다(예전 판은 8080)."),
-            (Self::LlamaServer, false) => Some("The default port is 9931 (8080 in older builds)."),
-            _ => None,
-        }
+    pub fn note(self, lang: Language) -> Option<&'static str> {
+        Some(lang.pick(match self {
+            Self::Anthropic => [
+                "Anthropic의 OpenAI 호환 API는 시험·비교용이라고 안내됩니다. JSON 형식 지정과 reasoning_effort는 무시되고 임베딩은 없습니다.",
+                "Anthropic describes its OpenAI-compatible API as meant for testing and comparison. response_format and reasoning_effort are ignored, and there are no embeddings.",
+                "Anthropic は OpenAI 互換 API を試験・比較用と案内しています。JSON 形式の指定と reasoning_effort は無視され、埋め込みはありません。",
+                "Anthropic 说明其 OpenAI 兼容 API 用于测试和比较。JSON 格式指定和 reasoning_effort 会被忽略，也没有嵌入。",
+                "Anthropic describe su API compatible con OpenAI como destinada a pruebas y comparación. Se ignoran el formato JSON y reasoning_effort, y no hay incrustaciones.",
+                "Anthropic beschreibt seine OpenAI-kompatible API als für Tests und Vergleiche gedacht. JSON-Format und reasoning_effort werden ignoriert, und es gibt keine Einbettungen.",
+            ],
+            Self::Ollama => [
+                "Ollama의 OpenAI 호환 API로는 문맥 길이를 바꿀 수 없습니다(Modelfile의 num_ctx). 파일 목록이 길면 잘릴 수 있습니다.",
+                "Ollama's OpenAI-compatible API cannot change the context length (num_ctx in the Modelfile). Long file lists may be cut.",
+                "Ollama の OpenAI 互換 API では文脈の長さを変えられません（Modelfile の num_ctx）。ファイル一覧が長いと切られることがあります。",
+                "Ollama 的 OpenAI 兼容 API 不能改上下文长度（Modelfile 的 num_ctx）。文件列表很长时可能被截断。",
+                "La API de Ollama compatible con OpenAI no puede cambiar la longitud del contexto (num_ctx en el Modelfile). Las listas largas de archivos pueden cortarse.",
+                "Ollamas OpenAI-kompatible API kann die Kontextlänge nicht ändern (num_ctx in der Modelfile). Lange Dateilisten können abgeschnitten werden.",
+            ],
+            Self::LlamaServer => [
+                "기본 포트는 9931입니다(예전 판은 8080).",
+                "The default port is 9931 (8080 in older builds).",
+                "既定のポートは 9931 です（古い版は 8080）。",
+                "默认端口是 9931（旧版是 8080）。",
+                "El puerto predeterminado es 9931 (8080 en versiones antiguas).",
+                "Der Standardport ist 9931 (8080 in älteren Fassungen).",
+            ],
+            _ => return None,
+        }))
     }
 }
 
@@ -2191,12 +2247,12 @@ impl AiConfig {
 
     /// Warnings about API keys for the settings panel and status bar, if any. With more
     /// than one connection each warning names its connection.
-    pub fn key_notice(&self, is_ko: bool) -> Option<String> {
+    pub fn key_notice(&self, lang: Language) -> Option<String> {
         let mut notices: Vec<String> = self
             .keys
             .iter()
             .filter_map(|(id, slot)| {
-                let text = Self::slot_notice(id, &slot.status, is_ko)?;
+                let text = Self::slot_notice(id, &slot.status, lang)?;
                 let name = self.connections.iter().find(|c| &c.id == id);
                 Some(match name {
                     Some(c) if self.connections.len() > 1 => format!("[{}] {}", c.name, text),
@@ -2208,66 +2264,80 @@ impl AiConfig {
             && self.connection(LEGACY_CONNECTION_ID).is_some()
             && self.legacy_key_owner().is_none()
         {
-            notices.push(if is_ko {
-                "이전 설정의 API 키가 config.json에 남아 있습니다. 이전 연결의 주소가 바뀌어 어느 연결에도 쓰지 않습니다.".to_string()
-            } else {
-                "An API key from the old settings is still in config.json. The old connection's address changed, so no connection uses it.".to_string()
-            });
+            notices.push(
+                lang.pick([
+                    "이전 설정의 API 키가 config.json에 남아 있습니다. 이전 연결의 주소가 바뀌어 어느 연결에도 쓰지 않습니다.",
+                    "An API key from the old settings is still in config.json. The old connection's address changed, so no connection uses it.",
+                    "以前の設定の API キーが config.json に残っています。以前の接続のアドレスが変わり、どの接続でも使いません。",
+                    "旧设置里的 API 密钥仍留在 config.json 中。旧连接的地址已改变，因此没有任何连接使用它。",
+                    "Una clave de API de la configuración antigua sigue en config.json. La dirección de la conexión antigua cambió, así que ninguna conexión la usa.",
+                    "Ein API-Schlüssel aus den alten Einstellungen steht noch in config.json. Die Adresse der alten Verbindung hat sich geändert, daher benutzt sie keine Verbindung.",
+                ])
+                .to_string(),
+            );
         }
         (!notices.is_empty()).then(|| notices.join("  ·  "))
     }
 
     /// The key notice of connection `id` alone.
-    pub fn key_notice_for(&self, id: &str, is_ko: bool) -> Option<String> {
-        Self::slot_notice(id, self.key_status(id), is_ko)
+    pub fn key_notice_for(&self, id: &str, lang: Language) -> Option<String> {
+        Self::slot_notice(id, self.key_status(id), lang)
     }
 
-    fn slot_notice(id: &str, status: &KeyStatus, is_ko: bool) -> Option<String> {
+    fn slot_notice(id: &str, status: &KeyStatus, lang: Language) -> Option<String> {
         let env = env_var_name(id);
-        Some(match (status, is_ko) {
-            (KeyStatus::NoKey | KeyStatus::Stored, _) => return None,
-            (KeyStatus::FromEnv(var), true) => format!("API 키를 환경 변수 {}에서 읽었습니다.", var),
-            (KeyStatus::FromEnv(var), false) => {
-                format!("The API key was read from the environment variable {}.", var)
-            }
-            (KeyStatus::SessionOnly(why), true) => format!(
-                "⚠ 키 저장소를 쓸 수 없어 키를 저장하지 않았습니다. 이번 실행에서만 씁니다. ({})",
-                why
-            ),
-            (KeyStatus::SessionOnly(why), false) => format!(
-                "⚠ The key store is unavailable, so the key was not saved. It is used for this run only. ({})",
-                why
-            ),
-            (KeyStatus::Missing(why), true) => format!(
-                "⚠ 저장된 API 키를 찾지 못했습니다. 키를 다시 입력하거나 환경 변수 {}를 설정하세요. ({})",
-                env, why
-            ),
-            (KeyStatus::Missing(why), false) => format!(
-                "⚠ The saved API key was not found. Enter it again or set the environment variable {}. ({})",
-                env, why
-            ),
-            (KeyStatus::LegacyPending(why), true) => format!(
-                "⚠ config.json에 평문 API 키가 남아 있습니다. 키 저장소로 옮기지 못했습니다. ({})",
-                why
-            ),
-            (KeyStatus::LegacyPending(why), false) => format!(
-                "⚠ config.json still holds a plaintext API key; it could not be moved to the key store. ({})",
-                why
-            ),
-            (KeyStatus::StaleKeyNotRemoved(why), true) => format!(
-                "⚠ 바꾸거나 지운 이전 API 키를 키 저장소에서 지우지 못했습니다. 그 키는 쓰지 않고 다음 실행 때 다시 지웁니다. ({})",
-                why
-            ),
-            (KeyStatus::StaleKeyNotRemoved(why), false) => format!(
-                "⚠ The previous API key could not be deleted from the key store. It is not used, and the next run deletes it again. ({})",
-                why
-            ),
-            (KeyStatus::LegacyInFile, true) => {
-                "⚠ config.json에 평문 API 키가 남아 있습니다. 다음 실행 때 키 저장소로 다시 옮겨 봅니다.".to_string()
-            }
-            (KeyStatus::LegacyInFile, false) => {
-                "⚠ config.json still holds a plaintext API key. The next run tries to move it to the key store again.".to_string()
-            }
+        Some(match status {
+            KeyStatus::NoKey | KeyStatus::Stored => return None,
+            KeyStatus::FromEnv(var) => crate::config::fill(lang, [
+                    "API 키를 환경 변수 {}에서 읽었습니다.",
+                    "The API key was read from the environment variable {}.",
+                    "API キーを環境変数 {} から読みました。",
+                    "已从环境变量 {} 读取 API 密钥。",
+                    "La clave de API se leyó de la variable de entorno {}.",
+                    "Der API-Schlüssel wurde aus der Umgebungsvariable {} gelesen.",
+                ], &[&var]),
+            KeyStatus::SessionOnly(why) => crate::config::fill(lang, [
+                    "⚠ 키 저장소를 쓸 수 없어 키를 저장하지 않았습니다. 이번 실행에서만 씁니다. ({})",
+                    "⚠ The key store is unavailable, so the key was not saved. It is used for this run only. ({})",
+                    "⚠ キー保管庫が使えないため、キーは保存していません。この実行だけで使います。({})",
+                    "⚠ 密钥库不可用，因此没有保存密钥。仅本次运行使用。({})",
+                    "⚠ El almacén de claves no está disponible, así que la clave no se guardó. Se usa solo en esta ejecución. ({})",
+                    "⚠ Der Schlüsselspeicher ist nicht verfügbar, daher wurde der Schlüssel nicht gespeichert. Er gilt nur für diesen Start. ({})",
+                ], &[&why]),
+            KeyStatus::Missing(why) => crate::config::fill(lang, [
+                    "⚠ 저장된 API 키를 찾지 못했습니다. 키를 다시 입력하거나 환경 변수 {}를 설정하세요. ({})",
+                    "⚠ The saved API key was not found. Enter it again or set the environment variable {}. ({})",
+                    "⚠ 保存した API キーが見つかりません。キーを入れ直すか、環境変数 {} を設定してください。({})",
+                    "⚠ 找不到已保存的 API 密钥。请重新输入，或设置环境变量 {}。({})",
+                    "⚠ No se encontró la clave de API guardada. Introdúzcala de nuevo o defina la variable de entorno {}. ({})",
+                    "⚠ Der gespeicherte API-Schlüssel wurde nicht gefunden. Geben Sie ihn erneut ein oder setzen Sie die Umgebungsvariable {}. ({})",
+                ], &[&env, &why]),
+            KeyStatus::LegacyPending(why) => crate::config::fill(lang, [
+                    "⚠ config.json에 평문 API 키가 남아 있습니다. 키 저장소로 옮기지 못했습니다. ({})",
+                    "⚠ config.json still holds a plaintext API key; it could not be moved to the key store. ({})",
+                    "⚠ config.json に平文の API キーが残っています。キー保管庫へ移せませんでした。({})",
+                    "⚠ config.json 里仍有明文 API 密钥，没能移到密钥库。({})",
+                    "⚠ config.json aún tiene una clave de API en texto plano; no se pudo mover al almacén de claves. ({})",
+                    "⚠ config.json enthält noch einen API-Schlüssel im Klartext; er konnte nicht in den Schlüsselspeicher verschoben werden. ({})",
+                ], &[&why]),
+            KeyStatus::StaleKeyNotRemoved(why) => crate::config::fill(lang, [
+                    "⚠ 바꾸거나 지운 이전 API 키를 키 저장소에서 지우지 못했습니다. 그 키는 쓰지 않고 다음 실행 때 다시 지웁니다. ({})",
+                    "⚠ The previous API key could not be deleted from the key store. It is not used, and the next run deletes it again. ({})",
+                    "⚠ 変更または削除した以前の API キーをキー保管庫から消せませんでした。そのキーは使わず、次の実行でまた消します。({})",
+                    "⚠ 未能从密钥库删除已更换或删除的旧 API 密钥。不会使用它，下次运行会再删一次。({})",
+                    "⚠ No se pudo borrar del almacén la clave de API anterior, ya cambiada o quitada. No se usa, y la próxima ejecución vuelve a borrarla. ({})",
+                    "⚠ Der frühere API-Schlüssel konnte nicht aus dem Schlüsselspeicher gelöscht werden. Er wird nicht benutzt, und der nächste Start löscht ihn erneut. ({})",
+                ], &[&why]),
+            KeyStatus::LegacyInFile => lang
+                .pick([
+                    "⚠ config.json에 평문 API 키가 남아 있습니다. 다음 실행 때 키 저장소로 다시 옮겨 봅니다.",
+                    "⚠ config.json still holds a plaintext API key. The next run tries to move it to the key store again.",
+                    "⚠ config.json に平文の API キーが残っています。次の実行でキー保管庫へもう一度移します。",
+                    "⚠ config.json 里仍有明文 API 密钥。下次运行会再尝试移到密钥库。",
+                    "⚠ config.json aún tiene una clave de API en texto plano. La próxima ejecución intenta moverla otra vez al almacén de claves.",
+                    "⚠ config.json enthält noch einen API-Schlüssel im Klartext. Der nächste Start versucht erneut, ihn in den Schlüsselspeicher zu verschieben.",
+                ])
+                .to_string(),
         })
     }
 }
@@ -2972,26 +3042,29 @@ impl AppConfig {
     }
 
     /// A warning about a safety backup left by an interrupted in-place save, if any.
-    pub fn in_place_backup_notice(&self, is_ko: bool) -> Option<String> {
+    pub fn in_place_backup_notice(&self, lang: Language) -> Option<String> {
         let p = self.in_place_backup_left.as_ref()?.display();
-        Some(if is_ko {
-            format!(
+        Some(crate::config::fill(lang, [
                 "⚠ 이전 설정 저장이 끝나지 않았을 수 있습니다. 저장 전 내용이 {}에 있습니다.",
-                p
-            )
-        } else {
-            format!("⚠ An earlier settings save may not have finished. The contents from before it are in {}.", p)
-        })
+                "⚠ An earlier settings save may not have finished. The contents from before it are in {}.",
+                "⚠ 以前の設定の保存が終わっていないかもしれません。保存前の内容が {} にあります。",
+                "⚠ 上次保存设置可能没有完成。保存前的内容在 {}。",
+                "⚠ Puede que un guardado anterior de la configuración no terminara. El contenido de antes está en {}.",
+                "⚠ Ein früheres Speichern der Einstellungen ist vielleicht nicht fertig geworden. Der Inhalt davor liegt in {}.",
+            ], &[&p]))
     }
 
     /// The notice for a pending-delete list that could not be read.
-    pub fn pending_deletes_notice(&self, is_ko: bool) -> Option<String> {
+    pub fn pending_deletes_notice(&self, lang: Language) -> Option<String> {
         let path = self.pending_deletes_corrupt.as_ref()?;
-        Some(if is_ko {
-            format!("지울 키 목록 파일이 손상되어 따로 보관했습니다: {}. 바꾸거나 지운 키가 키 저장소에 남아 있을 수 있습니다.", path.display())
-        } else {
-            format!("The list of keys to delete was damaged and was set aside: {}. A replaced or removed key may still be in the key store.", path.display())
-        })
+        Some(crate::config::fill(lang, [
+                "지울 키 목록 파일이 손상되어 따로 보관했습니다: {}. 바꾸거나 지운 키가 키 저장소에 남아 있을 수 있습니다.",
+                "The list of keys to delete was damaged and was set aside: {}. A replaced or removed key may still be in the key store.",
+                "削除するキーの一覧ファイルが壊れていたため、別に保管しました: {}。変更または削除したキーがキー保管庫に残っているかもしれません。",
+                "待删除密钥列表已损坏并被另行保存: {}。已更换或删除的密钥可能仍在密钥库中。",
+                "La lista de claves a borrar estaba dañada y se apartó: {}. Una clave cambiada o quitada puede seguir en el almacén.",
+                "Die Liste der zu löschenden Schlüssel war beschädigt und wurde beiseitegelegt: {}. Ein ersetzter oder entfernter Schlüssel kann noch im Schlüsselspeicher liegen.",
+            ], &[&path.display()]))
     }
 
     /// `pending-notices.json` in [`Self::data_dir`]: attention notices the last
@@ -3005,59 +3078,53 @@ impl AppConfig {
     /// The notice for a notice-queue file that exists but could not be read.
     /// The original stays where it is. This is not a claim that new notices
     /// were saved.
-    pub fn notices_unreadable_notice(&self, is_ko: bool) -> Option<String> {
+    pub fn notices_unreadable_notice(&self, lang: Language) -> Option<String> {
         let path = self.notices_unreadable.as_ref()?;
-        Some(if self.notices_held_restored {
-            if is_ko {
-                format!(
-                    "⚠ 안내 파일을 읽지 못해 원본은 그대로 두었습니다: {}. 그때 따로 보관한 중요 안내만 다시 불러왔습니다. 파일을 옮기거나 이름을 바꾸지는 않았습니다.",
-                    path.display()
-                )
-            } else {
-                format!(
-                    "⚠ The notice file could not be read and was left in place: {}. Only the important notices kept beside it were loaded. No file was moved or renamed.",
-                    path.display()
-                )
-            }
-        } else if is_ko {
-            format!(
-                "⚠ 안내 파일을 읽지 못해 원본은 그대로 두었습니다: {}. 파일을 옮기거나 이름을 바꾸지는 않았습니다.",
-                path.display()
-            )
+        let text = if self.notices_held_restored {
+            lang.pick([
+                "⚠ 안내 파일을 읽지 못해 원본은 그대로 두었습니다: {}. 그때 따로 보관한 중요 안내만 다시 불러왔습니다. 파일을 옮기거나 이름을 바꾸지는 않았습니다.",
+                "⚠ The notice file could not be read and was left in place: {}. Only the important notices kept beside it were loaded. No file was moved or renamed.",
+                "⚠ 案内ファイルを読めなかったため、原本はそのままにしました: {}。そのとき別に保管した重要な案内だけを読み戻しました。ファイルの移動や名前の変更はしていません。",
+                "⚠ 无法读取通知文件，原文件留在原处: {}。只重新载入了当时另外保存的重要通知。没有移动或重命名文件。",
+                "⚠ No se pudo leer el archivo de avisos y se dejó en su sitio: {}. Solo se cargaron los avisos importantes guardados al lado. No se movió ni se cambió el nombre de ningún archivo.",
+                "⚠ Die Hinweisdatei konnte nicht gelesen werden und blieb liegen: {}. Nur die daneben aufbewahrten wichtigen Hinweise wurden geladen. Keine Datei wurde verschoben oder umbenannt.",
+            ])
         } else {
-            format!(
+            lang.pick([
+                "⚠ 안내 파일을 읽지 못해 원본은 그대로 두었습니다: {}. 파일을 옮기거나 이름을 바꾸지는 않았습니다.",
                 "⚠ The notice file could not be read and was left in place: {}. No file was moved or renamed.",
-                path.display()
-            )
-        })
+                "⚠ 案内ファイルを読めなかったため、原本はそのままにしました: {}。ファイルの移動や名前の変更はしていません。",
+                "⚠ 无法读取通知文件，原文件留在原处: {}。没有移动或重命名文件。",
+                "⚠ No se pudo leer el archivo de avisos y se dejó en su sitio: {}. No se movió ni se cambió el nombre de ningún archivo.",
+                "⚠ Die Hinweisdatei konnte nicht gelesen werden und blieb liegen: {}. Keine Datei wurde verschoben oder umbenannt.",
+            ])
+        };
+        Some(crate::config::fill_in(text, &[&path.display()]))
     }
 
     /// The notice for a notice-queue file that could not be parsed.
-    pub fn notices_file_notice(&self, is_ko: bool) -> Option<String> {
+    pub fn notices_file_notice(&self, lang: Language) -> Option<String> {
         let path = self.notices_corrupt.as_ref()?;
-        Some(if is_ko {
-            format!(
+        Some(crate::config::fill(lang, [
                 "안내 대기열 파일이 손상되어 따로 보관했습니다: {}. 그 안의 안내는 복원하지 않았고, 파일을 옮기거나 이름을 바꾸지 않았습니다.",
-                path.display()
-            )
-        } else {
-            format!(
                 "The saved notice list was damaged and was set aside: {}. Nothing was restored from it, and no file was moved or renamed.",
-                path.display()
-            )
-        })
+                "案内の待ち行列ファイルが壊れていたため、別に保管しました: {}。中の案内は復元せず、ファイルの移動や名前の変更もしませんでした。",
+                "通知队列文件已损坏并被另行保存: {}。其中的通知没有恢复，也没有移动或重命名文件。",
+                "La lista de avisos guardada estaba dañada y se apartó: {}. No se restauró nada de ella y no se movió ni se cambió el nombre de ningún archivo.",
+                "Die gespeicherte Hinweisliste war beschädigt und wurde beiseitegelegt: {}. Daraus wurde nichts wiederhergestellt, und keine Datei wurde verschoben oder umbenannt.",
+            ], &[&path.display()]))
     }
 
     /// What to tell the user at startup about settings: an in-place save backup that was
     /// left behind, a damaged pending-delete list, a damaged notice list and the key
     /// notices, together. `None` when there is nothing.
-    pub fn startup_notice(&self, is_ko: bool) -> Option<String> {
+    pub fn startup_notice(&self, lang: Language) -> Option<String> {
         let notices: Vec<String> = [
-            self.in_place_backup_notice(is_ko),
-            self.pending_deletes_notice(is_ko),
-            self.notices_file_notice(is_ko),
-            self.notices_unreadable_notice(is_ko),
-            self.ai.key_notice(is_ko),
+            self.in_place_backup_notice(lang),
+            self.pending_deletes_notice(lang),
+            self.notices_file_notice(lang),
+            self.notices_unreadable_notice(lang),
+            self.ai.key_notice(lang),
         ]
         .into_iter()
         .flatten()

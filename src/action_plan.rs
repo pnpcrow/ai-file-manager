@@ -25,8 +25,24 @@ use sha2::{Digest, Sha256};
 use unicode_general_category::{get_general_category, GeneralCategory};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::config::Language;
 use crate::script_runs::{self, Entry, RunLog};
 use crate::script_safety::{within, Change, ChangeKind};
+
+/// One sentence in Korean, English, Japanese, Simplified Chinese, Spanish, German.
+/// Each arm is a real format string, so `{name}` and `{:04X}` stay as written.
+macro_rules! say {
+    ($lang:expr, [$ko:literal, $en:literal, $ja:literal, $zh:literal, $es:literal, $de:literal $(,)?] $(, $arg:expr)* $(,)?) => {
+        match $lang {
+            Language::Korean => format!($ko $(, $arg)*),
+            Language::English => format!($en $(, $arg)*),
+            Language::Japanese => format!($ja $(, $arg)*),
+            Language::ChineseSimplified => format!($zh $(, $arg)*),
+            Language::Spanish => format!($es $(, $arg)*),
+            Language::German => format!($de $(, $arg)*),
+        }
+    };
+}
 
 /// The most actions one plan may have.
 pub const MAX_ACTIONS: usize = 200;
@@ -105,113 +121,289 @@ pub enum Why {
 }
 
 impl Why {
-    pub fn message(&self, is_ko: bool) -> String {
-        match (self, is_ko) {
-            (Self::NotJson(e), true) => format!("JSON 작업 계획으로 읽을 수 없습니다: {e}"),
-            (Self::NotJson(e), false) => format!("Not a JSON action plan: {e}"),
-            (Self::TooLong, true) => "답이 너무 깁니다".into(),
-            (Self::TooLong, false) => "The answer is too long".into(),
-            (Self::NoActions, true) => "할 작업이 없습니다".into(),
-            (Self::NoActions, false) => "The plan has no actions".into(),
-            (Self::TooManyActions(n), true) => {
-                format!("작업이 {n}개로 너무 많습니다 (최대 {MAX_ACTIONS}개)")
-            }
-            (Self::TooManyActions(n), false) => {
-                format!("{n} actions are too many (at most {MAX_ACTIONS})")
-            }
-            (Self::Empty, true) => "경로가 비어 있습니다".into(),
-            (Self::Empty, false) => "A path is empty".into(),
-            (Self::Absolute(p), true) => {
-                format!("절대 경로는 쓸 수 없습니다. 작업 폴더 기준 경로를 써 주세요: {p}")
-            }
-            (Self::Absolute(p), false) => {
-                format!("Absolute paths are not allowed; use a path relative to the working folder: {p}")
-            }
-            (Self::Drive(p), true) => format!("드라이브 문자나 ':'는 쓸 수 없습니다: {p}"),
-            (Self::Drive(p), false) => format!("Drive letters and ':' are not allowed: {p}"),
-            (Self::DotPart(p), true) => format!("'.'이나 '..' 경로는 쓸 수 없습니다: {p}"),
-            (Self::DotPart(p), false) => format!("'.' and '..' parts are not allowed: {p}"),
-            (Self::Reserved(p), true) => {
-                format!("Windows 예약 이름(CON, NUL, COM1 등)은 쓸 수 없습니다: {p}")
-            }
-            (Self::Reserved(p), false) => {
-                format!("Reserved Windows names (CON, NUL, COM1, …) are not allowed: {p}")
-            }
-            (Self::EndsInDotOrSpace(p), true) => {
-                format!("이름이 점이나 공백으로 끝나거나 공백으로 시작합니다: {p}")
-            }
-            (Self::EndsInDotOrSpace(p), false) => {
-                format!("A name ends in a dot or space, or starts with a space: {p}")
-            }
-            (Self::BadChar(p), true) => {
-                format!("파일 이름에 쓸 수 없는 문자(< > \" | ? *, 제어 문자, 보이지 않는 문자, 일반 공백이 아닌 공백 등)가 있습니다: {p}")
-            }
-            (Self::BadChar(p), false) => {
-                format!(
-                    "A character file names cannot have (< > \" | ? *, control characters, invisible characters, spaces other than the plain one, …): {p}"
-                )
-            }
-            (Self::PathTooLong(p), true) => format!("경로가 너무 길거나 깊습니다: {p}"),
-            (Self::PathTooLong(p), false) => format!("The path is too long or too deep: {p}"),
-            (Self::BadName(n), true) => {
-                format!("새 이름에는 폴더를 넣을 수 없습니다 (옮기려면 move): {n}")
-            }
-            (Self::BadName(n), false) => {
-                format!("A new name cannot hold a folder (use move to move it): {n}")
-            }
-            (Self::Missing(p), true) => format!("그 단계에 없는 파일이나 폴더입니다: {p}"),
-            (Self::Missing(p), false) => format!("Not there at that step: {p}"),
-            (Self::Link(p), true) => {
-                format!("링크(심볼릭 링크·정션)는 따라가지도, 바꾸지도 않습니다: {p}")
-            }
-            (Self::Link(p), false) => {
-                format!("Links (symlinks, junctions) are neither followed nor changed: {p}")
-            }
-            (Self::Special(p), true) => format!(
-                "일반 파일이나 폴더가 아닌 것(파이프·소켓·장치 파일)은 복사하지 않습니다: {p}"
+    pub fn message(&self, lang: Language) -> String {
+        match self {
+            Self::NotJson(e) => say!(
+                lang,
+                [
+                    "JSON 작업 계획으로 읽을 수 없습니다: {e}",
+                    "Not a JSON action plan: {e}",
+                    "JSON の作業計画として読めません: {e}",
+                    "无法作为 JSON 操作计划读取: {e}",
+                    "No se puede leer como un plan de acciones JSON: {e}",
+                    "Kein JSON-Aktionsplan: {e}",
+                ]
             ),
-            (Self::Special(p), false) => format!(
-                "Only files and folders are copied, not pipes, sockets or device files: {p}"
+            Self::TooLong => lang
+                .pick([
+                    "답이 너무 깁니다",
+                    "The answer is too long",
+                    "答えが長すぎます",
+                    "回答过长",
+                    "La respuesta es demasiado larga",
+                    "Die Antwort ist zu lang",
+                ])
+                .to_string(),
+            Self::NoActions => lang
+                .pick([
+                    "할 작업이 없습니다",
+                    "The plan has no actions",
+                    "行う作業がありません",
+                    "计划里没有操作",
+                    "El plan no tiene acciones",
+                    "Der Plan enthält keine Aktionen",
+                ])
+                .to_string(),
+            Self::TooManyActions(n) => say!(
+                lang,
+                [
+                    "작업이 {n}개로 너무 많습니다 (최대 {MAX_ACTIONS}개)",
+                    "{n} actions are too many (at most {MAX_ACTIONS})",
+                    "作業が {n} 件で多すぎます（最大 {MAX_ACTIONS} 件）",
+                    "操作有 {n} 个，太多了（最多 {MAX_ACTIONS} 个）",
+                    "Hay demasiadas acciones ({n}; como máximo {MAX_ACTIONS})",
+                    "{n} Aktionen sind zu viele (höchstens {MAX_ACTIONS})",
+                ]
             ),
-            (Self::Exists(p), true) => {
-                format!("이미 있는 곳에는 덮어쓰지 않습니다. 계획 전체를 실행하지 않습니다: {p}")
-            }
-            (Self::Exists(p), false) => {
-                format!("Something is already there and is not overwritten; the whole plan does not run: {p}")
-            }
-            (Self::CaseClash(a, b), true) => {
-                format!("대소문자만 다른 이름은 같은 파일일 수 있어 쓸 수 없습니다: {a}, {b}")
-            }
-            (Self::CaseClash(a, b), false) => {
-                format!(
-                    "Names that differ only in case may be one file, so they are refused: {a}, {b}"
-                )
-            }
-            (Self::NotAFolder(p), true) => format!("그 단계에 폴더가 아닙니다: {p}"),
-            (Self::NotAFolder(p), false) => format!("Not a folder at that step: {p}"),
-            (Self::IntoItself(p), true) => {
-                format!("폴더를 그 안으로 옮기거나 복사할 수 없습니다: {p}")
-            }
-            (Self::IntoItself(p), false) => format!("A folder cannot go into itself: {p}"),
-            (Self::SameName(p), true) => format!("이름이 그대로입니다: {p}"),
-            (Self::SameName(p), false) => format!("The name does not change: {p}"),
-            (Self::CopyTooBig, true) => "복사할 크기가 1 GiB를 넘습니다".into(),
-            (Self::CopyTooBig, false) => "The copies are larger than 1 GiB".into(),
-            (Self::CopyTooMany, true) => {
-                format!("복사할 파일과 폴더가 {COPY_ENTRY_LIMIT}개를 넘습니다")
-            }
-            (Self::CopyTooMany, false) => {
-                format!("The copies hold more than {COPY_ENTRY_LIMIT} files and folders")
-            }
-            (Self::Unreadable(p, e), true) => format!("읽을 수 없습니다: {p} ({e})"),
-            (Self::Unreadable(p, e), false) => format!("Cannot be read: {p} ({e})"),
-            (Self::NoFolder(e), true) => format!("작업 폴더를 찾을 수 없습니다: {e}"),
-            (Self::NoFolder(e), false) => format!("The working folder cannot be found: {e}"),
-            (Self::TrashOtherDrive(p), true) => format!(
-                "앱 데이터 폴더가 작업 폴더와 다른 드라이브에 있어 휴지통으로 옮길 수 없습니다. 휴지통 이동은 같은 드라이브 안에서만 합니다. trash를 빼거나 앱 데이터 폴더를 같은 드라이브에 두세요: {p}"
+            Self::Empty => lang
+                .pick([
+                    "경로가 비어 있습니다",
+                    "A path is empty",
+                    "パスが空です",
+                    "路径为空",
+                    "Hay una ruta vacía",
+                    "Ein Pfad ist leer",
+                ])
+                .to_string(),
+            Self::Absolute(p) => say!(
+                lang,
+                [
+                    "절대 경로는 쓸 수 없습니다. 작업 폴더 기준 경로를 써 주세요: {p}",
+                    "Absolute paths are not allowed; use a path relative to the working folder: {p}",
+                    "絶対パスは使えません。作業フォルダーからの相対パスを書いてください: {p}",
+                    "不能使用绝对路径。请写相对于工作文件夹的路径: {p}",
+                    "No se permiten rutas absolutas; use una ruta relativa a la carpeta de trabajo: {p}",
+                    "Absolute Pfade sind nicht erlaubt; verwenden Sie einen Pfad relativ zum Arbeitsordner: {p}",
+                ]
             ),
-            (Self::TrashOtherDrive(p), false) => format!(
-                "The app data folder is on another drive than the working folder, so nothing can go to the trash: the trash only moves within one drive. Leave out trash, or keep the app data folder on the same drive: {p}"
+            Self::Drive(p) => say!(
+                lang,
+                [
+                    "드라이브 문자나 ':'는 쓸 수 없습니다: {p}",
+                    "Drive letters and ':' are not allowed: {p}",
+                    "ドライブ文字や ':' は使えません: {p}",
+                    "不能使用盘符或 ':' : {p}",
+                    "No se permiten letras de unidad ni ':': {p}",
+                    "Laufwerksbuchstaben und ':' sind nicht erlaubt: {p}",
+                ]
+            ),
+            Self::DotPart(p) => say!(
+                lang,
+                [
+                    "'.'이나 '..' 경로는 쓸 수 없습니다: {p}",
+                    "'.' and '..' parts are not allowed: {p}",
+                    "'.' や '..' を含むパスは使えません: {p}",
+                    "不能使用含 '.' 或 '..' 的路径: {p}",
+                    "No se permiten las partes '.' ni '..': {p}",
+                    "Die Bestandteile '.' und '..' sind nicht erlaubt: {p}",
+                ]
+            ),
+            Self::Reserved(p) => say!(
+                lang,
+                [
+                    "Windows 예약 이름(CON, NUL, COM1 등)은 쓸 수 없습니다: {p}",
+                    "Reserved Windows names (CON, NUL, COM1, …) are not allowed: {p}",
+                    "Windows の予約名（CON、NUL、COM1 など）は使えません: {p}",
+                    "不能使用 Windows 保留名（CON、NUL、COM1 等）: {p}",
+                    "No se permiten los nombres reservados de Windows (CON, NUL, COM1, …): {p}",
+                    "Reservierte Windows-Namen (CON, NUL, COM1, …) sind nicht erlaubt: {p}",
+                ]
+            ),
+            Self::EndsInDotOrSpace(p) => say!(
+                lang,
+                [
+                    "이름이 점이나 공백으로 끝나거나 공백으로 시작합니다: {p}",
+                    "A name ends in a dot or space, or starts with a space: {p}",
+                    "名前が点や空白で終わるか、空白で始まっています: {p}",
+                    "名称以点或空格结尾，或以空格开头: {p}",
+                    "Un nombre termina en punto o espacio, o empieza por un espacio: {p}",
+                    "Ein Name endet mit einem Punkt oder Leerzeichen oder beginnt mit einem Leerzeichen: {p}",
+                ]
+            ),
+            Self::BadChar(p) => say!(
+                lang,
+                [
+                    "파일 이름에 쓸 수 없는 문자(< > \" | ? *, 제어 문자, 보이지 않는 문자, 일반 공백이 아닌 공백 등)가 있습니다: {p}",
+                    "A character file names cannot have (< > \" | ? *, control characters, invisible characters, spaces other than the plain one, …): {p}",
+                    "ファイル名に使えない文字（< > \" | ? *、制御文字、見えない文字、普通の空白以外の空白など）があります: {p}",
+                    "文件名含有不能使用的字符（< > \" | ? *、控制字符、不可见字符、普通空格以外的空白等）: {p}",
+                    "Hay un carácter que los nombres de archivo no pueden tener (< > \" | ? *, caracteres de control, caracteres invisibles, espacios que no son el espacio normal, …): {p}",
+                    "Ein Zeichen, das Dateinamen nicht haben dürfen (< > \" | ? *, Steuerzeichen, unsichtbare Zeichen, andere Leerzeichen als das normale, …): {p}",
+                ]
+            ),
+            Self::PathTooLong(p) => say!(
+                lang,
+                [
+                    "경로가 너무 길거나 깊습니다: {p}",
+                    "The path is too long or too deep: {p}",
+                    "パスが長すぎるか、深すぎます: {p}",
+                    "路径过长或过深: {p}",
+                    "La ruta es demasiado larga o demasiado profunda: {p}",
+                    "Der Pfad ist zu lang oder zu tief: {p}",
+                ]
+            ),
+            Self::BadName(n) => say!(
+                lang,
+                [
+                    "새 이름에는 폴더를 넣을 수 없습니다 (옮기려면 move): {n}",
+                    "A new name cannot hold a folder (use move to move it): {n}",
+                    "新しい名前にフォルダーは入れられません（移すなら move）: {n}",
+                    "新名称里不能包含文件夹（要移动请用 move）: {n}",
+                    "Un nombre nuevo no puede contener una carpeta (use move para moverla): {n}",
+                    "Ein neuer Name darf keinen Ordner enthalten (zum Verschieben move verwenden): {n}",
+                ]
+            ),
+            Self::Missing(p) => say!(
+                lang,
+                [
+                    "그 단계에 없는 파일이나 폴더입니다: {p}",
+                    "Not there at that step: {p}",
+                    "その段階にはないファイルまたはフォルダーです: {p}",
+                    "在该步骤不存在此文件或文件夹: {p}",
+                    "No está en ese paso: {p}",
+                    "In diesem Schritt nicht vorhanden: {p}",
+                ]
+            ),
+            Self::Link(p) => say!(
+                lang,
+                [
+                    "링크(심볼릭 링크·정션)는 따라가지도, 바꾸지도 않습니다: {p}",
+                    "Links (symlinks, junctions) are neither followed nor changed: {p}",
+                    "リンク（シンボリックリンク・ジャンクション）はたどりもせず、変更もしません: {p}",
+                    "链接（符号链接、联接）既不会跟随，也不会更改: {p}",
+                    "Los enlaces (enlaces simbólicos, uniones) ni se siguen ni se cambian: {p}",
+                    "Links (symbolische Links, Junctions) werden weder gefolgt noch geändert: {p}",
+                ]
+            ),
+            Self::Special(p) => say!(
+                lang,
+                [
+                    "일반 파일이나 폴더가 아닌 것(파이프·소켓·장치 파일)은 복사하지 않습니다: {p}",
+                    "Only files and folders are copied, not pipes, sockets or device files: {p}",
+                    "通常のファイルやフォルダー以外（パイプ・ソケット・デバイスファイル）はコピーしません: {p}",
+                    "只复制普通文件和文件夹，不复制管道、套接字或设备文件: {p}",
+                    "Solo se copian archivos y carpetas, no tuberías, sockets ni archivos de dispositivo: {p}",
+                    "Es werden nur Dateien und Ordner kopiert, keine Pipes, Sockets oder Gerätedateien: {p}",
+                ]
+            ),
+            Self::Exists(p) => say!(
+                lang,
+                [
+                    "이미 있는 곳에는 덮어쓰지 않습니다. 계획 전체를 실행하지 않습니다: {p}",
+                    "Something is already there and is not overwritten; the whole plan does not run: {p}",
+                    "すでに何かがある場所には上書きしません。計画全体を実行しません: {p}",
+                    "已有内容的位置不会覆盖。整个计划不会执行: {p}",
+                    "Ya hay algo ahí y no se sobrescribe; el plan completo no se ejecuta: {p}",
+                    "Dort ist bereits etwas und es wird nicht überschrieben; der gesamte Plan wird nicht ausgeführt: {p}",
+                ]
+            ),
+            Self::CaseClash(a, b) => say!(
+                lang,
+                [
+                    "대소문자만 다른 이름은 같은 파일일 수 있어 쓸 수 없습니다: {a}, {b}",
+                    "Names that differ only in case may be one file, so they are refused: {a}, {b}",
+                    "大文字と小文字だけが違う名前は同じファイルかもしれないので使えません: {a}, {b}",
+                    "仅大小写不同的名称可能是同一文件，因此不能使用: {a}, {b}",
+                    "Los nombres que solo difieren en mayúsculas y minúsculas pueden ser un mismo archivo, así que se rechazan: {a}, {b}",
+                    "Namen, die sich nur in der Groß- und Kleinschreibung unterscheiden, können dieselbe Datei sein und werden daher abgelehnt: {a}, {b}",
+                ]
+            ),
+            Self::NotAFolder(p) => say!(
+                lang,
+                [
+                    "그 단계에 폴더가 아닙니다: {p}",
+                    "Not a folder at that step: {p}",
+                    "その段階ではフォルダーではありません: {p}",
+                    "在该步骤不是文件夹: {p}",
+                    "No es una carpeta en ese paso: {p}",
+                    "In diesem Schritt kein Ordner: {p}",
+                ]
+            ),
+            Self::IntoItself(p) => say!(
+                lang,
+                [
+                    "폴더를 그 안으로 옮기거나 복사할 수 없습니다: {p}",
+                    "A folder cannot go into itself: {p}",
+                    "フォルダーをその中へ移動またはコピーできません: {p}",
+                    "不能把文件夹移入或复制到自身内部: {p}",
+                    "Una carpeta no puede meterse dentro de sí misma: {p}",
+                    "Ein Ordner kann nicht in sich selbst verschoben werden: {p}",
+                ]
+            ),
+            Self::SameName(p) => say!(
+                lang,
+                [
+                    "이름이 그대로입니다: {p}",
+                    "The name does not change: {p}",
+                    "名前が変わっていません: {p}",
+                    "名称没有变化: {p}",
+                    "El nombre no cambia: {p}",
+                    "Der Name ändert sich nicht: {p}",
+                ]
+            ),
+            Self::CopyTooBig => lang
+                .pick([
+                    "복사할 크기가 1 GiB를 넘습니다",
+                    "The copies are larger than 1 GiB",
+                    "コピーするサイズが 1 GiB を超えます",
+                    "要复制的大小超过 1 GiB",
+                    "Las copias superan 1 GiB",
+                    "Die Kopien sind größer als 1 GiB",
+                ])
+                .to_string(),
+            Self::CopyTooMany => say!(
+                lang,
+                [
+                    "복사할 파일과 폴더가 {COPY_ENTRY_LIMIT}개를 넘습니다",
+                    "The copies hold more than {COPY_ENTRY_LIMIT} files and folders",
+                    "コピーするファイルとフォルダーが {COPY_ENTRY_LIMIT} 件を超えます",
+                    "要复制的文件和文件夹超过 {COPY_ENTRY_LIMIT} 个",
+                    "Las copias contienen más de {COPY_ENTRY_LIMIT} archivos y carpetas",
+                    "Die Kopien enthalten mehr als {COPY_ENTRY_LIMIT} Dateien und Ordner",
+                ]
+            ),
+            Self::Unreadable(p, e) => say!(
+                lang,
+                [
+                    "읽을 수 없습니다: {p} ({e})",
+                    "Cannot be read: {p} ({e})",
+                    "読めません: {p} ({e})",
+                    "无法读取: {p} ({e})",
+                    "No se puede leer: {p} ({e})",
+                    "Kann nicht gelesen werden: {p} ({e})",
+                ]
+            ),
+            Self::NoFolder(e) => say!(
+                lang,
+                [
+                    "작업 폴더를 찾을 수 없습니다: {e}",
+                    "The working folder cannot be found: {e}",
+                    "作業フォルダーが見つかりません: {e}",
+                    "找不到工作文件夹: {e}",
+                    "No se encuentra la carpeta de trabajo: {e}",
+                    "Der Arbeitsordner wurde nicht gefunden: {e}",
+                ]
+            ),
+            Self::TrashOtherDrive(p) => say!(
+                lang,
+                [
+                    "앱 데이터 폴더가 작업 폴더와 다른 드라이브에 있어 휴지통으로 옮길 수 없습니다. 휴지통 이동은 같은 드라이브 안에서만 합니다. trash를 빼거나 앱 데이터 폴더를 같은 드라이브에 두세요: {p}",
+                    "The app data folder is on another drive than the working folder, so nothing can go to the trash: the trash only moves within one drive. Leave out trash, or keep the app data folder on the same drive: {p}",
+                    "アプリのデータフォルダーが作業フォルダーと別のドライブにあるため、ゴミ箱へ移せません。ゴミ箱への移動は同じドライブ内だけです。trash を外すか、アプリのデータフォルダーを同じドライブに置いてください: {p}",
+                    "应用数据文件夹与工作文件夹不在同一驱动器上，因此无法移入回收站。移入回收站只在同一驱动器内进行。请去掉 trash，或把应用数据文件夹放在同一驱动器上: {p}",
+                    "La carpeta de datos de la aplicación está en otra unidad que la carpeta de trabajo, así que nada puede ir a la papelera: la papelera solo mueve dentro de una unidad. Quite trash o deje la carpeta de datos de la aplicación en la misma unidad: {p}",
+                    "Der App-Datenordner liegt auf einem anderen Laufwerk als der Arbeitsordner, daher kann nichts in den Papierkorb verschoben werden: der Papierkorb verschiebt nur innerhalb eines Laufwerks. Lassen Sie trash weg oder legen Sie den App-Datenordner auf dasselbe Laufwerk: {p}",
+                ]
             ),
         }
     }
@@ -225,11 +417,22 @@ pub struct Problem {
 }
 
 impl Problem {
-    pub fn message(&self, is_ko: bool) -> String {
-        match (self.action, is_ko) {
-            (Some(n), true) => format!("{n}번째 작업: {}", self.why.message(true)),
-            (Some(n), false) => format!("Action {n}: {}", self.why.message(false)),
-            (None, _) => self.why.message(is_ko),
+    pub fn message(&self, lang: Language) -> String {
+        let why = self.why.message(lang);
+        match self.action {
+            Some(n) => say!(
+                lang,
+                [
+                    "{n}번째 작업: {}",
+                    "Action {n}: {}",
+                    "{n} 番目の作業: {}",
+                    "第 {n} 个操作: {}",
+                    "Acción {n}: {}",
+                    "Aktion {n}: {}",
+                ],
+                why,
+            ),
+            None => why,
         }
     }
 }
@@ -275,23 +478,31 @@ impl Checked {
     }
 
     /// Information for the review that is not a reason against running it.
-    pub fn notes(&self, is_ko: bool) -> Vec<String> {
+    pub fn notes(&self, lang: Language) -> Vec<String> {
         let stay = self.new_items_stay.then(|| {
-            if is_ko {
-                "⚠ 새로 만든 항목(폴더·복사본)이 앱 데이터와 다른 드라이브(또는 마운트된 폴더)에 생겨 되돌릴 수 없습니다. 되돌리기에서 건너뛰며, 필요하면 직접 지워야 합니다.".to_string()
-            } else {
-                "⚠ New items (folders, copies) land on another drive (or a mounted folder) than the app data folder, so they cannot be undone. Undo skips them; remove them yourself if needed.".to_string()
-            }
+            lang.pick([
+                "⚠ 새로 만든 항목(폴더·복사본)이 앱 데이터와 다른 드라이브(또는 마운트된 폴더)에 생겨 되돌릴 수 없습니다. 되돌리기에서 건너뛰며, 필요하면 직접 지워야 합니다.",
+                "⚠ New items (folders, copies) land on another drive (or a mounted folder) than the app data folder, so they cannot be undone. Undo skips them; remove them yourself if needed.",
+                "⚠ 新しくできた項目（フォルダー・コピー）がアプリデータと別のドライブ（またはマウントされたフォルダー）にできるため、元に戻せません。元に戻すときは飛ばし、必要なら自分で削除してください。",
+                "⚠ 新建的项目（文件夹、副本）落在与应用数据不同的驱动器（或已挂载的文件夹）上，因此无法撤销。撤销时会跳过它们，必要时请自行删除。",
+                "⚠ Los elementos nuevos (carpetas, copias) quedan en otra unidad (o una carpeta montada) distinta de la carpeta de datos de la aplicación, así que no se pueden deshacer. Deshacer los omite; elimínelos usted si hace falta.",
+                "⚠ Neue Elemente (Ordner, Kopien) landen auf einem anderen Laufwerk (oder einem eingebundenen Ordner) als der App-Datenordner und können daher nicht rückgängig gemacht werden. Rückgängig überspringt sie; löschen Sie sie bei Bedarf selbst.",
+            ])
+            .to_string()
         });
         stay.into_iter()
             .chain(self.exec_dropped.iter().map(|p| {
-                if is_ko {
-                    format!("ℹ 실행 권한 제거됨: {p} (복사본은 읽기·쓰기 권한만 유지)")
-                } else {
-                    format!(
-                        "ℹ Execute permission removed: {p} (the copy keeps read and write only)"
-                    )
-                }
+                say!(
+                    lang,
+                    [
+                        "ℹ 실행 권한 제거됨: {p} (복사본은 읽기·쓰기 권한만 유지)",
+                        "ℹ Execute permission removed: {p} (the copy keeps read and write only)",
+                        "ℹ 実行権限を外しました: {p}（コピーは読み書き権限だけ残します）",
+                        "ℹ 已去掉执行权限: {p}（副本只保留读写权限）",
+                        "ℹ Permiso de ejecución quitado: {p} (la copia conserva solo lectura y escritura)",
+                        "ℹ Ausführungsrecht entfernt: {p} (die Kopie behält nur Lesen und Schreiben)",
+                    ]
+                )
             }))
             .collect()
     }
@@ -962,7 +1173,7 @@ struct TooMany;
 
 impl std::fmt::Display for TooMany {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(&Why::CopyTooMany.message(false))
+        f.write_str(&Why::CopyTooMany.message(Language::English))
     }
 }
 
@@ -974,18 +1185,21 @@ fn is_taken(e: &io::Error) -> bool {
 
 /// A step's error in words. The hidden passing name being someone else's is told
 /// apart from the planned name being taken.
-fn in_words(e: &io::Error, is_ko: bool) -> String {
+fn in_words(e: &io::Error, lang: Language) -> String {
     match e.get_ref().and_then(|i| i.downcast_ref::<Taken>()) {
-        Some(Taken(name)) if is_ko => format!(
-            "복사할 때 잠시 쓰는 숨은 이름 '{name}'이 이미 있어 복사하지 않았습니다(이 프로그램이 만든 것이 아니라 그대로 두었습니다)"
+        Some(Taken(name)) => say!(
+            lang,
+            [
+                "복사할 때 잠시 쓰는 숨은 이름 '{name}'이 이미 있어 복사하지 않았습니다(이 프로그램이 만든 것이 아니라 그대로 두었습니다)",
+                "the hidden name '{name}' the copy is written under first is already there, so nothing was copied (this program did not make it, so it was left alone)",
+                "コピーの途中で使う隠し名前 '{name}' がすでにあり、コピーしませんでした（このプログラムが作ったものではないので、そのまま残しました）",
+                "复制时临时使用的隐藏名称 '{name}' 已经存在，因此没有复制（不是本程序创建的，所以原样保留）",
+                "el nombre oculto '{name}' bajo el que se escribe primero la copia ya existe, así que no se copió nada (este programa no lo creó, así que se dejó como estaba)",
+                "der versteckte Name '{name}', unter dem die Kopie zuerst geschrieben wird, ist bereits vorhanden, daher wurde nichts kopiert (dieses Programm hat ihn nicht angelegt und ihn deshalb gelassen)",
+            ]
         ),
-        Some(Taken(name)) => format!(
-            "the hidden name '{name}' the copy is written under first is already there, so nothing was copied (this program did not make it, so it was left alone)"
-        ),
-        None if e.get_ref().is_some_and(|i| i.is::<TooMany>()) => {
-            Why::CopyTooMany.message(is_ko)
-        }
-        None => script_runs::explain(e, is_ko),
+        None if e.get_ref().is_some_and(|i| i.is::<TooMany>()) => Why::CopyTooMany.message(lang),
+        None => script_runs::explain(e, lang),
     }
 }
 
@@ -2320,7 +2534,7 @@ pub fn execute(
     c: &Checked,
     runs_root: &Path,
     cancel: &AtomicBool,
-    is_ko: bool,
+    lang: Language,
 ) -> io::Result<Outcome> {
     if !c.can_run() {
         return Err(io::Error::other("the plan did not pass its checks"));
@@ -2328,7 +2542,7 @@ pub fn execute(
     let trashes = c.steps.iter().any(|s| s.kind == ChangeKind::Delete);
     if trashes && !script_runs::same_volume(&c.root, runs_root) {
         return Err(io::Error::other(
-            Why::TrashOtherDrive(c.root.display().to_string()).message(is_ko),
+            Why::TrashOtherDrive(c.root.display().to_string()).message(lang),
         ));
     }
     // Before the run's folder: no random numbers leaves no empty run behind (#25).
@@ -2353,12 +2567,22 @@ pub fn execute(
     let mut error = None;
     for (n, s) in c.steps.iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {
-            error = Some(if is_ko { "멈춤" } else { "stopped" }.to_string());
+            error = Some(
+                lang.pick([
+                    "멈춤",
+                    "stopped",
+                    "停止",
+                    "已停止",
+                    "detenido",
+                    "angehalten",
+                ])
+                .to_string(),
+            );
             break;
         }
         let r = run_step(c, s, n, &run_dir, &journal, &mut log, &mut cp);
         if let Err(e) = r {
-            error = Some(format!("{} ({})", step_name(s), in_words(&e, is_ko)));
+            error = Some(format!("{} ({})", step_name(s), in_words(&e, lang)));
             break;
         }
         done += 1;
@@ -2367,20 +2591,35 @@ pub fn execute(
     if let Some(e) = &error {
         // From the log in memory: a journal that cannot be written now does not keep
         // what was done from being taken back.
-        let undone = script_runs::undo_in(&run_dir, &mut log, is_ko);
+        let undone = script_runs::undo_in(&run_dir, &mut log, lang);
         // Said to be rolled back only when undo found every step undone.
         let at = done + 1;
-        log.notes.push(match (undone.complete, is_ko) {
-            (true, true) => format!("{at}단계에서 멈추고 한 일을 모두 되돌렸습니다: {e}"),
-            (true, false) => format!("Stopped at step {at} and rolled back what was done: {e}"),
-            (false, true) => format!(
-                "{at}단계에서 멈췄지만 한 일을 모두 되돌리지는 못했습니다 ({}건 남음): {e}",
-                undone.skipped.len()
-            ),
-            (false, false) => format!(
-                "Stopped at step {at}, but not everything it did could be rolled back ({} left): {e}",
-                undone.skipped.len()
-            ),
+        let left = undone.skipped.len();
+        log.notes.push(if undone.complete {
+            say!(
+                lang,
+                [
+                    "{at}단계에서 멈추고 한 일을 모두 되돌렸습니다: {e}",
+                    "Stopped at step {at} and rolled back what was done: {e}",
+                    "{at} 段階で止まり、行ったことをすべて元に戻しました: {e}",
+                    "在第 {at} 步停下，并已撤销所做的全部操作: {e}",
+                    "Se detuvo en el paso {at} y se deshizo lo hecho: {e}",
+                    "Bei Schritt {at} angehalten und das Getane vollständig rückgängig gemacht: {e}",
+                ]
+            )
+        } else {
+            say!(
+                lang,
+                [
+                    "{at}단계에서 멈췄지만 한 일을 모두 되돌리지는 못했습니다 ({}건 남음): {e}",
+                    "Stopped at step {at}, but not everything it did could be rolled back ({} left): {e}",
+                    "{at} 段階で止まったものの、行ったことをすべて元に戻すことはできませんでした（残り {} 件）: {e}",
+                    "在第 {at} 步停下，但未能撤销所做的全部操作（还剩 {} 项）: {e}",
+                    "Se detuvo en el paso {at}, pero no se pudo deshacer todo lo hecho (quedan {}): {e}",
+                    "Bei Schritt {at} angehalten, aber nicht alles Getane konnte rückgängig gemacht werden ({} übrig): {e}",
+                ],
+                left,
+            )
         });
         if let Err(w) = script_runs::write_log(&journal, &log) {
             log.notes.push(format!("log.json: {w}"));
@@ -2587,6 +2826,7 @@ fn before_act(_journal: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Language;
     use std::{cell::RefCell, rc::Rc};
 
     struct Folder {
@@ -2619,7 +2859,7 @@ mod tests {
     }
 
     fn run(f: &Folder, c: &Checked) -> Outcome {
-        execute(c, &f.runs, &AtomicBool::new(false), true).unwrap()
+        execute(c, &f.runs, &AtomicBool::new(false), Language::Korean).unwrap()
     }
 
     fn read(p: PathBuf) -> String {
@@ -2812,7 +3052,7 @@ mod tests {
             Some(f.root.join("a.txt").as_path())
         );
         assert_eq!(
-            changes[3].describe(&c.root, true),
+            changes[3].describe(&c.root, Language::Korean),
             "'docs/b.txt'의 이름을 'c.txt'(으)로 바꿉니다."
         );
     }
@@ -2840,7 +3080,7 @@ mod tests {
         assert_eq!(c.problems[0].action, Some(2));
         assert_eq!(c.problems[0].why, Why::Exists("docs/b.txt".into()));
         assert!(!c.can_run());
-        assert!(execute(&c, &f.runs, &AtomicBool::new(false), true).is_err());
+        assert!(execute(&c, &f.runs, &AtomicBool::new(false), Language::Korean).is_err());
         assert!(!f.root.join("n").exists());
         // A conflict made by an earlier action counts too.
         let c = check(
@@ -3163,7 +3403,7 @@ mod tests {
         // Six steps (the copy as its folder and its file), and the intents of the
         // copy and the two new folders.
         assert_eq!(journal.entries.len(), 10);
-        let undone = script_runs::undo(&out.run_dir, true).unwrap();
+        let undone = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(undone.complete, "{:?}", undone.skipped);
         assert_eq!(undone.restored, 7);
         assert_eq!(tree(&f.root), before);
@@ -3306,7 +3546,7 @@ mod tests {
         let f = folder();
         let before = tree(&f.root);
         let c = check(&plan(r#"{"op":"mkdir","path":"n"}"#), &f.root);
-        let out = execute(&c, &f.runs, &AtomicBool::new(true), false).unwrap();
+        let out = execute(&c, &f.runs, &AtomicBool::new(true), Language::English).unwrap();
         assert_eq!(out.done, 0);
         assert_eq!(out.error.as_deref(), Some("stopped"));
         assert_eq!(tree(&f.root), before);
@@ -3377,8 +3617,12 @@ mod tests {
         ] {
             assert_eq!(whys(&check(&plan(a), &f.root)), vec![why], "{a}");
         }
-        assert!(Why::Special("p".into()).message(true).contains("파이프"));
-        assert!(Why::Special("p".into()).message(false).contains("pipes"));
+        assert!(Why::Special("p".into())
+            .message(Language::Korean)
+            .contains("파이프"));
+        assert!(Why::Special("p".into())
+            .message(Language::English)
+            .contains("pipes"));
         let c = check(&plan(r#"{"op":"move","from":"pipe","to":"p3"}"#), &f.root);
         assert!(c.can_run(), "{:?}", c.problems);
     }
@@ -3493,15 +3737,15 @@ mod tests {
             Why::TrashOtherDrive("p".into()),
         ];
         for w in all {
-            let (ko, en) = (w.message(true), w.message(false));
+            let (ko, en) = (w.message(Language::Korean), w.message(Language::English));
             assert!(!ko.is_empty() && !en.is_empty() && ko != en, "{w:?}");
         }
         let p = Problem {
             action: Some(2),
             why: Why::Empty,
         };
-        assert!(p.message(true).starts_with("2번째 작업"));
-        assert!(p.message(false).starts_with("Action 2"));
+        assert!(p.message(Language::Korean).starts_with("2번째 작업"));
+        assert!(p.message(Language::English).starts_with("Action 2"));
     }
 
     /// Hinata R06/R08/R09: the app data folder on another device, and a folder inside
@@ -3536,19 +3780,18 @@ mod tests {
         let c2 = check_in(&plan(r#"{"op":"mkdir","path":"n"}"#), &f.root, Some(&runs));
         assert!(c2.can_run(), "{:?}", c2.problems);
         assert!(c2.new_items_stay);
-        assert!(
-            c2.notes(true)[0].contains("새로 만든 항목(폴더·복사본)이 앱 데이터와 다른 드라이브")
-        );
+        assert!(c2.notes(Language::Korean)[0]
+            .contains("새로 만든 항목(폴더·복사본)이 앱 데이터와 다른 드라이브"));
         let copy = plan(r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#);
         assert!(check_in(&copy, &f.root, Some(&runs)).new_items_stay);
         let moves = plan(r#"{"op":"move","from":"a.txt","to":"c.txt"}"#);
         let c3 = check_in(&moves, &f.root, Some(&runs));
-        assert!(!c3.new_items_stay && c3.notes(true).is_empty());
+        assert!(!c3.new_items_stay && c3.notes(Language::Korean).is_empty());
         assert!(!check_in(&copy, &f.root, Some(&f.runs)).new_items_stay);
         // Checked without the run's folder, then run there: refused all the same.
         let c = check(&text, &f.root);
         assert!(c.can_run());
-        let e = execute(&c, &runs, &AtomicBool::new(false), false).unwrap_err();
+        let e = execute(&c, &runs, &AtomicBool::new(false), Language::English).unwrap_err();
         assert!(e.to_string().contains("another drive"), "{e}");
         assert_eq!(tree(&f.root), before);
         assert_eq!(read(f.root.join("docs/locked/c.txt")), "c");
@@ -3579,7 +3822,7 @@ mod tests {
         assert!(c.can_run(), "{:?}", c.problems);
         // Gone after the review: step 2 fails.
         fs::remove_file(f.root.join("docs/b.txt")).unwrap();
-        let out = execute(&c, &runs, &AtomicBool::new(false), true).unwrap();
+        let out = execute(&c, &runs, &AtomicBool::new(false), Language::Korean).unwrap();
         assert_eq!(out.done, 1);
         let u = out.rolled_back.unwrap();
         assert!(!u.complete && u.skipped.len() == 1, "{u:?}");
@@ -3602,7 +3845,7 @@ mod tests {
         fs::create_dir(&runs).unwrap();
         let c = check(&plan(r#"{"op":"move","from":"runs","to":"r2"}"#), &f.root);
         assert!(c.can_run(), "{:?}", c.problems);
-        let out = execute(&c, &runs, &AtomicBool::new(false), false).unwrap();
+        let out = execute(&c, &runs, &AtomicBool::new(false), Language::English).unwrap();
         assert!(out.error.is_some());
         assert!(out.rolled_back.unwrap().complete);
         assert!(runs.is_dir() && !f.root.join("r2").exists());
@@ -3663,7 +3906,7 @@ mod tests {
             "{:?}",
             on_disk.entries
         );
-        let _ = script_runs::undo(&out.run_dir, true);
+        let _ = script_runs::undo(&out.run_dir, Language::Korean);
         assert_eq!(read(to), "theirs");
     }
 
@@ -3689,13 +3932,13 @@ mod tests {
                     asked.store(true, Ordering::SeqCst);
                 }))
             });
-            let out = execute(&c, &f.runs, &stop, true).unwrap();
+            let out = execute(&c, &f.runs, &stop, Language::Korean).unwrap();
             BEFORE_ACT.with(|h| *h.borrow_mut() = None);
             assert!(out.error.unwrap().contains("멈춤"));
             assert!(out.rolled_back.unwrap().complete);
             assert_eq!(read(to.join("mine")), "theirs");
             assert_eq!(parts(&f.root), Vec::<String>::new());
-            let _ = script_runs::undo(&out.run_dir, true);
+            let _ = script_runs::undo(&out.run_dir, Language::Korean);
             assert_eq!(read(to.join("mine")), "theirs");
         }
     }
@@ -3728,7 +3971,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .path();
-            let u = script_runs::undo(&run_dir, true).unwrap();
+            let u = script_runs::undo(&run_dir, Language::Korean).unwrap();
             assert!(u.complete, "{u:?}");
             assert_eq!(read(to), "theirs");
             assert_eq!(read(f.root.join("a.txt")), "a");
@@ -3793,7 +4036,7 @@ mod tests {
                 .unwrap()
                 .path();
             if run_dir.join("log.json").exists() {
-                let u = script_runs::undo(&run_dir, true).unwrap();
+                let u = script_runs::undo(&run_dir, Language::Korean).unwrap();
                 // A move journaled but not made, whose target someone else then
                 // took, cannot be told from a move made and its source made again:
                 // both are left and the undo says so.
@@ -3848,7 +4091,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .path();
-            let u = script_runs::undo(&run_dir, true).unwrap();
+            let u = script_runs::undo(&run_dir, Language::Korean).unwrap();
             assert!(u.complete, "{u:?}");
             assert_eq!(read(n.join("x")), "theirs", "{text}");
             assert_eq!(read(f.root.join("a.txt")), "a", "{text}");
@@ -3874,7 +4117,7 @@ mod tests {
         assert!(out.error.is_none(), "{:?}", out.error);
         let n = f.root.join("n");
         fs::write(n.join("sub/theirs.txt"), "theirs").unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(!u.complete, "{u:?}");
         assert_eq!(read(n.join("sub/theirs.txt")), "theirs");
         assert_eq!(read(f.root.join("a.txt")), "a");
@@ -3893,7 +4136,7 @@ mod tests {
         assert!(u.skipped.iter().any(|s| s.ends_with(": sub")), "{u:?}");
         // Once theirs is gone, trying again finishes the undo.
         fs::remove_file(n.join("sub/theirs.txt")).unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(u.complete, "{u:?}");
         assert!(!n.exists());
     }
@@ -3916,7 +4159,7 @@ mod tests {
         let (b, journal) = (f.root.join("b.txt"), out.run_dir.join("log.json"));
         fs::write(&b, "theirs").unwrap();
         for _ in 0..2 {
-            let u = script_runs::undo(&out.run_dir, true).unwrap();
+            let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
             assert!(!u.complete && u.restored == 0, "{u:?}");
             // The copy waits on the move's path: one line names that path, both
             // steps are counted.
@@ -3929,7 +4172,7 @@ mod tests {
             assert!(!on_disk.undone && on_disk.done == [0], "{on_disk:?}");
         }
         fs::remove_file(&b).unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(u.complete, "{u:?}");
         assert_eq!(tree(&f.root), vec!["a.txt", "docs/", "docs/b.txt"]);
         assert_eq!(read(f.root.join("a.txt")), "a");
@@ -3953,10 +4196,10 @@ mod tests {
         assert!(out.error.is_none(), "{:?}", out.error);
         let q = f.root.join("q.txt");
         fs::write(&q, "theirs").unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(!u.complete && u.restored == 0, "{u:?}");
         fs::remove_file(&q).unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(u.complete, "{u:?}");
         assert_eq!(tree(&f.root), before);
     }
@@ -3977,11 +4220,11 @@ mod tests {
         let out = run(&f, &c);
         assert!(out.error.is_none(), "{:?}", out.error);
         fs::write(f.root.join("a.txt"), "theirs").unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(!u.complete && u.restored == 0, "{u:?}");
         assert_eq!(read(f.root.join("d2/a.txt")), "a");
         fs::remove_file(f.root.join("a.txt")).unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(u.complete, "{u:?}");
         assert_eq!(tree(&f.root), before);
     }
@@ -4003,11 +4246,11 @@ mod tests {
         assert!(out.error.is_none(), "{:?}", out.error);
         let (z, z2) = (f.root.join("z.txt"), f.root.join("z2.txt"));
         fs::rename(&z, &z2).unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(!u.complete && u.restored == 0 && u.left == 3, "{u:?}");
         assert!(f.root.join("n").is_dir(), "{u:?}");
         fs::rename(&z2, &z).unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(u.complete, "{u:?}");
         assert_eq!(tree(&f.root), before);
     }
@@ -4029,7 +4272,7 @@ mod tests {
         assert!(out.error.is_none(), "{:?}", out.error);
         let d2 = f.root.join("d2");
         fs::create_dir(&d2).unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(!u.complete && u.restored == 0, "{u:?}");
         // The move, three copied files and the copied folder.
         assert_eq!(u.left, 5, "{u:?}");
@@ -4038,7 +4281,7 @@ mod tests {
         assert_eq!(u.skipped.len(), 2, "{u:?}");
         assert!(u.skipped[1].contains("2건 더 미뤘습니다"), "{u:?}");
         fs::remove_dir(&d2).unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(u.complete, "{u:?}");
         assert_eq!(tree(&f.root), before);
     }
@@ -4061,7 +4304,7 @@ mod tests {
         let n = f.root.join("n");
         fs::rename(&n, f.root.join("n_moved")).unwrap();
         std::os::unix::fs::symlink(outside.path(), &n).unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(!u.complete, "{u:?}");
         assert!(outside.path().join("x").is_dir(), "{u:?}");
     }
@@ -4082,7 +4325,7 @@ mod tests {
         // else then wrote m.txt.
         fs::rename(f.root.join("m.txt"), f.root.join("a.txt")).unwrap();
         fs::write(f.root.join("m.txt"), "theirs").unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(!u.complete && u.left == 1, "{u:?}");
         assert!(
             u.skipped[0].contains("a.txt") && u.skipped[0].contains("m.txt"),
@@ -4111,7 +4354,7 @@ mod tests {
             log.entries.truncate(1);
             assert!(matches!(log.entries[0], Entry::Intent { .. }), "{log:?}");
             script_runs::write_log(&journal, &log).unwrap();
-            let u = script_runs::undo(&out.run_dir, true).unwrap();
+            let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
             assert!(u.complete && u.restored == 0, "{u:?}");
             assert!(f.root.join(name).exists(), "{name}");
             assert_eq!(u.maybe_left.len(), 1, "{u:?}");
@@ -4130,7 +4373,7 @@ mod tests {
         );
         let out = run(&f, &c);
         assert!(out.error.is_none(), "{:?}", out.error);
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(u.complete && u.maybe_left.is_empty(), "{u:?}");
     }
 
@@ -4152,7 +4395,7 @@ mod tests {
             eprintln!("files stay readable here (root?); skipped");
             return;
         }
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         fs::set_permissions(&copy, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(!u.complete, "{u:?}");
         assert!(u.skipped[0].contains("읽을 수 없어"), "{u:?}");
@@ -4175,7 +4418,7 @@ mod tests {
         let out = run(&f, &c);
         assert!(out.error.is_none(), "{:?}", out.error);
         assert_eq!(read(f.root.join("g/d.txt")), "a");
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(u.complete && u.skipped.is_empty(), "{u:?}");
         assert_eq!(tree(&f.root), before);
     }
@@ -4207,7 +4450,7 @@ mod tests {
         fs::write(d2.join("sub/theirs.txt"), "theirs").unwrap();
         // Same length, other contents.
         fs::write(d2.join("e.txt"), "E").unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(!u.complete, "{u:?}");
         assert_eq!(tree(&d2), vec!["e.txt", "sub/", "sub/theirs.txt"]);
         assert!(
@@ -4224,7 +4467,7 @@ mod tests {
         );
         fs::remove_file(d2.join("sub/theirs.txt")).unwrap();
         fs::remove_file(d2.join("e.txt")).unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(u.complete, "{u:?}");
         assert!(!d2.exists());
         assert_eq!(read(f.root.join("docs/sub/s.txt")), "s");
@@ -4246,7 +4489,7 @@ mod tests {
         fs::write(f.root.join("b.txt"), "ab").unwrap();
         fs::remove_file(f.root.join("c.txt")).unwrap();
         fs::create_dir(f.root.join("c.txt")).unwrap();
-        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         assert!(!u.complete && u.skipped.len() == 2, "{u:?}");
         // A folder is not called a changed copy: it is not the copy at all.
         assert!(
@@ -4276,7 +4519,10 @@ mod tests {
         let e = copy_new(&f.root.join("a.txt"), &f.root.join("d3"), &mut cp).unwrap_err();
         assert!(e.to_string().contains("more than"), "{e}");
         // Told in the user's language, like the check's own reason.
-        assert_eq!(in_words(&e, true), Why::CopyTooMany.message(true));
+        assert_eq!(
+            in_words(&e, Language::Korean),
+            Why::CopyTooMany.message(Language::Korean)
+        );
         assert!(!f.root.join("d3").exists());
     }
 
@@ -4291,7 +4537,7 @@ mod tests {
         );
         assert!(c.can_run(), "{:?}", c.problems);
         NO_RANDOM.with(|n| n.set(true));
-        let out = execute(&c, &f.runs, &AtomicBool::new(false), false);
+        let out = execute(&c, &f.runs, &AtomicBool::new(false), Language::English);
         NO_RANDOM.with(|n| n.set(false));
         let Err(e) = out else {
             panic!("ran without random numbers");
@@ -4333,7 +4579,7 @@ mod tests {
         for _ in 0..2 {
             let out = run(&f, &c);
             assert!(out.error.is_none(), "{:?}", out.error);
-            script_runs::undo(&out.run_dir, true).unwrap();
+            script_runs::undo(&out.run_dir, Language::Korean).unwrap();
         }
         BEFORE_ACT.with(|h| *h.borrow_mut() = None);
         let seen = seen.borrow();
@@ -4418,9 +4664,9 @@ mod tests {
         assert!(c.can_run(), "{:?}", c.problems);
         assert!(c.new_items_stay);
         assert!(
-            c.notes(true)[0].contains("마운트된 폴더"),
+            c.notes(Language::Korean)[0].contains("마운트된 폴더"),
             "{:?}",
-            c.notes(true)
+            c.notes(Language::Korean)
         );
         // On the working folder's own drive, nothing to tell.
         let here = plan(r#"{"op":"mkdir","path":"tmp/aifm-v13-here"}"#);
@@ -4533,7 +4779,7 @@ mod tests {
             done: Vec::new(),
         };
         script_runs::write_log(&dir.join("log.json"), &log).unwrap();
-        assert!(script_runs::undo(&dir, true).unwrap().complete);
+        assert!(script_runs::undo(&dir, Language::Korean).unwrap().complete);
         assert_eq!(read(f.root.join("a.txt")), "a");
     }
 
@@ -4582,9 +4828,9 @@ mod tests {
         );
         assert!(c.can_run(), "{:?}", c.problems);
         assert_eq!(c.exec_dropped, vec!["run.sh".to_string()]);
-        assert_eq!(c.notes(true).len(), 1);
-        assert!(c.notes(true)[0].contains("실행 권한 제거됨"));
-        assert!(c.notes(false)[0].contains("Execute permission removed"));
+        assert_eq!(c.notes(Language::Korean).len(), 1);
+        assert!(c.notes(Language::Korean)[0].contains("실행 권한 제거됨"));
+        assert!(c.notes(Language::English)[0].contains("Execute permission removed"));
         let out = run(&f, &c);
         assert_eq!(out.done, 2, "{:?}", out.error);
         assert_eq!(mode(f.root.join("r2.sh")), 0o644);
@@ -4595,7 +4841,7 @@ mod tests {
             &plan(r#"{"op":"move","from":"run.sh","to":"m.sh"}"#),
             &f.root,
         );
-        assert!(c.exec_dropped.is_empty() && c.notes(true).is_empty());
+        assert!(c.exec_dropped.is_empty() && c.notes(Language::Korean).is_empty());
     }
 
     /// A trash step whose move fails leaves nothing to undo: the rollback is complete
@@ -4725,7 +4971,7 @@ mod tests {
         assert_eq!(part, f.root.join(format!(".aifm-copy-r-0-{nonce}.part")));
         assert!(part.exists());
         let mut log = on_disk;
-        assert!(script_runs::undo_in(&run_dir, &mut log, true).complete);
+        assert!(script_runs::undo_in(&run_dir, &mut log, Language::Korean).complete);
         assert!(!part.exists() && !f.root.join("c.txt").exists());
         // A whole copy keeps only its own name.
         let out = run(&f, &c);

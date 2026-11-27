@@ -6,7 +6,8 @@ use crate::ai_connection::{
     ThinkingOff,
 };
 use crate::ai_runtime::{LocalModelLine, ModelInstallerHub};
-use crate::config::{AppConfig, ConnectionPreset, FeatureRoute, KeyStatus};
+use crate::config::{AppConfig, ConnectionPreset, FeatureRoute, KeyStatus, Language};
+use crate::i18n::I18n;
 use crate::llm::installer;
 use crate::llm::manifest::Feature;
 use crate::ui_kit::{self, Segment, Tone};
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 struct RunningTest {
     rx: mpsc::Receiver<TestReport>,
     settings: TestedSettings,
-    is_ko: bool,
+    lang: Language,
 }
 
 /// Every setting of a connection a test result depends on: what a request to it is
@@ -79,24 +80,20 @@ impl AiSettingsWindow {
     /// Only called when the user presses the test button: nothing tests a connection
     /// on its own, and a test sends only a fixed sample (never user data) and is never
     /// recorded as consent.
-    pub fn start_test(&mut self, cfg: &AppConfig, id: &str, is_ko: bool) {
+    pub fn start_test(&mut self, cfg: &AppConfig, id: &str, lang: Language) {
         let (Some(target), Some(settings)) =
             (cfg.ai.connection_target(id), TestedSettings::of(cfg, id))
         else {
             return;
         };
-        if let Some(problem) = crate::ai_connection::base_url_problem(&target.base_url, is_ko) {
+        if let Some(problem) = crate::ai_connection::base_url_problem(&target.base_url, lang) {
             self.notice = Some(problem);
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let started = RunningTest {
-            rx,
-            settings,
-            is_ko,
-        };
+        let started = RunningTest { rx, settings, lang };
         std::thread::spawn(move || {
-            let _ = tx.send(test_connection(&OpenAiCompatClient::new(target), is_ko));
+            let _ = tx.send(test_connection(&OpenAiCompatClient::new(target), lang));
         });
         self.running.insert(id.to_string(), started);
     }
@@ -118,13 +115,18 @@ impl AiSettingsWindow {
             };
             if TestedSettings::of(cfg, &id).as_ref() != Some(&started.settings) {
                 self.reports.remove(&id);
-                self.status = Some(if started.is_ko {
-                    "시험하는 동안 연결 설정(URL, 모델, 키 등)이 바뀌어 그 결과는 버렸습니다. 다시 시험하세요."
-                        .to_string()
-                } else {
-                    "The connection settings (URL, model, key, ...) changed during the test, so its result was discarded. Test again."
-                        .to_string()
-                });
+                self.status = Some(
+                    I18n::new(started.lang)
+                        .pick([
+                            "시험하는 동안 연결 설정(URL, 모델, 키 등)이 바뀌어 그 결과는 버렸습니다. 다시 시험하세요.",
+                            "The connection settings (URL, model, key, ...) changed during the test, so its result was discarded. Test again.",
+                            "試験中に接続設定（URL、モデル、キーなど）が変わったため、その結果は破棄しました。もう一度試験してください。",
+                            "测试期间连接设置（URL、模型、密钥等）已更改，因此该结果已丢弃。请重新测试。",
+                            "La configuración de la conexión (URL, modelo, clave, …) cambió durante la prueba, así que el resultado se descartó. Pruebe de nuevo.",
+                            "Die Verbindungseinstellungen (URL, Modell, Schlüssel, …) haben sich während des Tests geändert, daher wurde das Ergebnis verworfen. Testen Sie erneut.",
+                        ])
+                        .to_string(),
+                );
                 continue;
             }
             if let Some(conn) = cfg.ai.connection_mut(&id) {
@@ -149,23 +151,27 @@ impl AiSettingsWindow {
         cfg: &mut AppConfig,
         health: &ConnectionHealth,
         hub: &mut ModelInstallerHub,
-        is_ko: bool,
+        lang: Language,
         inert: bool,
     ) {
         if !self.open {
             return;
         }
+        let i18n = I18n::new(lang);
         self.unsaved |= self.poll_tests(cfg, health);
         if !self.running.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         let mut open = self.open;
         let mut save = false;
-        egui::Window::new(if is_ko {
-            "AI 연결 설정"
-        } else {
-            "AI Connection Settings"
-        })
+        egui::Window::new(i18n.pick([
+            "AI 연결 설정",
+            "AI Connection Settings",
+            "AI 接続設定",
+            "AI 连接设置",
+            "Ajustes de conexión de AI",
+            "AI-Verbindungseinstellungen",
+        ]))
         .open(&mut open)
         .default_width(960.0)
         .enabled(!inert)
@@ -177,8 +183,8 @@ impl AiSettingsWindow {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.columns(2, |cols| {
-                        self.unsaved |= self.features_ui(&mut cols[0], cfg, hub, is_ko);
-                        self.unsaved |= self.connections_ui(&mut cols[1], cfg, health, is_ko);
+                        self.unsaved |= self.features_ui(&mut cols[0], cfg, hub, lang);
+                        self.unsaved |= self.connections_ui(&mut cols[1], cfg, health, lang);
                     });
                 });
             ui.add_space(8.0);
@@ -186,26 +192,36 @@ impl AiSettingsWindow {
             ui.horizontal(|ui| {
                 ui_kit::hint(
                     ui,
-                    if is_ko {
-                        "API 키는 설정 파일에 남기지 않습니다"
-                    } else {
-                        "API keys are never written to the settings file"
-                    },
+                    i18n.pick([
+                        "API 키는 설정 파일에 남기지 않습니다",
+                        "API keys are never written to the settings file",
+                        "API キーは設定ファイルには残しません",
+                        "API 密钥不会留在设置文件中",
+                        "Las claves de API nunca se escriben en el archivo de ajustes",
+                        "API-Schlüssel werden nie in die Einstellungsdatei geschrieben",
+                    ]),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui_kit::primary_button(ui, true, if is_ko { "저장" } else { "Save" })
-                        .clicked()
+                    if ui_kit::primary_button(
+                        ui,
+                        true,
+                        i18n.pick(["저장", "Save", "保存", "保存", "Guardar", "Speichern"]),
+                    )
+                    .clicked()
                     {
                         save = true;
                     }
                     if self.unsaved {
                         ui_kit::hint(
                             ui,
-                            if is_ko {
-                                "저장 안 된 변경이 있습니다 (창을 닫으면 저장)"
-                            } else {
-                                "Unsaved changes (saved when the window closes)"
-                            },
+                            i18n.pick([
+                                "저장 안 된 변경이 있습니다 (창을 닫으면 저장)",
+                                "Unsaved changes (saved when the window closes)",
+                                "未保存の変更があります（ウィンドウを閉じると保存されます）",
+                                "有未保存的更改（关闭窗口时会保存）",
+                                "Hay cambios sin guardar (se guardan al cerrar la ventana)",
+                                "Es gibt ungespeicherte Änderungen (werden beim Schließen des Fensters gespeichert)",
+                            ]),
                         );
                     } else if let Some(s) = &self.status {
                         ui_kit::hint(ui, s.as_str());
@@ -218,11 +234,14 @@ impl AiSettingsWindow {
             self.status = Some(match cfg.save() {
                 Ok(()) => {
                     self.unsaved = false;
-                    (if is_ko {
-                        "저장했습니다."
-                    } else {
-                        "Saved."
-                    })
+                    i18n.pick([
+                        "저장했습니다.",
+                        "Saved.",
+                        "保存しました。",
+                        "已保存。",
+                        "Guardado.",
+                        "Gespeichert.",
+                    ])
                     .to_string()
                 }
                 Err(e) => e,
@@ -237,17 +256,28 @@ impl AiSettingsWindow {
         ui: &mut egui::Ui,
         cfg: &mut AppConfig,
         hub: &mut ModelInstallerHub,
-        is_ko: bool,
+        lang: Language,
     ) -> bool {
         let mut changed = false;
+        let i18n = I18n::new(lang);
         ui_kit::title(
             ui,
-            if is_ko { "AI 기능" } else { "AI features" },
-            Some(if is_ko {
-                "기능마다 끔, 로컬 모델, 외부 연결 중 하나를 고릅니다. 새로 설치하면 모두 꺼진 상태로 시작합니다."
-            } else {
-                "Pick off, the local model or a connection for each feature. A new install starts with all of them off."
-            }),
+            i18n.pick([
+                "AI 기능",
+                "AI features",
+                "AI 機能",
+                "AI 功能",
+                "Funciones de AI",
+                "AI-Funktionen",
+            ]),
+            Some(i18n.pick([
+                "기능마다 끔, 로컬 모델, 외부 연결 중 하나를 고릅니다. 새로 설치하면 모두 꺼진 상태로 시작합니다.",
+                "Pick off, the local model or a connection for each feature. A new install starts with all of them off.",
+                "機能ごとに、オフ、ローカルモデル、外部接続のいずれかを選びます。新規インストールでは、すべてオフの状態で始まります。",
+                "为每个功能选择关闭、本地模型或外部连接之一。全新安装时，全部从关闭状态开始。",
+                "Elija desactivado, el modelo local o una conexión para cada función. Una instalación nueva empieza con todas desactivadas.",
+                "Wählen Sie für jede Funktion Aus, das lokale Modell oder eine Verbindung. Eine Neuinstallation startet mit allen ausgeschaltet.",
+            ])),
         );
         ui.add_space(8.0);
         ui_kit::card(ui, |ui| {
@@ -255,7 +285,7 @@ impl AiSettingsWindow {
                 if i > 0 {
                     ui.separator();
                 }
-                changed |= self.feature_row(ui, cfg, hub, feature, is_ko);
+                changed |= self.feature_row(ui, cfg, hub, feature, lang);
             }
         });
         ui.add_space(8.0);
@@ -263,40 +293,52 @@ impl AiSettingsWindow {
             changed |= ui
                 .checkbox(
                     &mut cfg.ai.block_outside_workspace,
-                    if is_ko {
-                        "현재 작업 폴더 밖의 경로는 AI가 다루지 않기"
-                    } else {
-                        "Keep the AI to paths inside the active folder"
-                    },
+                    i18n.pick([
+                        "현재 작업 폴더 밖의 경로는 AI가 다루지 않기",
+                        "Keep the AI to paths inside the active folder",
+                        "現在の作業フォルダー外のパスは AI に扱わせない",
+                        "不让 AI 处理当前工作文件夹之外的路径",
+                        "Impedir que la AI trate rutas fuera de la carpeta de trabajo actual",
+                        "Die AI von Pfaden außerhalb des aktiven Ordners fernhalten",
+                    ]),
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut cfg.ai.script_execution_experimental,
-                    if is_ko {
-                        "🧪 승인한 스크립트 실행 (실험 기능)"
-                    } else {
-                        "🧪 Run approved scripts (experimental)"
-                    },
+                    i18n.pick([
+                        "🧪 승인한 스크립트 실행 (실험 기능)",
+                        "🧪 Run approved scripts (experimental)",
+                        "🧪 承認したスクリプトを実行（実験機能）",
+                        "🧪 运行已批准的脚本（实验功能）",
+                        "🧪 Ejecutar scripts aprobados (experimental)",
+                        "🧪 Genehmigte Skripte ausführen (experimentell)",
+                    ]),
                 )
                 .changed();
             ui.label(
-                egui::RichText::new(if is_ko {
-                    "끄면 AI가 JSON 작업 계획(폴더 만들기·이동·이름 바꾸기·복사·휴지통)을 쓰고 앱이 직접 실행합니다. 켜면 스크립트를 씁니다."
-                } else {
-                    "Off: the AI writes a JSON plan (make folder, move, rename, copy, trash) that the app runs itself. On: it writes scripts."
-                })
+                egui::RichText::new(i18n.pick([
+                    "끄면 AI가 JSON 작업 계획(폴더 만들기·이동·이름 바꾸기·복사·휴지통)을 쓰고 앱이 직접 실행합니다. 켜면 스크립트를 씁니다.",
+                    "Off: the AI writes a JSON plan (make folder, move, rename, copy, trash) that the app runs itself. On: it writes scripts.",
+                    "オフのとき、AI は JSON の作業計画（フォルダー作成・移動・名前変更・コピー・ごみ箱）を書き、アプリがそれを直接実行します。オンのときはスクリプトを書きます。",
+                    "关闭时，AI 会编写 JSON 作业计划（新建文件夹、移动、重命名、复制、回收站），由应用自行执行。开启时则编写脚本。",
+                    "Desactivado: la AI escribe un plan JSON (crear carpeta, mover, renombrar, copiar, papelera) que la aplicación ejecuta. Activado: escribe scripts.",
+                    "Aus: Die AI schreibt einen JSON-Plan (Ordner erstellen, verschieben, umbenennen, kopieren, Papierkorb), den die App selbst ausführt. An: Sie schreibt Skripte.",
+                ]))
                 .small()
                 .weak(),
             );
             // Until runs are put in a Windows job object, `taskkill /T` can miss
             // processes a script started detached.
             ui.label(
-                egui::RichText::new(if is_ko {
-                    "Windows에서는 중지하거나 시간 제한에 걸린 뒤에도 스크립트가 시작한 하위 프로세스가 남을 수 있습니다."
-                } else {
-                    "On Windows, processes a script started may keep running after it is stopped or times out."
-                })
+                egui::RichText::new(i18n.pick([
+                    "Windows에서는 중지하거나 시간 제한에 걸린 뒤에도 스크립트가 시작한 하위 프로세스가 남을 수 있습니다.",
+                    "On Windows, processes a script started may keep running after it is stopped or times out.",
+                    "Windows では、停止したり制限時間に達したあとでも、スクリプトが起動した子プロセスが残ることがあります。",
+                    "在 Windows 上，即使已停止或已超时，脚本启动的子进程仍可能继续运行。",
+                    "En Windows, los procesos que inició un script pueden seguir en ejecución después de detenerlo o de que se agote el tiempo.",
+                    "Unter Windows können Prozesse, die ein Skript gestartet hat, weiterlaufen, nachdem es angehalten wurde oder die Zeit abgelaufen ist.",
+                ]))
                 .small()
                 .weak(),
             );
@@ -310,7 +352,7 @@ impl AiSettingsWindow {
         cfg: &mut AppConfig,
         hub: &mut ModelInstallerHub,
         feature: AiFeature,
-        is_ko: bool,
+        lang: Language,
     ) -> bool {
         let mut changed = false;
         let i18n = crate::i18n::I18n::new(cfg.language);
@@ -320,18 +362,18 @@ impl AiSettingsWindow {
             .ai
             .connections
             .iter()
-            .filter(|c| feature.supported_by(&c.caps, is_ko).is_ok())
+            .filter(|c| feature.supported_by(&c.caps, lang).is_ok())
             .map(|c| c.id.clone())
             .collect();
         ui.horizontal(|ui| {
-            ui.strong(feature.label(is_ko));
+            ui.strong(feature.label(lang));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Right to left: the last segment is added first.
                 let mut segments = route_segments(
                     feature,
                     cfg.ai.connections.is_empty(),
                     usable.is_empty(),
-                    is_ko,
+                    lang,
                 );
                 if feature == AiFeature::Embed {
                     for s in segments
@@ -365,52 +407,64 @@ impl AiSettingsWindow {
         let local = local_feature(feature).map(|f| (f, hub.local_model_line(f)));
         ui.horizontal_wrapped(|ui| match (&current, &local) {
             (FeatureRoute::External(id), _) => {
-                changed |= connection_combo(ui, cfg, feature, id, is_ko);
+                changed |= connection_combo(ui, cfg, feature, id, lang);
                 if let Some((_, line)) = &local {
+                    let chip = line.chip(lang).1;
+                    let size = installer::gb(line.size);
                     ui_kit::hint(
                         ui,
-                        if is_ko {
-                            format!(
-                                "로컬 모델: {} (약 {})",
-                                line.chip(true).1,
-                                installer::gb(line.size)
-                            )
-                        } else {
-                            format!(
-                                "Local model: {} (about {})",
-                                line.chip(false).1,
-                                installer::gb(line.size)
-                            )
+                        match lang {
+                            Language::Korean => format!("로컬 모델: {} (약 {})", chip, size),
+                            Language::English => format!("Local model: {} (about {})", chip, size),
+                            Language::Japanese => format!("ローカルモデル: {}（約 {}）", chip, size),
+                            Language::ChineseSimplified => {
+                                format!("本地模型：{}（约 {}）", chip, size)
+                            }
+                            Language::Spanish => format!("Modelo local: {} (unos {})", chip, size),
+                            Language::German => format!("Lokales Modell: {} (etwa {})", chip, size),
                         },
                     );
                 }
             }
             (_, Some((f, line))) => {
-                let (tone, text) = line.chip(is_ko);
+                let (tone, text) = line.chip(lang);
                 ui_kit::chip(ui, text, tone);
-                ui_kit::hint(ui, line.detail(is_ko));
-                if line.can_install() && ui.link(if is_ko { "설치…" } else { "Install…" }).clicked()
+                ui_kit::hint(ui, line.detail(lang));
+                if line.can_install()
+                    && ui
+                        .link(I18n::new(lang).pick([
+                            "설치…",
+                            "Install…",
+                            "インストール…",
+                            "安装…",
+                            "Instalar…",
+                            "Installieren…",
+                        ]))
+                        .clicked()
                 {
                     hub.ask_install(*f);
                 }
-                if let Some(hint) = local_first_hint(feature, &current, line, is_ko) {
+                if let Some(hint) = local_first_hint(feature, &current, line, lang) {
                     ui_kit::hint(ui, hint);
                 }
             }
             (_, None) => {
                 ui_kit::hint(
                     ui,
-                    if is_ko {
-                        "이 기능은 아직 앱에 없습니다. 생기면 여기서 켤 수 있습니다."
-                    } else {
-                        "This feature is not in the app yet. It can be turned on here once it is."
-                    },
+                    I18n::new(lang).pick([
+                        "이 기능은 아직 앱에 없습니다. 생기면 여기서 켤 수 있습니다.",
+                        "This feature is not in the app yet. It can be turned on here once it is.",
+                        "この機能はまだアプリにありません。追加されたら、ここでオンにできます。",
+                        "此功能尚未加入应用。加入之后可以在这里开启。",
+                        "Esta función aún no está en la aplicación. Cuando lo esté, podrá activarse aquí.",
+                        "Diese Funktion ist noch nicht in der App. Sobald sie vorhanden ist, kann sie hier eingeschaltet werden.",
+                    ]),
                 );
             }
         });
         let note = match current {
-            FeatureRoute::Off => off_note(feature, is_ko),
-            FeatureRoute::Local => local_note(feature, is_ko),
+            FeatureRoute::Off => off_note(feature, lang),
+            FeatureRoute::Local => local_note(feature, lang),
             FeatureRoute::External(_) => None,
         };
         if let Some(note) = note {
@@ -426,29 +480,51 @@ impl AiSettingsWindow {
         ui: &mut egui::Ui,
         cfg: &mut AppConfig,
         health: &ConnectionHealth,
-        is_ko: bool,
+        lang: Language,
     ) -> bool {
         let mut changed = false;
+        let i18n = I18n::new(lang);
         ui.horizontal(|ui| {
-            ui_kit::title(ui, if is_ko { "연결" } else { "Connections" }, None);
+            ui_kit::title(
+                ui,
+                i18n.pick([
+                    "연결",
+                    "Connections",
+                    "接続",
+                    "连接",
+                    "Conexiones",
+                    "Verbindungen",
+                ]),
+                None,
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let preset = *self.add_preset.get_or_insert(ConnectionPreset::Ollama);
                 if ui
-                    .button(if is_ko {
-                        "+ 연결 추가"
-                    } else {
-                        "+ Add connection"
-                    })
+                    .button(i18n.pick([
+                        "+ 연결 추가",
+                        "+ Add connection",
+                        "+ 接続を追加",
+                        "+ 添加连接",
+                        "+ Añadir conexión",
+                        "+ Verbindung hinzufügen",
+                    ]))
                     .clicked()
                 {
-                    if let Some(notice) = add_connection(cfg, preset, is_ko) {
+                    if let Some(notice) = add_connection(cfg, preset, lang) {
                         self.notice = Some(notice);
                     }
                     self.selected = cfg.ai.connections.last().map(|c| c.id.clone());
                     changed = true;
                 }
                 let preset = self.add_preset.get_or_insert(ConnectionPreset::Ollama);
-                let preset_name = if is_ko { "프리셋" } else { "Preset" };
+                let preset_name = i18n.pick([
+                    "프리셋",
+                    "Preset",
+                    "プリセット",
+                    "预设",
+                    "Preajuste",
+                    "Voreinstellung",
+                ]);
                 let preset_box = egui::ComboBox::from_id_salt("ai_add_preset")
                     .selected_text(preset.label())
                     .show_ui(ui, |ui| {
@@ -461,14 +537,17 @@ impl AiSettingsWindow {
         });
         ui_kit::hint(
             ui,
-            if is_ko {
-                "OpenAI 호환 주소라면 Ollama, LM Studio, llama-server, 클라우드 서비스를 모두 쓸 수 있습니다."
-            } else {
-                "Any OpenAI-compatible address works: Ollama, LM Studio, llama-server or a cloud service."
-            },
+            i18n.pick([
+                "OpenAI 호환 주소라면 Ollama, LM Studio, llama-server, 클라우드 서비스를 모두 쓸 수 있습니다.",
+                "Any OpenAI-compatible address works: Ollama, LM Studio, llama-server or a cloud service.",
+                "OpenAI 互換のアドレスであれば、Ollama、LM Studio、llama-server、クラウドサービスのどれでも使えます。",
+                "只要是与 OpenAI 兼容的地址，Ollama、LM Studio、llama-server 和云服务都可以使用。",
+                "Cualquier dirección compatible con OpenAI sirve: Ollama, LM Studio, llama-server o un servicio en la nube.",
+                "Jede mit OpenAI kompatible Adresse funktioniert: Ollama, LM Studio, llama-server oder ein Cloud-Dienst.",
+            ]),
         );
         ui.add_space(8.0);
-        changed |= parked_key_offer_ui(ui, cfg, is_ko);
+        changed |= parked_key_offer_ui(ui, cfg, lang);
 
         let ids: Vec<String> = cfg.ai.connections.iter().map(|c| c.id.clone()).collect();
         if !self.selected.as_ref().is_some_and(|s| ids.contains(s)) {
@@ -478,11 +557,14 @@ impl AiSettingsWindow {
             ui_kit::card(ui, |ui| {
                 ui_kit::hint(
                     ui,
-                    if is_ko {
-                        "연결이 없습니다. 위에서 종류를 고르고 [+ 연결 추가]를 누르세요."
-                    } else {
-                        "No connections yet. Pick a kind above and press [+ Add connection]."
-                    },
+                    i18n.pick([
+                        "연결이 없습니다. 위에서 종류를 고르고 [+ 연결 추가]를 누르세요.",
+                        "No connections yet. Pick a kind above and press [+ Add connection].",
+                        "接続がありません。上で種類を選び、[+ 接続を追加] を押してください。",
+                        "还没有连接。请在上方选择类型，然后按 [+ 添加连接]。",
+                        "Aún no hay conexiones. Elija un tipo arriba y pulse [+ Añadir conexión].",
+                        "Noch keine Verbindungen. Wählen Sie oben eine Art und drücken Sie [+ Verbindung hinzufügen].",
+                    ]),
                 );
             });
             return changed;
@@ -495,7 +577,7 @@ impl AiSettingsWindow {
                     continue;
                 };
                 let on = self.selected.as_deref() == Some(id.as_str());
-                let chips = connection_chips(conn, cfg.ai.key_status(id), health, is_ko);
+                let chips = connection_chips(conn, cfg.ai.key_status(id), health, lang);
                 if connection_row(ui, on, &conn.name, &conn.base_url, &chips).clicked() {
                     self.selected = Some(id.clone());
                 }
@@ -504,32 +586,38 @@ impl AiSettingsWindow {
                 return;
             };
             ui.separator();
-            changed |= self.editor_ui(ui, cfg, health, &id, &mut test, &mut remove, is_ko);
+            changed |= self.editor_ui(ui, cfg, health, &id, &mut test, &mut remove, lang);
         });
         if let Some(report) = self.selected.as_ref().and_then(|id| self.reports.get(id)) {
             ui.add_space(8.0);
             ui_kit::card(ui, |ui| {
-                ui.strong(if is_ko {
-                    "연결 시험 결과"
-                } else {
-                    "Connection test results"
-                });
-                report_ui(ui, report, is_ko);
+                ui.strong(i18n.pick([
+                    "연결 시험 결과",
+                    "Connection test results",
+                    "接続試験の結果",
+                    "连接测试结果",
+                    "Resultados de la prueba de conexión",
+                    "Ergebnisse des Verbindungstests",
+                ]));
+                report_ui(ui, report, lang);
             });
         }
 
         if let Some(id) = test {
-            self.start_test(cfg, &id, is_ko);
+            self.start_test(cfg, &id, lang);
         }
         if let Some(id) = remove {
             self.reports.remove(&id);
             self.running.remove(&id);
             health.reconnect(&id);
             if let Err(e) = cfg.remove_connection(&id) {
-                self.status = Some(if is_ko {
-                    format!("연결은 지웠지만 키 저장소의 키는 지우지 못했습니다(다음 실행 때 다시 지웁니다): {}", e)
-                } else {
-                    format!("Removed, but the stored key could not be deleted (retried on the next start): {}", e)
+                self.status = Some(match lang {
+                    Language::Korean => format!("연결은 지웠지만 키 저장소의 키는 지우지 못했습니다(다음 실행 때 다시 지웁니다): {}", e),
+                    Language::English => format!("Removed, but the stored key could not be deleted (retried on the next start): {}", e),
+                    Language::Japanese => format!("接続は削除しましたが、キー保管場所のキーは削除できませんでした（次回の起動時に再試行します）: {}", e),
+                    Language::ChineseSimplified => format!("连接已删除，但未能删除密钥库中的密钥（下次启动时会重试）：{}", e),
+                    Language::Spanish => format!("Se eliminó, pero no se pudo borrar la clave almacenada (se reintentará en el próximo inicio): {}", e),
+                    Language::German => format!("Entfernt, aber der gespeicherte Schlüssel konnte nicht gelöscht werden (wird beim nächsten Start erneut versucht): {}", e),
                 });
             }
             self.selected = None;
@@ -547,10 +635,11 @@ impl AiSettingsWindow {
         id: &str,
         test: &mut Option<String>,
         remove: &mut Option<String>,
-        is_ko: bool,
+        lang: Language,
     ) -> bool {
         let mut changed = false;
-        let key_notice = cfg.ai.key_notice_for(id, is_ko);
+        let i18n = I18n::new(lang);
+        let key_notice = cfg.ai.key_notice_for(id, lang);
         let Some(conn) = cfg.ai.connection(id).cloned() else {
             return false;
         };
@@ -564,16 +653,30 @@ impl AiSettingsWindow {
             .num_columns(2)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label(if is_ko { "프리셋" } else { "Preset" });
+                ui.label(i18n.pick([
+                    "프리셋",
+                    "Preset",
+                    "プリセット",
+                    "预设",
+                    "Preajuste",
+                    "Voreinstellung",
+                ]));
                 ui.label(c.preset.label());
                 ui.end_row();
-                let name = if is_ko { "이름" } else { "Name" };
+                let name = i18n.pick(["이름", "Name", "名前", "名称", "Nombre", "Name"]);
                 let name_label = ui.label(name);
                 changed |=
                     ui_kit::labelled_by(ui.text_edit_singleline(&mut c.name), name_label.id, name)
                         .changed();
                 ui.end_row();
-                let address = if is_ko { "주소" } else { "Address" };
+                let address = i18n.pick([
+                    "주소",
+                    "Address",
+                    "アドレス",
+                    "地址",
+                    "Dirección",
+                    "Adresse",
+                ]);
                 let address_label = ui.label(address);
                 changed |= ui_kit::labelled_by(
                     ui.add(
@@ -586,7 +689,14 @@ impl AiSettingsWindow {
                 )
                 .changed();
                 ui.end_row();
-                let model_name = if is_ko { "모델 이름" } else { "Model" };
+                let model_name = i18n.pick([
+                    "모델 이름",
+                    "Model",
+                    "モデル名",
+                    "模型名称",
+                    "Modelo",
+                    "Modell",
+                ]);
                 let model_label = ui.label(model_name);
                 ui.horizontal(|ui| {
                     changed |= ui_kit::labelled_by(
@@ -610,11 +720,14 @@ impl AiSettingsWindow {
                     }
                 });
                 ui.end_row();
-                let timeout = if is_ko {
-                    "시간 제한(초)"
-                } else {
-                    "Timeout (s)"
-                };
+                let timeout = i18n.pick([
+                    "시간 제한(초)",
+                    "Timeout (s)",
+                    "時間制限（秒）",
+                    "超时（秒）",
+                    "Tiempo límite (s)",
+                    "Zeitlimit (s)",
+                ]);
                 let timeout_label = ui.label(timeout);
                 changed |= ui_kit::labelled_by(
                     ui.add(egui::DragValue::new(&mut c.timeout_secs).range(5..=600)),
@@ -623,14 +736,17 @@ impl AiSettingsWindow {
                 )
                 .changed();
                 ui.end_row();
-                let thinking = if is_ko {
-                    "생각 끄기"
-                } else {
-                    "Thinking off"
-                };
+                let thinking = i18n.pick([
+                    "생각 끄기",
+                    "Thinking off",
+                    "思考オフ",
+                    "关闭思考",
+                    "Sin pensamiento",
+                    "Denken aus",
+                ]);
                 let thinking_label_widget = ui.label(thinking);
                 let thinking_box = egui::ComboBox::from_id_salt(("ai_thinking", id))
-                    .selected_text(thinking_label(c.thinking_off, is_ko))
+                    .selected_text(thinking_label(c.thinking_off, lang))
                     .show_ui(ui, |ui| {
                         for t in [
                             ThinkingOff::None,
@@ -638,7 +754,7 @@ impl AiSettingsWindow {
                             ThinkingOff::ChatTemplateKwargs,
                         ] {
                             changed |= ui
-                                .selectable_value(&mut c.thinking_off, t, thinking_label(t, is_ko))
+                                .selectable_value(&mut c.thinking_off, t, thinking_label(t, lang))
                                 .changed();
                         }
                     });
@@ -646,42 +762,75 @@ impl AiSettingsWindow {
                     ui_kit::labelled_by(thinking_box.response, thinking_label_widget.id, thinking);
                 ui.end_row();
             });
-        if let Some(problem) = crate::ai_connection::base_url_problem(&c.base_url, is_ko) {
+        if let Some(problem) = crate::ai_connection::base_url_problem(&c.base_url, lang) {
             ui_kit::toned(ui, problem, Tone::Danger);
         } else if c.is_external() {
             ui_kit::hint(
                 ui,
-                if is_ko {
-                    "이 PC 밖의 주소는(LAN 주소도) 외부 연결로 다룹니다. 처음 보낼 때 무엇을 보내는지 먼저 보여 줍니다."
-                } else {
-                    "Any address off this PC (LAN too) is treated as external. The first send shows what is sent."
-                },
+                i18n.pick([
+                    "이 PC 밖의 주소는(LAN 주소도) 외부 연결로 다룹니다. 처음 보낼 때 무엇을 보내는지 먼저 보여 줍니다.",
+                    "Any address off this PC (LAN too) is treated as external. The first send shows what is sent.",
+                    "この PC の外のアドレス（LAN アドレスも含む）は外部接続として扱います。最初に送信するとき、何を送るかを先に表示します。",
+                    "此电脑之外的地址（包括局域网地址）都按外部连接处理。首次发送时会先显示发送的内容。",
+                    "Cualquier dirección fuera de este PC (también la LAN) se trata como externa. El primer envío muestra qué se envía.",
+                    "Jede Adresse außerhalb dieses PCs (auch im LAN) wird als extern behandelt. Beim ersten Senden wird angezeigt, was gesendet wird.",
+                ]),
             );
         } else {
             ui_kit::hint(
                 ui,
-                if is_ko {
-                    "내 PC의 서버라도 그 서버가 클라우드로 다시 보낼 수 있습니다."
-                } else {
-                    "A server on this PC may still forward requests to a cloud service."
-                },
+                i18n.pick([
+                    "내 PC의 서버라도 그 서버가 클라우드로 다시 보낼 수 있습니다.",
+                    "A server on this PC may still forward requests to a cloud service.",
+                    "自分の PC 上のサーバーでも、そのサーバーがリクエストをクラウドへ転送することがあります。",
+                    "即使是本机上的服务器，也可能把请求再转发到云服务。",
+                    "Un servidor en este PC aún puede reenviar las solicitudes a un servicio en la nube.",
+                    "Ein Server auf diesem PC kann Anfragen trotzdem an einen Cloud-Dienst weiterleiten.",
+                ]),
             );
         }
-        if let Some(note) = c.preset.note(is_ko) {
+        if let Some(note) = c.preset.note(lang) {
             ui_kit::hint(ui, note);
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(if is_ko { "기능:" } else { "Features:" });
+            ui.label(i18n.pick([
+                "기능:",
+                "Features:",
+                "機能:",
+                "功能：",
+                "Funciones:",
+                "Funktionen:",
+            ]));
             changed |= ui
-                .checkbox(&mut c.caps.chat, if is_ko { "대화" } else { "Chat" })
+                .checkbox(
+                    &mut c.caps.chat,
+                    i18n.pick([
+                        "대화",
+                        "Chat",
+                        "会話",
+                        "对话",
+                        "Conversación",
+                        "Unterhaltung",
+                    ]),
+                )
                 .changed();
             changed |= ui
-                .checkbox(&mut c.caps.vision, if is_ko { "이미지" } else { "Images" })
+                .checkbox(
+                    &mut c.caps.vision,
+                    i18n.pick(["이미지", "Images", "画像", "图像", "Imágenes", "Bilder"]),
+                )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut c.caps.embeddings,
-                    if is_ko { "임베딩" } else { "Embeddings" },
+                    i18n.pick([
+                        "임베딩",
+                        "Embeddings",
+                        "埋め込み",
+                        "嵌入",
+                        "Incrustaciones",
+                        "Einbettungen",
+                    ]),
                 )
                 .changed();
             changed |= ui.checkbox(&mut c.caps.systemone, "/systemone").changed();
@@ -690,53 +839,66 @@ impl AiSettingsWindow {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label(if is_ko {
-                "보내기 동의:"
-            } else {
-                "Agreed to send:"
-            });
-            if crate::ai_connection::base_url_problem(&c.base_url, is_ko).is_some() {
+            ui.label(i18n.pick([
+                "보내기 동의:",
+                "Agreed to send:",
+                "送信の同意:",
+                "发送同意：",
+                "Aceptado el envío:",
+                "Senden zugestimmt:",
+            ]));
+            if crate::ai_connection::base_url_problem(&c.base_url, lang).is_some() {
                 ui_kit::hint(
                     ui,
-                    if is_ko {
-                        "주소를 고친 뒤에 묻습니다"
-                    } else {
-                        "asked after the address is fixed"
-                    },
+                    i18n.pick([
+                        "주소를 고친 뒤에 묻습니다",
+                        "asked after the address is fixed",
+                        "アドレスを直してから尋ねます",
+                        "地址修正后再询问",
+                        "se pregunta tras corregir la dirección",
+                        "wird gefragt, nachdem die Adresse korrigiert ist",
+                    ]),
                 );
                 return;
             }
             if !c.is_external() {
                 ui_kit::hint(
                     ui,
-                    if is_ko {
-                        "내 PC의 서버라 묻지 않습니다"
-                    } else {
-                        "not asked for a server on this PC"
-                    },
+                    i18n.pick([
+                        "내 PC의 서버라 묻지 않습니다",
+                        "not asked for a server on this PC",
+                        "自分の PC のサーバーなので尋ねません",
+                        "本机服务器，因此不询问",
+                        "no se pregunta para un servidor en este PC",
+                        "wird bei einem Server auf diesem PC nicht gefragt",
+                    ]),
                 );
                 return;
             }
             ui_kit::hint(ui, format!("({})", c.origin()));
             for f in AiFeature::ALL {
                 let mut on = c.consent_given(f);
-                let what = if is_ko {
-                    format!(
-                        "보내는 정보: {} → '{}' ({})",
-                        f.sent_fields(true),
-                        c.name,
-                        c.host()
-                    )
-                } else {
-                    format!(
-                        "Sent: {} → '{}' ({})",
-                        f.sent_fields(false),
-                        c.name,
-                        c.host()
-                    )
+                let fields = f.sent_fields(lang);
+                let what = match lang {
+                    Language::Korean => {
+                        format!("보내는 정보: {} → '{}' ({})", fields, c.name, c.host())
+                    }
+                    Language::English => format!("Sent: {} → '{}' ({})", fields, c.name, c.host()),
+                    Language::Japanese => {
+                        format!("送信する情報: {} → '{}' ({})", fields, c.name, c.host())
+                    }
+                    Language::ChineseSimplified => {
+                        format!("发送内容：{} → '{}' ({})", fields, c.name, c.host())
+                    }
+                    Language::Spanish => {
+                        format!("Se envía: {} → '{}' ({})", fields, c.name, c.host())
+                    }
+                    Language::German => {
+                        format!("Gesendet: {} → '{}' ({})", fields, c.name, c.host())
+                    }
                 };
                 if ui
-                    .checkbox(&mut on, f.label(is_ko))
+                    .checkbox(&mut on, f.label(lang))
                     .on_hover_text(&what)
                     .changed()
                 {
@@ -753,18 +915,28 @@ impl AiSettingsWindow {
                 if c.consent_outdated(f) {
                     ui_kit::hint(
                         ui,
-                        if is_ko {
-                            "보내는 정보가 바뀌어 다시 동의가 필요합니다"
-                        } else {
-                            "What is sent has changed: agree again to allow it"
-                        },
+                        i18n.pick([
+                            "보내는 정보가 바뀌어 다시 동의가 필요합니다",
+                            "What is sent has changed: agree again to allow it",
+                            "送信する情報が変わったため、許可するには再度同意が必要です",
+                            "发送的内容已更改：需重新同意才能允许",
+                            "Lo que se envía ha cambiado: acepte de nuevo para permitirlo",
+                            "Was gesendet wird, hat sich geändert: stimmen Sie erneut zu, um es zu erlauben",
+                        ]),
                     );
                 }
             }
         });
 
         ui.horizontal(|ui| {
-            let key_name = if is_ko { "API 키" } else { "API key" };
+            let key_name = i18n.pick([
+                "API 키",
+                "API key",
+                "API キー",
+                "API 密钥",
+                "Clave de API",
+                "API-Schlüssel",
+            ]);
             let key_label = ui.label(key_name);
             changed |= ui_kit::labelled_by(
                 ui.add(
@@ -772,10 +944,15 @@ impl AiSettingsWindow {
                         .password(true)
                         .hint_text(if conn.preset.needs_key() {
                             ""
-                        } else if is_ko {
-                            "필요 없으면 비워 두세요"
                         } else {
-                            "Leave empty if not needed"
+                            i18n.pick([
+                                "필요 없으면 비워 두세요",
+                                "Leave empty if not needed",
+                                "不要なら空のままにしてください",
+                                "不需要则留空",
+                                "Déjelo vacío si no es necesario",
+                                "Leer lassen, falls nicht benötigt",
+                            ])
                         }),
                 ),
                 key_label.id,
@@ -790,28 +967,42 @@ impl AiSettingsWindow {
             None => {
                 ui_kit::hint(
                     ui,
-                    if is_ko {
-                        "키를 넣으면 운영체제의 자격 증명 저장소에 저장합니다"
-                    } else {
-                        "A key is kept in the system's credential store"
-                    },
+                    i18n.pick([
+                        "키를 넣으면 운영체제의 자격 증명 저장소에 저장합니다",
+                        "A key is kept in the system's credential store",
+                        "キーを入力すると、オペレーティングシステムの資格情報ストアに保存します",
+                        "输入密钥后，会保存到操作系统的凭据存储中",
+                        "Una clave se guarda en el almacén de credenciales del sistema",
+                        "Ein Schlüssel wird im Anmeldedatenspeicher des Systems aufbewahrt",
+                    ]),
                 );
             }
         }
 
         if let Some(left) = health.disconnected_for(id, Instant::now()) {
             ui.horizontal(|ui| {
+                let secs = left.as_secs();
                 ui_kit::toned(
                     ui,
-                    if is_ko {
-                        format!("끊김 ({}초 남음)", left.as_secs())
-                    } else {
-                        format!("Disconnected ({} s left)", left.as_secs())
+                    match lang {
+                        Language::Korean => format!("끊김 ({}초 남음)", secs),
+                        Language::English => format!("Disconnected ({} s left)", secs),
+                        Language::Japanese => format!("切断（残り {} 秒）", secs),
+                        Language::ChineseSimplified => format!("已断开（剩余 {} 秒）", secs),
+                        Language::Spanish => format!("Desconectado (quedan {} s)", secs),
+                        Language::German => format!("Getrennt (noch {} s)", secs),
                     },
                     Tone::Danger,
                 );
                 if ui
-                    .button(if is_ko { "다시 연결" } else { "Reconnect" })
+                    .button(i18n.pick([
+                        "다시 연결",
+                        "Reconnect",
+                        "再接続",
+                        "重新连接",
+                        "Reconectar",
+                        "Erneut verbinden",
+                    ]))
                     .clicked()
                 {
                     health.reconnect(id);
@@ -825,11 +1016,14 @@ impl AiSettingsWindow {
             if ui
                 .add_enabled(
                     !running,
-                    egui::Button::new(if is_ko {
-                        "연결 시험"
-                    } else {
-                        "Test connection"
-                    }),
+                    egui::Button::new(i18n.pick([
+                        "연결 시험",
+                        "Test connection",
+                        "接続試験",
+                        "测试连接",
+                        "Probar conexión",
+                        "Verbindung testen",
+                    ])),
                 )
                 .clicked()
             {
@@ -839,11 +1033,14 @@ impl AiSettingsWindow {
                 ui.spinner();
             }
             if ui
-                .button(if is_ko {
-                    "연결 삭제"
-                } else {
-                    "Remove connection"
-                })
+                .button(i18n.pick([
+                    "연결 삭제",
+                    "Remove connection",
+                    "接続を削除",
+                    "删除连接",
+                    "Eliminar conexión",
+                    "Verbindung entfernen",
+                ]))
                 .clicked()
             {
                 *remove = Some(id.to_string());
@@ -851,11 +1048,14 @@ impl AiSettingsWindow {
         });
         ui_kit::hint(
             ui,
-            if is_ko {
-                "연결 시험은 정해진 시험 문장과 1×1 이미지만 보냅니다(파일 정보는 보내지 않음)."
-            } else {
-                "The test sends only a fixed test sentence and a 1×1 image (no file data)."
-            },
+            i18n.pick([
+                "연결 시험은 정해진 시험 문장과 1×1 이미지만 보냅니다(파일 정보는 보내지 않음).",
+                "The test sends only a fixed test sentence and a 1×1 image (no file data).",
+                "接続試験は、決まった試験文と 1×1 の画像だけを送ります（ファイル情報は送りません）。",
+                "连接测试只发送固定的测试句和 1×1 图像（不发送文件信息）。",
+                "La prueba envía solo una frase de prueba fija y una imagen de 1×1 (sin datos de archivos).",
+                "Der Test sendet nur einen festen Testsatz und ein 1×1-Bild (keine Dateidaten).",
+            ]),
         );
         changed
     }
@@ -896,42 +1096,62 @@ pub fn route_segments(
     feature: AiFeature,
     no_connections: bool,
     none_usable: bool,
-    is_ko: bool,
+    lang: Language,
 ) -> Vec<Segment<'static, RouteKind>> {
-    let planned = |ko: &str, en: &str| Some(if is_ko { ko } else { en }.to_string());
+    let i18n = I18n::new(lang);
+    let planned = |texts: [&'static str; 6]| Some(i18n.pick(texts).to_string());
     let local_why = None;
     let external_why = if feature == AiFeature::Embed {
-        planned(
+        planned([
             "검색은 내 PC에서만 실행됩니다",
             "Search runs on this PC only",
-        )
+            "検索はこのPCでのみ実行されます",
+            "搜索只在这台电脑上运行",
+            "La búsqueda solo se ejecuta en este equipo",
+            "Die Suche läuft nur auf diesem PC",
+        ])
     } else if no_connections {
-        planned(
+        planned([
             "먼저 오른쪽에서 연결을 추가하세요",
             "Add a connection on the right first",
-        )
+            "まず右側で接続を追加してください",
+            "请先在右侧添加连接",
+            "Añada primero una conexión a la derecha",
+            "Fügen Sie zuerst rechts eine Verbindung hinzu",
+        ])
     } else if none_usable {
-        planned(
+        planned([
             "이 기능을 지원하는 연결이 없습니다. [연결 시험]으로 다시 확인하세요.",
             "No connection supports this feature. Run [Test connection] to check again.",
-        )
+            "この機能に対応する接続がありません。[接続試験] で再度確認してください。",
+            "没有支持此功能的连接。请运行 [测试连接] 再次检查。",
+            "Ninguna conexión admite esta función. Ejecute [Probar conexión] para comprobarlo de nuevo.",
+            "Keine Verbindung unterstützt diese Funktion. Führen Sie [Verbindung testen] aus, um es erneut zu prüfen.",
+        ])
     } else {
         None
     };
     vec![
         Segment {
             value: RouteKind::External,
-            label: if is_ko { "외부 연결" } else { "Connection" },
+            label: i18n.pick([
+                "외부 연결",
+                "Connection",
+                "外部接続",
+                "外部连接",
+                "Conexión",
+                "Verbindung",
+            ]),
             disabled_why: external_why,
         },
         Segment {
             value: RouteKind::Local,
-            label: if is_ko { "로컬" } else { "Local" },
+            label: i18n.pick(["로컬", "Local", "ローカル", "本地", "Local", "Lokal"]),
             disabled_why: local_why,
         },
         Segment {
             value: RouteKind::Off,
-            label: if is_ko { "끔" } else { "Off" },
+            label: i18n.pick(["끔", "Off", "オフ", "关闭", "Desactivado", "Aus"]),
             disabled_why: None,
         },
     ]
@@ -939,24 +1159,33 @@ pub fn route_segments(
 
 /// What a feature does when it is off.
 /// What the Local route does while its model cannot answer.
-fn local_note(feature: AiFeature, is_ko: bool) -> Option<&'static str> {
-    match (feature, is_ko) {
-        (AiFeature::Classify, true) => Some("모델이 없거나 준비 중이면 규칙으로 분류합니다"),
-        (AiFeature::Classify, false) => {
-            Some("Rules classify while the model is missing or getting ready")
-        }
-        (AiFeature::Script, true) => Some(
+fn local_note(feature: AiFeature, lang: Language) -> Option<&'static str> {
+    let i18n = I18n::new(lang);
+    match feature {
+        AiFeature::Classify => Some(i18n.pick([
+            "모델이 없거나 준비 중이면 규칙으로 분류합니다",
+            "Rules classify while the model is missing or getting ready",
+            "モデルがないか準備中のときは、ルールで分類します",
+            "模型缺失或正在准备时，按规则进行分类",
+            "Las reglas clasifican mientras falta el modelo o se está preparando",
+            "Regeln klassifizieren, solange das Modell fehlt oder vorbereitet wird",
+        ])),
+        AiFeature::Script => Some(i18n.pick([
             "모델이 없거나 준비 중이면 스크립트를 만들지 않고 알려 줍니다 (규칙 템플릿으로 바꾸지 않음)",
-        ),
-        (AiFeature::Script, false) => Some(
             "While the model is missing or getting ready, no script is made and you are told (no rule template instead)",
-        ),
-        (AiFeature::Vision, true) => Some(
+            "モデルがないか準備中のときは、スクリプトを作らずにお知らせします（ルールテンプレートには切り替えません）",
+            "模型缺失或正在准备时，不会生成脚本并会告知您（不会改用规则模板）",
+            "Mientras falta el modelo o se está preparando, no se crea ningún script y se le avisa (no se sustituye por una plantilla de reglas)",
+            "Solange das Modell fehlt oder vorbereitet wird, wird kein Skript erstellt und Sie werden informiert (keine Regelvorlage stattdessen)",
+        ])),
+        AiFeature::Vision => Some(i18n.pick([
             "모델이 없거나 준비 중이면 이미지 설명·이름 추천을 하지 않고 알려 줍니다",
-        ),
-        (AiFeature::Vision, false) => Some(
             "While the model is missing or getting ready, no image is described or named and you are told",
-        ),
+            "モデルがないか準備中のときは、画像の説明や名前の提案をせずにお知らせします",
+            "模型缺失或正在准备时，不会描述图像或推荐名称，并会告知您",
+            "Mientras falta el modelo o se está preparando, no se describe ni se nombra ninguna imagen y se le avisa",
+            "Solange das Modell fehlt oder vorbereitet wird, wird kein Bild beschrieben oder benannt und Sie werden informiert",
+        ])),
         _ => None,
     }
 }
@@ -967,24 +1196,40 @@ fn local_first_hint(
     feature: AiFeature,
     route: &FeatureRoute,
     line: &LocalModelLine,
-    is_ko: bool,
+    lang: Language,
 ) -> Option<&'static str> {
     if feature != AiFeature::Script || *route != FeatureRoute::Off || !line.can_install() {
         return None;
     }
-    Some(if is_ko {
-        "권장: 로컬 설치. 스크립트를 내 PC에서 만들고 요청을 밖으로 보내지 않습니다."
-    } else {
-        "Recommended: install locally. Scripts are made on this PC and the request stays here."
-    })
+    Some(I18n::new(lang).pick([
+        "권장: 로컬 설치. 스크립트를 내 PC에서 만들고 요청을 밖으로 보내지 않습니다.",
+        "Recommended: install locally. Scripts are made on this PC and the request stays here.",
+        "推奨: ローカルにインストール。スクリプトはこの PC で作成し、リクエストは外へ送りません。",
+        "建议：在本地安装。脚本在这台电脑上生成，请求不会发送到外部。",
+        "Recomendado: instalar en local. Los scripts se crean en este PC y la solicitud no sale de aquí.",
+        "Empfohlen: lokal installieren. Skripte werden auf diesem PC erstellt und die Anfrage bleibt hier.",
+    ]))
 }
 
-fn off_note(feature: AiFeature, is_ko: bool) -> Option<&'static str> {
-    match (feature, is_ko) {
-        (AiFeature::Classify, true) => Some("모델을 쓰지 않을 때는 규칙으로 분류합니다"),
-        (AiFeature::Classify, false) => Some("Rules classify when no model is used"),
-        (AiFeature::Script, true) => Some("끄면 규칙 템플릿 스크립트를 씁니다"),
-        (AiFeature::Script, false) => Some("When off, rule template scripts are used"),
+fn off_note(feature: AiFeature, lang: Language) -> Option<&'static str> {
+    let i18n = I18n::new(lang);
+    match feature {
+        AiFeature::Classify => Some(i18n.pick([
+            "모델을 쓰지 않을 때는 규칙으로 분류합니다",
+            "Rules classify when no model is used",
+            "モデルを使わないときは、ルールで分類します",
+            "不使用模型时，按规则进行分类",
+            "Las reglas clasifican cuando no se usa ningún modelo",
+            "Regeln klassifizieren, wenn kein Modell verwendet wird",
+        ])),
+        AiFeature::Script => Some(i18n.pick([
+            "끄면 규칙 템플릿 스크립트를 씁니다",
+            "When off, rule template scripts are used",
+            "オフのときは、ルールテンプレートのスクリプトを使います",
+            "关闭时使用规则模板脚本",
+            "Cuando está desactivado, se usan scripts de plantilla de reglas",
+            "Wenn aus, werden Skripte aus Regelvorlagen verwendet",
+        ])),
         _ => None,
     }
 }
@@ -996,7 +1241,7 @@ fn connection_combo(
     cfg: &mut AppConfig,
     feature: AiFeature,
     current: &str,
-    is_ko: bool,
+    lang: Language,
 ) -> bool {
     let text = cfg
         .ai
@@ -1004,12 +1249,12 @@ fn connection_combo(
         .map(|c| c.name.clone())
         .unwrap_or_else(|| "?".to_string());
     let mut picked = None;
-    let route = egui::ComboBox::from_id_salt(("ai_route", feature.label(false)))
+    let route = egui::ComboBox::from_id_salt(("ai_route", feature.label(lang)))
         .selected_text(text)
         .width(200.0)
         .show_ui(ui, |ui| {
             for c in &cfg.ai.connections {
-                match feature.supported_by(&c.caps, is_ko) {
+                match feature.supported_by(&c.caps, lang) {
                     Ok(()) => {
                         if ui.selectable_label(c.id == current, &c.name).clicked() {
                             picked = Some(c.id.clone());
@@ -1020,16 +1265,19 @@ fn connection_combo(
                             false,
                             egui::SelectableLabel::new(false, format!("{} — {}", c.name, why)),
                         )
-                        .on_disabled_hover_text(if is_ko {
-                            "[연결 시험]으로 다시 확인하거나 기능을 직접 켜세요."
-                        } else {
-                            "Run [Test connection] or turn the feature on by hand."
-                        });
+                        .on_disabled_hover_text(I18n::new(lang).pick([
+                            "[연결 시험]으로 다시 확인하거나 기능을 직접 켜세요.",
+                            "Run [Test connection] or turn the feature on by hand.",
+                            "[接続試験] で再度確認するか、機能を手動でオンにしてください。",
+                            "请运行 [测试连接] 再次确认，或手动开启此功能。",
+                            "Ejecute [Probar conexión] o active la función manualmente.",
+                            "Führen Sie [Verbindung testen] aus oder schalten Sie die Funktion von Hand ein.",
+                        ]));
                     }
                 }
             }
         });
-    ui_kit::name_if_empty(&route.response, feature.label(is_ko));
+    ui_kit::name_if_empty(&route.response, feature.label(lang));
     match picked {
         Some(id) if id != current => {
             cfg.ai.set_route(feature, FeatureRoute::External(id));
@@ -1059,30 +1307,95 @@ pub fn connection_chips(
     conn: &crate::config::ConnectionProfile,
     key: &KeyStatus,
     health: &ConnectionHealth,
-    is_ko: bool,
+    lang: Language,
 ) -> Vec<(Tone, String)> {
     let mut chips = Vec::new();
-    let t = |ko: &str, en: &str| if is_ko { ko } else { en }.to_string();
+    let t = |texts: [&'static str; 6]| I18n::new(lang).pick(texts).to_string();
     if !conn.is_external() {
-        chips.push((Tone::Neutral, t("내 PC", "This PC")));
+        chips.push((
+            Tone::Neutral,
+            t([
+                "내 PC",
+                "This PC",
+                "この PC",
+                "本机",
+                "Este PC",
+                "Dieser PC",
+            ]),
+        ));
     } else if is_lan_host(&conn.host()) {
-        chips.push((Tone::Warning, t("외부로 취급", "Treated as external")));
+        chips.push((
+            Tone::Warning,
+            t([
+                "외부로 취급",
+                "Treated as external",
+                "外部として扱う",
+                "按外部处理",
+                "Tratado como externo",
+                "Als extern behandelt",
+            ]),
+        ));
     } else {
-        chips.push((Tone::Neutral, t("외부 전송", "External")));
+        chips.push((
+            Tone::Neutral,
+            t([
+                "외부 전송",
+                "External",
+                "外部送信",
+                "外部传输",
+                "Externo",
+                "Extern",
+            ]),
+        ));
     }
     match key {
-        KeyStatus::Stored => chips.push((Tone::Neutral, t("키 저장됨", "Key stored"))),
-        KeyStatus::FromEnv(_) => {
-            chips.push((Tone::Neutral, t("환경 변수 키", "Key from environment")))
-        }
+        KeyStatus::Stored => chips.push((
+            Tone::Neutral,
+            t([
+                "키 저장됨",
+                "Key stored",
+                "キー保存済み",
+                "密钥已保存",
+                "Clave guardada",
+                "Schlüssel gespeichert",
+            ]),
+        )),
+        KeyStatus::FromEnv(_) => chips.push((
+            Tone::Neutral,
+            t([
+                "환경 변수 키",
+                "Key from environment",
+                "環境変数のキー",
+                "环境变量密钥",
+                "Clave del entorno",
+                "Schlüssel aus der Umgebung",
+            ]),
+        )),
         KeyStatus::SessionOnly(_) => chips.push((
             Tone::Warning,
-            t("키는 이번 실행만", "Key for this run only"),
+            t([
+                "키는 이번 실행만",
+                "Key for this run only",
+                "キーは今回の実行のみ",
+                "密钥仅本次运行有效",
+                "Clave solo para esta ejecución",
+                "Schlüssel nur für diesen Lauf",
+            ]),
         )),
         _ => {}
     }
     if health.disconnected_for(&conn.id, Instant::now()).is_some() {
-        chips.push((Tone::Danger, t("끊김", "Disconnected")));
+        chips.push((
+            Tone::Danger,
+            t([
+                "끊김",
+                "Disconnected",
+                "切断",
+                "已断开",
+                "Desconectado",
+                "Getrennt",
+            ]),
+        ));
     }
     chips
 }
@@ -1134,7 +1447,7 @@ fn connection_row(
 
 /// Asks whether a key from the old settings, whose provider is not known, should be
 /// used for the connection just added. It is never attached without a yes.
-fn parked_key_offer_ui(ui: &mut egui::Ui, cfg: &mut AppConfig, is_ko: bool) -> bool {
+fn parked_key_offer_ui(ui: &mut egui::Ui, cfg: &mut AppConfig, lang: Language) -> bool {
     cfg.ai.drop_offer_for_keyed_connection();
     let Some(id) = cfg.ai.parked_key_offer.clone() else {
         return false;
@@ -1144,29 +1457,59 @@ fn parked_key_offer_ui(ui: &mut egui::Ui, cfg: &mut AppConfig, is_ko: bool) -> b
         return false;
     };
     let mut changed = false;
+    let i18n = I18n::new(lang);
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.label(if is_ko {
-            format!(
+        let name = conn.name.clone();
+        let host = conn.host();
+        ui.label(match lang {
+            Language::Korean => format!(
                 "이전 설정에 저장해 둔 API 키가 있습니다. 어느 서비스의 키인지 알 수 없습니다. 새 연결 '{}' ({})에 쓸까요?",
-                conn.name,
-                conn.host()
-            )
-        } else {
-            format!(
+                name, host
+            ),
+            Language::English => format!(
                 "There is an API key saved from the old settings, for an unknown service. Use it for the new connection '{}' ({})?",
-                conn.name,
-                conn.host()
-            )
+                name, host
+            ),
+            Language::Japanese => format!(
+                "以前の設定に保存された API キーがあります。どのサービスのキーかは分かりません。新しい接続 '{}' ({}) に使いますか？",
+                name, host
+            ),
+            Language::ChineseSimplified => format!(
+                "旧设置中保存了一个 API 密钥，无法得知它属于哪个服务。要将它用于新连接 '{}' ({}) 吗？",
+                name, host
+            ),
+            Language::Spanish => format!(
+                "Hay una clave de API guardada de los ajustes antiguos, de un servicio desconocido. ¿Usarla para la nueva conexión '{}' ({})?",
+                name, host
+            ),
+            Language::German => format!(
+                "Es gibt einen API-Schlüssel aus den alten Einstellungen für einen unbekannten Dienst. Für die neue Verbindung '{}' ({}) verwenden?",
+                name, host
+            ),
         });
         ui.horizontal(|ui| {
             if ui
-                .button(if is_ko { "이 연결에 쓰기" } else { "Use it here" })
+                .button(i18n.pick([
+                    "이 연결에 쓰기",
+                    "Use it here",
+                    "この接続に使う",
+                    "用于此连接",
+                    "Usarla aquí",
+                    "Hier verwenden",
+                ]))
                 .clicked()
             {
                 changed = cfg.adopt_parked_key(&id);
             }
             if ui
-                .button(if is_ko { "쓰지 않기" } else { "Don't use it" })
+                .button(i18n.pick([
+                    "쓰지 않기",
+                    "Don't use it",
+                    "使わない",
+                    "不使用",
+                    "No usarla",
+                    "Nicht verwenden",
+                ]))
                 .clicked()
             {
                 cfg.ai.decline_parked_key();
@@ -1182,7 +1525,7 @@ fn parked_key_offer_ui(ui: &mut egui::Ui, cfg: &mut AppConfig, is_ko: bool) -> b
 pub fn add_connection(
     cfg: &mut AppConfig,
     preset: ConnectionPreset,
-    is_ko: bool,
+    lang: Language,
 ) -> Option<String> {
     let first = cfg.ai.connections.is_empty();
     let id = cfg.ai.add_connection(preset);
@@ -1195,10 +1538,31 @@ pub fn add_connection(
         .map(|c| c.name.clone())
         .unwrap_or_default();
     cfg.ai.routes.script = FeatureRoute::External(id);
-    Some(if is_ko {
-        format!("첫 AI 연결 '{}'을(를) 스크립트 생성에 쓰도록 정했습니다. [AI 연결 설정]에서 바꿀 수 있습니다.", name)
-    } else {
-        format!("The first AI connection '{}' now writes the scripts. Change it in [AI Connection Settings].", name)
+    Some(match lang {
+        Language::Korean => format!(
+            "첫 AI 연결 '{}'을(를) 스크립트 생성에 쓰도록 정했습니다. [AI 연결 설정]에서 바꿀 수 있습니다.",
+            name
+        ),
+        Language::English => format!(
+            "The first AI connection '{}' now writes the scripts. Change it in [AI Connection Settings].",
+            name
+        ),
+        Language::Japanese => format!(
+            "最初の AI 接続 '{}' をスクリプト生成に使うように設定しました。[AI 接続設定] で変更できます。",
+            name
+        ),
+        Language::ChineseSimplified => format!(
+            "已将第一个 AI 连接 '{}' 设为用于生成脚本。可在 [AI 连接设置] 中更改。",
+            name
+        ),
+        Language::Spanish => format!(
+            "La primera conexión de AI '{}' ahora escribe los scripts. Cámbielo en [Ajustes de conexión de AI].",
+            name
+        ),
+        Language::German => format!(
+            "Die erste AI-Verbindung '{}' schreibt jetzt die Skripte. Ändern Sie das unter [AI-Verbindungseinstellungen].",
+            name
+        ),
     })
 }
 
@@ -1212,24 +1576,34 @@ pub fn apply_report(conn: &mut crate::config::ConnectionProfile, report: &TestRe
     }
 }
 
-fn thinking_label(t: ThinkingOff, is_ko: bool) -> &'static str {
-    match (t, is_ko) {
-        (ThinkingOff::None, true) => "보내지 않음",
-        (ThinkingOff::None, false) => "Not sent",
-        (ThinkingOff::ReasoningEffortNone, _) => "reasoning_effort: none",
-        (ThinkingOff::ChatTemplateKwargs, _) => "chat_template_kwargs.enable_thinking: false",
+fn thinking_label(t: ThinkingOff, lang: Language) -> &'static str {
+    match t {
+        ThinkingOff::None => I18n::new(lang).pick([
+            "보내지 않음",
+            "Not sent",
+            "送信しない",
+            "不发送",
+            "No se envía",
+            "Nicht gesendet",
+        ]),
+        // Request-body tokens, spelled the same in every language.
+        ThinkingOff::ReasoningEffortNone => "reasoning_effort: none",
+        ThinkingOff::ChatTemplateKwargs => "chat_template_kwargs.enable_thinking: false",
     }
 }
 
-fn report_ui(ui: &mut egui::Ui, report: &TestReport, is_ko: bool) {
+fn report_ui(ui: &mut egui::Ui, report: &TestReport, lang: Language) {
     if report.auth_failed {
         ui_kit::toned(
             ui,
-            if is_ko {
-                "키 확인: 서버가 API 키를 거부했습니다."
-            } else {
-                "Check the API key: the server refused it."
-            },
+            I18n::new(lang).pick([
+                "키 확인: 서버가 API 키를 거부했습니다.",
+                "Check the API key: the server refused it.",
+                "キーを確認してください: サーバーが API キーを拒否しました。",
+                "请检查 API 密钥：服务器拒绝了该密钥。",
+                "Compruebe la clave de API: el servidor la rechazó.",
+                "Prüfen Sie den API-Schlüssel: Der Server hat ihn abgelehnt.",
+            ]),
             Tone::Danger,
         );
     }
@@ -1247,7 +1621,7 @@ fn report_ui(ui: &mut egui::Ui, report: &TestReport, is_ko: bool) {
                 };
                 ui.horizontal(|ui| {
                     ui_kit::toned(ui, mark, tone);
-                    ui.label(egui::RichText::new(step.label(is_ko)).small());
+                    ui.label(egui::RichText::new(step.label(lang)).small());
                 });
                 ui_kit::hint(ui, text);
                 ui.end_row();
@@ -1279,7 +1653,7 @@ mod tests {
         }
     }
     use crate::ai_connection::TestStep;
-    use crate::config::ConnectionProfile;
+    use crate::config::{ConnectionProfile, Language};
 
     /// Probe S9c: the "use the old key" question goes away as soon as the new
     /// connection has a key of its own, and stays while it has none.
@@ -1293,7 +1667,7 @@ mod tests {
         let frame = |cfg: &mut AppConfig| {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    parked_key_offer_ui(ui, cfg, true);
+                    parked_key_offer_ui(ui, cfg, Language::Korean);
                 });
             });
         };
@@ -1313,7 +1687,7 @@ mod tests {
             RunningTest {
                 rx,
                 settings: TestedSettings::of(cfg, id).unwrap(),
-                is_ko: true,
+                lang: Language::Korean,
             },
         );
         (window, tx)
@@ -1452,7 +1826,7 @@ mod tests {
     #[test]
     fn every_feature_can_use_the_local_model() {
         for feature in AiFeature::ALL {
-            let segments = route_segments(feature, false, false, true);
+            let segments = route_segments(feature, false, false, Language::Korean);
             assert_eq!(segments.len(), 3);
             assert_eq!(why(&segments, RouteKind::Off), None);
             assert_eq!(why(&segments, RouteKind::Local), None, "{:?}", feature);
@@ -1461,25 +1835,25 @@ mod tests {
 
     #[test]
     fn the_local_note_says_what_each_feature_does_without_its_model() {
-        assert!(local_note(AiFeature::Classify, true)
+        assert!(local_note(AiFeature::Classify, Language::Korean)
             .unwrap()
             .contains("규칙으로 분류"));
-        let script = local_note(AiFeature::Script, true).unwrap();
+        let script = local_note(AiFeature::Script, Language::Korean).unwrap();
         assert!(script.contains("규칙 템플릿으로 바꾸지 않음"), "{}", script);
         assert!(!script.contains("분류"), "{}", script);
-        assert!(local_note(AiFeature::Script, false)
+        assert!(local_note(AiFeature::Script, Language::English)
             .unwrap()
             .contains("no rule template"));
-        let vision = local_note(AiFeature::Vision, true).unwrap();
+        let vision = local_note(AiFeature::Vision, Language::Korean).unwrap();
         assert!(
             vision.contains("이미지 설명·이름 추천을 하지 않고"),
             "{}",
             vision
         );
-        assert!(local_note(AiFeature::Vision, false)
+        assert!(local_note(AiFeature::Vision, Language::English)
             .unwrap()
             .contains("no image is described"));
-        assert_eq!(local_note(AiFeature::Embed, true), None);
+        assert_eq!(local_note(AiFeature::Embed, Language::Korean), None);
     }
 
     #[test]
@@ -1493,15 +1867,17 @@ mod tests {
         };
         let missing = line(FeatureStatus::NotInstalled);
         let off = FeatureRoute::Off;
-        let hint = local_first_hint(AiFeature::Script, &off, &missing, true).unwrap();
+        let hint = local_first_hint(AiFeature::Script, &off, &missing, Language::Korean).unwrap();
         assert!(hint.contains("로컬 설치"), "{}", hint);
-        assert!(local_first_hint(AiFeature::Script, &off, &missing, false)
-            .unwrap()
-            .contains("install locally"));
+        assert!(
+            local_first_hint(AiFeature::Script, &off, &missing, Language::English)
+                .unwrap()
+                .contains("install locally")
+        );
         // A choice already made is not second-guessed.
         for route in [FeatureRoute::Local, FeatureRoute::External("c".into())] {
             assert_eq!(
-                local_first_hint(AiFeature::Script, &route, &missing, true),
+                local_first_hint(AiFeature::Script, &route, &missing, Language::Korean),
                 None
             );
         }
@@ -1510,30 +1886,30 @@ mod tests {
                 AiFeature::Script,
                 &off,
                 &line(FeatureStatus::Installed),
-                true
+                Language::Korean
             ),
             None
         );
         assert_eq!(
-            local_first_hint(AiFeature::Classify, &off, &missing, true),
+            local_first_hint(AiFeature::Classify, &off, &missing, Language::Korean),
             None
         );
     }
 
     #[test]
     fn a_connection_route_needs_a_connection_that_serves_the_feature() {
-        let none = route_segments(AiFeature::Script, true, true, true);
+        let none = route_segments(AiFeature::Script, true, true, Language::Korean);
         assert!(why(&none, RouteKind::External)
             .unwrap()
             .contains("연결을 추가"));
-        let unusable = route_segments(AiFeature::Script, false, true, false);
+        let unusable = route_segments(AiFeature::Script, false, true, Language::English);
         assert!(why(&unusable, RouteKind::External)
             .unwrap()
             .contains("Test connection"));
-        let ok = route_segments(AiFeature::Script, false, false, true);
+        let ok = route_segments(AiFeature::Script, false, false, Language::Korean);
         assert_eq!(why(&ok, RouteKind::External), None);
         // Search runs on this PC only.
-        let embed = route_segments(AiFeature::Embed, false, false, true);
+        let embed = route_segments(AiFeature::Embed, false, false, Language::Korean);
         assert!(why(&embed, RouteKind::External)
             .unwrap()
             .contains("내 PC에서만"));
@@ -1584,13 +1960,13 @@ mod tests {
         let mut lan = ConnectionProfile::from_preset("a".into(), ConnectionPreset::Ollama);
         lan.base_url = "http://192.168.0.20:11434/v1".into();
         assert_eq!(
-            connection_chips(&lan, &KeyStatus::NoKey, &health, true),
+            connection_chips(&lan, &KeyStatus::NoKey, &health, Language::Korean),
             [(Tone::Warning, "외부로 취급".to_string())]
         );
         let mut cloud = lan.clone();
         cloud.base_url = "https://api.openai.com/v1".into();
         assert_eq!(
-            connection_chips(&cloud, &KeyStatus::Stored, &health, true),
+            connection_chips(&cloud, &KeyStatus::Stored, &health, Language::Korean),
             [
                 (Tone::Neutral, "외부 전송".to_string()),
                 (Tone::Neutral, "키 저장됨".to_string())
@@ -1599,7 +1975,7 @@ mod tests {
         let mut here = lan.clone();
         here.base_url = "http://127.0.0.1:11434/v1".into();
         assert_eq!(
-            connection_chips(&here, &KeyStatus::NoKey, &health, false),
+            connection_chips(&here, &KeyStatus::NoKey, &health, Language::English),
             [(Tone::Neutral, "This PC".to_string())]
         );
     }

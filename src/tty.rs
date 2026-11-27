@@ -1076,7 +1076,6 @@ impl TtyManager {
         panel_height: &mut f32,
         is_docked: bool,
         i18n: &I18n,
-        is_ko: bool,
     ) {
         if self.auto_sync_with_explorer {
             let cur_tty_dir = self.active_session_mut().cwd.clone();
@@ -1146,11 +1145,14 @@ impl TtyManager {
 
             ui.checkbox(
                 &mut self.auto_sync_with_explorer,
-                if is_ko {
-                    "폴더 자동 동기화"
-                } else {
-                    "Auto-Sync Dir"
-                },
+                i18n.pick([
+                    "폴더 자동 동기화",
+                    "Auto-Sync Dir",
+                    "フォルダーを自動同期",
+                    "自动同步文件夹",
+                    "Sincronizar carpeta",
+                    "Ordner automatisch abgleichen",
+                ]),
             );
 
             ui.separator();
@@ -1180,7 +1182,14 @@ impl TtyManager {
             }
 
             if ui
-                .small_button(if is_ko { "지우기 (Clear)" } else { "Clear" })
+                .small_button(i18n.pick([
+                    "지우기 (Clear)",
+                    "Clear",
+                    "消去",
+                    "清除",
+                    "Borrar",
+                    "Leeren",
+                ]))
                 .clicked()
             {
                 self.active_session_mut().lines.clear();
@@ -1188,16 +1197,22 @@ impl TtyManager {
 
             if is_docked {
                 ui.separator();
-                let shrink = if is_ko {
-                    "터미널 높이 축소"
-                } else {
-                    "Decrease TTY height"
-                };
-                let grow = if is_ko {
-                    "터미널 높이 확대"
-                } else {
-                    "Increase TTY height"
-                };
+                let shrink = i18n.pick([
+                    "터미널 높이 축소",
+                    "Decrease TTY height",
+                    "ターミナルの高さを縮める",
+                    "减小终端高度",
+                    "Reducir la altura del terminal",
+                    "Terminalhöhe verkleinern",
+                ]);
+                let grow = i18n.pick([
+                    "터미널 높이 확대",
+                    "Increase TTY height",
+                    "ターミナルの高さを広げる",
+                    "增大终端高度",
+                    "Aumentar la altura del terminal",
+                    "Terminalhöhe vergrößern",
+                ]);
                 let shrink_btn = ui.small_button("➖").on_hover_text(shrink);
                 if crate::ui_kit::named(shrink_btn, egui::WidgetType::Button, shrink, None)
                     .clicked()
@@ -1258,11 +1273,14 @@ impl TtyManager {
                 egui::TextEdit::singleline(&mut session.input_line)
                     .font(egui::TextStyle::Monospace)
                     .desired_width((ui.available_width() - 90.0).max(120.0))
-                    .hint_text(if is_ko {
-                        "명령어 입력 (Enter 실행, ↑/↓ 기록, Tab 자동완성)..."
-                    } else {
-                        "Enter command (Enter to run, Up/Down history, Tab autocomplete)..."
-                    }),
+                    .hint_text(i18n.pick([
+                        "명령어 입력 (Enter 실행, ↑/↓ 기록, Tab 자동완성)...",
+                        "Enter command (Enter to run, Up/Down history, Tab autocomplete)...",
+                        "コマンドを入力（Enter で実行、↑/↓ で履歴、Tab で補完）...",
+                        "输入命令（Enter 执行，↑/↓ 历史，Tab 补全）...",
+                        "Escriba un comando (Enter ejecuta, ↑/↓ historial, Tab completa)...",
+                        "Befehl eingeben (Enter führt aus, ↑/↓ Verlauf, Tab vervollständigt)...",
+                    ])),
             );
             crate::ui_kit::name_if_empty(&input_resp, i18n.terminal_command());
 
@@ -1299,7 +1317,17 @@ impl TtyManager {
                 }
             }
 
-            if ui.button(if is_ko { "▶ 실행" } else { "▶ Run" }).clicked() {
+            if ui
+                .button(i18n.pick([
+                    "▶ 실행",
+                    "▶ Run",
+                    "▶ 実行",
+                    "▶ 运行",
+                    "▶ Ejecutar",
+                    "▶ Ausführen",
+                ]))
+                .clicked()
+            {
                 let cmd = session.input_line.clone();
                 session.input_line.clear();
                 session.execute_command(&cmd);
@@ -1647,7 +1675,7 @@ mod screen_reader_tests {
         let mut height = 220.0;
         let heard = crate::ui_kit::heard(&ctx, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                mgr.render_ui(ui, Path::new("/tmp"), &mut height, true, &i18n, true);
+                mgr.render_ui(ui, Path::new("/tmp"), &mut height, true, &i18n);
             });
         });
         let has = |name: &str| {

@@ -152,52 +152,74 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub fn message(&self, is_ko: bool) -> String {
-        match (self, is_ko) {
-            (Refusal::NotAnswering { pid }, true) => format!(
-                "이미 실행 중인 앱이 응답하지 않습니다{}. 그 앱을 닫거나 잠시 뒤 다시 실행하세요.",
-                pid.map(|p| format!("(pid {})", p)).unwrap_or_default()
-            ),
-            (Refusal::NotAnswering { pid }, false) => format!(
-                "The app that is already running does not answer{}. Close it or try again in a moment.",
-                pid.map(|p| format!(" (pid {})", p)).unwrap_or_default()
-            ),
-            (Refusal::OtherVersion { .. }, true) => {
-                "이미 실행 중인 앱의 버전이 다릅니다. 앱을 업데이트한 뒤 다시 시작하세요."
-                    .to_string()
-            }
-            (Refusal::OtherVersion { .. }, false) => {
-                "The app that is already running is another version. Update the app, then start it again."
-                    .to_string()
-            }
-            (Refusal::Rejected(why), true) => {
-                format!("이미 실행 중인 앱이 요청을 거절했습니다: {}", why)
-            }
-            (Refusal::Rejected(why), false) => {
-                format!("The app that is already running refused the request: {}", why)
-            }
-            (Refusal::Unsent(why), true) => {
-                format!("이쪽에서 보낼 요청을 만들지 못했습니다: {why}")
-            }
-            (Refusal::Unsent(why), false) => {
-                format!("This launch could not build the request to send: {why}")
-            }
-            (Refusal::OtherPrivileges, true) => {
-                "이미 실행 중인 앱이 다른 권한(관리자/일반 또는 다른 사용자)으로 실행 중입니다. 그 앱을 쓰거나, 닫은 뒤 다시 실행하세요."
-                    .to_string()
-            }
-            (Refusal::OtherPrivileges, false) => {
-                "The app that is already running has different privileges (administrator or not, or another user). Use that app, or close it and start again."
-                    .to_string()
-            }
-            (Refusal::StillClosing { pid }, true) => format!(
-                "이미 실행 중인 앱이 종료 중인데 끝나지 않습니다{}. 잠시 뒤 다시 실행하세요.",
-                pid.map(|p| format!("(pid {})", p)).unwrap_or_default()
-            ),
-            (Refusal::StillClosing { pid }, false) => format!(
-                "The app that is already running is closing but has not finished{}. Try again in a moment.",
-                pid.map(|p| format!(" (pid {})", p)).unwrap_or_default()
-            ),
+    pub fn message(&self, lang: crate::config::Language) -> String {
+        let pid = match self {
+            Refusal::NotAnswering { pid } | Refusal::StillClosing { pid } => *pid,
+            _ => None,
+        };
+        let tight = pid.map(|p| format!("(pid {p})")).unwrap_or_default();
+        let spaced = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+        match self {
+            Refusal::NotAnswering { .. } => crate::config::fill(lang, [
+                    "이미 실행 중인 앱이 응답하지 않습니다{}. 그 앱을 닫거나 잠시 뒤 다시 실행하세요.",
+                    "The app that is already running does not answer{}. Close it or try again in a moment.",
+                    "すでに起動しているアプリが応答しません{}。そのアプリを閉じるか、しばらくしてからもう一度起動してください。",
+                    "已经在运行的应用没有响应{}。请关闭它，或稍后再启动。",
+                    "La aplicación que ya está en ejecución no responde{}. Ciérrela o inténtelo de nuevo dentro de un momento.",
+                    "Die bereits laufende App antwortet nicht{}. Schließen Sie sie oder starten Sie sie gleich noch einmal.",
+                ], &[&if lang == crate::config::Language::Korean {
+                    &tight
+                } else {
+                    &spaced
+                }]),
+            Refusal::OtherVersion { .. } => lang
+                .pick([
+                    "이미 실행 중인 앱의 버전이 다릅니다. 앱을 업데이트한 뒤 다시 시작하세요.",
+                    "The app that is already running is another version. Update the app, then start it again.",
+                    "すでに起動しているアプリのバージョンが違います。アプリを更新してからもう一度起動してください。",
+                    "已经在运行的应用版本不同。请更新应用后再启动。",
+                    "La aplicación que ya está en ejecución es otra versión. Actualícela y vuelva a iniciarla.",
+                    "Die bereits laufende App hat eine andere Version. Aktualisieren Sie die App und starten Sie sie erneut.",
+                ])
+                .to_string(),
+            Refusal::Rejected(why) => crate::config::fill(lang, [
+                    "이미 실행 중인 앱이 요청을 거절했습니다: {}",
+                    "The app that is already running refused the request: {}",
+                    "すでに起動しているアプリが要求を拒否しました: {}",
+                    "已经在运行的应用拒绝了请求: {}",
+                    "La aplicación que ya está en ejecución rechazó la solicitud: {}",
+                    "Die bereits laufende App hat die Anfrage abgelehnt: {}",
+                ], &[&why]),
+            Refusal::Unsent(why) => crate::config::fill(lang, [
+                    "이쪽에서 보낼 요청을 만들지 못했습니다: {}",
+                    "This launch could not build the request to send: {}",
+                    "こちらで送る要求を作れませんでした: {}",
+                    "这边没能生成要发送的请求: {}",
+                    "Este inicio no pudo preparar la solicitud: {}",
+                    "Dieser Start konnte die zu sendende Anfrage nicht erzeugen: {}",
+                ], &[&why]),
+            Refusal::OtherPrivileges => lang
+                .pick([
+                    "이미 실행 중인 앱이 다른 권한(관리자/일반 또는 다른 사용자)으로 실행 중입니다. 그 앱을 쓰거나, 닫은 뒤 다시 실행하세요.",
+                    "The app that is already running has different privileges (administrator or not, or another user). Use that app, or close it and start again.",
+                    "すでに起動しているアプリが別の権限（管理者/一般、または別のユーザー）で動いています。そのアプリを使うか、閉じてからもう一度起動してください。",
+                    "已经在运行的应用使用了不同的权限（管理员/普通用户，或另一个用户）。请使用那个应用，或关闭后再启动。",
+                    "La aplicación que ya está en ejecución tiene otros privilegios (administrador o no, u otro usuario). Úsela o ciérrela y vuelva a iniciarla.",
+                    "Die bereits laufende App hat andere Rechte (Administrator oder nicht, oder ein anderer Benutzer). Benutzen Sie sie oder schließen Sie sie und starten Sie neu.",
+                ])
+                .to_string(),
+            Refusal::StillClosing { .. } => crate::config::fill(lang, [
+                    "이미 실행 중인 앱이 종료 중인데 끝나지 않습니다{}. 잠시 뒤 다시 실행하세요.",
+                    "The app that is already running is closing but has not finished{}. Try again in a moment.",
+                    "すでに起動しているアプリが終了中ですが、終わりません{}。しばらくしてからもう一度起動してください。",
+                    "已经在运行的应用正在退出，但还没结束{}。请稍后再启动。",
+                    "La aplicación que ya está en ejecución se está cerrando, pero no termina{}. Inténtelo de nuevo dentro de un momento.",
+                    "Die bereits laufende App wird gerade beendet, ist aber noch nicht fertig{}. Starten Sie sie gleich noch einmal.",
+                ], &[&if lang == crate::config::Language::Korean {
+                    &tight
+                } else {
+                    &spaced
+                }]),
         }
     }
 }
@@ -1918,18 +1940,31 @@ mod tests {
             Refusal::Rejected("x".into()),
             Refusal::Unsent(BAD_PATH.into()),
         ] {
-            assert_ne!(r.message(true), r.message(false));
+            assert_ne!(
+                r.message(crate::config::Language::Korean),
+                r.message(crate::config::Language::English)
+            );
         }
         assert!(Refusal::NotAnswering { pid: Some(42) }
-            .message(false)
+            .message(crate::config::Language::English)
             .contains("pid 42"));
         let local = Refusal::Unsent(BAD_PATH.into());
         let remote = Refusal::Rejected(BAD_PATH.into());
-        assert!(local.message(false).contains("could not build the request"));
-        assert!(!local.message(false).contains("refused the request"));
-        assert!(local.message(true).contains("만들지 못했습니다"));
-        assert!(remote.message(false).contains("refused the request"));
-        assert!(remote.message(true).contains("거절했습니다"));
+        assert!(local
+            .message(crate::config::Language::English)
+            .contains("could not build the request"));
+        assert!(!local
+            .message(crate::config::Language::English)
+            .contains("refused the request"));
+        assert!(local
+            .message(crate::config::Language::Korean)
+            .contains("만들지 못했습니다"));
+        assert!(remote
+            .message(crate::config::Language::English)
+            .contains("refused the request"));
+        assert!(remote
+            .message(crate::config::Language::Korean)
+            .contains("거절했습니다"));
     }
 
     #[cfg(unix)]

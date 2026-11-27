@@ -165,7 +165,7 @@ fn ask(w: &World, task: Task, limits: Limits) -> Outcome {
         Route::Local(w.layout.clone()),
         &ConnectionHealth::default(),
         &Progress::default(),
-        true,
+        ai_file_manager::config::Language::Korean,
         limits,
     )
 }
@@ -358,7 +358,7 @@ fn a_connection_that_reads_images_describes_them_and_starts_no_local_model() {
         route,
         &health,
         &Progress::default(),
-        false,
+        ai_file_manager::config::Language::English,
         Limits::default(),
     );
     sup.shutdown();
@@ -393,7 +393,7 @@ fn the_rename_plan_offers_the_models_names_unticked_and_applies_only_ticked_ones
     let mut n3 = Needle3Engine::default();
     n3.rename_mode = SmartRenameMode::ImageContent;
     n3.add_image_names(out.answers);
-    n3.generate_rename_plan(&entries, true);
+    n3.generate_rename_plan(&entries, ai_file_manager::config::Language::Korean);
     n3.pin_plan_for_test(1, w.images[0].parent().unwrap());
     let proposed: Vec<_> = n3
         .rename_proposals
@@ -407,12 +407,18 @@ fn the_rename_plan_offers_the_models_names_unticked_and_applies_only_ticked_ones
             ("Sunset_over_the_sea.png", false)
         ]
     );
-    assert_eq!(n3.execute_rename_plan(true), 0);
+    assert_eq!(
+        n3.execute_rename_plan(ai_file_manager::config::Language::Korean),
+        0
+    );
     assert!(w.images.iter().all(|p| p.exists()));
 
-    n3.generate_rename_plan(&entries, true);
+    n3.generate_rename_plan(&entries, ai_file_manager::config::Language::Korean);
     n3.rename_proposals[1].selected = true;
-    assert_eq!(n3.execute_rename_plan(true), 1);
+    assert_eq!(
+        n3.execute_rename_plan(ai_file_manager::config::Language::Korean),
+        1
+    );
     let dir = w.images[1].parent().unwrap();
     assert!(w.images[0].exists());
     assert!(!w.images[1].exists());
@@ -461,7 +467,7 @@ fn a_consent_revoked_while_a_big_image_is_reduced_sends_nothing() {
             route,
             &health,
             &progress,
-            false,
+            ai_file_manager::config::Language::English,
             Limits::default(),
         )
     });
@@ -519,7 +525,7 @@ fn a_consent_revoked_during_a_429_wait_sends_no_retry() {
             route,
             &health,
             &progress,
-            false,
+            ai_file_manager::config::Language::English,
             Limits::default(),
         )
     });

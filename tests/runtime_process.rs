@@ -1087,7 +1087,7 @@ fn a_request_during_the_load_is_told_the_model_is_preparing() {
     );
     assert_eq!(sup.status().state, RuntimeState::Starting(Role::Script));
     assert!(RuntimeError::Preparing(Role::Script)
-        .message(true)
+        .message(ai_file_manager::config::Language::Korean)
         .contains("모델 준비 중"));
     let ep = sup
         .endpoint_within(Role::Script, Duration::from_secs(20))
@@ -1884,7 +1884,7 @@ fn a_second_process_does_not_start_another_server() {
     assert_eq!(busy, Some(RuntimeError::Busy(Some(holder.id()))));
     assert!(busy
         .unwrap()
-        .message(true)
+        .message(ai_file_manager::config::Language::Korean)
         .contains(&format!("pid {}", holder.id())));
     assert_eq!(seen.count(), 0);
     assert!(!gone(theirs), "their server is left alone");
@@ -2195,7 +2195,10 @@ fn files_are_not_changed_while_another_process_runs_the_local_ai() {
         let err = change_files(&w.layout, &change).unwrap_err();
         // Names the other process.
         assert_eq!(err, format!("{} (pid {})", lock::RUNTIME_BUSY, holder.id()));
-        assert!(lock::localize(&err, true).contains(&format!("pid {}", holder.id())));
+        assert!(
+            lock::localize(&err, ai_file_manager::config::Language::Korean)
+                .contains(&format!("pid {}", holder.id()))
+        );
     }
     let state = InstalledState::load(&w.layout).unwrap();
     assert!(state.record(Feature::Script).is_some());
@@ -2409,7 +2412,9 @@ fn a_change_is_refused_when_the_stop_is_not_confirmed_in_time() {
         lock::runtime_not_stopped(Duration::from_millis(300), 0)
     );
     assert!(held.load(Ordering::SeqCst), "the stop was not handled yet");
-    assert!(lock::localize(&refused, true).contains("멈추지 않아"));
+    assert!(
+        lock::localize(&refused, ai_file_manager::config::Language::Korean).contains("멈추지 않아")
+    );
     let state = InstalledState::load(&w.layout).unwrap();
     assert!(state.record(Feature::Script).is_some());
     assert!(w.layout.blob(&sha(b"lfm3")).exists());
