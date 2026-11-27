@@ -5,6 +5,7 @@
 //! Animated WebP is recognised and refused: showing its first frame would look
 //! like a still picture. A still PNG, JPEG, or WebP stays a single image.
 
+use image::ImageDecoder;
 use std::io::{Cursor, Read};
 use std::time::Duration;
 
@@ -66,8 +67,12 @@ fn animation_or_still(frames: Vec<Frame>) -> Picture {
 /// One side of a preview picture. 4000×4000 is 64MB and is redrawn on the UI thread.
 pub const MAX_EDGE: u32 = 2048;
 
-/// RGBA bytes a preview will allocate for one frame.
+/// RGBA bytes a preview will allocate for one frame, and for every frame of
+/// one animation added together.
 pub const MAX_RGBA: usize = 8 * 1024 * 1024;
+
+/// Frames kept from one GIF or APNG. Past this the rest are not decoded.
+pub const MAX_PICTURE_FRAMES: usize = 64;
 
 /// `width * height * 4`, or `None` when that overflows or passes the preview cap.
 pub fn rgba_bytes(width: u32, height: u32) -> Option<usize> {
@@ -117,25 +122,74 @@ pub fn frame_at(delays_ms: &[u32], elapsed_ms: u32) -> usize {
 }
 
 fn decode_gif(bytes: &[u8]) -> Result<Vec<Frame>, String> {
-    let decoder =
-        image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(|err| err.to_string())?;
-    let frames = image::AnimationDecoder::into_frames(decoder)
-        .collect_frames()
-        .map_err(|err| err.to_string())?;
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
+    let (width, height) = gif_logical_screen(bytes)?;
+    if rgba_bytes(width, height).is_none() {
+        return Err("image is too large".into());
+    }
+    let mut decoder =
+        image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(image_err)?;
+    decoder.set_limits(preview_limits()).map_err(image_err)?;
+    let mut sequence = image::AnimationDecoder::into_frames(decoder);
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    while let Some(frame) = sequence.next() {
+        if out.len() >= MAX_PICTURE_FRAMES {
+            return Err("image is too large".into());
+        }
+        let frame = frame.map_err(image_err)?;
         let (numer, denom) = frame.delay().numer_denom_ms();
         let delay = if denom == 0 { 0 } else { numer / denom.max(1) };
         let buffer = frame.into_buffer();
         let (width, height) = buffer.dimensions();
+        let rgba = buffer.into_raw();
+        total = total
+            .checked_add(rgba.len())
+            .filter(|next| *next <= MAX_RGBA)
+            .ok_or_else(|| "image is too large".to_string())?;
         out.push(Frame {
             width,
             height,
-            rgba: buffer.into_raw(),
+            rgba,
             delay_ms: explorer_delay_ms(delay),
         });
     }
     Ok(out)
+}
+
+/// Logical screen size from the 10-byte GIF header. This runs before
+/// `GifDecoder::new`, which starts with no allocation limit.
+fn gif_logical_screen(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 10 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Err("the gif header is short".into());
+    }
+    let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    Ok((width, height))
+}
+
+fn preview_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_EDGE);
+    limits.max_image_height = Some(MAX_EDGE);
+    limits.max_alloc = Some(MAX_RGBA as u64);
+    limits
+}
+
+fn image_err(err: image::ImageError) -> String {
+    match err {
+        image::ImageError::Limits(_) => "image is too large".into(),
+        other => other.to_string(),
+    }
+}
+
+/// A still picture, refused when either edge passes [`MAX_EDGE`] or the
+/// decoded buffer would pass [`MAX_RGBA`].
+pub fn load_still(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| err.to_string())?;
+    reader.limits(preview_limits());
+    reader.decode().map_err(image_err)
 }
 
 fn is_webp(bytes: &[u8]) -> bool {
@@ -322,6 +376,17 @@ fn push_apng_frame(
     palette: &[u8],
     transparency: &[u8],
 ) -> Result<(), String> {
+    if frames.len() >= MAX_PICTURE_FRAMES {
+        return Err("image is too large".into());
+    }
+    let one = rgba_bytes(canvas_w, canvas_h).ok_or_else(|| "image is too large".to_string())?;
+    let total = frames
+        .len()
+        .saturating_add(1)
+        .checked_mul(one)
+        .filter(|bytes| *bytes <= MAX_RGBA)
+        .ok_or_else(|| "image is too large".to_string())?;
+    let _ = total;
     let channels = png_channels(color)?;
     let limit = raw_byte_limit(frame_w, frame_h, channels)?;
     let raw = inflate(compressed, limit)?;
@@ -687,6 +752,134 @@ mod tests {
         let delay = 0x8000_0000;
         assert_eq!(frame_at(&[delay, delay, delay], delay), 1);
         assert_eq!(frame_at(&[u32::MAX, u32::MAX], 0), 0);
+    }
+
+    #[test]
+    fn a_43_byte_gif_with_an_8000_pixel_screen_is_refused() {
+        let mut bytes = vec![0u8; 43];
+        bytes[..6].copy_from_slice(b"GIF89a");
+        bytes[6..8].copy_from_slice(&8000u16.to_le_bytes());
+        bytes[8..10].copy_from_slice(&8000u16.to_le_bytes());
+        bytes[42] = 0x3B;
+        assert_eq!(bytes.len(), 43);
+        let err = classify(&bytes, "gif").unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn a_gif_or_apng_stops_at_the_frame_cap_and_the_byte_cap() {
+        let err = classify(&many_gif(MAX_PICTURE_FRAMES + 1), "gif").unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert!(classify(&many_gif(2), "gif").is_ok());
+
+        let err = classify(&many_apng(1, 1, MAX_PICTURE_FRAMES + 1), "png").unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        let err = classify(&many_apng(1000, 1000, 3), "png").unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn a_still_png_uses_the_same_edge_and_byte_cap() {
+        let err = load_still(&still_png(8000, 8000)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        let image = load_still(&still_png(2, 2)).unwrap();
+        assert_eq!(image.width(), 2);
+        assert_eq!(image.height(), 2);
+    }
+
+    fn many_gif(count: usize) -> Vec<u8> {
+        use image::codecs::gif::{GifEncoder, Repeat};
+        use image::{Delay, Frame as GifFrame, RgbaImage};
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut encoder = GifEncoder::new(&mut cursor);
+            encoder.set_repeat(Repeat::Infinite).expect("repeat");
+            for _ in 0..count {
+                let image = RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]));
+                let frame =
+                    GifFrame::from_parts(image, 0, 0, Delay::from_numer_denom_ms(10, 1));
+                encoder.encode_frame(frame).expect("frame");
+            }
+        }
+        cursor.into_inner()
+    }
+
+    fn many_apng(width: u32, height: u32, count: usize) -> Vec<u8> {
+        fn zlib(scanlines: &[u8]) -> Vec<u8> {
+            use std::io::Write;
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(scanlines).unwrap();
+            encoder.finish().unwrap()
+        }
+        let mut raw = Vec::new();
+        for _ in 0..height {
+            raw.push(0);
+            raw.extend(std::iter::repeat_n(0u8, (width as usize) * 3));
+        }
+        let compressed = zlib(&raw);
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut actl = Vec::new();
+        actl.extend_from_slice(&(count as u32).to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        let fctl = |seq: u32| {
+            let mut data = Vec::new();
+            data.extend_from_slice(&seq.to_be_bytes());
+            data.extend_from_slice(&width.to_be_bytes());
+            data.extend_from_slice(&height.to_be_bytes());
+            data.extend_from_slice(&0u32.to_be_bytes());
+            data.extend_from_slice(&0u32.to_be_bytes());
+            data.extend_from_slice(&10u16.to_be_bytes());
+            data.extend_from_slice(&1000u16.to_be_bytes());
+            data.push(1);
+            data.push(0);
+            data
+        };
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend(chunk(b"IHDR", &ihdr));
+        png.extend(chunk(b"acTL", &actl));
+        png.extend(chunk(b"fcTL", &fctl(0)));
+        png.extend(chunk(b"IDAT", &compressed));
+        for seq in 1..count {
+            let mut fdat = Vec::new();
+            fdat.extend_from_slice(&(seq as u32).to_be_bytes());
+            fdat.extend_from_slice(&compressed);
+            png.extend(chunk(b"fcTL", &fctl(seq as u32)));
+            png.extend(chunk(b"fdAT", &fdat));
+        }
+        png.extend(chunk(b"IEND", &[]));
+        png
+    }
+
+    fn still_png(width: u32, height: u32) -> Vec<u8> {
+        fn zlib(scanlines: &[u8]) -> Vec<u8> {
+            use std::io::Write;
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(scanlines).unwrap();
+            encoder.finish().unwrap()
+        }
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend(chunk(b"IHDR", &ihdr));
+        if width <= 8 && height <= 8 {
+            let mut raw = Vec::new();
+            for _ in 0..height {
+                raw.push(0);
+                raw.extend(std::iter::repeat_n(0u8, (width as usize) * 3));
+            }
+            png.extend(chunk(b"IDAT", &zlib(&raw)));
+        }
+        png.extend(chunk(b"IEND", &[]));
+        png
     }
 
     fn ihdr_bytes(width: u32, height: u32) -> Vec<u8> {
