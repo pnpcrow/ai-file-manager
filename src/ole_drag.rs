@@ -9,19 +9,23 @@
 
 use crate::file_clipboard::{decode_hdrop, encode_hdrop};
 use crate::file_drag::{self, Effect, Mods};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::core::Interface;
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::GlobalFree;
 use windows::Win32::Foundation::{
     BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
-    E_NOINTERFACE, E_NOTIMPL, E_POINTER, HWND, OLE_E_ADVISENOTSUPPORTED, POINTL, S_OK,
+    E_NOINTERFACE, E_NOTIMPL, E_POINTER, E_UNEXPECTED, HWND, OLE_E_ADVISENOTSUPPORTED, POINTL,
+    S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{
-    CoInitializeEx, IDataObject, IDataObject_Vtbl, COINIT_APARTMENTTHREADED, FORMATETC, STGMEDIUM,
-    STGMEDIUM_0, TYMED_HGLOBAL,
+    CoInitializeEx, IDataObject, IDataObject_Vtbl, IEnumFORMATETC, IEnumFORMATETC_Vtbl,
+    COINIT_APARTMENTTHREADED, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
+use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
@@ -60,26 +64,39 @@ pub fn install_from_frame(frame: &eframe::Frame) {
     install(window.hwnd.get());
 }
 
+fn installed_windows() -> &'static Mutex<BTreeSet<isize>> {
+    static INSTALLED: OnceLock<Mutex<BTreeSet<isize>>> = OnceLock::new();
+    INSTALLED.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
 fn install(hwnd: isize) {
-    if hwnd == 0 {
-        return;
-    }
-    static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if INSTALLED.load(Ordering::Relaxed) {
-        return;
-    }
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let window = HWND(hwnd as *mut core::ffi::c_void);
-        let target = drop_target();
-        if RegisterDragDrop(window, &target).is_ok() {
-            INSTALLED.store(true, Ordering::Relaxed);
+    {
+        let installed = installed_windows()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if !file_drag::drop_target_pending(hwnd, &installed) {
             return;
         }
-        let _ = RevokeDragDrop(window);
+    }
+    unsafe {
+        let code = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if !file_drag::com_init_ready(code.0 as u32) {
+            return;
+        }
+        let window = HWND(hwnd as *mut core::ffi::c_void);
         let target = drop_target();
-        if RegisterDragDrop(window, &target).is_ok() {
-            INSTALLED.store(true, Ordering::Relaxed);
+        let ready = if RegisterDragDrop(window, &target).is_ok() {
+            true
+        } else {
+            let _ = RevokeDragDrop(window);
+            let target = drop_target();
+            RegisterDragDrop(window, &target).is_ok()
+        };
+        if ready {
+            let mut installed = installed_windows()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            file_drag::remember_drop_hwnd(hwnd, &mut installed);
         }
     }
 }
@@ -94,7 +111,11 @@ pub fn start(paths: &[PathBuf]) {
         return;
     }
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let code = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if !file_drag::com_init_ready(code.0 as u32) {
+            BUSY.store(false, Ordering::SeqCst);
+            return;
+        }
         let data = file_data(encode_hdrop(paths));
         let source = drop_source();
         let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
@@ -142,42 +163,58 @@ unsafe extern "system" fn data_query(
     iid: *const windows::core::GUID,
     out: *mut *mut core::ffi::c_void,
 ) -> windows::core::HRESULT {
-    if iid.is_null() || out.is_null() {
-        return E_POINTER;
-    }
-    let iid = unsafe { *iid };
-    if iid == <IDataObject as Interface>::IID || iid == <windows::core::IUnknown as Interface>::IID
-    {
-        data_add(this);
-        unsafe {
-            *out = this;
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if iid.is_null() || out.is_null() {
+            return E_POINTER;
         }
-        S_OK
-    } else {
-        unsafe {
-            *out = std::ptr::null_mut();
+        let iid = unsafe { *iid };
+        if iid == <IDataObject as Interface>::IID
+            || iid == <windows::core::IUnknown as Interface>::IID
+        {
+            data_add(this);
+            unsafe {
+                *out = this;
+            }
+            S_OK
+        } else {
+            unsafe {
+                *out = std::ptr::null_mut();
+            }
+            E_NOINTERFACE
         }
-        E_NOINTERFACE
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
     }
 }
 
 unsafe extern "system" fn data_add(this: *mut core::ffi::c_void) -> u32 {
-    unsafe { &*(this as *const FileData) }
-        .refs
-        .fetch_add(1, Ordering::Relaxed)
-        + 1
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        unsafe { &*(this as *const FileData) }
+            .refs
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    })) {
+        Ok(value) => value,
+        Err(()) => 1,
+    }
 }
 
 unsafe extern "system" fn data_release(this: *mut core::ffi::c_void) -> u32 {
-    let left = unsafe { &*(this as *const FileData) }
-        .refs
-        .fetch_sub(1, Ordering::Release)
-        - 1;
-    if left == 0 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        let _ = unsafe { Box::from_raw(this as *mut FileData) };
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        let left = unsafe { &*(this as *const FileData) }
+            .refs
+            .fetch_sub(1, Ordering::Release)
+            - 1;
+        if left == 0 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            let _ = unsafe { Box::from_raw(this as *mut FileData) };
+        }
+        left
+    })) {
+        Ok(value) => value,
+        Err(()) => 1,
     }
-    left
 }
 
 unsafe extern "system" fn data_get(
@@ -185,27 +222,33 @@ unsafe extern "system" fn data_get(
     format: *const FORMATETC,
     medium: *mut STGMEDIUM,
 ) -> windows::core::HRESULT {
-    if medium.is_null() || !hdrop_format(format) {
-        return DV_E_FORMATETC;
-    }
-    let bytes = &unsafe { &*(this as *const FileData) }.hdrop;
-    let Ok(handle) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }) else {
-        return E_NOTIMPL;
-    };
-    unsafe {
-        let ptr = GlobalLock(handle);
-        if ptr.is_null() {
-            return E_NOTIMPL;
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if medium.is_null() || !hdrop_format(format) {
+            return DV_E_FORMATETC;
         }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
-        let _ = GlobalUnlock(handle);
-        medium.write(STGMEDIUM {
-            tymed: TYMED_HGLOBAL.0 as u32,
-            u: STGMEDIUM_0 { hGlobal: handle },
-            pUnkForRelease: core::mem::ManuallyDrop::new(None),
-        });
+        let bytes = &unsafe { &*(this as *const FileData) }.hdrop;
+        let Ok(handle) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }) else {
+            return E_NOTIMPL;
+        };
+        unsafe {
+            let ptr = GlobalLock(handle);
+            if ptr.is_null() {
+                let _ = GlobalFree(handle);
+                return E_NOTIMPL;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+            let _ = GlobalUnlock(handle);
+            medium.write(STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 { hGlobal: handle },
+                pUnkForRelease: core::mem::ManuallyDrop::new(None),
+            });
+        }
+        S_OK
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
     }
-    S_OK
 }
 
 unsafe extern "system" fn data_here(
@@ -213,17 +256,25 @@ unsafe extern "system" fn data_here(
     _: *const FORMATETC,
     _: *mut STGMEDIUM,
 ) -> windows::core::HRESULT {
-    E_NOTIMPL
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| E_NOTIMPL)) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
+    }
 }
 
 unsafe extern "system" fn data_query_get(
     _: *mut core::ffi::c_void,
     format: *const FORMATETC,
 ) -> windows::core::HRESULT {
-    if hdrop_format(format) {
-        S_OK
-    } else {
-        DV_E_FORMATETC
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if hdrop_format(format) {
+            S_OK
+        } else {
+            DV_E_FORMATETC
+        }
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
     }
 }
 
@@ -232,7 +283,10 @@ unsafe extern "system" fn data_canonical(
     _: *const FORMATETC,
     _: *mut FORMATETC,
 ) -> windows::core::HRESULT {
-    DV_E_FORMATETC
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| DV_E_FORMATETC)) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
+    }
 }
 
 unsafe extern "system" fn data_set(
@@ -241,20 +295,37 @@ unsafe extern "system" fn data_set(
     _: *const STGMEDIUM,
     _: BOOL,
 ) -> windows::core::HRESULT {
-    E_NOTIMPL
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| E_NOTIMPL)) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
+    }
 }
 
 unsafe extern "system" fn data_enum(
     _: *mut core::ffi::c_void,
-    _: u32,
+    direction: u32,
     out: *mut *mut core::ffi::c_void,
 ) -> windows::core::HRESULT {
-    if !out.is_null() {
-        unsafe {
-            *out = std::ptr::null_mut();
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if out.is_null() {
+            return E_POINTER;
         }
+        if crate::file_clipboard::enumerate_drag_formats(direction).is_none() {
+            unsafe {
+                *out = std::ptr::null_mut();
+            }
+            return E_NOTIMPL;
+        }
+        let enumerator = format_enum();
+        unsafe {
+            *out = enumerator.as_raw();
+        }
+        std::mem::forget(enumerator);
+        S_OK
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
     }
-    E_NOTIMPL
 }
 
 unsafe extern "system" fn data_advise(
@@ -264,31 +335,245 @@ unsafe extern "system" fn data_advise(
     _: *mut core::ffi::c_void,
     connection: *mut u32,
 ) -> windows::core::HRESULT {
-    if !connection.is_null() {
-        unsafe {
-            *connection = 0;
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if !connection.is_null() {
+            unsafe {
+                *connection = 0;
+            }
         }
+        OLE_E_ADVISENOTSUPPORTED
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
     }
-    OLE_E_ADVISENOTSUPPORTED
 }
 
 unsafe extern "system" fn data_unadvise(
     _: *mut core::ffi::c_void,
     _: u32,
 ) -> windows::core::HRESULT {
-    OLE_E_ADVISENOTSUPPORTED
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| OLE_E_ADVISENOTSUPPORTED)) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
+    }
 }
 
 unsafe extern "system" fn data_enum_advise(
     _: *mut core::ffi::c_void,
     out: *mut *mut core::ffi::c_void,
 ) -> windows::core::HRESULT {
-    if !out.is_null() {
-        unsafe {
-            *out = std::ptr::null_mut();
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if !out.is_null() {
+            unsafe {
+                *out = std::ptr::null_mut();
+            }
         }
+        OLE_E_ADVISENOTSUPPORTED
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
     }
-    OLE_E_ADVISENOTSUPPORTED
+}
+
+#[repr(C)]
+struct FormatEnum {
+    vtbl: *const IEnumFORMATETC_Vtbl,
+    refs: AtomicU32,
+    index: AtomicU32,
+    formats: Vec<FORMATETC>,
+}
+
+fn format_enum() -> IEnumFORMATETC {
+    let preferred = unsafe {
+        let wide: Vec<u16> = crate::file_clipboard::PREFERRED_DROP_EFFECT
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        RegisterClipboardFormatW(PCWSTR(wide.as_ptr()))
+    };
+    let row = |cf: u16| FORMATETC {
+        cfFormat: cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    let mut formats = vec![row(crate::file_clipboard::CF_HDROP as u16)];
+    if preferred != 0 {
+        formats.push(row(preferred as u16));
+    }
+    let boxed = Box::new(FormatEnum {
+        vtbl: &ENUM_VTBL,
+        refs: AtomicU32::new(1),
+        index: AtomicU32::new(0),
+        formats,
+    });
+    unsafe { IEnumFORMATETC::from_raw(Box::into_raw(boxed) as *mut core::ffi::c_void) }
+}
+
+static ENUM_VTBL: IEnumFORMATETC_Vtbl = IEnumFORMATETC_Vtbl {
+    base__: windows::core::IUnknown_Vtbl {
+        QueryInterface: enum_query,
+        AddRef: enum_add,
+        Release: enum_release,
+    },
+    Next: enum_next,
+    Skip: enum_skip,
+    Reset: enum_reset,
+    Clone: enum_clone,
+};
+
+unsafe extern "system" fn enum_query(
+    this: *mut core::ffi::c_void,
+    iid: *const windows::core::GUID,
+    out: *mut *mut core::ffi::c_void,
+) -> windows::core::HRESULT {
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if iid.is_null() || out.is_null() {
+            return E_POINTER;
+        }
+        let iid = unsafe { *iid };
+        if iid == <IEnumFORMATETC as Interface>::IID
+            || iid == <windows::core::IUnknown as Interface>::IID
+        {
+            enum_add(this);
+            unsafe {
+                *out = this;
+            }
+            S_OK
+        } else {
+            unsafe {
+                *out = std::ptr::null_mut();
+            }
+            E_NOINTERFACE
+        }
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
+    }
+}
+
+unsafe extern "system" fn enum_add(this: *mut core::ffi::c_void) -> u32 {
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        unsafe { &*(this as *const FormatEnum) }
+            .refs
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    })) {
+        Ok(value) => value,
+        Err(()) => 1,
+    }
+}
+
+unsafe extern "system" fn enum_release(this: *mut core::ffi::c_void) -> u32 {
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        let left = unsafe { &*(this as *const FormatEnum) }
+            .refs
+            .fetch_sub(1, Ordering::Release)
+            - 1;
+        if left == 0 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            let _ = unsafe { Box::from_raw(this as *mut FormatEnum) };
+        }
+        left
+    })) {
+        Ok(value) => value,
+        Err(()) => 1,
+    }
+}
+
+unsafe extern "system" fn enum_next(
+    this: *mut core::ffi::c_void,
+    count: u32,
+    out: *mut FORMATETC,
+    fetched: *mut u32,
+) -> windows::core::HRESULT {
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if out.is_null() {
+            return E_POINTER;
+        }
+        let list = unsafe { &*(this as *const FormatEnum) };
+        let index = list.index.load(Ordering::Relaxed) as usize;
+        let available = list.formats.len().saturating_sub(index);
+        let n = (count as usize).min(available);
+        for (offset, format) in list.formats[index..index + n].iter().enumerate() {
+            unsafe {
+                out.add(offset).write(*format);
+            }
+        }
+        list.index.store((index + n) as u32, Ordering::Relaxed);
+        if !fetched.is_null() {
+            unsafe {
+                *fetched = n as u32;
+            }
+        }
+        if n == count as usize {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
+    }
+}
+
+unsafe extern "system" fn enum_skip(
+    this: *mut core::ffi::c_void,
+    count: u32,
+) -> windows::core::HRESULT {
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        let list = unsafe { &*(this as *const FormatEnum) };
+        let index = list.index.load(Ordering::Relaxed) as usize;
+        let next = index.saturating_add(count as usize);
+        if next > list.formats.len() {
+            list.index
+                .store(list.formats.len() as u32, Ordering::Relaxed);
+            return S_FALSE;
+        }
+        list.index.store(next as u32, Ordering::Relaxed);
+        S_OK
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
+    }
+}
+
+unsafe extern "system" fn enum_reset(this: *mut core::ffi::c_void) -> windows::core::HRESULT {
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        unsafe { &*(this as *const FormatEnum) }
+            .index
+            .store(0, Ordering::Relaxed);
+        S_OK
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
+    }
+}
+
+unsafe extern "system" fn enum_clone(
+    this: *mut core::ffi::c_void,
+    out: *mut *mut core::ffi::c_void,
+) -> windows::core::HRESULT {
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if out.is_null() {
+            return E_POINTER;
+        }
+        let list = unsafe { &*(this as *const FormatEnum) };
+        let boxed = Box::new(FormatEnum {
+            vtbl: &ENUM_VTBL,
+            refs: AtomicU32::new(1),
+            index: AtomicU32::new(list.index.load(Ordering::Relaxed)),
+            formats: list.formats.clone(),
+        });
+        unsafe {
+            *out = Box::into_raw(boxed) as *mut core::ffi::c_void;
+        }
+        S_OK
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
+    }
 }
 
 fn hdrop_format(format: *const FORMATETC) -> bool {
@@ -328,42 +613,58 @@ unsafe extern "system" fn source_query(
     iid: *const windows::core::GUID,
     out: *mut *mut core::ffi::c_void,
 ) -> windows::core::HRESULT {
-    if iid.is_null() || out.is_null() {
-        return E_POINTER;
-    }
-    let iid = unsafe { *iid };
-    if iid == <IDropSource as Interface>::IID || iid == <windows::core::IUnknown as Interface>::IID
-    {
-        source_add(this);
-        unsafe {
-            *out = this;
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if iid.is_null() || out.is_null() {
+            return E_POINTER;
         }
-        S_OK
-    } else {
-        unsafe {
-            *out = std::ptr::null_mut();
+        let iid = unsafe { *iid };
+        if iid == <IDropSource as Interface>::IID
+            || iid == <windows::core::IUnknown as Interface>::IID
+        {
+            source_add(this);
+            unsafe {
+                *out = this;
+            }
+            S_OK
+        } else {
+            unsafe {
+                *out = std::ptr::null_mut();
+            }
+            E_NOINTERFACE
         }
-        E_NOINTERFACE
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
     }
 }
 
 unsafe extern "system" fn source_add(this: *mut core::ffi::c_void) -> u32 {
-    unsafe { &*(this as *const DropSource) }
-        .refs
-        .fetch_add(1, Ordering::Relaxed)
-        + 1
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        unsafe { &*(this as *const DropSource) }
+            .refs
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    })) {
+        Ok(value) => value,
+        Err(()) => 1,
+    }
 }
 
 unsafe extern "system" fn source_release(this: *mut core::ffi::c_void) -> u32 {
-    let left = unsafe { &*(this as *const DropSource) }
-        .refs
-        .fetch_sub(1, Ordering::Release)
-        - 1;
-    if left == 0 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        let _ = unsafe { Box::from_raw(this as *mut DropSource) };
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        let left = unsafe { &*(this as *const DropSource) }
+            .refs
+            .fetch_sub(1, Ordering::Release)
+            - 1;
+        if left == 0 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            let _ = unsafe { Box::from_raw(this as *mut DropSource) };
+        }
+        left
+    })) {
+        Ok(value) => value,
+        Err(()) => 1,
     }
-    left
 }
 
 unsafe extern "system" fn source_continue(
@@ -371,20 +672,30 @@ unsafe extern "system" fn source_continue(
     escape: BOOL,
     keys: MODIFIERKEYS_FLAGS,
 ) -> windows::core::HRESULT {
-    if escape.0 != 0 {
-        return DRAGDROP_S_CANCEL;
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if escape.0 != 0 {
+            return DRAGDROP_S_CANCEL;
+        }
+        if keys.0 & 1 == 0 {
+            return DRAGDROP_S_DROP;
+        }
+        S_OK
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
     }
-    if keys.0 & 1 == 0 {
-        return DRAGDROP_S_DROP;
-    }
-    S_OK
 }
 
 unsafe extern "system" fn source_feedback(
     _: *mut core::ffi::c_void,
     _: DROPEFFECT,
 ) -> windows::core::HRESULT {
-    DRAGDROP_S_USEDEFAULTCURSORS
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
+    }
 }
 
 #[repr(C)]
@@ -418,42 +729,58 @@ unsafe extern "system" fn target_query(
     iid: *const windows::core::GUID,
     out: *mut *mut core::ffi::c_void,
 ) -> windows::core::HRESULT {
-    if iid.is_null() || out.is_null() {
-        return E_POINTER;
-    }
-    let iid = unsafe { *iid };
-    if iid == <IDropTarget as Interface>::IID || iid == <windows::core::IUnknown as Interface>::IID
-    {
-        target_add(this);
-        unsafe {
-            *out = this;
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if iid.is_null() || out.is_null() {
+            return E_POINTER;
         }
-        S_OK
-    } else {
-        unsafe {
-            *out = std::ptr::null_mut();
+        let iid = unsafe { *iid };
+        if iid == <IDropTarget as Interface>::IID
+            || iid == <windows::core::IUnknown as Interface>::IID
+        {
+            target_add(this);
+            unsafe {
+                *out = this;
+            }
+            S_OK
+        } else {
+            unsafe {
+                *out = std::ptr::null_mut();
+            }
+            E_NOINTERFACE
         }
-        E_NOINTERFACE
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
     }
 }
 
 unsafe extern "system" fn target_add(this: *mut core::ffi::c_void) -> u32 {
-    unsafe { &*(this as *const DropTarget) }
-        .refs
-        .fetch_add(1, Ordering::Relaxed)
-        + 1
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        unsafe { &*(this as *const DropTarget) }
+            .refs
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    })) {
+        Ok(value) => value,
+        Err(()) => 1,
+    }
 }
 
 unsafe extern "system" fn target_release(this: *mut core::ffi::c_void) -> u32 {
-    let left = unsafe { &*(this as *const DropTarget) }
-        .refs
-        .fetch_sub(1, Ordering::Release)
-        - 1;
-    if left == 0 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        let _ = unsafe { Box::from_raw(this as *mut DropTarget) };
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        let left = unsafe { &*(this as *const DropTarget) }
+            .refs
+            .fetch_sub(1, Ordering::Release)
+            - 1;
+        if left == 0 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            let _ = unsafe { Box::from_raw(this as *mut DropTarget) };
+        }
+        left
+    })) {
+        Ok(value) => value,
+        Err(()) => 1,
     }
-    left
 }
 
 unsafe extern "system" fn target_enter(
@@ -463,8 +790,13 @@ unsafe extern "system" fn target_enter(
     _: POINTL,
     effect: *mut DROPEFFECT,
 ) -> windows::core::HRESULT {
-    write_effect(effect, keys);
-    S_OK
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        write_effect(effect, keys);
+        S_OK
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
+    }
 }
 
 unsafe extern "system" fn target_over(
@@ -473,12 +805,20 @@ unsafe extern "system" fn target_over(
     _: POINTL,
     effect: *mut DROPEFFECT,
 ) -> windows::core::HRESULT {
-    write_effect(effect, keys);
-    S_OK
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        write_effect(effect, keys);
+        S_OK
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
+    }
 }
 
 unsafe extern "system" fn target_leave(_: *mut core::ffi::c_void) -> windows::core::HRESULT {
-    S_OK
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| S_OK)) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
+    }
 }
 
 unsafe extern "system" fn target_drop(
@@ -488,26 +828,31 @@ unsafe extern "system" fn target_drop(
     _: POINTL,
     effect: *mut DROPEFFECT,
 ) -> windows::core::HRESULT {
-    write_effect(effect, keys);
-    if data.is_null() {
-        return S_OK;
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        write_effect(effect, keys);
+        if data.is_null() {
+            return S_OK;
+        }
+        let data = unsafe { IDataObject::from_raw(data) };
+        let paths = paths_of(&data);
+        // `from_raw` took a reference the caller still owns.
+        std::mem::forget(data);
+        if paths.is_empty() {
+            return S_OK;
+        }
+        let mods = Mods {
+            ctrl: keys.0 & 0x0008 != 0,
+            shift: keys.0 & 0x0004 != 0,
+            alt: keys.0 & 0x0020 != 0,
+        };
+        if let Ok(mut queue) = queue().lock() {
+            queue.push(Incoming { paths, mods });
+        }
+        S_OK
+    })) {
+        Ok(value) => value,
+        Err(()) => E_UNEXPECTED,
     }
-    let data = unsafe { IDataObject::from_raw(data) };
-    let paths = paths_of(&data);
-    // `from_raw` took a reference the caller still owns.
-    std::mem::forget(data);
-    if paths.is_empty() {
-        return S_OK;
-    }
-    let mods = Mods {
-        ctrl: keys.0 & 0x0008 != 0,
-        shift: keys.0 & 0x0004 != 0,
-        alt: keys.0 & 0x0020 != 0,
-    };
-    if let Ok(mut queue) = queue().lock() {
-        queue.push(Incoming { paths, mods });
-    }
-    S_OK
 }
 
 fn write_effect(slot: *mut DROPEFFECT, keys: MODIFIERKEYS_FLAGS) {
@@ -553,4 +898,32 @@ fn paths_of(data: &IDataObject) -> Vec<PathBuf> {
         ReleaseStgMedium(&mut medium);
     }
     decode_hdrop(&bytes).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enum_format_etc_lists_hdrop_and_the_drop_effect() {
+        unsafe {
+            let code = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            assert!(file_drag::com_init_ready(code.0 as u32), "{code:?}");
+            let enumerator = format_enum();
+            let mut buf = [FORMATETC::default(); 4];
+            let mut fetched = 0u32;
+            let hr = enumerator.Next(&mut buf, Some(&mut fetched as *mut u32));
+            assert_eq!(hr, S_OK, "{hr:?}");
+            assert_eq!(fetched, 2);
+            assert_eq!(buf[0].cfFormat, 15);
+            assert_eq!(buf[0].tymed, TYMED_HGLOBAL.0 as u32);
+            assert_eq!(buf[0].lindex, -1);
+            assert_eq!(buf[0].dwAspect, DVASPECT_CONTENT.0);
+            assert_ne!(buf[1].cfFormat, 0);
+            assert_eq!(buf[1].tymed, TYMED_HGLOBAL.0 as u32);
+            let hr = enumerator.Next(&mut buf[..1], Some(&mut fetched as *mut u32));
+            assert_eq!(hr, S_FALSE);
+            assert_eq!(fetched, 0);
+        }
+    }
 }

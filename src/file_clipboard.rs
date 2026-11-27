@@ -12,6 +12,34 @@ use std::path::{Path, PathBuf};
 /// `CF_HDROP`. The shell clipboard format that carries a [`DROPFILES`](https://learn.microsoft.com/windows/win32/api/shlobj_core/ns-shlobj_core-dropfiles) list.
 pub const CF_HDROP: u32 = 15;
 
+/// One format `EnumFormatEtc` offers for a drag out. `DATADIR_GET` is 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DragOutFormat {
+    pub id: u16,
+    pub name: &'static str,
+}
+
+const DRAG_OUT_FORMATS: [DragOutFormat; 2] = [
+    DragOutFormat {
+        id: CF_HDROP as u16,
+        name: "CF_HDROP",
+    },
+    DragOutFormat {
+        id: 0,
+        name: PREFERRED_DROP_EFFECT,
+    },
+];
+
+/// Formats a drag offers when the direction is `DATADIR_GET` (1).
+/// `DATADIR_SET` (2) is not implemented.
+pub fn enumerate_drag_formats(direction: u32) -> Option<&'static [DragOutFormat]> {
+    if direction == 1 {
+        Some(&DRAG_OUT_FORMATS)
+    } else {
+        None
+    }
+}
+
 /// Clipboard format name the shell reads to tell a copy from a cut.
 pub const PREFERRED_DROP_EFFECT: &str = "Preferred DropEffect";
 
@@ -829,6 +857,12 @@ mod tests {
         assert_eq!(DROP_EFFECT_EXPLORER_COPY, 5);
         assert_eq!(CF_HDROP, 15);
         assert_eq!(PREFERRED_DROP_EFFECT, "Preferred DropEffect");
+        let offered = enumerate_drag_formats(1).unwrap();
+        assert_eq!(offered.len(), 2);
+        assert_eq!(offered[0].id, 15);
+        assert_eq!(offered[0].name, "CF_HDROP");
+        assert_eq!(offered[1].name, "Preferred DropEffect");
+        assert!(enumerate_drag_formats(2).is_none());
         assert_eq!(op_from_effect_bytes(&[1, 0, 0, 0]), Some(ClipboardOp::Copy));
         assert_eq!(op_from_effect_bytes(&[2, 0, 0, 0]), Some(ClipboardOp::Cut));
         // Explorer's copy is copy|link. The copy bit still means copy.

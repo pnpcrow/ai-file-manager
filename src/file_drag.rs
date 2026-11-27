@@ -73,6 +73,36 @@ pub fn same_volume(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// `CoInitializeEx` succeeded, or this thread was already in an OLE apartment.
+/// Any other code is a failure and the window stays unregistered so a later
+/// frame can try again. `0` is `S_OK`, `1` is `S_FALSE`, `0x80010106` is
+/// `RPC_E_CHANGED_MODE`.
+pub fn com_init_ready(code: u32) -> bool {
+    code == 0 || code == 1 || code == 0x8001_0106
+}
+
+/// `true` when `hwnd` still needs `RegisterDragDrop`. Zero is not a window.
+/// A hwnd already recorded is the one that succeeded earlier.
+pub fn drop_target_pending(hwnd: isize, installed: &std::collections::BTreeSet<isize>) -> bool {
+    hwnd != 0 && !installed.contains(&hwnd)
+}
+
+/// Remember a window whose drop target was registered.
+pub fn remember_drop_hwnd(hwnd: isize, installed: &mut std::collections::BTreeSet<isize>) {
+    if hwnd != 0 {
+        installed.insert(hwnd);
+    }
+}
+
+/// Run an OLE callback. A panic becomes `Err` so the caller can return
+/// `E_UNEXPECTED` (`0x8000FFFF`) instead of aborting the process.
+pub fn catch_com<T>(body: impl FnOnce() -> T + std::panic::UnwindSafe) -> Result<T, ()> {
+    std::panic::catch_unwind(body).map_err(|_| ())
+}
+
+/// HRESULT stored when [`catch_com`] catches a panic.
+pub const COM_PANIC_HRESULT: u32 = 0x8000_FFFF;
+
 /// A drop that would write through a link is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refuse {
@@ -219,6 +249,25 @@ pub fn spot_at(spots: &[Spot], pos: egui::Pos2) -> Option<&Spot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_window_can_be_a_drop_target_and_a_com_panic_is_contained() {
+        use std::collections::BTreeSet;
+        let mut installed = BTreeSet::new();
+        assert!(!drop_target_pending(0, &installed));
+        assert!(drop_target_pending(11, &installed));
+        assert!(drop_target_pending(22, &installed));
+        remember_drop_hwnd(11, &mut installed);
+        assert!(!drop_target_pending(11, &installed));
+        assert!(drop_target_pending(22, &installed));
+        assert!(com_init_ready(0));
+        assert!(com_init_ready(1));
+        assert!(com_init_ready(0x8001_0106));
+        assert!(!com_init_ready(0x8000_4005));
+        assert!(catch_com(|| ()).is_ok());
+        assert!(catch_com(|| panic!("ole callback")).is_err());
+        assert_eq!(COM_PANIC_HRESULT, 0x8000_FFFF);
+    }
 
     #[test]
     fn ole_keys_match_explorer() {
