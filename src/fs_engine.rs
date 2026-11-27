@@ -368,6 +368,37 @@ pub fn destination_is_inside_source(src: &Path, dst: &Path) -> bool {
     dst_parts.len() >= src_parts.len() && names_match(&src_parts, &dst_parts[..src_parts.len()])
 }
 
+/// `dst` is `src`, or a path under `src`, after folding `.` and `..` only.
+/// A symlink is not followed. A `..` that would climb out of the path is
+/// treated as inside, so the caller refuses the copy.
+pub fn lexical_destination_inside_source(src: &Path, dst: &Path) -> bool {
+    let Some(src_parts) = fold_lexical_parts(src) else {
+        return true;
+    };
+    let Some(dst_parts) = fold_lexical_parts(dst) else {
+        return true;
+    };
+    dst_parts.len() >= src_parts.len() && names_match(&src_parts, &dst_parts[..src_parts.len()])
+}
+
+fn fold_lexical_parts(path: &Path) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if out.last().is_some_and(|part| part != "/" && part != "\\") {
+                    out.pop();
+                } else {
+                    return None;
+                }
+            }
+            other => out.push(other.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    Some(out)
+}
+
 /// The two paths name the same place after [`normalized_copy_path`].
 pub fn same_copy_place(left: &Path, right: &Path) -> bool {
     destination_is_inside_source(left, right) && destination_is_inside_source(right, left)

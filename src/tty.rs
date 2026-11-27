@@ -389,12 +389,15 @@ impl PersistentShell {
             return;
         };
         self.stop_flag.store(true, Ordering::Relaxed);
+        // `taskkill /F /T` has to run while this pid is still our child.
+        // `try_wait` reaps the leader, and the pid can be reused before a
+        // later `taskkill` runs.
+        #[cfg(windows)]
+        self.taskkill_before_reap();
         match child.try_wait() {
             Ok(Some(_)) => {
                 #[cfg(unix)]
                 self.reap_group();
-                #[cfg(windows)]
-                self.taskkill_later();
             }
             _ => {
                 // waitid said it had exited, but the status is not collected
@@ -474,14 +477,15 @@ impl PersistentShell {
         }
     }
 
+    /// Kills the tree on this thread, before `try_wait` reaps the leader.
+    /// A background `taskkill` can run after the pid has been reused.
     #[cfg(windows)]
-    fn taskkill_later(&mut self) {
+    fn taskkill_before_reap(&mut self) {
         if !self.needs_taskkill {
             return;
         }
         self.needs_taskkill = false;
-        let pid = self.child_pid;
-        thread::spawn(move || winjob::taskkill(pid));
+        winjob::taskkill(self.child_pid);
     }
 
     /// Waits for `child` off the UI thread. The signal already happened.

@@ -3326,6 +3326,11 @@ impl Needle3Engine {
             };
             match applied {
                 Ok(()) => resolved += 1,
+                Err(err) if err == crate::conflict_auto::PIN_LINK_NOT_FOLLOWED => {
+                    refused_link += 1;
+                    item.through_link = true;
+                    put_back.push(item);
+                }
                 Err(err) => {
                     failures.push((item.file_name.clone(), err.clone()));
                     failed_names.push(conflict_failure_name(i18n, item.file_name, &err, &[]));
@@ -5782,7 +5787,9 @@ fn transfer_checked(
         }
         Recheck::Pinned(write) => write.commit(source, is_move).map_err(|err| match err {
             crate::pinned_write::Fail::Link => TransferErr::Block(PinBlock::ThroughLink),
-            crate::pinned_write::Fail::Unreadable => TransferErr::Block(PinBlock::Outside),
+            crate::pinned_write::Fail::Unreadable | crate::pinned_write::Fail::NotEmpty => {
+                TransferErr::Block(PinBlock::Outside)
+            }
             crate::pinned_write::Fail::Copy(err) => TransferErr::Copy(err),
         }),
     }
@@ -6957,6 +6964,7 @@ mod tests {
     /// During resolve-for-me the pin folder is moved aside and its name is
     /// replaced with a link. The file outside that link stays as it was.
     #[test]
+    #[cfg_attr(windows, ignore = "wine이 디렉터리 링크를 심은 뒤 상태를 읽지 못한다")]
     fn an_auto_resolve_does_not_follow_a_folder_swapped_for_a_link() {
         thread_local! {
             static SLOT: std::cell::RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>> =
@@ -7034,6 +7042,10 @@ mod tests {
     /// Undo of a pinned resolve must not write through a link planted on the
     /// folder after the resolve finished.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "wine이 되돌리기용 디렉터리 링크를 만든 뒤 상태를 읽지 못한다"
+    )]
     fn an_auto_resolve_undo_does_not_follow_a_swapped_folder() {
         let dir = tempfile::tempdir().unwrap();
         let pin = dir.path().join("pin");
@@ -7095,11 +7107,21 @@ mod tests {
             eprintln!("skipped: a directory symlink could not replace the pin folder");
             return;
         }
-        let _ = engine.undo_last_conflict_auto(&I18n::new(crate::config::Language::Korean));
+        // Same bytes as the file inside the pin. A no-op that rewrites the
+        // outside file with those bytes would still pass a content check.
+        fs::write(&escaped, b"NEW").unwrap();
+        let outside_stamp = fs::symlink_metadata(&escaped).unwrap().modified().unwrap();
+        let restored = engine.undo_last_conflict_auto(&I18n::new(crate::config::Language::Korean));
+        let notice = engine.queued_notice_texts().join("\n");
+        assert_eq!(restored, 0, "a refused undo was counted as restored");
+        assert!(
+            notice.contains("바뀌어서 건너뛴"),
+            "the refused undo was not recorded: {notice}"
+        );
         assert_eq!(
-            fs::read(&escaped).unwrap(),
-            b"safe",
-            "the undo followed the link"
+            fs::symlink_metadata(&escaped).unwrap().modified().unwrap(),
+            outside_stamp,
+            "the undo rewrote the file outside the pin"
         );
         assert_eq!(
             fs::read(moved.join("b.txt")).unwrap(),
@@ -7108,9 +7130,48 @@ mod tests {
         );
     }
 
+    /// A link found while applying is a refusal, not a failed copy.
+    #[test]
+    #[cfg_attr(windows, ignore = "wine에서 파일 심볼릭 링크를 만들지 못한다")]
+    fn a_link_found_while_applying_is_a_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("pin");
+        let src = pin.join("src");
+        let dst = pin.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("note.txt"), b"stay").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("missing", src.join("note.txt")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file("missing", src.join("note.txt")).unwrap();
+        let item = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        let mut engine = Needle3Engine::default();
+        engine.pin_plan_for_test(1, &pin);
+        engine.pending_conflicts = vec![item];
+        let _ = engine.auto_resolve_conflicts(
+            &I18n::new(crate::config::Language::Korean),
+            ConflictCriterion::Modified,
+        );
+        let text = engine.queued_notice_texts().join("\n");
+        assert!(
+            text.contains("링크를 거친"),
+            "the link was counted as a failed copy: {text}"
+        );
+        assert_eq!(fs::read(dst.join("note.txt")).unwrap(), b"stay");
+        assert!(
+            !engine.pending_conflicts.is_empty(),
+            "the refused item was dropped"
+        );
+    }
+
     /// After the recheck, a link planted on an earlier component must not be
     /// followed. Copy and move both leave the file outside the pin alone.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "wine이 재검사 뒤에 심은 디렉터리 링크를 읽지 못한다"
+    )]
     fn a_link_planted_after_recheck_does_not_leave_the_pin() {
         thread_local! {
             static PLANT: std::cell::RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>> =
