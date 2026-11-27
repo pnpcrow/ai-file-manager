@@ -5,8 +5,18 @@
 use crate::picture_frames::{rgba_bytes, MAX_EDGE};
 use crate::svg_draw::Raster;
 
+/// Source bytes usvg is allowed to parse.
+const MAX_SVG_SOURCE: usize = 8 * 1024 * 1024;
+
 pub fn raster_at(svg: &str, time_ms: u32) -> Result<Raster, String> {
+    if svg.len() > MAX_SVG_SOURCE {
+        return Err("svg is too large".into());
+    }
     let rewritten = apply_smil(svg, time_ms);
+    if rewritten.len() > MAX_SVG_SOURCE {
+        return Err("svg is too large".into());
+    }
+    refuse_declared_edge(&rewritten)?;
     let options = resvg::usvg::Options {
         resources_dir: None,
         ..resvg::usvg::Options::default()
@@ -122,14 +132,57 @@ fn set_attr_before(svg: &str, attr: &str, value: f32) -> Option<String> {
         out.push_str(&svg[end..]);
         return Some(out);
     }
-    let insert = tag
-        .find(['>', '/'])
-        .map(|at| open + at)?;
+    let insert = tag.find(['>', '/']).map(|at| open + at)?;
     let mut out = String::new();
     out.push_str(&svg[..insert]);
     out.push_str(&format!(" {attr}=\"{value:.4}\""));
     out.push_str(&svg[insert..]);
     Some(out)
+}
+
+/// Width and height written on the root element, before usvg parses the file.
+fn refuse_declared_edge(svg: &str) -> Result<(), String> {
+    let Some(start) = svg.find("<svg") else {
+        return Ok(());
+    };
+    let tag = &svg[start..];
+    let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
+    for name in ["width", "height"] {
+        if let Some(raw) = attr_value(tag, name) {
+            if declared_over_edge(raw) {
+                return Err("svg is too large".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn declared_over_edge(raw: &str) -> bool {
+    let number: String = raw
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit() || matches!(ch, '.' | 'e' | 'E' | '+' | '-'))
+        .collect();
+    match number.parse::<f64>() {
+        Ok(value) => !value.is_finite() || value > f64::from(MAX_EDGE),
+        Err(_) => !number.is_empty(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_over_8_mib_is_refused_before_usvg() {
+        let mut huge = String::from(r#"<svg width="10" height="10">"#);
+        huge.push_str(&" ".repeat(8 * 1024 * 1024));
+        let err = raster_at(&huge, 0).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert!(declared_over_edge("4000"));
+        assert!(declared_over_edge("1e20"));
+        assert!(!declared_over_edge("20"));
+        assert!(!declared_over_edge("100%"));
+    }
 }
 
 fn strip_animate_tags(svg: &str) -> String {
