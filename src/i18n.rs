@@ -2908,6 +2908,195 @@ impl I18n {
         ])
     }
 
+    pub fn preview_none_selected(&self) -> &'static str {
+        self.pick([
+            "선택된 파일이나 폴더가 없습니다.",
+            "No file or folder selected.",
+            "選択されたファイルやフォルダーがありません。",
+            "没有选中的文件或文件夹。",
+            "No hay ningún archivo ni carpeta seleccionado.",
+            "Keine Datei oder kein Ordner ausgewählt.",
+        ])
+    }
+
+    pub fn preview_type(&self) -> &'static str {
+        self.pick(["분류", "Type", "種類", "类型", "Tipo", "Art"])
+    }
+
+    pub fn preview_modified_short(&self) -> &'static str {
+        self.pick([
+            "수정일",
+            "Modified",
+            "更新日",
+            "修改日",
+            "Modificado",
+            "Geändert",
+        ])
+    }
+
+    pub fn preview_path(&self) -> &'static str {
+        self.pick(["경로", "Path", "パス", "路径", "Ruta", "Pfad"])
+    }
+
+    pub fn preview_file_info(&self) -> &'static str {
+        self.pick([
+            "파일 정보",
+            "File info",
+            "ファイル情報",
+            "文件信息",
+            "Información del archivo",
+            "Dateiinfo",
+        ])
+    }
+
+    pub fn preview_folders(&self) -> &'static str {
+        self.pick([
+            "폴더",
+            "Folders",
+            "フォルダー",
+            "文件夹",
+            "Carpetas",
+            "Ordner",
+        ])
+    }
+
+    pub fn preview_files(&self) -> &'static str {
+        self.pick(["파일", "Files", "ファイル", "文件", "Archivos", "Dateien"])
+    }
+
+    pub fn preview_prev_page(&self) -> &'static str {
+        self.pick([
+            "이전 페이지",
+            "Previous page",
+            "前のページ",
+            "上一页",
+            "Página anterior",
+            "Vorherige Seite",
+        ])
+    }
+
+    pub fn preview_next_page(&self) -> &'static str {
+        self.pick([
+            "다음 페이지",
+            "Next page",
+            "次のページ",
+            "下一页",
+            "Página siguiente",
+            "Nächste Seite",
+        ])
+    }
+
+    pub fn preview_pause(&self) -> &'static str {
+        self.pick(["일시정지", "Pause", "一時停止", "暂停", "Pausa", "Pause"])
+    }
+
+    pub fn preview_play(&self) -> &'static str {
+        self.pick(["재생", "Play", "再生", "播放", "Reproducir", "Wiedergabe"])
+    }
+
+    pub fn preview_stop(&self) -> &'static str {
+        self.pick(["정지", "Stop", "停止", "停止", "Detener", "Stopp"])
+    }
+
+    pub fn preview_open_player(&self) -> &'static str {
+        self.pick([
+            "🗔 외부 플레이어",
+            "🗔 Open Player",
+            "🗔 外部プレーヤー",
+            "🗔 外部播放器",
+            "🗔 Abrir reproductor",
+            "🗔 Externer Player",
+        ])
+    }
+
+    pub fn preview_find(&self) -> &'static str {
+        self.pick([
+            "검색...",
+            "Find...",
+            "検索...",
+            "搜索...",
+            "Buscar...",
+            "Suchen...",
+        ])
+    }
+
+    pub fn preview_edit(&self) -> &'static str {
+        self.pick([
+            "✏ 편집",
+            "✏ Edit",
+            "✏ 編集",
+            "✏ 编辑",
+            "✏ Editar",
+            "✏ Bearbeiten",
+        ])
+    }
+
+    pub fn preview_save(&self) -> &'static str {
+        self.pick([
+            "💾 저장",
+            "💾 Save",
+            "💾 保存",
+            "💾 保存",
+            "💾 Guardar",
+            "💾 Speichern",
+        ])
+    }
+
+    pub fn preview_saved(&self) -> &'static str {
+        self.pick([
+            "✓ 저장됨",
+            "✓ Saved",
+            "✓ 保存しました",
+            "✓ 已保存",
+            "✓ Guardado",
+            "✓ Gespeichert",
+        ])
+    }
+
+    pub fn preview_unavailable(&self) -> &'static str {
+        self.pick([
+            "미리보기를 사용할 수 없습니다.",
+            "No preview available.",
+            "プレビューできません。",
+            "无法预览。",
+            "No hay vista previa.",
+            "Keine Vorschau verfügbar.",
+        ])
+    }
+
+    pub fn preview_no_page_text(&self) -> &'static str {
+        self.pick([
+            "(이 페이지에서 추출할 텍스트가 없습니다)",
+            "(No extractable text on this page)",
+            "(このページから取り出せる文字はありません)",
+            "(此页没有可提取的文本)",
+            "(No hay texto extraíble en esta página)",
+            "(Auf dieser Seite ist kein Text zu entnehmen)",
+        ])
+    }
+
+    pub fn preview_refused_link(&self) -> &'static str {
+        self.pick([
+            "링크를 거부했습니다: {}",
+            "refused a link: {}",
+            "リンクを拒否しました: {}",
+            "已拒绝链接：{}",
+            "se rechazó un enlace: {}",
+            "Link abgelehnt: {}",
+        ])
+    }
+
+    pub fn preview_animated_webp(&self) -> &'static str {
+        self.pick([
+            "움직이는 WebP는 이 빌드가 연결하지 않은 WebP 디코더가 있어야 재생됩니다.",
+            "Animated WebP plays only with a WebP decoder this build does not link.",
+            "アニメーション WebP は、このビルドがリンクしていない WebP デコーダーがないと再生できません。",
+            "动态 WebP 只能用这个构建没有链接的 WebP 解码器播放。",
+            "El WebP animado solo se reproduce con un decodificador WebP que esta compilación no enlaza.",
+            "Animiertes WebP wird nur mit einem WebP-Decoder abgespielt, den dieser Build nicht einbindet.",
+        ])
+    }
+
     pub fn zoom_in(&self) -> &'static str {
         self.pick([
             "줌 확대",
@@ -4039,6 +4228,27 @@ mod u2_tests {
             I18n::preview_location,
             I18n::preview_kind,
             I18n::preview_size,
+            I18n::preview_none_selected,
+            I18n::preview_type,
+            I18n::preview_modified_short,
+            I18n::preview_path,
+            I18n::preview_file_info,
+            I18n::preview_folders,
+            I18n::preview_files,
+            I18n::preview_prev_page,
+            I18n::preview_next_page,
+            I18n::preview_pause,
+            I18n::preview_play,
+            I18n::preview_stop,
+            I18n::preview_open_player,
+            I18n::preview_find,
+            I18n::preview_edit,
+            I18n::preview_save,
+            I18n::preview_saved,
+            I18n::preview_unavailable,
+            I18n::preview_no_page_text,
+            I18n::preview_refused_link,
+            I18n::preview_animated_webp,
             I18n::search_in_folder,
             I18n::status_items,
             I18n::status_selected,

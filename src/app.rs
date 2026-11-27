@@ -8718,6 +8718,7 @@ impl AiCommanderApp {
     }
 
     fn frame(&mut self, ctx: &egui::Context) {
+        self.preview.lang = self.config.language;
         self.drop_spots.clear();
         self.note_pointer_press_times(ctx);
         self.note_lost_primary(ctx);
@@ -8780,7 +8781,6 @@ impl AiCommanderApp {
         }
 
         let i18n = I18n::new(self.config.language);
-        let is_ko = self.config.language == Language::Korean;
         let show_hidden = self.config.layout.show_hidden_files;
 
         // Top Menu & Toolbar. The id follows the window now at index 0, so a handover
@@ -8829,7 +8829,6 @@ impl AiCommanderApp {
         if self.preview.render_window(
             ctx,
             &i18n,
-            is_ko,
             &self.config.ai,
             &mut self.needle3.runtime,
             &self.needle3.health,

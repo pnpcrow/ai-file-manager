@@ -98,6 +98,9 @@ pub struct QuickLookPreview {
     speaker: Option<crate::wav_play::Speaker>,
     /// Video frames decoded off this thread. Empty until the worker finishes.
     video_rx: Option<std::sync::mpsc::Receiver<Result<Vec<crate::video_play::VideoFrame>, String>>>,
+    /// Language of banners built while loading. The window copies it from the
+    /// app before a file is read.
+    pub(crate) lang: crate::config::Language,
 }
 
 /// "이미지 설명" in Quick Look: one image at a time, asked only when the user clicks.
@@ -159,7 +162,7 @@ impl ImageDescription {
         path: PathBuf,
         route: Route,
         health: &ConnectionHealth,
-        is_ko: bool,
+        lang: crate::config::Language,
     ) {
         let ctx = ctx.clone();
         let job = vision::Running::start(
@@ -167,11 +170,7 @@ impl ImageDescription {
             vec![path.clone()],
             route,
             health.clone(),
-            if is_ko {
-                crate::config::Language::Korean
-            } else {
-                crate::config::Language::English
-            },
+            lang,
             Limits::default(),
             move || ctx.request_repaint(),
         );
@@ -186,7 +185,7 @@ impl ImageDescription {
     }
 
     /// The bar above the image: the button (or why it is off), progress, the answer.
-    fn render(&mut self, ui: &mut egui::Ui, i18n: &I18n, is_ko: bool) {
+    fn render(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
         let p = crate::ui_kit::Palette::of(ui);
         ui.horizontal_wrapped(|ui| {
             if let Some((_, job)) = &self.running {
@@ -217,14 +216,7 @@ impl ImageDescription {
                 self.ask = DescribeAsk::Start;
             }
             if let Some(why) = &self.blocked {
-                crate::ui_kit::hint(
-                    ui,
-                    why.message(if is_ko {
-                        crate::config::Language::Korean
-                    } else {
-                        crate::config::Language::English
-                    }),
-                );
+                crate::ui_kit::hint(ui, why.message(i18n.lang));
             }
             let install = self.blocked.as_ref().is_some_and(Blocked::wants_install);
             if (install || self.install_hint) && ui.small_button(i18n.describe_install()).clicked()
@@ -289,6 +281,7 @@ impl Default for QuickLookPreview {
             wav: None,
             speaker: None,
             video_rx: None,
+            lang: crate::config::Language::Korean,
         }
     }
 }
@@ -399,7 +392,10 @@ impl QuickLookPreview {
 
     fn load_image_preview(&mut self, ctx: &egui::Context, path: &Path) {
         if crate::nofollow::contains_link(path) {
-            self.status_banner = Some(format!("refused a link: {}", path.display()));
+            self.status_banner = Some(crate::config::fill_in(
+                I18n::new(self.lang).preview_refused_link(),
+                &[&path.display()],
+            ));
             self.content = PreviewContent::None;
             return;
         }
@@ -423,9 +419,7 @@ impl QuickLookPreview {
         match crate::picture_frames::classify(&bytes, &ext) {
             Ok(crate::picture_frames::Picture::AnimatedWebp) => {
                 self.refused_still = true;
-                self.status_banner = Some(
-                    "Animated WebP plays only with a WebP decoder this build does not link.".into(),
-                );
+                self.status_banner = Some(I18n::new(self.lang).preview_animated_webp().to_string());
                 self.content = PreviewContent::None;
             }
             Ok(crate::picture_frames::Picture::Animation(frames)) => {
@@ -687,7 +681,6 @@ impl QuickLookPreview {
         &mut self,
         ctx: &egui::Context,
         i18n: &I18n,
-        is_ko: bool,
         ai: &AiConfig,
         hub: &mut ModelInstallerHub,
         health: &ConnectionHealth,
@@ -756,7 +749,7 @@ impl QuickLookPreview {
                     .resizable(true)
                     .default_size([640.0, 460.0])
                     .show(vp_ctx, |ui| {
-                        if self.render_preview_body(ui, vp_ctx, i18n, is_ko, &mut win_open) {
+                        if self.render_preview_body(ui, vp_ctx, i18n, &mut win_open) {
                             disk_modified = true;
                         }
                     });
@@ -765,7 +758,7 @@ impl QuickLookPreview {
                 }
             } else {
                 egui::CentralPanel::default().show(vp_ctx, |ui| {
-                    if self.render_preview_body(ui, vp_ctx, i18n, is_ko, &mut win_open) {
+                    if self.render_preview_body(ui, vp_ctx, i18n, &mut win_open) {
                         disk_modified = true;
                     }
                 });
@@ -779,7 +772,7 @@ impl QuickLookPreview {
         match std::mem::take(&mut self.describe.ask) {
             DescribeAsk::Start => {
                 if let (Some(path), Some(Ok(route))) = (image, route) {
-                    self.describe.start(ctx, path, route, health, is_ko);
+                    self.describe.start(ctx, path, route, health, i18n.lang);
                 }
             }
             DescribeAsk::Install => hub.ask_install(Feature::Vision),
@@ -797,16 +790,11 @@ impl QuickLookPreview {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         i18n: &I18n,
-        is_ko: bool,
         win_open: &mut bool,
     ) -> bool {
         let mut disk_modified = false;
         let Some(entry) = self.current_entry.clone() else {
-            ui.label(if is_ko {
-                "선택된 파일이나 폴더가 없습니다."
-            } else {
-                "No file or folder selected."
-            });
+            ui.label(i18n.preview_none_selected());
             return false;
         };
 
@@ -829,14 +817,14 @@ impl QuickLookPreview {
             }
             let info_tooltip = format!(
                 "{}: {}\n{}: {}\n{}: {}",
-                if is_ko { "분류" } else { "Type" },
+                i18n.preview_type(),
                 entry.category.label(i18n.lang),
-                if is_ko { "수정일" } else { "Modified" },
+                i18n.preview_modified_short(),
                 entry.modified_str,
-                if is_ko { "경로" } else { "Path" },
+                i18n.preview_path(),
                 entry.path.display()
             );
-            let info_name = if is_ko { "파일 정보" } else { "File info" };
+            let info_name = i18n.preview_file_info();
             let info = ui.small_button("ℹ").on_hover_text(info_tooltip);
             let _ = crate::ui_kit::named(info, egui::WidgetType::Button, info_name, None);
 
@@ -888,7 +876,7 @@ impl QuickLookPreview {
 
         match &mut self.content {
             PreviewContent::None => {
-                ui.label("No preview available.");
+                ui.label(i18n.preview_unavailable());
             }
             PreviewContent::Directory {
                 folder_count,
@@ -900,9 +888,9 @@ impl QuickLookPreview {
                 ui.horizontal(|ui| {
                     ui.small(format!(
                         "📁 {} {}   📄 {} {}   💾 {}",
-                        if is_ko { "폴더" } else { "Folders" },
+                        i18n.preview_folders(),
                         folder_count,
-                        if is_ko { "파일" } else { "Files" },
+                        i18n.preview_files(),
                         file_count,
                         format_bytes(*total_size)
                     ));
@@ -925,7 +913,7 @@ impl QuickLookPreview {
                 let w = *width;
                 let h = *height;
                 if vision::is_image(&entry.path) {
-                    self.describe.render(ui, i18n, is_ko);
+                    self.describe.render(ui, i18n);
                 }
 
                 // Full-bleed Image Canvas occupying 100% of remaining preview window area
@@ -994,11 +982,7 @@ impl QuickLookPreview {
                 ui.horizontal(|ui| {
                     ui.small(format!("📕 PDF v{}", version));
                     ui.separator();
-                    let prev_page = if is_ko {
-                        "이전 페이지"
-                    } else {
-                        "Previous page"
-                    };
+                    let prev_page = i18n.preview_prev_page();
                     let prev = ui.small_button("◀");
                     if crate::ui_kit::named(prev, egui::WidgetType::Button, prev_page, None)
                         .clicked()
@@ -1011,11 +995,7 @@ impl QuickLookPreview {
                         (*current_page + 1).min((*page_count).max(1)),
                         (*page_count).max(1)
                     ));
-                    let next_page = if is_ko {
-                        "다음 페이지"
-                    } else {
-                        "Next page"
-                    };
+                    let next_page = i18n.preview_next_page();
                     let next = ui.small_button("▶");
                     if crate::ui_kit::named(next, egui::WidgetType::Button, next_page, None)
                         .clicked()
@@ -1028,7 +1008,7 @@ impl QuickLookPreview {
                 let page_str = pages_text
                     .get(*current_page)
                     .map(|s| s.as_str())
-                    .unwrap_or("(No extractable text on this page)");
+                    .unwrap_or(i18n.preview_no_page_text());
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1103,15 +1083,9 @@ impl QuickLookPreview {
                 ui.horizontal(|ui| {
                     let btn_text = if self.media_playing { "⏸" } else { "▶" };
                     let play_name = if self.media_playing {
-                        if is_ko {
-                            "일시정지"
-                        } else {
-                            "Pause"
-                        }
-                    } else if is_ko {
-                        "재생"
+                        i18n.preview_pause()
                     } else {
-                        "Play"
+                        i18n.preview_play()
                     };
                     let play = ui.button(btn_text);
                     if crate::ui_kit::named(play, egui::WidgetType::Button, play_name, None)
@@ -1138,7 +1112,7 @@ impl QuickLookPreview {
                             let _ = open_with_system_default(&entry.path);
                         }
                     }
-                    let stop_name = if is_ko { "정지" } else { "Stop" };
+                    let stop_name = i18n.preview_stop();
                     let stop = ui.button("⏹");
                     if crate::ui_kit::named(stop, egui::WidgetType::Button, stop_name, None)
                         .clicked()
@@ -1150,14 +1124,7 @@ impl QuickLookPreview {
                     ui.add(
                         egui::Slider::new(&mut self.media_position_secs, 0.0..=max_dur).suffix("s"),
                     );
-                    if ui
-                        .small_button(if is_ko {
-                            "🗔 외부 플레이어"
-                        } else {
-                            "🗔 Open Player"
-                        })
-                        .clicked()
-                    {
+                    if ui.small_button(i18n.preview_open_player()).clicked() {
                         let _ = open_with_system_default(&entry.path);
                     }
                 });
@@ -1177,26 +1144,18 @@ impl QuickLookPreview {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.text_search_query)
                             .desired_width(120.0)
-                            .hint_text(if is_ko { "검색..." } else { "Find..." }),
+                            .hint_text(i18n.preview_find()),
                     );
                     ui.separator();
-                    ui.checkbox(is_editing, if is_ko { "✏ 편집" } else { "✏ Edit" });
-                    if *is_editing
-                        && ui
-                            .small_button(if is_ko { "💾 저장" } else { "💾 Save" })
-                            .clicked()
-                    {
+                    ui.checkbox(is_editing, i18n.preview_edit());
+                    if *is_editing && ui.small_button(i18n.preview_save()).clicked() {
                         match fs::write(&entry.path, editable_buffer.as_bytes()) {
                             Ok(_) => {
                                 *text = editable_buffer.clone();
                                 *line_count = text.lines().count();
                                 *word_count = text.split_whitespace().count();
                                 *char_count = text.chars().count();
-                                new_status = Some(if is_ko {
-                                    "✓ 저장됨".to_string()
-                                } else {
-                                    "✓ Saved".to_string()
-                                });
+                                new_status = Some(i18n.preview_saved().to_string());
                                 disk_modified = true;
                             }
                             Err(e) => {
@@ -1664,7 +1623,13 @@ mod tests {
         let mut d = ImageDescription::default();
         let ctx = egui::Context::default();
         let health = ConnectionHealth::default();
-        d.start(&ctx, PathBuf::from(path), route, &health, true);
+        d.start(
+            &ctx,
+            PathBuf::from(path),
+            route,
+            &health,
+            crate::config::Language::Korean,
+        );
         assert!(d.running.is_some());
         (d, cfg)
     }
