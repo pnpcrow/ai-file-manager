@@ -150,7 +150,11 @@ impl ImageDescription {
             vec![path.clone()],
             route,
             health.clone(),
-            is_ko,
+            if is_ko {
+                crate::config::Language::Korean
+            } else {
+                crate::config::Language::English
+            },
             Limits::default(),
             move || ctx.request_repaint(),
         );
@@ -196,7 +200,14 @@ impl ImageDescription {
                 self.ask = DescribeAsk::Start;
             }
             if let Some(why) = &self.blocked {
-                crate::ui_kit::hint(ui, why.message(is_ko));
+                crate::ui_kit::hint(
+                    ui,
+                    why.message(if is_ko {
+                        crate::config::Language::Korean
+                    } else {
+                        crate::config::Language::English
+                    }),
+                );
             }
             let install = self.blocked.as_ref().is_some_and(Blocked::wants_install);
             if (install || self.install_hint) && ui.small_button(i18n.describe_install()).clicked()
@@ -561,7 +572,7 @@ impl QuickLookPreview {
             let info_tooltip = format!(
                 "{}: {}\n{}: {}\n{}: {}",
                 if is_ko { "분류" } else { "Type" },
-                entry.category.label(is_ko),
+                entry.category.label(i18n.lang),
                 if is_ko { "수정일" } else { "Modified" },
                 entry.modified_str,
                 if is_ko { "경로" } else { "Path" },
@@ -695,7 +706,6 @@ impl QuickLookPreview {
                     &mut self.image_zoom,
                     &mut self.image_edit_state,
                     i18n,
-                    is_ko,
                 ) {
                     match op_res {
                         Ok(saved_path) => {

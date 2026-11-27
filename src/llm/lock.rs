@@ -30,20 +30,23 @@ use super::store::Layout;
 pub const BUSY: &str = "Another window of the app is installing or cleaning up";
 
 /// [`BUSY`] and [`RUNTIME_BUSY`] for the UI; other texts are returned unchanged.
-pub fn localize(error: &str, is_ko: bool) -> String {
+pub fn localize(error: &str, lang: crate::config::Language) -> String {
     if error == BUSY {
-        busy_message(is_ko).to_string()
+        busy_message(lang).to_string()
     } else if let Some(rest) = error.strip_prefix(RUNTIME_BUSY) {
         let pid = rest
             .strip_prefix(" (pid ")
             .and_then(|r| r.strip_suffix(')'))
             .and_then(|p| p.parse::<u32>().ok());
         let who = pid.map(|p| format!(" (pid {})", p)).unwrap_or_default();
-        if is_ko {
-            format!("이 앱의 다른 실행본{}이 같은 데이터 폴더에서 로컬 AI를 쓰고 있습니다(예: 다른 버전의 앱). 그 앱에서 \"지금 모두 내리기\"를 누르거나 그 앱을 닫은 뒤 다시 시도하세요.", who)
-        } else {
-            format!("Another running copy of the app{} uses the local AI of this data folder (for example another version of the app). Press \"Unload all now\" there, or close it, and try again.", who)
-        }
+        crate::config::fill(lang, [
+                "이 앱의 다른 실행본{}이 같은 데이터 폴더에서 로컬 AI를 쓰고 있습니다(예: 다른 버전의 앱). 그 앱에서 \"지금 모두 내리기\"를 누르거나 그 앱을 닫은 뒤 다시 시도하세요.",
+                "Another running copy of the app{} uses the local AI of this data folder (for example another version of the app). Press \"Unload all now\" there, or close it, and try again.",
+                "このアプリの別の実行{}が同じデータフォルダーでローカル AI を使っています（例: 別バージョンのアプリ）。そちらで「今すぐすべて降ろす」を押すか、そのアプリを閉じてからもう一度試してください。",
+                "本应用的另一个进程{}正在同一数据文件夹使用本地 AI（例如另一个版本）。请在那边按“立即全部卸载”，或关闭它后再试。",
+                "Otra copia en ejecución{} usa la IA local de esta carpeta de datos (por ejemplo otra versión). Pulse allí «Descargar todo ahora» o ciérrela e inténtelo de nuevo.",
+                "Eine andere laufende Kopie der App{} benutzt die lokale KI dieses Datenordners (zum Beispiel eine andere Version). Drücken Sie dort „Jetzt alles entladen“ oder schließen Sie sie und versuchen Sie es erneut.",
+            ], &[&who])
     } else if let Some(rest) = error.strip_prefix(RUNTIME_NOT_STOPPED) {
         // " (after S s, N requests running)"
         let mut nums = rest
@@ -51,23 +54,40 @@ pub fn localize(error: &str, is_ko: bool) -> String {
             .filter_map(|n| n.parse::<u64>().ok());
         let secs = nums.next().unwrap_or(0);
         let running = nums.next().unwrap_or(0);
-        match (is_ko, running) {
-            (true, 0) => format!("로컬 AI 서버가 {}초 안에 멈추지 않아 파일을 바꾸지 않았습니다. 잠시 뒤 다시 시도하거나, [로컬 AI]에서 \"지금 모두 내리기\"를 먼저 누르세요.", secs),
-            (true, n) => format!("로컬 AI 서버가 처리 중인 요청 {}개 때문에 {}초 안에 멈추지 않아 파일을 바꾸지 않았습니다. 요청이 끝난 뒤 다시 시도하거나, [로컬 AI]에서 \"지금 모두 내리기\"를 먼저 누르세요.", n, secs),
-            (false, 0) => format!("The local AI server did not stop within {} s, so no files were changed. Try again in a moment, or press \"Unload all now\" under [Local AI] first.", secs),
-            (false, n) => format!("The local AI server did not stop within {} s because {} request(s) were still running, so no files were changed. Try again when they have finished, or press \"Unload all now\" under [Local AI] first.", secs, n),
+        if running == 0 {
+            crate::config::fill(lang, [
+                    "로컬 AI 서버가 {}초 안에 멈추지 않아 파일을 바꾸지 않았습니다. 잠시 뒤 다시 시도하거나, [로컬 AI]에서 \"지금 모두 내리기\"를 먼저 누르세요.",
+                    "The local AI server did not stop within {} s, so no files were changed. Try again in a moment, or press \"Unload all now\" under [Local AI] first.",
+                    "ローカル AI サーバーが {} 秒以内に止まらなかったため、ファイルは変更していません。しばらくしてからもう一度試すか、先に [ローカル AI] で「今すぐすべて降ろす」を押してください。",
+                    "本地 AI 服务器在 {} 秒内没有停止，因此没有改动文件。请稍后再试，或先在 [本地 AI] 中按“立即全部卸载”。",
+                    "El servidor de IA local no se detuvo en {} s, así que no se cambió ningún archivo. Inténtelo de nuevo dentro de un momento o pulse primero «Descargar todo ahora» en [IA local].",
+                    "Der lokale KI-Server ist nicht innerhalb von {} s stehen geblieben, daher wurde keine Datei geändert. Versuchen Sie es gleich noch einmal oder drücken Sie zuerst „Jetzt alles entladen“ unter [Lokale KI].",
+                ], &[&secs])
+        } else {
+            use crate::config::Language;
+            match lang {
+                Language::Korean => format!("로컬 AI 서버가 처리 중인 요청 {running}개 때문에 {secs}초 안에 멈추지 않아 파일을 바꾸지 않았습니다. 요청이 끝난 뒤 다시 시도하거나, [로컬 AI]에서 \"지금 모두 내리기\"를 먼저 누르세요."),
+                Language::English => format!("The local AI server did not stop within {secs} s because {running} request(s) were still running, so no files were changed. Try again when they have finished, or press \"Unload all now\" under [Local AI] first."),
+                Language::Japanese => format!("ローカル AI サーバーが処理中の要求 {running} 件のため {secs} 秒以内に止まらず、ファイルは変更していません。要求が終わってからもう一度試すか、先に [ローカル AI] で「今すぐすべて降ろす」を押してください。"),
+                Language::ChineseSimplified => format!("本地 AI 服务器因为还有 {running} 个请求在处理，{secs} 秒内没有停止，因此没有改动文件。请等请求结束后再试，或先在 [本地 AI] 中按“立即全部卸载”。"),
+                Language::Spanish => format!("El servidor de IA local no se detuvo en {secs} s porque aún había {running} solicitudes, así que no se cambió ningún archivo. Inténtelo cuando terminen o pulse primero «Descargar todo ahora» en [IA local]."),
+                Language::German => format!("Der lokale KI-Server ist nicht innerhalb von {secs} s stehen geblieben, weil noch {running} Anfragen liefen, daher wurde keine Datei geändert. Versuchen Sie es nach deren Ende erneut oder drücken Sie zuerst „Jetzt alles entladen“ unter [Lokale KI]."),
+            }
         }
     } else {
         error.to_string()
     }
 }
 
-pub fn busy_message(is_ko: bool) -> &'static str {
-    if is_ko {
-        "다른 앱 창에서 설치나 정리를 하고 있습니다. 끝난 뒤 다시 시도하세요."
-    } else {
-        "Another window of the app is installing or cleaning up. Try again when it is done."
-    }
+pub fn busy_message(lang: crate::config::Language) -> &'static str {
+    lang.pick([
+        "다른 앱 창에서 설치나 정리를 하고 있습니다. 끝난 뒤 다시 시도하세요.",
+        "Another window of the app is installing or cleaning up. Try again when it is done.",
+        "別のウィンドウがインストールまたは片付けをしています。終わってからもう一度試してください。",
+        "另一个窗口正在安装或清理。结束后再试。",
+        "Otra ventana de la aplicación está instalando o limpiando. Inténtelo cuando termine.",
+        "Ein anderes Fenster der App installiert oder räumt auf. Versuchen Sie es, wenn das fertig ist.",
+    ])
 }
 
 /// Held while it lives; dropping it releases the lock.
@@ -385,13 +405,13 @@ mod tests {
     fn a_server_not_stopped_says_how_long_and_why() {
         let busy = runtime_not_stopped(std::time::Duration::from_secs(10), 2);
         assert!(busy.starts_with(RUNTIME_NOT_STOPPED), "{busy}");
-        let en = localize(&busy, false);
+        let en = localize(&busy, crate::config::Language::English);
         assert!(en.contains("within 10 s because 2 request(s)"), "{en}");
-        let ko = localize(&busy, true);
+        let ko = localize(&busy, crate::config::Language::Korean);
         assert!(ko.contains("요청 2개 때문에 10초 안에 멈추지 않아"), "{ko}");
         let idle = localize(
             &runtime_not_stopped(std::time::Duration::from_millis(300), 0),
-            false,
+            crate::config::Language::English,
         );
         assert!(idle.contains("within 1 s, so no files"), "{idle}");
     }

@@ -48,8 +48,8 @@ pub enum Source {
 }
 
 impl Source {
-    pub fn label(self, is_ko: bool) -> &'static str {
-        self.name(&crate::i18n::I18n::ko_or_en(is_ko))
+    pub fn label(self, lang: Language) -> &'static str {
+        self.name(&I18n::new(lang))
     }
 
     pub fn name(self, i18n: &crate::i18n::I18n) -> &'static str {
@@ -333,6 +333,23 @@ fn pct(x: f32) -> String {
     format!("{:.0}%", x * 100.0)
 }
 
+/// The `texts` entry for `lang` (Korean, English, Japanese, Simplified Chinese,
+/// Spanish, German), with each `{}` replaced by the next argument.
+fn fill(lang: Language, texts: [&str; 6], args: &[impl AsRef<str>]) -> String {
+    let mut text = lang.pick(texts).to_string();
+    let mut from = 0;
+    for arg in args {
+        let arg = arg.as_ref();
+        let Some(rel) = text[from..].find("{}") else {
+            break;
+        };
+        let at = from + rel;
+        text.replace_range(at..at + 2, arg);
+        from = at + arg.len();
+    }
+    text
+}
+
 /// A rule result at least this confident is kept: an AI answer replaces only a rule
 /// result below it ([`decide`]).
 pub const RULE_TRUST_THRESHOLD: f32 = 0.9;
@@ -348,7 +365,7 @@ pub fn decide(
     verdict: &Verdict,
     source: Source,
     threshold: f32,
-    is_ko: bool,
+    lang: Language,
 ) -> Guess {
     let fallback = |why: String| Guess {
         reason: format!("{} ({})", rule.reason, why),
@@ -359,52 +376,109 @@ pub fn decide(
             (Source::ExternalChat, _) => (
                 folder,
                 None,
-                if is_ko {
-                    format!("외부 LLM 판단(확률 없음) → {}", folder)
-                } else {
-                    format!("External LLM's pick (no probability) → {}", folder)
-                },
+                fill(
+                    lang,
+                    [
+                        "외부 LLM 판단(확률 없음) → {}",
+                        "External LLM's pick (no probability) → {}",
+                        "外部 LLM の判断（確率なし） → {}",
+                        "外部 LLM 的判断（无概率） → {}",
+                        "Elección del LLM externo (sin probabilidad) → {}",
+                        "Auswahl des externen LLM (ohne Wahrscheinlichkeit) → {}",
+                    ],
+                    &[folder.as_str()],
+                ),
             ),
-            (_, Some(p)) if *p >= threshold => (
-                folder,
-                Some(*p),
-                match (source, is_ko) {
-                    (Source::D1External, true) => format!("d1(외부) 판단 {} → {}", pct(*p), folder),
-                    (Source::D1External, false) => {
-                        format!("d1 (external) {} → {}", pct(*p), folder)
-                    }
-                    (_, true) => format!("d1(로컬) 판단 {} → {}", pct(*p), folder),
-                    (_, false) => format!("d1 (local) {} → {}", pct(*p), folder),
-                },
-            ),
+            (_, Some(p)) if *p >= threshold => {
+                let score = pct(*p);
+                let name = folder.as_str();
+                (
+                    folder,
+                    Some(*p),
+                    match source {
+                        Source::D1External => fill(
+                            lang,
+                            [
+                                "d1(외부) 판단 {} → {}",
+                                "d1 (external) {} → {}",
+                                "d1（外部）の判断 {} → {}",
+                                "d1（外部）判断 {} → {}",
+                                "d1 (externo) {} → {}",
+                                "d1 (extern) {} → {}",
+                            ],
+                            &[score.as_str(), name],
+                        ),
+                        _ => fill(
+                            lang,
+                            [
+                                "d1(로컬) 판단 {} → {}",
+                                "d1 (local) {} → {}",
+                                "d1（ローカル）の判断 {} → {}",
+                                "d1（本地）判断 {} → {}",
+                                "d1 (en local) {} → {}",
+                                "d1 (lokal) {} → {}",
+                            ],
+                            &[score.as_str(), name],
+                        ),
+                    },
+                )
+            }
             (_, Some(p)) => {
-                return fallback(if is_ko {
-                    format!("AI 확률 {} < 기준 {}", pct(*p), pct(threshold))
-                } else {
-                    format!("AI confidence {} < threshold {}", pct(*p), pct(threshold))
-                })
+                let score = pct(*p);
+                let limit = pct(threshold);
+                return fallback(fill(
+                    lang,
+                    [
+                        "AI 확률 {} < 기준 {}",
+                        "AI confidence {} < threshold {}",
+                        "AI の確信度 {} < 基準 {}",
+                        "AI 置信度 {} < 阈值 {}",
+                        "confianza de la IA {} < umbral {}",
+                        "KI-Konfidenz {} < Schwelle {}",
+                    ],
+                    &[&score, &limit],
+                ));
             }
             (_, None) => {
-                return fallback(if is_ko {
-                    "AI 답에 확률 없음".to_string()
-                } else {
-                    "the AI's answer has no confidence".to_string()
-                })
+                return fallback(
+                    lang.pick([
+                        "AI 답에 확률 없음",
+                        "the AI's answer has no confidence",
+                        "AI の答えに確信度がありません",
+                        "AI 的回答没有置信度",
+                        "la respuesta de la IA no tiene confianza",
+                        "die Antwort der KI hat keine Konfidenz",
+                    ])
+                    .to_string(),
+                );
             }
         },
         Verdict::NotInList(v) => {
-            return fallback(if is_ko {
-                format!("AI 답 '{}'은 후보 폴더가 아님", v)
-            } else {
-                format!("the AI's answer '{}' is not an offered folder", v)
-            })
+            return fallback(fill(
+                lang,
+                [
+                    "AI 답 '{}'은 후보 폴더가 아님",
+                    "the AI's answer '{}' is not an offered folder",
+                    "AI の答え '{}' は候補フォルダーではありません",
+                    "AI 的回答「{}」不是候选文件夹",
+                    "la respuesta de la IA «{}» no es una carpeta ofrecida",
+                    "die Antwort der KI „{}“ ist kein angebotener Ordner",
+                ],
+                &[v.as_str()],
+            ));
         }
         Verdict::Missing => {
-            return fallback(if is_ko {
-                "AI 답 없음".to_string()
-            } else {
-                "no answer from the AI".to_string()
-            })
+            return fallback(
+                lang.pick([
+                    "AI 답 없음",
+                    "no answer from the AI",
+                    "AI からの答えがありません",
+                    "没有来自 AI 的回答",
+                    "no hay respuesta de la IA",
+                    "keine Antwort von der KI",
+                ])
+                .to_string(),
+            );
         }
     };
     let rule_conf = rule.confidence.unwrap_or(0.0);
@@ -417,38 +491,36 @@ pub fn decide(
             conflict: None,
         };
     }
+    let rule_pct = pct(rule_conf);
+    let trust = pct(RULE_TRUST_THRESHOLD);
     if *folder == rule.folder {
-        return fallback(if is_ko {
-            format!(
+        return fallback(fill(
+            lang,
+            [
                 "규칙 {} ≥ {}, AI도 같은 답",
-                pct(rule_conf),
-                pct(RULE_TRUST_THRESHOLD)
-            )
-        } else {
-            format!(
                 "rule {} ≥ {}, the AI agrees",
-                pct(rule_conf),
-                pct(RULE_TRUST_THRESHOLD)
-            )
-        });
+                "ルール {} ≥ {}、AI も同じ答え",
+                "规则 {} ≥ {}，AI 的答案相同",
+                "regla {} ≥ {}, la IA coincide",
+                "Regel {} ≥ {}, die KI stimmt zu",
+            ],
+            &[&rule_pct, &trust],
+        ));
     }
     Guess {
         conflict: Some(folder.clone()),
-        ..fallback(if is_ko {
-            format!(
+        ..fallback(fill(
+            lang,
+            [
                 "충돌: 규칙 {} ≥ {}라 규칙을 유지, {} — 확인하세요",
-                pct(rule_conf),
-                pct(RULE_TRUST_THRESHOLD),
-                said
-            )
-        } else {
-            format!(
                 "conflict: the rule is {} ≥ {}, so it is kept; {} — please review",
-                pct(rule_conf),
-                pct(RULE_TRUST_THRESHOLD),
-                said
-            )
-        })
+                "衝突: ルールが {} ≥ {} のためルールを維持、{} — 確認してください",
+                "冲突：规则为 {} ≥ {}，因此保留规则；{} — 请核对",
+                "conflicto: la regla es {} ≥ {}, así que se mantiene; {} — revísela",
+                "Konflikt: die Regel ist {} ≥ {}, daher bleibt sie; {} — bitte prüfen",
+            ],
+            &[&rule_pct, &trust, &said],
+        ))
     }
 }
 
@@ -507,64 +579,99 @@ pub enum RulesWhy {
 
 impl RulesWhy {
     /// The line shown above the plan; `None` for [`RulesWhy::Off`].
-    pub fn message(&self, is_ko: bool) -> Option<String> {
-        let ko = is_ko;
+    pub fn message(&self, lang: Language) -> Option<String> {
         Some(match self {
             RulesWhy::Off => return None,
-            RulesWhy::Local(LocalState::NotInstalled) if ko => {
-                "로컬 분류 모델(d1)이 설치되지 않아 규칙으로 분류했습니다.".into()
-            }
-            RulesWhy::Local(LocalState::NotInstalled) => {
-                "The local classify model (d1) is not installed, so the rules were used.".into()
-            }
-            RulesWhy::Local(LocalState::Damaged(f)) if ko => {
-                format!("로컬 분류 모델 파일({})이 손상되어 규칙으로 분류했습니다.", f)
-            }
-            RulesWhy::Local(LocalState::Damaged(f)) => {
-                format!("A file of the local classify model ({}) is damaged, so the rules were used.", f)
-            }
-            RulesWhy::Local(LocalState::Installing) if ko => {
-                "로컬 분류 모델을 설치하는 중이라 규칙으로 분류했습니다.".into()
-            }
-            RulesWhy::Local(LocalState::Installing) => {
-                "The local classify model is being installed, so the rules were used.".into()
-            }
-            RulesWhy::Local(_) if ko => {
-                "이 컴퓨터에서는 로컬 분류 모델을 쓸 수 없어 규칙으로 분류했습니다.".into()
-            }
-            RulesWhy::Local(_) => {
-                "The local classify model cannot run on this computer, so the rules were used.".into()
-            }
-            RulesWhy::NoConnection if ko => {
-                "분류에 고른 AI 연결이 없어 규칙으로 분류했습니다. 설정에서 다시 고르세요.".into()
-            }
-            RulesWhy::NoConnection => {
-                "The AI connection chosen for classification is gone, so the rules were used. Choose one again in the settings.".into()
-            }
-            RulesWhy::NoConsent(name) if ko => format!(
-                "'{}'에 파일 정보를 보내는 데 동의하지 않아 아무것도 보내지 않고 규칙으로 분류했습니다. AI 설정에서 동의할 수 있습니다.",
-                name
+            RulesWhy::Local(LocalState::NotInstalled) => lang
+                .pick([
+                    "로컬 분류 모델(d1)이 설치되지 않아 규칙으로 분류했습니다.",
+                    "The local classify model (d1) is not installed, so the rules were used.",
+                    "ローカル分類モデル（d1）がインストールされていないため、ルールで分類しました。",
+                    "本地分类模型（d1）尚未安装，因此使用了规则。",
+                    "El modelo local de clasificación (d1) no está instalado, así que se usaron las reglas.",
+                    "Das lokale Klassifizierungsmodell (d1) ist nicht installiert, daher wurden die Regeln verwendet.",
+                ])
+                .to_string(),
+            RulesWhy::Local(LocalState::Damaged(f)) => fill(
+                lang,
+                [
+                    "로컬 분류 모델 파일({})이 손상되어 규칙으로 분류했습니다.",
+                    "A file of the local classify model ({}) is damaged, so the rules were used.",
+                    "ローカル分類モデルのファイル（{}）が壊れているため、ルールで分類しました。",
+                    "本地分类模型的文件（{}）已损坏，因此使用了规则。",
+                    "Un archivo del modelo local de clasificación ({}) está dañado, así que se usaron las reglas.",
+                    "Eine Datei des lokalen Klassifizierungsmodells ({}) ist beschädigt, daher wurden die Regeln verwendet.",
+                ],
+                &[f.as_str()],
             ),
-            RulesWhy::NoConsent(name) => format!(
-                "Sending file details to '{}' was not allowed, so nothing was sent and the rules were used. You can allow it in the AI settings.",
-                name
+            RulesWhy::Local(LocalState::Installing) => lang
+                .pick([
+                    "로컬 분류 모델을 설치하는 중이라 규칙으로 분류했습니다.",
+                    "The local classify model is being installed, so the rules were used.",
+                    "ローカル分類モデルをインストール中のため、ルールで分類しました。",
+                    "本地分类模型正在安装，因此使用了规则。",
+                    "El modelo local de clasificación se está instalando, así que se usaron las reglas.",
+                    "Das lokale Klassifizierungsmodell wird gerade installiert, daher wurden die Regeln verwendet.",
+                ])
+                .to_string(),
+            RulesWhy::Local(_) => lang
+                .pick([
+                    "이 컴퓨터에서는 로컬 분류 모델을 쓸 수 없어 규칙으로 분류했습니다.",
+                    "The local classify model cannot run on this computer, so the rules were used.",
+                    "このコンピューターではローカル分類モデルを使えないため、ルールで分類しました。",
+                    "这台电脑无法运行本地分类模型，因此使用了规则。",
+                    "El modelo local de clasificación no puede ejecutarse en este equipo, así que se usaron las reglas.",
+                    "Das lokale Klassifizierungsmodell kann auf diesem Computer nicht laufen, daher wurden die Regeln verwendet.",
+                ])
+                .to_string(),
+            RulesWhy::NoConnection => lang
+                .pick([
+                    "분류에 고른 AI 연결이 없어 규칙으로 분류했습니다. 설정에서 다시 고르세요.",
+                    "The AI connection chosen for classification is gone, so the rules were used. Choose one again in the settings.",
+                    "分類に選んだ AI 接続がないため、ルールで分類しました。設定でもう一度選んでください。",
+                    "为分类所选的 AI 连接已不存在，因此使用了规则。请在设置中重新选择。",
+                    "La conexión de IA elegida para la clasificación ya no está, así que se usaron las reglas. Elija una de nuevo en los ajustes.",
+                    "Die für die Klassifizierung gewählte KI-Verbindung ist weg, daher wurden die Regeln verwendet. Wählen Sie in den Einstellungen erneut eine aus.",
+                ])
+                .to_string(),
+            RulesWhy::NoConsent(name) => fill(
+                lang,
+                [
+                    "'{}'에 파일 정보를 보내는 데 동의하지 않아 아무것도 보내지 않고 규칙으로 분류했습니다. AI 설정에서 동의할 수 있습니다.",
+                    "Sending file details to '{}' was not allowed, so nothing was sent and the rules were used. You can allow it in the AI settings.",
+                    "'{}' へファイル情報を送ることに同意していないため、何も送らずルールで分類しました。AI 設定で同意できます。",
+                    "未同意向“{}”发送文件信息，因此什么都没发送，并使用了规则。您可以在 AI 设置中同意。",
+                    "No se permitió enviar datos de archivos a «{}», así que no se envió nada y se usaron las reglas. Puede permitirlo en los ajustes de IA.",
+                    "Das Senden von Dateiangaben an „{}“ war nicht erlaubt, daher wurde nichts gesendet und die Regeln wurden verwendet. Sie können es in den KI-Einstellungen erlauben.",
+                ],
+                &[name.as_str()],
             ),
-            RulesWhy::Disconnected(name, left) if ko => format!(
-                "'{}' 연결이 끊겨({}초 뒤 다시 시도) 규칙으로 분류했습니다.",
-                name,
-                left.as_secs()
-            ),
-            RulesWhy::Disconnected(name, left) => format!(
-                "'{}' is disconnected (tried again in {} s), so the rules were used.",
-                name,
-                left.as_secs()
-            ),
-            RulesWhy::NoCapability(name) if ko => {
-                format!("'{}'는 분류에 쓸 수 없어(채팅·결정 API 없음) 규칙으로 분류했습니다.", name)
+            RulesWhy::Disconnected(name, left) => {
+                let secs = left.as_secs().to_string();
+                fill(
+                    lang,
+                    [
+                        "'{}' 연결이 끊겨({}초 뒤 다시 시도) 규칙으로 분류했습니다.",
+                        "'{}' is disconnected (tried again in {} s), so the rules were used.",
+                        "'{}' の接続が切れています（{} 秒後に再試行）。ルールで分類しました。",
+                        "“{}”连接已断开（{} 秒后重试），因此使用了规则。",
+                        "«{}» está desconectado (se reintenta en {} s), así que se usaron las reglas.",
+                        "„{}“ ist getrennt (erneuter Versuch in {} s), daher wurden die Regeln verwendet.",
+                    ],
+                    &[name.as_str(), secs.as_str()],
+                )
             }
-            RulesWhy::NoCapability(name) => format!(
-                "'{}' cannot classify (no chat or decision API), so the rules were used.",
-                name
+            RulesWhy::NoCapability(name) => fill(
+                lang,
+                [
+                    "'{}'는 분류에 쓸 수 없어(채팅·결정 API 없음) 규칙으로 분류했습니다.",
+                    "'{}' cannot classify (no chat or decision API), so the rules were used.",
+                    "'{}' は分類に使えません（チャットも決定 API もありません）。ルールで分類しました。",
+                    "“{}”无法用于分类（没有聊天或决策 API），因此使用了规则。",
+                    "«{}» no puede clasificar (no hay API de chat ni de decisión), así que se usaron las reglas.",
+                    "„{}“ kann nicht klassifizieren (keine Chat- oder Entscheidungs-API), daher wurden die Regeln verwendet.",
+                ],
+                &[name.as_str()],
             ),
         })
     }
@@ -634,9 +741,10 @@ pub struct Job {
     pub folders: Vec<String>,
     pub hints: Vec<(String, String)>,
     pub threshold: f32,
+    /// Callers outside this file still set this bool. User-visible lines follow
+    /// [`Self::lang`].
     pub is_ko: bool,
-    /// Language of the note shown when the model refuses the address. Other
-    /// lines still follow [`Self::is_ko`].
+    /// Language of the lines shown to the user.
     pub lang: Language,
     /// The data folder of the local runtime.
     pub layout: Option<Layout>,
@@ -712,16 +820,33 @@ pub struct Outcome {
     pub consent_revoked: bool,
 }
 
-fn local_error_note(e: &RuntimeError, is_ko: bool) -> String {
-    match (e, is_ko) {
-        (RuntimeError::Preparing(_), true) => {
-            "로컬 분류 모델을 준비하는 중이라 이번에는 규칙으로 분류했습니다. 준비가 끝나면 다시 분석하세요.".into()
+fn local_error_note(e: &RuntimeError, lang: Language) -> String {
+    match e {
+        RuntimeError::Preparing(_) => lang
+            .pick([
+                "로컬 분류 모델을 준비하는 중이라 이번에는 규칙으로 분류했습니다. 준비가 끝나면 다시 분석하세요.",
+                "The local classify model is getting ready, so the rules were used this time. Analyze again when it is ready.",
+                "ローカル分類モデルを準備中のため、今回はルールで分類しました。準備ができたらもう一度分析してください。",
+                "本地分类模型正在准备，因此这次使用了规则。准备好后请重新分析。",
+                "El modelo local de clasificación se está preparando, así que esta vez se usaron las reglas. Analice de nuevo cuando esté listo.",
+                "Das lokale Klassifizierungsmodell wird vorbereitet, daher wurden diesmal die Regeln verwendet. Analysieren Sie erneut, wenn es bereit ist.",
+            ])
+            .to_string(),
+        e => {
+            let why = e.message(lang);
+            fill(
+                lang,
+                [
+                    "로컬 AI를 쓸 수 없어 규칙으로 분류했습니다: {}",
+                    "The local AI cannot be used, so the rules were used: {}",
+                    "ローカル AI を使えないため、ルールで分類しました: {}",
+                    "无法使用本地 AI，因此使用了规则：{}",
+                    "No se puede usar la IA local, así que se usaron las reglas: {}",
+                    "Die lokale KI kann nicht verwendet werden, daher wurden die Regeln benutzt: {}",
+                ],
+                &[&why],
+            )
         }
-        (RuntimeError::Preparing(_), false) => {
-            "The local classify model is getting ready, so the rules were used this time. Analyze again when it is ready.".into()
-        }
-        (e, true) => format!("로컬 AI를 쓸 수 없어 규칙으로 분류했습니다: {}", e.message(true)),
-        (e, false) => format!("The local AI cannot be used, so the rules were used: {}", e.message(false)),
     }
 }
 
@@ -734,7 +859,7 @@ fn batches(
     external: bool,
     mut ask: impl FnMut(&[FileFacts]) -> Result<(Vec<Verdict>, Source), AiError>,
 ) {
-    let is_ko = job.is_ko;
+    let lang = job.lang;
     let mut failed: Option<AiError> = None;
     let mut wrong_endpoint = false;
     for (b, chunk) in job.files.chunks(BATCH_SIZE).enumerate() {
@@ -750,7 +875,7 @@ fn batches(
                 Ok((verdicts, source)) => {
                     for (i, v) in verdicts.iter().enumerate().take(chunk.len()) {
                         out.guesses[start + i] =
-                            decide(&job.rules[start + i], v, source, job.threshold, is_ko);
+                            decide(&job.rules[start + i], v, source, job.threshold, lang);
                     }
                 }
                 Err(AiError::Stopped(Halt::ConsentRevoked)) => out.consent_revoked = true,
@@ -770,11 +895,18 @@ fn batches(
             for i in start..start + chunk.len() {
                 let rule = &job.rules[i];
                 out.guesses[i] = Guess {
-                    reason: if is_ko {
-                        format!("{} (동의 철회로 보내지 않음)", rule.reason)
-                    } else {
-                        format!("{} (not sent: consent revoked)", rule.reason)
-                    },
+                    reason: fill(
+                        lang,
+                        [
+                            "{} (동의 철회로 보내지 않음)",
+                            "{} (not sent: consent revoked)",
+                            "{}（同意の撤回により未送信）",
+                            "{}（因撤回同意而未发送）",
+                            "{} (no enviado: consentimiento revocado)",
+                            "{} (nicht gesendet: Einwilligung widerrufen)",
+                        ],
+                        &[&rule.reason],
+                    ),
                     ..rule.clone()
                 };
             }
@@ -783,11 +915,18 @@ fn batches(
             for i in start..start + chunk.len() {
                 let rule = &job.rules[i];
                 out.guesses[i] = Guess {
-                    reason: if is_ko {
-                        format!("{} (AI 요청 실패)", rule.reason)
-                    } else {
-                        format!("{} (the AI request failed)", rule.reason)
-                    },
+                    reason: fill(
+                        lang,
+                        [
+                            "{} (AI 요청 실패)",
+                            "{} (the AI request failed)",
+                            "{}（AI への要求が失敗しました）",
+                            "{}（AI 请求失败）",
+                            "{} (la solicitud a la IA falló)",
+                            "{} (die KI-Anfrage ist fehlgeschlagen)",
+                        ],
+                        &[&rule.reason],
+                    ),
                     ..rule.clone()
                 };
             }
@@ -795,33 +934,50 @@ fn batches(
         progress.done.fetch_add(chunk.len(), Ordering::SeqCst);
     }
     if out.consent_revoked {
-        out.note = Some(if is_ko {
-            "중단됨: 분류 동의가 철회되어 남은 파일은 보내지 않고 규칙으로 분류했습니다. 이미 받은 답은 그대로 씁니다.".into()
-        } else {
-            "Stopped: the consent for classification was revoked, so the remaining files were not sent and the rules were used. Answers already received are kept.".into()
-        });
+        out.note = Some(
+            lang.pick([
+                "중단됨: 분류 동의가 철회되어 남은 파일은 보내지 않고 규칙으로 분류했습니다. 이미 받은 답은 그대로 씁니다.",
+                "Stopped: the consent for classification was revoked, so the remaining files were not sent and the rules were used. Answers already received are kept.",
+                "中断しました: 分類の同意が撤回されたため、残りのファイルは送らずルールで分類しました。すでに受け取った答えはそのまま使います。",
+                "已停止：分类同意已撤回，因此剩余文件未发送，改用规则分类。已经收到的回答会保留。",
+                "Detenido: se revocó el consentimiento para la clasificación, así que los archivos restantes no se enviaron y se usaron las reglas. Las respuestas ya recibidas se conservan.",
+                "Angehalten: Die Einwilligung zur Klassifizierung wurde widerrufen, daher wurden die übrigen Dateien nicht gesendet und die Regeln wurden verwendet. Bereits erhaltene Antworten bleiben erhalten.",
+            ])
+            .to_string(),
+        );
         return;
     }
     if let Some(e) = failed {
         out.note = Some(if wrong_endpoint {
-            I18n::new(job.lang).classify_wrong_endpoint().to_string()
+            I18n::new(lang).classify_wrong_endpoint().to_string()
         } else {
-            match (external, is_ko) {
-                (true, true) => {
-                    format!("일부 규칙으로 처리됨(외부 서버 오류): {}", e.message(true))
-                }
-                (true, false) => format!(
-                    "Partly sorted by the rules (external server error): {}",
-                    e.message(false)
-                ),
-                (false, true) => format!(
-                    "일부 규칙으로 처리됨(로컬 AI 서버 오류): {}",
-                    e.message(true)
-                ),
-                (false, false) => format!(
-                    "Partly sorted by the rules (local AI server error): {}",
-                    e.message(false)
-                ),
+            let why = e.message(lang);
+            if external {
+                fill(
+                    lang,
+                    [
+                        "일부 규칙으로 처리됨(외부 서버 오류): {}",
+                        "Partly sorted by the rules (external server error): {}",
+                        "一部はルールで処理しました（外部サーバーのエラー）: {}",
+                        "部分文件已按规则处理（外部服务器错误）：{}",
+                        "Clasificado en parte con las reglas (error del servidor externo): {}",
+                        "Teilweise nach den Regeln sortiert (Fehler des externen Servers): {}",
+                    ],
+                    &[&why],
+                )
+            } else {
+                fill(
+                    lang,
+                    [
+                        "일부 규칙으로 처리됨(로컬 AI 서버 오류): {}",
+                        "Partly sorted by the rules (local AI server error): {}",
+                        "一部はルールで処理しました（ローカル AI サーバーのエラー）: {}",
+                        "部分文件已按规则处理（本地 AI 服务器错误）：{}",
+                        "Clasificado en parte con las reglas (error del servidor de IA local): {}",
+                        "Teilweise nach den Regeln sortiert (Fehler des lokalen KI-Servers): {}",
+                    ],
+                    &[&why],
+                )
             }
         });
     }
@@ -831,7 +987,7 @@ fn batches(
 /// a worker thread. Every file gets a result: the model's when it is acceptable, else
 /// its rule result with the reason.
 pub fn run(job: &Job, route: Route, health: &ConnectionHealth, progress: &Progress) -> Outcome {
-    let is_ko = job.is_ko;
+    let lang = job.lang;
     let mut out = Outcome {
         guesses: job.rules.clone(),
         ..Outcome::default()
@@ -847,12 +1003,12 @@ pub fn run(job: &Job, route: Route, health: &ConnectionHealth, progress: &Progre
     let sleep = |d: Duration| std::thread::sleep(d);
     match route {
         Route::Rules(why) => {
-            out.note = why.message(is_ko);
+            out.note = why.message(lang);
             out.install_hint = why.wants_install();
         }
         Route::Local => {
             let Some(layout) = &job.layout else {
-                out.note = RulesWhy::Local(LocalState::Unavailable).message(is_ko);
+                out.note = RulesWhy::Local(LocalState::Unavailable).message(lang);
                 return out;
             };
             progress.preparing.store(true, Ordering::SeqCst);
@@ -863,7 +1019,7 @@ pub fn run(job: &Job, route: Route, health: &ConnectionHealth, progress: &Progre
                 Err(e) => {
                     out.install_hint =
                         matches!(e, RuntimeError::NotInstalled(_) | RuntimeError::Broken(..));
-                    out.note = Some(local_error_note(&e, is_ko));
+                    out.note = Some(local_error_note(&e, lang));
                 }
                 Ok(ep) => batches(job, progress, &mut out, false, |b| {
                     let req = systemone_request(b, folders, &job.hints);
@@ -967,7 +1123,7 @@ mod tests {
             // 0.9 is already trusted: the bound is inclusive.
             for conf in [0.9, 0.98] {
                 let r = confident_rule(conf);
-                let g = decide(&r, &other, src, 0.65, true);
+                let g = decide(&r, &other, src, 0.65, Language::Korean);
                 assert_eq!((g.folder.as_str(), g.source), ("Code", Source::Rules));
                 assert_eq!(g.confidence, Some(conf));
                 assert_eq!(g.conflict.as_deref(), Some("Docs/Finance"), "{src:?}");
@@ -977,19 +1133,25 @@ mod tests {
                     g.reason
                 );
 
-                let g = decide(&r, &same, src, 0.65, true);
+                let g = decide(&r, &same, src, 0.65, Language::Korean);
                 assert_eq!((g.folder.as_str(), g.source), ("Code", Source::Rules));
                 assert_eq!(g.conflict, None);
                 assert!(g.reason.contains("AI도 같은 답"), "{}", g.reason);
             }
             // A weak rule result is replaced.
-            let g = decide(&confident_rule(0.89), &other, src, 0.65, true);
+            let g = decide(&confident_rule(0.89), &other, src, 0.65, Language::Korean);
             assert_eq!((g.folder.as_str(), g.source), ("Docs/Finance", src));
             assert_eq!(g.conflict, None);
         }
         // An AI answer below its threshold is no conflict: it does not count.
         for conf in [0.5, 0.98] {
-            let g = decide(&confident_rule(conf), &low, Source::D1Local, 0.65, true);
+            let g = decide(
+                &confident_rule(conf),
+                &low,
+                Source::D1Local,
+                0.65,
+                Language::Korean,
+            );
             assert_eq!((g.folder.as_str(), g.source), ("Code", Source::Rules));
             assert_eq!(g.conflict, None);
         }
@@ -1009,7 +1171,7 @@ mod tests {
         };
         assert_eq!(shown.chars().count(), MAX_ANSWER_CHARS + 1);
         assert_eq!(*shown, "가".repeat(40) + &"x".repeat(24) + "…");
-        let g = decide(&rule(), &v[0], Source::ExternalChat, 0.65, true);
+        let g = decide(&rule(), &v[0], Source::ExternalChat, 0.65, Language::Korean);
         assert!(g.reason.contains(&format!("'{shown}'")), "{}", g.reason);
         let d1 = read_systemone(
             &json!({"answers": {"f0": {"type": "choice", "choice": long, "confidence": 0.9}}}),
@@ -1090,7 +1252,7 @@ mod tests {
             read_systemone(&json!("nonsense"), 2, &folders()),
             [Verdict::Missing, Verdict::Missing]
         );
-        let g = decide(&rule(), &v[1], Source::D1Local, 0.65, true);
+        let g = decide(&rule(), &v[1], Source::D1Local, 0.65, Language::Korean);
         assert_eq!((g.folder.as_str(), g.source), ("Misc_Files", Source::Rules));
         assert!(g.reason.contains("후보 폴더가 아님"), "{}", g.reason);
     }
@@ -1098,7 +1260,7 @@ mod tests {
     #[test]
     fn low_confidence_keeps_the_rule() {
         let low = Verdict::Answer("Code".into(), Some(0.64));
-        let g = decide(&rule(), &low, Source::D1Local, 0.65, true);
+        let g = decide(&rule(), &low, Source::D1Local, 0.65, Language::Korean);
         assert_eq!(g.source, Source::Rules);
         assert_eq!(g.folder, "Misc_Files");
         assert_eq!(g.confidence, Some(0.5));
@@ -1112,7 +1274,7 @@ mod tests {
             &Verdict::Answer("Code".into(), Some(0.65)),
             Source::D1External,
             0.65,
-            true,
+            Language::Korean,
         );
         assert_eq!(
             (ok.folder.as_str(), ok.source, ok.confidence),
@@ -1123,7 +1285,7 @@ mod tests {
             &Verdict::Answer("Code".into(), Some(f32::NAN)),
             Source::D1Local,
             0.65,
-            true,
+            Language::Korean,
         );
         assert_eq!(nan.source, Source::Rules);
         let none = decide(
@@ -1131,7 +1293,7 @@ mod tests {
             &Verdict::Answer("Code".into(), None),
             Source::D1Local,
             0.65,
-            false,
+            Language::English,
         );
         assert_eq!(none.source, Source::Rules);
     }
@@ -1143,7 +1305,7 @@ mod tests {
             &Verdict::Answer("Code".into(), None),
             Source::ExternalChat,
             0.99,
-            true,
+            Language::Korean,
         );
         assert_eq!(
             (g.folder.as_str(), g.source, g.confidence),

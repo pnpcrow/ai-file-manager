@@ -14,7 +14,23 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::config::Language;
 use crate::script_safety::{within, ChangeKind, Plan};
+
+/// One sentence in Korean, English, Japanese, Simplified Chinese, Spanish, German.
+/// Each arm is a real format string, so `{name}` placeholders stay as written.
+macro_rules! say {
+    ($lang:expr, [$ko:literal, $en:literal, $ja:literal, $zh:literal, $es:literal, $de:literal $(,)?] $(, $arg:expr)* $(,)?) => {
+        match $lang {
+            Language::Korean => format!($ko $(, $arg)*),
+            Language::English => format!($en $(, $arg)*),
+            Language::Japanese => format!($ja $(, $arg)*),
+            Language::ChineseSimplified => format!($zh $(, $arg)*),
+            Language::Spanish => format!($es $(, $arg)*),
+            Language::German => format!($de $(, $arg)*),
+        }
+    };
+}
 
 /// The most the backups of one run may take.
 pub const BACKUP_LIMIT: u64 = 1 << 30;
@@ -194,7 +210,7 @@ pub fn without_deletes(script: &str, plan: &Plan) -> String {
 
 /// Records what the script changed and, if it ended well, moves the paths it would
 /// have deleted into the run's trash. Writes `log.json`.
-pub fn finish(mut run: Run, plan: &Plan, ended_well: bool, is_ko: bool) -> RunLog {
+pub fn finish(mut run: Run, plan: &Plan, ended_well: bool, lang: Language) -> RunLog {
     let moved = tracks(plan, &run.existed);
     run.log.entries.extend(moved);
     let deletes = plan
@@ -204,17 +220,18 @@ pub fn finish(mut run: Run, plan: &Plan, ended_well: bool, is_ko: bool) -> RunLo
         .filter(|(_, c)| c.kind == ChangeKind::Delete);
     for (i, c) in deletes {
         if !ended_well {
-            run.log.notes.push(if is_ko {
-                format!(
+            run.log.notes.push(say!(
+                lang,
+                [
                     "스크립트가 실패해서 '{}'은(는) 지우지 않았습니다.",
-                    c.to.display()
-                )
-            } else {
-                format!(
                     "The script failed, so '{}' was not deleted.",
-                    c.to.display()
-                )
-            });
+                    "スクリプトが失敗したので '{}' は削除しませんでした。",
+                    "脚本失败，因此没有删除 '{}'。",
+                    "El script falló, así que '{}' no se eliminó.",
+                    "Das Skript ist fehlgeschlagen, daher wurde '{}' nicht gelöscht.",
+                ],
+                c.to.display(),
+            ));
             continue;
         }
         if fs::symlink_metadata(&c.to).is_err() {
@@ -227,19 +244,19 @@ pub fn finish(mut run: Run, plan: &Plan, ended_well: bool, is_ko: bool) -> RunLo
                 dir: is_dir(&stored),
                 stored,
             }),
-            Err(e) => run.log.notes.push(if is_ko {
-                format!(
+            Err(e) => run.log.notes.push(say!(
+                lang,
+                [
                     "'{}'을(를) 휴지통으로 옮기지 못했습니다: {}",
-                    c.to.display(),
-                    explain(&e, true)
-                )
-            } else {
-                format!(
                     "Could not move '{}' to the trash: {}",
-                    c.to.display(),
-                    explain(&e, false)
-                )
-            }),
+                    "'{}' をゴミ箱へ移せませんでした: {}",
+                    "未能把 '{}' 移到回收站: {}",
+                    "No se pudo mover '{}' a la papelera: {}",
+                    "'{}' konnte nicht in den Papierkorb verschoben werden: {}",
+                ],
+                c.to.display(),
+                explain(&e, lang),
+            )),
         }
     }
     if let Err(e) = write_log(&run.log_path(), &run.log) {
@@ -384,31 +401,75 @@ pub(crate) fn move_path(from: &Path, to: &Path) -> io::Result<()> {
 
 /// An error from moving or copying, in words for the user: the kind for the common
 /// cases, not the system's text and number.
-pub fn explain(e: &io::Error, is_ko: bool) -> String {
+pub fn explain(e: &io::Error, lang: Language) -> String {
     use io::ErrorKind as K;
-    let known = match (e.kind(), is_ko) {
+    let known = match e.kind() {
         // Either side may be a mount, inside the working folder or not.
-        (K::CrossesDevices, true) => {
-            "다른 드라이브(또는 마운트된 폴더)로 넘어가야 해서 옮길 수 없습니다. 같은 드라이브 안에서만 옮깁니다"
-        }
-        (K::CrossesDevices, false) => {
-            "it would cross to another drive (or a mounted folder); moves stay within one drive"
-        }
-        (K::AlreadyExists, true) => "같은 이름이 이미 있습니다",
-        (K::AlreadyExists, false) => "something with that name is already there",
-        (K::NotFound, true) => "찾을 수 없습니다",
-        (K::NotFound, false) => "it is not there",
-        (K::PermissionDenied, true) => "권한이 없습니다",
-        (K::PermissionDenied, false) => "permission denied",
-        (K::DirectoryNotEmpty, true) => "폴더가 비어 있지 않습니다",
-        (K::DirectoryNotEmpty, false) => "the folder is not empty",
+        K::CrossesDevices => lang.pick([
+            "다른 드라이브(또는 마운트된 폴더)로 넘어가야 해서 옮길 수 없습니다. 같은 드라이브 안에서만 옮깁니다",
+            "it would cross to another drive (or a mounted folder); moves stay within one drive",
+            "別のドライブ（またはマウントされたフォルダー）へ越えることになるので移せません。移動は同じドライブ内だけです",
+            "因为要跨到另一个驱动器（或已挂载的文件夹），所以无法移动。移动只在同一驱动器内进行",
+            "tendría que pasar a otra unidad (o una carpeta montada); los movimientos se quedan en una sola unidad",
+            "es würde auf ein anderes Laufwerk (oder einen eingebundenen Ordner) wechseln; Verschieben bleibt innerhalb eines Laufwerks",
+        ]),
+        K::AlreadyExists => lang.pick([
+            "같은 이름이 이미 있습니다",
+            "something with that name is already there",
+            "同じ名前がすでにあります",
+            "已有同名项",
+            "ya hay algo con ese nombre",
+            "etwas mit diesem Namen ist bereits vorhanden",
+        ]),
+        K::NotFound => lang.pick([
+            "찾을 수 없습니다",
+            "it is not there",
+            "見つかりません",
+            "找不到",
+            "no está",
+            "es ist nicht vorhanden",
+        ]),
+        K::PermissionDenied => lang.pick([
+            "권한이 없습니다",
+            "permission denied",
+            "権限がありません",
+            "没有权限",
+            "permiso denegado",
+            "Zugriff verweigert",
+        ]),
+        K::DirectoryNotEmpty => lang.pick([
+            "폴더가 비어 있지 않습니다",
+            "the folder is not empty",
+            "フォルダーが空ではありません",
+            "文件夹不是空的",
+            "la carpeta no está vacía",
+            "der Ordner ist nicht leer",
+        ]),
         // Also what renaming a folder another drive is mounted on gives (EBUSY).
-        (K::ResourceBusy, true) => "사용 중이거나 다른 드라이브가 연결된 폴더입니다",
-        (K::ResourceBusy, false) => "it is in use, or another drive is mounted on that folder",
-        (K::StorageFull, true) => "저장 공간이 부족합니다",
-        (K::StorageFull, false) => "the disk is full",
-        (K::Interrupted, true) => "멈춤",
-        (K::Interrupted, false) => "stopped",
+        K::ResourceBusy => lang.pick([
+            "사용 중이거나 다른 드라이브가 연결된 폴더입니다",
+            "it is in use, or another drive is mounted on that folder",
+            "使用中か、別のドライブが接続されたフォルダーです",
+            "正在使用，或该文件夹上挂载了另一个驱动器",
+            "está en uso, o hay otra unidad montada en esa carpeta",
+            "es wird verwendet, oder ein anderes Laufwerk ist in diesem Ordner eingehängt",
+        ]),
+        K::StorageFull => lang.pick([
+            "저장 공간이 부족합니다",
+            "the disk is full",
+            "保存容量が足りません",
+            "存储空间不足",
+            "no queda espacio de almacenamiento",
+            "der Speicher ist voll",
+        ]),
+        K::Interrupted => lang.pick([
+            "멈춤",
+            "stopped",
+            "停止",
+            "已停止",
+            "detenido",
+            "angehalten",
+        ]),
         _ => {
             // The system's own words, without "(os error N)".
             let text = e.to_string();
@@ -553,24 +614,27 @@ pub struct Undone {
 
 /// Puts back what the run in `run_dir` changed, newest first. What the run created
 /// goes to `run_dir/undo/`.
-pub fn undo(run_dir: &Path, is_ko: bool) -> io::Result<Undone> {
+pub fn undo(run_dir: &Path, lang: Language) -> io::Result<Undone> {
     let path = run_dir.join("log.json");
     let mut log = read_log(&path)?;
     if log.undone {
-        return Err(io::Error::other(if is_ko {
-            "이미 되돌렸습니다"
-        } else {
-            "Already undone"
-        }));
+        return Err(io::Error::other(lang.pick([
+            "이미 되돌렸습니다",
+            "Already undone",
+            "すでに元に戻しました",
+            "已经撤销过了",
+            "Ya se deshizo",
+            "Bereits rückgängig gemacht",
+        ])));
     }
-    let out = undo_in(run_dir, &mut log, is_ko);
+    let out = undo_in(run_dir, &mut log, lang);
     write_log(&path, &log)?;
     Ok(out)
 }
 
 /// [`undo`] of a log held in memory. The caller writes it back: a log that cannot be
 /// written does not keep what it did from being undone.
-pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
+pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, lang: Language) -> Undone {
     let away = run_dir.join("undo");
     let root = log.root.clone();
     let mut out = Undone::default();
@@ -614,20 +678,29 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
             }
             waiting.push((h, out.skipped.len(), 0));
             let at = at.display();
-            out.skipped.push(match (e, is_ko) {
-                (Entry::MadeDir { path }, true) => format!(
-                    "'{at}' 폴더는 안에서 뒤 단계를 되돌리지 못해 미뤘습니다. 그 단계를 정리한 뒤 다시 되돌려 주세요: {}",
-                    left_in(path).join(", ")
+            out.skipped.push(match e {
+                Entry::MadeDir { path } => say!(
+                    lang,
+                    [
+                        "'{at}' 폴더는 안에서 뒤 단계를 되돌리지 못해 미뤘습니다. 그 단계를 정리한 뒤 다시 되돌려 주세요: {}",
+                        "Left the folder '{at}' for later: a later step in it could not be undone. Undo again once that is sorted out: {}",
+                        "フォルダー '{at}' は、中の後の段階を元に戻せなかったので後回しにしました。その段階を片付けてから、もう一度元に戻してください: {}",
+                        "文件夹 '{at}' 因为里面后面的步骤没能撤销而推迟了。请先处理那些步骤，然后再撤销: {}",
+                        "Se dejó la carpeta '{at}' para más tarde: un paso posterior dentro de ella no se pudo deshacer. Deshaga otra vez cuando eso esté resuelto: {}",
+                        "Der Ordner '{at}' wurde zurückgestellt: ein späterer Schritt darin konnte nicht rückgängig gemacht werden. Machen Sie ihn rückgängig, sobald das geklärt ist: {}",
+                    ],
+                    left_in(path).join(", "),
                 ),
-                (Entry::MadeDir { path }, false) => format!(
-                    "Left the folder '{at}' for later: a later step in it could not be undone. Undo again once that is sorted out: {}",
-                    left_in(path).join(", ")
-                ),
-                (_, true) => format!(
-                    "'{at}'은(는) 같은 경로의 뒤 단계를 되돌리지 못해 미뤘습니다. 그 단계를 정리한 뒤 다시 되돌려 주세요"
-                ),
-                (_, false) => format!(
-                    "Left '{at}' for later: a later step on the same path could not be undone. Undo again once that is sorted out"
+                _ => say!(
+                    lang,
+                    [
+                        "'{at}'은(는) 같은 경로의 뒤 단계를 되돌리지 못해 미뤘습니다. 그 단계를 정리한 뒤 다시 되돌려 주세요",
+                        "Left '{at}' for later: a later step on the same path could not be undone. Undo again once that is sorted out",
+                        "'{at}' は同じパスの後の段階を元に戻せなかったので後回しにしました。その段階を片付けてから、もう一度元に戻してください",
+                        "'{at}' 因为同一路径上后面的步骤没能撤销而推迟了。请先处理那些步骤，然后再撤销",
+                        "Se dejó '{at}' para más tarde: un paso posterior en la misma ruta no se pudo deshacer. Deshaga otra vez cuando eso esté resuelto",
+                        "'{at}' wurde zurückgestellt: ein späterer Schritt auf demselben Pfad konnte nicht rückgängig gemacht werden. Machen Sie ihn rückgängig, sobald das geklärt ist",
+                    ]
                 ),
             });
             continue;
@@ -751,93 +824,107 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
         held.extend(paths.iter().map(|p| p.to_path_buf()));
         named.extend(paths.iter().map(|p| p.to_path_buf()));
         out.left += 1;
+        let shown = at.display();
         if let Some(names) = kept {
-            out.skipped.push(if is_ko {
-                format!(
+            out.skipped.push(say!(
+                lang,
+                [
                     "'{}' 폴더는 안에 남은 것이 있어 그 위 폴더와 함께 남겨 두었습니다: {}",
-                    at.display(),
-                    names.join(", ")
-                )
-            } else {
-                format!(
                     "Kept the folder '{}' and the folders above it: these are still in it: {}",
-                    at.display(),
-                    names.join(", ")
-                )
-            });
+                    "フォルダー '{}' は中に残っているものがあるので、その上のフォルダーと一緒に残しました: {}",
+                    "文件夹 '{}' 里还有东西，因此连同其上级文件夹一起保留: {}",
+                    "Se conservó la carpeta '{}' y las carpetas por encima: aún hay esto dentro: {}",
+                    "Der Ordner '{}' und die Ordner darüber wurden behalten: darin ist noch Folgendes: {}",
+                ],
+                shown,
+                names.join(", "),
+            ));
         } else if unreadable {
-            out.skipped.push(if is_ko {
-                format!(
+            out.skipped.push(say!(
+                lang,
+                [
                     "'{}'은(는) 읽을 수 없어 복사한 그대로인지 알 수 없으므로 남겨 두었습니다",
-                    at.display()
-                )
-            } else {
-                format!(
                     "Kept '{}': it cannot be read to tell whether it is still as copied",
-                    at.display()
-                )
-            });
+                    "'{}' は読めないのでコピーしたままかどうか分からず、残しました",
+                    "'{}' 无法读取，不能判断是否仍与复制时相同，因此保留了它",
+                    "Se conservó '{}': no se puede leer para saber si sigue como se copió",
+                    "'{}' wurde behalten: es kann nicht gelesen werden, um zu prüfen, ob es noch so ist wie kopiert",
+                ],
+                shown,
+            ));
         } else if changed {
-            out.skipped.push(if is_ko {
-                format!(
+            out.skipped.push(say!(
+                lang,
+                [
                     "'{}'은(는) 복사한 뒤 내용이 바뀌어 남겨 두었습니다",
-                    at.display()
-                )
-            } else {
-                format!("Kept '{}': it changed after it was copied", at.display())
-            });
+                    "Kept '{}': it changed after it was copied",
+                    "'{}' はコピーしたあと内容が変わったので残しました",
+                    "'{}' 在复制之后内容已改变，因此保留了它",
+                    "Se conservó '{}': cambió después de copiarse",
+                    "'{}' wurde behalten: es hat sich nach dem Kopieren geändert",
+                ],
+                shown,
+            ));
         } else if crossed {
             out.other_drive += 1;
-            out.skipped.push(if is_ko {
-                format!(
+            out.skipped.push(say!(
+                lang,
+                [
                     "'{}'은(는) 되돌리기 보관 폴더와 다른 드라이브에 있어 옮길 수 없습니다. 다시 시도해도 같으니, 필요하면 직접 정리해 주세요",
-                    at.display()
-                )
-            } else {
-                format!(
                     "'{}' is on another drive than the undo folder and cannot be moved there. Trying again will not help; tidy it up yourself if needed",
-                    at.display()
-                )
-            });
+                    "'{}' は元に戻す保管フォルダーと別のドライブにあるので移せません。やり直しても同じなので、必要なら自分で片付けてください",
+                    "'{}' 与撤销存放文件夹不在同一驱动器上，无法移过去。再试也会一样，必要时请自行整理",
+                    "'{}' está en otra unidad que la carpeta de deshacer y no se puede mover allí. Volver a intentarlo no servirá; ordénelo usted si hace falta",
+                    "'{}' liegt auf einem anderen Laufwerk als der Rückgängig-Ordner und kann nicht dorthin verschoben werden. Ein erneuter Versuch hilft nicht; räumen Sie es bei Bedarf selbst auf",
+                ],
+                shown,
+            ));
         } else if let Entry::Moved { to, .. } = e {
             // Both names: what is in the way may be at either.
-            out.skipped.push(if is_ko {
-                format!(
+            out.skipped.push(say!(
+                lang,
+                [
                     "'{}'은(는) 되돌리지 못했습니다('{}'에서 되돌려 옮길 수 없음): 다른 것이 있거나 종류가 바뀌었거나 작업 폴더 밖입니다",
-                    at.display(),
-                    to.display()
-                )
-            } else {
-                format!(
                     "Could not undo '{}' (moving it back from '{}'): something else is there, its kind changed, or it is outside the working folder",
-                    at.display(),
-                    to.display()
-                )
-            });
+                    "'{}' を元に戻せませんでした（'{}' から戻して移せません）: 別のものがあるか、種類が変わったか、作業フォルダーの外です",
+                    "未能撤销 '{}'（无法从 '{}' 移回）: 已有其他内容，或类型已改变，或在工作文件夹之外",
+                    "No se pudo deshacer '{}' (no se puede mover de vuelta desde '{}'): hay otra cosa, cambió su tipo o está fuera de la carpeta de trabajo",
+                    "'{}' konnte nicht rückgängig gemacht werden (Zurückverschieben von '{}' nicht möglich): etwas anderes ist dort, die Art hat sich geändert oder es liegt außerhalb des Arbeitsordners",
+                ],
+                shown,
+                to.display(),
+            ));
         } else {
-            out.skipped.push(if is_ko {
-                format!(
+            out.skipped.push(say!(
+                lang,
+                [
                     "'{}'은(는) 되돌리지 못했습니다: 다른 것이 있거나 종류가 바뀌었거나 작업 폴더 밖입니다",
-                    at.display()
-                )
-            } else {
-                format!(
                     "Could not undo '{}': something else is there, its kind changed, or it is outside the working folder",
-                    at.display()
-                )
-            });
+                    "'{}' を元に戻せませんでした: 別のものがあるか、種類が変わったか、作業フォルダーの外です",
+                    "未能撤销 '{}': 已有其他内容，或类型已改变，或在工作文件夹之外",
+                    "No se pudo deshacer '{}': hay otra cosa, cambió su tipo o está fuera de la carpeta de trabajo",
+                    "'{}' konnte nicht rückgängig gemacht werden: etwas anderes ist dort, die Art hat sich geändert oder es liegt außerhalb des Arbeitsordners",
+                ],
+                shown,
+            ));
         }
     }
     for (_, line, more) in waiting {
         if more > 0 {
-            out.skipped[line].push_str(&if is_ko {
-                format!(" (같은 이유로 {more}건 더 미뤘습니다)")
-            } else {
-                format!(" ({more} more left for later the same way)")
-            });
+            out.skipped[line].push_str(&say!(
+                lang,
+                [
+                    " (같은 이유로 {more}건 더 미뤘습니다)",
+                    " ({more} more left for later the same way)",
+                    " （同じ理由であと {more} 件後回しにしました）",
+                    " （因同样原因又推迟了 {more} 项）",
+                    " ({more} más dejados para más tarde por el mismo motivo)",
+                    " ({more} weitere aus demselben Grund zurückgestellt)",
+                ]
+            ));
         }
     }
-    out.maybe_left = maybe_left(log, &root, is_ko);
+    out.maybe_left = maybe_left(log, &root, lang);
     out.complete = log.done.len() == log.entries.len();
     log.undone = out.complete;
     out
@@ -846,7 +933,7 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
 /// Lines for what a crash between an act and its record may have left: a folder
 /// made, or a copy renamed into place, with no entry saying so. Whatever is there
 /// may be someone else's, so it is only told, never taken back.
-fn maybe_left(log: &RunLog, root: &Path, is_ko: bool) -> Vec<String> {
+fn maybe_left(log: &RunLog, root: &Path, lang: Language) -> Vec<String> {
     let mut lines = Vec::new();
     for (i, e) in log.entries.iter().enumerate() {
         let Entry::Intent { to, .. } = e else {
@@ -861,17 +948,18 @@ fn maybe_left(log: &RunLog, root: &Path, is_ko: bool) -> Vec<String> {
         if recorded || !parent_inside(to, root) || fs::symlink_metadata(to).is_err() {
             continue;
         }
-        lines.push(if is_ko {
-            format!(
+        lines.push(say!(
+            lang,
+            [
                 "'{}'은(는) 작업이 기록을 남기기 전에 멈춰 남았을 수 있습니다. 이번 작업이 만든 것인지 확인하고 필요하면 직접 정리해 주세요",
-                to.display()
-            )
-        } else {
-            format!(
                 "'{}' may have been left behind: the run stopped before recording it. Check whether the run made it and tidy it up yourself if needed",
-                to.display()
-            )
-        });
+                "'{}' は作業が記録を残す前に止まったため残っているかもしれません。今回の作業が作ったものか確認し、必要なら自分で片付けてください",
+                "'{}' 可能是作业在写下记录之前停下而留下的。请确认是否为本作业所创建，必要时请自行整理",
+                "'{}' puede haber quedado: la ejecución se detuvo antes de registrarlo. Compruebe si lo creó esta ejecución y ordénelo usted si hace falta",
+                "'{}' könnte zurückgeblieben sein: der Lauf stoppte, bevor er es aufgezeichnet hat. Prüfen Sie, ob der Lauf es angelegt hat, und räumen Sie es bei Bedarf selbst auf",
+            ],
+            to.display(),
+        ));
     }
     lines
 }
@@ -986,6 +1074,7 @@ pub(crate) fn other_volume_dir() -> Option<tempfile::TempDir> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Language;
 
     /// A copy's passing name is taken back only by its exact name (the run's id and
     /// the journaled nonce) and while no larger than the source: any other is left.
@@ -1025,7 +1114,7 @@ mod tests {
             undone: false,
             done: Vec::new(),
         };
-        let u = undo_in(&run_dir, &mut log, true);
+        let u = undo_in(&run_dir, &mut log, Language::Korean);
         assert_eq!((u.restored, u.skipped.len()), (1, 6), "{u:?}");
         assert!(!root.join(format!(".aifm-copy-r1-0-{n}.part")).exists());
         let mut left: Vec<String> = fs::read_dir(&root)
@@ -1106,7 +1195,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "{shown}");
-        let log = finish(r, &p, ok, true);
+        let log = finish(r, &p, ok, Language::Korean);
         (p, dir, log)
     }
 
@@ -1136,7 +1225,7 @@ mod tests {
             }]
         );
         assert_eq!(read_log(&dir.join("log.json")).unwrap(), log);
-        let u = undo(&dir, true).unwrap();
+        let u = undo(&dir, Language::Korean).unwrap();
         assert_eq!(
             u,
             Undone {
@@ -1148,7 +1237,7 @@ mod tests {
         );
         assert_eq!(read(f.root.join("docs/b.txt")), "b");
         // Once only.
-        assert!(undo(&dir, true).is_err());
+        assert!(undo(&dir, Language::Korean).is_err());
     }
 
     #[cfg(unix)]
@@ -1189,7 +1278,7 @@ mod tests {
                 },
             ]
         );
-        let u = undo(&dir, false).unwrap();
+        let u = undo(&dir, Language::English).unwrap();
         assert_eq!(u.restored, 3, "{u:?}");
         assert_eq!(read(f.root.join("a.txt")), "a");
         assert!(!f.root.join("c.txt").exists() && !f.root.join("out").exists());
@@ -1211,7 +1300,7 @@ mod tests {
                 dir: false,
             }]
         );
-        undo(&dir, true).unwrap();
+        undo(&dir, Language::Korean).unwrap();
         assert_eq!(read(f.root.join("a.txt")), "a");
         assert!(!f.root.join("docs/a.txt").exists());
     }
@@ -1249,7 +1338,7 @@ mod tests {
                 },
             ]
         );
-        let u = undo(&dir, true).unwrap();
+        let u = undo(&dir, Language::Korean).unwrap();
         assert_eq!((u.restored, u.complete), (4, true), "{u:?}");
         assert_eq!(read(f.root.join("a.txt")), "a");
         assert_eq!(read(f.root.join("docs/b.txt")), "b");
@@ -1265,17 +1354,17 @@ mod tests {
         let (_, dir, _) = run(&f, "mv a.txt x\nmkdir out", true);
         fs::remove_file(f.root.join("x")).unwrap();
         fs::create_dir(f.root.join("x")).unwrap();
-        let u = undo(&dir, true).unwrap();
+        let u = undo(&dir, Language::Korean).unwrap();
         assert_eq!((u.restored, u.complete), (1, false), "{u:?}");
         assert!(!f.root.join("a.txt").exists());
         assert!(!read_log(&dir.join("log.json")).unwrap().undone);
         // Put right, the rest is undone; what was undone is not done again.
         fs::remove_dir(f.root.join("x")).unwrap();
         fs::write(f.root.join("x"), "a").unwrap();
-        let u = undo(&dir, true).unwrap();
+        let u = undo(&dir, Language::Korean).unwrap();
         assert_eq!((u.restored, u.complete), (1, true), "{u:?}");
         assert_eq!(read(f.root.join("a.txt")), "a");
-        assert!(undo(&dir, true).is_err());
+        assert!(undo(&dir, Language::Korean).is_err());
     }
 
     #[cfg(unix)]
@@ -1288,7 +1377,7 @@ mod tests {
         fs::write(away.join("x"), "outside").unwrap();
         fs::rename(f.root.join("docs"), f.root.join("docs-old")).unwrap();
         std::os::unix::fs::symlink(&away, f.root.join("docs")).unwrap();
-        let u = undo(&dir, true).unwrap();
+        let u = undo(&dir, Language::Korean).unwrap();
         assert_eq!((u.restored, u.complete), (0, false), "{u:?}");
         assert_eq!(read(away.join("x")), "outside");
         assert!(!f.root.join("a.txt").exists());
@@ -1308,7 +1397,7 @@ mod tests {
         };
         *from = away.join("x");
         write_log(&path, &log).unwrap();
-        let u = undo(&dir, true).unwrap();
+        let u = undo(&dir, Language::Korean).unwrap();
         assert_eq!((u.restored, u.complete), (0, false), "{u:?}");
         assert!(!away.join("x").exists());
         assert_eq!(read(f.root.join("docs/x")), "a");
@@ -1353,7 +1442,7 @@ mod tests {
             done: Vec::new(),
         };
         fs::write(&lower, "changed").unwrap();
-        let u = undo_in(&run_dir, &mut log, false);
+        let u = undo_in(&run_dir, &mut log, Language::English);
         assert!(!upper.exists(), "{u:?}");
         assert_eq!(fs::read_to_string(&lower).unwrap(), "changed");
     }
@@ -1378,7 +1467,7 @@ mod tests {
             undone: false,
             done: Vec::new(),
         };
-        let u = undo_in(&run_dir, &mut log, true);
+        let u = undo_in(&run_dir, &mut log, Language::Korean);
         assert_eq!((u.restored, u.complete), (0, false), "{u:?}");
         assert_eq!(fs::read_to_string(outside).unwrap(), "x");
     }
@@ -1389,7 +1478,7 @@ mod tests {
         let f = folder();
         let (_, dir, _) = run(&f, "rm a.txt", true);
         fs::write(f.root.join("a.txt"), "someone else's").unwrap();
-        let u = undo(&dir, true).unwrap();
+        let u = undo(&dir, Language::Korean).unwrap();
         assert_eq!(u.restored, 0);
         assert_eq!(u.skipped.len(), 1);
         assert_eq!(read(f.root.join("a.txt")), "someone else's");
@@ -1408,7 +1497,7 @@ mod tests {
         fs::write(away.join("b.txt"), "outside").unwrap();
         fs::rename(f.root.join("docs"), f.root.join("docs-old")).unwrap();
         std::os::unix::fs::symlink(&away, f.root.join("docs")).unwrap();
-        let log = finish(r, &p, true, false);
+        let log = finish(r, &p, true, Language::English);
         assert_eq!(log.entries, vec![]);
         assert!(
             log.notes[0].contains("outside the working folder"),
@@ -1438,7 +1527,7 @@ mod tests {
         let p = plan("rm -r docs", &f.root, Shell::Sh);
         let r = prepare(&p, &f.root, &runs).unwrap();
         let dir = r.dir.clone();
-        let log = finish(r, &p, true, false);
+        let log = finish(r, &p, true, Language::English);
         assert_eq!(log.entries, vec![]);
         assert!(log.notes[0].contains("another drive"), "{:?}", log.notes);
         assert!(!log.notes[0].contains("app data"), "{:?}", log.notes);
@@ -1485,28 +1574,37 @@ mod tests {
     #[test]
     fn errors_are_put_in_words() {
         let cross = io::Error::from(io::ErrorKind::CrossesDevices);
-        let ko = explain(&cross, true);
+        let ko = explain(&cross, Language::Korean);
         assert!(
             ko.contains("다른 드라이브") && ko.contains("마운트"),
             "{ko}"
         );
         // Not blamed on the app data folder: the mount may be in the working folder.
         assert!(!ko.contains("앱 데이터"), "{ko}");
-        assert!(!explain(&cross, false).contains("app data"));
+        assert!(!explain(&cross, Language::English).contains("app data"));
         assert_eq!(
-            explain(&io::Error::from(io::ErrorKind::AlreadyExists), true),
+            explain(
+                &io::Error::from(io::ErrorKind::AlreadyExists),
+                Language::Korean
+            ),
             "같은 이름이 이미 있습니다"
         );
         assert_eq!(
-            explain(&io::Error::from(io::ErrorKind::Interrupted), true),
+            explain(
+                &io::Error::from(io::ErrorKind::Interrupted),
+                Language::Korean
+            ),
             "멈춤"
         );
         assert_eq!(
-            explain(&io::Error::from(io::ErrorKind::ResourceBusy), true),
+            explain(
+                &io::Error::from(io::ErrorKind::ResourceBusy),
+                Language::Korean
+            ),
             "사용 중이거나 다른 드라이브가 연결된 폴더입니다"
         );
         // Others keep the system's words, without the number.
-        let other = explain(&io::Error::from_raw_os_error(5), false);
+        let other = explain(&io::Error::from_raw_os_error(5), Language::English);
         assert!(!other.contains("os error") && !other.is_empty(), "{other}");
     }
 
@@ -1542,7 +1640,7 @@ mod tests {
                 undone: false,
                 done: Vec::new(),
             };
-            let out = undo_in(&dir, &mut log, false);
+            let out = undo_in(&dir, &mut log, Language::English);
             assert!(!out.complete && out.skipped.len() == 1, "{:?}", log.entries);
         }
     }
@@ -1565,7 +1663,7 @@ mod tests {
     fn undo_goes_back_from_the_last_change() {
         let f = folder();
         let (_, dir, _) = run(&f, "mkdir out\nmv a.txt out", true);
-        let u = undo(&dir, true).unwrap();
+        let u = undo(&dir, Language::Korean).unwrap();
         assert_eq!(u.restored, 2, "{u:?}");
         assert_eq!(read(f.root.join("a.txt")), "a");
         assert!(!f.root.join("out").exists());

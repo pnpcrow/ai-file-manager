@@ -189,32 +189,34 @@ pub enum RuntimeError {
 }
 
 impl RuntimeError {
-    pub fn message(&self, is_ko: bool) -> String {
+    pub fn message(&self, lang: crate::config::Language) -> String {
+        let role = match self {
+            RuntimeError::NotInstalled(r)
+            | RuntimeError::Broken(r, _)
+            | RuntimeError::Failed(r, _)
+            | RuntimeError::Start(r, _)
+            | RuntimeError::Timeout(r)
+            | RuntimeError::Preparing(r)
+            | RuntimeError::Unloaded(r) => Some(r.label(lang)),
+            _ => None,
+        };
         match self {
-            RuntimeError::NotInstalled(r) => {
-                if is_ko {
-                    format!(
-                        "로컬 {} 모델이 설치되어 있지 않습니다. [로컬 AI]에서 설치하세요.",
-                        r.label(true)
-                    )
-                } else {
-                    format!(
-                        "The local {} model is not installed. Install it under [Local AI].",
-                        r.label(false)
-                    )
-                }
-            }
-            RuntimeError::Broken(r, why) => {
-                if is_ko {
-                    format!(
-                        "로컬 {} 모델 파일이 손상되었습니다({}). [로컬 AI]에서 다시 설치하세요.",
-                        r.label(true),
-                        why
-                    )
-                } else {
-                    format!("The local {} model files are damaged ({}). Install it again under [Local AI].", r.label(false), why)
-                }
-            }
+            RuntimeError::NotInstalled(_) => crate::config::fill(lang, [
+                    "로컬 {} 모델이 설치되어 있지 않습니다. [로컬 AI]에서 설치하세요.",
+                    "The local {} model is not installed. Install it under [Local AI].",
+                    "ローカルの {} モデルがインストールされていません。[ローカル AI] でインストールしてください。",
+                    "本地 {} 模型尚未安装。请在 [本地 AI] 中安装。",
+                    "El modelo local {} no está instalado. Instálelo en [IA local].",
+                    "Das lokale {}-Modell ist nicht installiert. Installieren Sie es unter [Lokale KI].",
+                ], &[&role.unwrap_or("")]),
+            RuntimeError::Broken(_, why) => crate::config::fill(lang, [
+                    "로컬 {} 모델 파일이 손상되었습니다({}). [로컬 AI]에서 다시 설치하세요.",
+                    "The local {} model files are damaged ({}). Install it again under [Local AI].",
+                    "ローカルの {} モデルファイルが壊れています ({})。[ローカル AI] で入れ直してください。",
+                    "本地 {} 模型文件已损坏 ({})。请在 [本地 AI] 中重新安装。",
+                    "Los archivos del modelo local {} están dañados ({}). Vuelva a instalarlo en [IA local].",
+                    "Die Dateien des lokalen {}-Modells sind beschädigt ({}). Installieren Sie es unter [Lokale KI] erneut.",
+                ], &[&role.unwrap_or(""), &why]),
             RuntimeError::Busy(pid) => super::lock::localize(
                 &super::lock::runtime_busy(
                     pid.map(|pid| super::lock::RuntimeOwner {
@@ -223,70 +225,66 @@ impl RuntimeError {
                     })
                     .as_ref(),
                 ),
-                is_ko,
+                lang,
             ),
-            RuntimeError::Failed(r, why) => {
-                if is_ko {
-                    format!("로컬 {} 서버가 계속 실패해 멈췄습니다: {}. [로컬 AI]에서 \"다시 시도\"를 누르세요.", r.label(true), why)
-                } else {
-                    format!("The local {} server kept failing and was stopped: {}. Press \"Retry\" under [Local AI].", r.label(false), why)
-                }
-            }
-            RuntimeError::Start(r, why) => {
-                if is_ko {
-                    format!("로컬 {} 서버를 시작하지 못했습니다: {}", r.label(true), why)
-                } else {
-                    format!(
-                        "Could not start the local {} server: {}",
-                        r.label(false),
-                        why
-                    )
-                }
-            }
-            RuntimeError::Timeout(r) => {
-                if is_ko {
-                    format!("로컬 {} 서버가 제때 준비되지 않았습니다.", r.label(true))
-                } else {
-                    format!(
-                        "The local {} server did not get ready in time.",
-                        r.label(false)
-                    )
-                }
-            }
-            RuntimeError::Preparing(r) => {
-                if is_ko {
-                    format!(
-                        "⏳ 로컬 {} 모델 준비 중입니다. 잠시 뒤 다시 시도하세요.",
-                        r.label(true)
-                    )
-                } else {
-                    format!(
-                        "⏳ The local {} model is getting ready. Try again in a moment.",
-                        r.label(false)
-                    )
-                }
-            }
-            RuntimeError::ShutDown => {
-                if is_ko {
-                    "앱을 닫는 중입니다.".to_string()
-                } else {
-                    "The app is closing.".to_string()
-                }
-            }
-            RuntimeError::Unloaded(r) => {
-                if is_ko {
-                    format!("\"지금 모두 내리기\"로 로컬 {} 모델을 올리던 중에 내려, 이 요청을 끝냈습니다. 다음에 쓸 때 다시 올립니다.", r.label(true))
-                } else {
-                    format!("The local {} model was unloaded (\"Unload all now\") while it was loading, so this request was ended. It is loaded again when next used.", r.label(false))
-                }
-            }
-            RuntimeError::Internal(why) => {
-                if is_ko {
-                    format!("로컬 AI 관리 기능이 내부 오류로 멈췄습니다: {}. 서버는 끝냈습니다. [로컬 AI]에서 \"다시 시도\"를 누르세요.", why)
-                } else {
-                    format!("The local AI manager stopped after an internal error: {}. Its server was ended. Press \"Retry\" under [Local AI].", why)
-                }
-            }
+            RuntimeError::Failed(_, why) => crate::config::fill(lang, [
+                    "로컬 {} 서버가 계속 실패해 멈췄습니다: {}. [로컬 AI]에서 \"다시 시도\"를 누르세요.",
+                    "The local {} server kept failing and was stopped: {}. Press \"Retry\" under [Local AI].",
+                    "ローカルの {} サーバーが失敗を重ねて止まりました: {}。[ローカル AI] で「再試行」を押してください。",
+                    "本地 {} 服务器反复失败后已停止: {}。请在 [本地 AI] 中按“重试”。",
+                    "El servidor local {} siguió fallando y se detuvo: {}. Pulse «Reintentar» en [IA local].",
+                    "Der lokale {}-Server ist nach wiederholten Fehlern stehen geblieben: {}. Drücken Sie „Erneut versuchen“ unter [Lokale KI].",
+                ], &[&role.unwrap_or(""), &why]),
+            RuntimeError::Start(_, why) => crate::config::fill(lang, [
+                    "로컬 {} 서버를 시작하지 못했습니다: {}",
+                    "Could not start the local {} server: {}",
+                    "ローカルの {} サーバーを開始できませんでした: {}",
+                    "未能启动本地 {} 服务器: {}",
+                    "No se pudo iniciar el servidor local {}: {}",
+                    "Der lokale {}-Server konnte nicht gestartet werden: {}",
+                ], &[&role.unwrap_or(""), &why]),
+            RuntimeError::Timeout(_) => crate::config::fill(lang, [
+                    "로컬 {} 서버가 제때 준비되지 않았습니다.",
+                    "The local {} server did not get ready in time.",
+                    "ローカルの {} サーバーが時間内に準備できませんでした。",
+                    "本地 {} 服务器没有及时就绪。",
+                    "El servidor local {} no estuvo listo a tiempo.",
+                    "Der lokale {}-Server war nicht rechtzeitig bereit.",
+                ], &[&role.unwrap_or("")]),
+            RuntimeError::Preparing(_) => crate::config::fill(lang, [
+                    "⏳ 로컬 {} 모델 준비 중입니다. 잠시 뒤 다시 시도하세요.",
+                    "⏳ The local {} model is getting ready. Try again in a moment.",
+                    "⏳ ローカルの {} モデルを準備しています。しばらくしてからもう一度試してください。",
+                    "⏳ 正在准备本地 {} 模型。请稍后再试。",
+                    "⏳ El modelo local {} se está preparando. Inténtelo de nuevo dentro de un momento.",
+                    "⏳ Das lokale {}-Modell wird vorbereitet. Versuchen Sie es gleich noch einmal.",
+                ], &[&role.unwrap_or("")]),
+            RuntimeError::ShutDown => lang
+                .pick([
+                    "앱을 닫는 중입니다.",
+                    "The app is closing.",
+                    "アプリを閉じています。",
+                    "正在关闭应用。",
+                    "La aplicación se está cerrando.",
+                    "Die App wird geschlossen.",
+                ])
+                .to_string(),
+            RuntimeError::Unloaded(_) => crate::config::fill(lang, [
+                    "\"지금 모두 내리기\"로 로컬 {} 모델을 올리던 중에 내려, 이 요청을 끝냈습니다. 다음에 쓸 때 다시 올립니다.",
+                    "The local {} model was unloaded (\"Unload all now\") while it was loading, so this request was ended. It is loaded again when next used.",
+                    "「今すぐすべて降ろす」で、ローカルの {} モデルを読み込んでいる途中に降ろしたため、この要求は終わりました。次に使うときにまた読み込みます。",
+                    "在加载本地 {} 模型时按了“立即全部卸载”，所以这次请求结束了。下次使用时会重新加载。",
+                    "El modelo local {} se descargó («Descargar todo ahora») mientras se cargaba, así que esta solicitud terminó. Se vuelve a cargar la próxima vez.",
+                    "Das lokale {}-Modell wurde während des Ladens entladen („Jetzt alles entladen“), daher endete diese Anfrage. Es wird beim nächsten Gebrauch wieder geladen.",
+                ], &[&role.unwrap_or("")]),
+            RuntimeError::Internal(why) => crate::config::fill(lang, [
+                    "로컬 AI 관리 기능이 내부 오류로 멈췄습니다: {}. 서버는 끝냈습니다. [로컬 AI]에서 \"다시 시도\"를 누르세요.",
+                    "The local AI manager stopped after an internal error: {}. Its server was ended. Press \"Retry\" under [Local AI].",
+                    "ローカル AI の管理機能が内部エラーで止まりました: {}。サーバーは終了しました。[ローカル AI] で「再試行」を押してください。",
+                    "本地 AI 管理功能因内部错误停止: {}。服务器已结束。请在 [本地 AI] 中按“重试”。",
+                    "El gestor de IA local se detuvo por un error interno: {}. Su servidor terminó. Pulse «Reintentar» en [IA local].",
+                    "Die lokale KI-Verwaltung ist nach einem internen Fehler stehen geblieben: {}. Der Server wurde beendet. Drücken Sie „Erneut versuchen“ unter [Lokale KI].",
+                ], &[&why]),
         }
     }
 }
@@ -307,48 +305,37 @@ pub enum Notice {
 }
 
 impl Notice {
-    pub fn message(&self, is_ko: bool) -> String {
-        self.text(&I18n::ko_or_en(is_ko))
+    pub fn message(&self, lang: crate::config::Language) -> String {
+        self.text(&I18n::new(lang))
     }
 
     pub fn text(&self, i18n: &I18n) -> String {
-        let is_ko = i18n.is_ko();
+        let lang = i18n.lang;
         match self {
-            Notice::UpdateRolledBack(f) => {
-                if is_ko {
-                    format!(
-                        "⚠ {} 업데이트 후 확인에 실패해 이전 판으로 되돌렸습니다.",
-                        f.label(true)
-                    )
-                } else {
-                    format!("⚠ {} failed its check after the update; the previous version is used again.", f.label(false))
-                }
-            }
-            Notice::UpdateStillPreparing(f) => {
-                if is_ko {
-                    format!(
-                        "⏳ 업데이트한 {}이(가) 아직 준비 중입니다(첫 답이 늦습니다). 새 판을 그대로 쓰고, 다음에 켤 때 다시 확인합니다.",
-                        f.label(true)
-                    )
-                } else {
-                    format!("⏳ The updated {} is still preparing (its first answer is slow). The new version is used and checked again at its next start.", f.label(false))
-                }
-            }
-            Notice::UpdateCheckFailed(f, why) => {
-                if is_ko {
-                    format!(
-                        "⚠ {} 업데이트 후 확인에 실패했고 되돌리지도 못했습니다: {}",
-                        f.label(true),
-                        why
-                    )
-                } else {
-                    format!(
-                        "⚠ {} failed its check after the update and could not be rolled back: {}",
-                        f.label(false),
-                        why
-                    )
-                }
-            }
+            Notice::UpdateRolledBack(f) => crate::config::fill(lang, [
+                    "⚠ {} 업데이트 후 확인에 실패해 이전 판으로 되돌렸습니다.",
+                    "⚠ {} failed its check after the update; the previous version is used again.",
+                    "⚠ {} は更新後の確認に失敗したため、前の版に戻しました。",
+                    "⚠ {} 更新后检查失败，已退回上一版。",
+                    "⚠ {} no pasó la comprobación tras la actualización; se vuelve a usar la versión anterior.",
+                    "⚠ {} hat die Prüfung nach dem Update nicht bestanden; die vorherige Fassung wird wieder verwendet.",
+                ], &[&f.label(lang)]),
+            Notice::UpdateStillPreparing(f) => crate::config::fill(lang, [
+                    "⏳ 업데이트한 {}이(가) 아직 준비 중입니다(첫 답이 늦습니다). 새 판을 그대로 쓰고, 다음에 켤 때 다시 확인합니다.",
+                    "⏳ The updated {} is still preparing (its first answer is slow). The new version is used and checked again at its next start.",
+                    "⏳ 更新した {} はまだ準備中です（最初の答えが遅いです）。新しい版のまま使い、次に起動するときもう一度確認します。",
+                    "⏳ 更新后的 {} 还在准备（第一次回答较慢）。继续使用新版本，下次启动时再检查。",
+                    "⏳ {} actualizado aún se está preparando (la primera respuesta es lenta). Se usa la versión nueva y se comprueba otra vez en el próximo inicio.",
+                    "⏳ Das aktualisierte {} wird noch vorbereitet (die erste Antwort dauert). Die neue Fassung bleibt in Gebrauch und wird beim nächsten Start erneut geprüft.",
+                ], &[&f.label(lang)]),
+            Notice::UpdateCheckFailed(f, why) => crate::config::fill(lang, [
+                    "⚠ {} 업데이트 후 확인에 실패했고 되돌리지도 못했습니다: {}",
+                    "⚠ {} failed its check after the update and could not be rolled back: {}",
+                    "⚠ {} は更新後の確認に失敗し、戻すこともできませんでした: {}",
+                    "⚠ {} 更新后检查失败，也无法退回: {}",
+                    "⚠ {} no pasó la comprobación tras la actualización y tampoco se pudo revertir: {}",
+                    "⚠ {} hat die Prüfung nach dem Update nicht bestanden und konnte nicht zurückgesetzt werden: {}",
+                ], &[&f.label(lang), &why]),
             Notice::EndpointMismatch => i18n.classify_wrong_endpoint().to_string(),
         }
     }
@@ -2825,11 +2812,11 @@ mod tests {
             );
         }
         assert_eq!(
-            Notice::EndpointMismatch.message(true),
+            Notice::EndpointMismatch.message(crate::config::Language::Korean),
             I18n::new(crate::config::Language::Korean).classify_wrong_endpoint()
         );
         assert_eq!(
-            Notice::EndpointMismatch.message(false),
+            Notice::EndpointMismatch.message(crate::config::Language::English),
             I18n::new(crate::config::Language::English).classify_wrong_endpoint()
         );
     }
@@ -3350,7 +3337,7 @@ mod tests {
                     }
                     Err(e) => panic!(
                         "the server did not start: {}\n{}",
-                        e.message(false),
+                        e.message(crate::config::Language::English),
                         sup.status().log_tail.join("\n")
                     ),
                 }

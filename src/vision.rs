@@ -10,7 +10,7 @@ use crate::ai_connection::{
     OpenAiCompatClient, SendGuard,
 };
 use crate::ai_runtime::{LocalModel, LocalModelLine, ModelInstallerHub};
-use crate::config::{AiConfig, FeatureRoute};
+use crate::config::{AiConfig, FeatureRoute, Language};
 use crate::llm::installer::FeatureStatus;
 use crate::llm::launch::Role;
 use crate::llm::manifest::Feature;
@@ -88,14 +88,39 @@ fn upright_thumbnail(path: &Path) -> image::ImageResult<image::DynamicImage> {
     Ok(small)
 }
 
+/// The `texts` entry for `lang` (Korean, English, Japanese, Simplified Chinese,
+/// Spanish, German), with each `{}` replaced by the next argument.
+fn fill(lang: Language, texts: [&str; 6], args: &[impl AsRef<str>]) -> String {
+    let mut text = lang.pick(texts).to_string();
+    let mut from = 0;
+    for arg in args {
+        let arg = arg.as_ref();
+        let Some(rel) = text[from..].find("{}") else {
+            break;
+        };
+        let at = from + rel;
+        text.replace_range(at..at + 2, arg);
+        from = at + arg.len();
+    }
+    text
+}
+
 /// The `data:` URL of the reduced, upright copy of the image at `path`.
-pub fn thumbnail_data_url(path: &Path, is_ko: bool) -> Result<String, String> {
+pub fn thumbnail_data_url(path: &Path, lang: Language) -> Result<String, String> {
     let img = upright_thumbnail(path).map_err(|e| {
-        if is_ko {
-            format!("이미지를 열 수 없습니다: {e}")
-        } else {
-            format!("Cannot open the image: {e}")
-        }
+        let detail = e.to_string();
+        fill(
+            lang,
+            [
+                "이미지를 열 수 없습니다: {}",
+                "Cannot open the image: {}",
+                "画像を開けません: {}",
+                "无法打开图片：{}",
+                "No se puede abrir la imagen: {}",
+                "Das Bild kann nicht geöffnet werden: {}",
+            ],
+            &[&detail],
+        )
     })?;
     let jpeg = thumbnail_jpeg(&img)?;
     Ok(format!("data:image/jpeg;base64,{}", base64(&jpeg)))
@@ -123,7 +148,10 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// The request for `task` about the image in `data_url`, in the UI language.
+/// The request for `task` about the image in `data_url`.
+///
+/// Korean when `is_ko` is set, English otherwise. The prompt tells the model which
+/// of those two languages to answer in, so it is not translated further.
 pub fn request(task: Task, data_url: String, is_ko: bool) -> ChatRequest {
     let (system, user, max_tokens) = match (task, is_ko) {
         (Task::Describe, true) => (
@@ -255,57 +283,111 @@ pub enum Blocked {
 
 impl Blocked {
     /// The line shown instead of an answer.
-    pub fn message(&self, is_ko: bool) -> String {
-        let ko = is_ko;
+    pub fn message(&self, lang: Language) -> String {
         match self {
-            Blocked::Off(_) if ko => {
-                "이미지 설명이 꺼져 있습니다. AI 설정에서 로컬 모델이나 연결을 고르세요.".into()
-            }
-            Blocked::Off(_) => {
-                "Image description is off. Choose the local model or a connection in the AI settings.".into()
-            }
-            Blocked::Local(line) => match (&line.model, ko) {
-                (LocalModel::Status(FeatureStatus::Damaged(f)), true) => {
-                    format!("로컬 이미지 이해 모델 파일({f})이 손상되었습니다.")
-                }
-                (LocalModel::Status(FeatureStatus::Damaged(f)), false) => {
-                    format!("A file of the local image model ({f}) is damaged.")
-                }
-                (LocalModel::Installing, true) => "로컬 이미지 이해 모델을 설치하는 중입니다.".into(),
-                (LocalModel::Installing, false) => "The local image model is being installed.".into(),
-                (LocalModel::Unavailable, true) => {
-                    "이 컴퓨터에서는 로컬 이미지 이해 모델을 쓸 수 없습니다.".into()
-                }
-                (LocalModel::Unavailable, false) => {
-                    "The local image model cannot run on this computer.".into()
-                }
-                (_, true) => "로컬 이미지 이해 모델(LFM3-VL-2B)이 설치되어 있지 않습니다.".into(),
-                (_, false) => "The local image model (LFM3-VL-2B) is not installed.".into(),
+            Blocked::Off(_) => lang
+                .pick([
+                    "이미지 설명이 꺼져 있습니다. AI 설정에서 로컬 모델이나 연결을 고르세요.",
+                    "Image description is off. Choose the local model or a connection in the AI settings.",
+                    "画像の説明はオフです。AI 設定でローカルモデルか接続を選んでください。",
+                    "图片说明已关闭。请在 AI 设置中选择本地模型或连接。",
+                    "La descripción de imágenes está desactivada. Elija el modelo local o una conexión en los ajustes de IA.",
+                    "Die Bildbeschreibung ist aus. Wählen Sie in den KI-Einstellungen das lokale Modell oder eine Verbindung.",
+                ])
+                .to_string(),
+            Blocked::Local(line) => match &line.model {
+                LocalModel::Status(FeatureStatus::Damaged(f)) => fill(
+                    lang,
+                    [
+                        "로컬 이미지 이해 모델 파일({})이 손상되었습니다.",
+                        "A file of the local image model ({}) is damaged.",
+                        "ローカル画像理解モデルのファイル（{}）が壊れています。",
+                        "本地图像理解模型的文件（{}）已损坏。",
+                        "Un archivo del modelo local de imágenes ({}) está dañado.",
+                        "Eine Datei des lokalen Bildmodells ({}) ist beschädigt.",
+                    ],
+                    &[f.as_str()],
+                ),
+                LocalModel::Installing => lang
+                    .pick([
+                        "로컬 이미지 이해 모델을 설치하는 중입니다.",
+                        "The local image model is being installed.",
+                        "ローカル画像理解モデルをインストールしています。",
+                        "正在安装本地图像理解模型。",
+                        "El modelo local de imágenes se está instalando.",
+                        "Das lokale Bildmodell wird installiert.",
+                    ])
+                    .to_string(),
+                LocalModel::Unavailable => lang
+                    .pick([
+                        "이 컴퓨터에서는 로컬 이미지 이해 모델을 쓸 수 없습니다.",
+                        "The local image model cannot run on this computer.",
+                        "このコンピューターではローカル画像理解モデルを使えません。",
+                        "这台电脑无法运行本地图像理解模型。",
+                        "El modelo local de imágenes no puede ejecutarse en este equipo.",
+                        "Das lokale Bildmodell kann auf diesem Computer nicht laufen.",
+                    ])
+                    .to_string(),
+                _ => lang
+                    .pick([
+                        "로컬 이미지 이해 모델(LFM3-VL-2B)이 설치되어 있지 않습니다.",
+                        "The local image model (LFM3-VL-2B) is not installed.",
+                        "ローカル画像理解モデル（LFM3-VL-2B）がインストールされていません。",
+                        "本地图像理解模型（LFM3-VL-2B）尚未安装。",
+                        "El modelo local de imágenes (LFM3-VL-2B) no está instalado.",
+                        "Das lokale Bildmodell (LFM3-VL-2B) ist nicht installiert.",
+                    ])
+                    .to_string(),
             },
-            Blocked::NoConnection if ko => {
-                "이미지 설명에 고른 AI 연결이 없습니다. 설정에서 다시 고르세요.".into()
-            }
-            Blocked::NoConnection => {
-                "The AI connection chosen for image description is gone. Choose one again in the settings.".into()
-            }
-            Blocked::NoConsent(name) if ko => format!(
-                "'{name}'에 이미지 축소본을 보내는 데 동의하지 않아 아무것도 보내지 않았습니다. AI 설정에서 동의할 수 있습니다."
+            Blocked::NoConnection => lang
+                .pick([
+                    "이미지 설명에 고른 AI 연결이 없습니다. 설정에서 다시 고르세요.",
+                    "The AI connection chosen for image description is gone. Choose one again in the settings.",
+                    "画像の説明に選んだ AI 接続がありません。設定でもう一度選んでください。",
+                    "为图片说明所选的 AI 连接已不存在。请在设置中重新选择。",
+                    "La conexión de IA elegida para la descripción de imágenes ya no está. Elija una de nuevo en los ajustes.",
+                    "Die für die Bildbeschreibung gewählte KI-Verbindung ist weg. Wählen Sie in den Einstellungen erneut eine aus.",
+                ])
+                .to_string(),
+            Blocked::NoConsent(name) => fill(
+                lang,
+                [
+                    "'{}'에 이미지 축소본을 보내는 데 동의하지 않아 아무것도 보내지 않았습니다. AI 설정에서 동의할 수 있습니다.",
+                    "Sending reduced images to '{}' was not allowed, so nothing was sent. You can allow it in the AI settings.",
+                    "'{}' へ画像の縮小版を送ることに同意していないため、何も送りませんでした。AI 設定で同意できます。",
+                    "未同意向“{}”发送缩小后的图片，因此什么都没有发送。您可以在 AI 设置中同意。",
+                    "No se permitió enviar imágenes reducidas a «{}», así que no se envió nada. Puede permitirlo en los ajustes de IA.",
+                    "Das Senden verkleinerter Bilder an „{}“ war nicht erlaubt, daher wurde nichts gesendet. Sie können es in den KI-Einstellungen erlauben.",
+                ],
+                &[name.as_str()],
             ),
-            Blocked::NoConsent(name) => format!(
-                "Sending reduced images to '{name}' was not allowed, so nothing was sent. You can allow it in the AI settings."
-            ),
-            Blocked::Disconnected(name, left) if ko => {
-                format!("'{name}' 연결이 끊겼습니다 ({}초 뒤 다시 시도).", left.as_secs())
-            }
             Blocked::Disconnected(name, left) => {
-                format!("'{name}' is disconnected (tried again in {} s).", left.as_secs())
+                let secs = left.as_secs().to_string();
+                fill(
+                    lang,
+                    [
+                        "'{}' 연결이 끊겼습니다 ({}초 뒤 다시 시도).",
+                        "'{}' is disconnected (tried again in {} s).",
+                        "'{}' の接続が切れています（{} 秒後に再試行）。",
+                        "“{}”连接已断开（{} 秒后重试）。",
+                        "«{}» está desconectado (se reintenta en {} s).",
+                        "„{}“ ist getrennt (erneuter Versuch in {} s).",
+                    ],
+                    &[name.as_str(), secs.as_str()],
+                )
             }
-            Blocked::NoCapability(name) if ko => {
-                format!("'{name}'는 이미지를 읽지 못합니다. [연결 시험]으로 다시 확인하세요.")
-            }
-            Blocked::NoCapability(name) => {
-                format!("'{name}' does not read images. Run [Test connection] to check again.")
-            }
+            Blocked::NoCapability(name) => fill(
+                lang,
+                [
+                    "'{}'는 이미지를 읽지 못합니다. [연결 시험]으로 다시 확인하세요.",
+                    "'{}' does not read images. Run [Test connection] to check again.",
+                    "'{}' は画像を読み取れません。[接続テスト] でもう一度確認してください。",
+                    "“{}”无法读取图片。请运行［连接测试］再次确认。",
+                    "«{}» no lee imágenes. Ejecute [Probar conexión] para comprobarlo de nuevo.",
+                    "„{}“ liest keine Bilder. Führen Sie [Verbindung testen] erneut aus.",
+                ],
+                &[name.as_str()],
+            ),
         }
     }
 
@@ -451,16 +533,33 @@ pub struct Outcome {
     pub consent_revoked: bool,
 }
 
-fn local_error(e: &RuntimeError, is_ko: bool) -> String {
-    match (e, is_ko) {
-        (RuntimeError::Preparing(_), true) => {
-            "로컬 이미지 이해 모델을 준비하는 중입니다. 준비가 끝나면 다시 시도하세요.".into()
+fn local_error(e: &RuntimeError, lang: Language) -> String {
+    match e {
+        RuntimeError::Preparing(_) => lang
+            .pick([
+                "로컬 이미지 이해 모델을 준비하는 중입니다. 준비가 끝나면 다시 시도하세요.",
+                "The local image model is getting ready. Try again when it is ready.",
+                "ローカル画像理解モデルを準備しています。準備ができたらもう一度試してください。",
+                "本地图像理解模型正在准备。准备好后再试。",
+                "El modelo local de imágenes se está preparando. Inténtelo de nuevo cuando esté listo.",
+                "Das lokale Bildmodell wird vorbereitet. Versuchen Sie es erneut, wenn es bereit ist.",
+            ])
+            .to_string(),
+        e => {
+            let why = e.message(lang);
+            fill(
+                lang,
+                [
+                    "로컬 AI를 쓸 수 없습니다: {}",
+                    "The local AI cannot be used: {}",
+                    "ローカル AI を使えません: {}",
+                    "无法使用本地 AI：{}",
+                    "No se puede usar la IA local: {}",
+                    "Die lokale KI kann nicht verwendet werden: {}",
+                ],
+                &[&why],
+            )
         }
-        (RuntimeError::Preparing(_), false) => {
-            "The local image model is getting ready. Try again when it is ready.".into()
-        }
-        (e, true) => format!("로컬 AI를 쓸 수 없습니다: {}", e.message(true)),
-        (e, false) => format!("The local AI cannot be used: {}", e.message(false)),
     }
 }
 
@@ -473,7 +572,7 @@ pub fn run(
     route: Route,
     health: &ConnectionHealth,
     progress: &Progress,
-    is_ko: bool,
+    lang: Language,
     limits: Limits,
 ) -> Outcome {
     let mut out = Outcome::default();
@@ -487,11 +586,11 @@ pub fn run(
                 Err(e) => {
                     out.install_hint =
                         matches!(e, RuntimeError::NotInstalled(_) | RuntimeError::Broken(..));
-                    out.note = Some(local_error(&e, is_ko));
+                    out.note = Some(local_error(&e, lang));
                 }
                 Ok(ep) => {
                     let ep = ep.with_timeout(limits.timeout);
-                    each(task, paths, progress, is_ko, &mut out, false, |req| {
+                    each(task, paths, progress, lang, &mut out, false, |req| {
                         ep.chat(req)
                     });
                 }
@@ -502,7 +601,7 @@ pub fn run(
             let client = OpenAiCompatClient::new(target);
             let sleep = |d: Duration| std::thread::sleep(d);
             let guard = progress.guard();
-            each(task, paths, progress, is_ko, &mut out, true, |req| {
+            each(task, paths, progress, lang, &mut out, true, |req| {
                 health.run_guarded(&id, &guard, || client.chat(req), sleep)
             });
         }
@@ -514,13 +613,13 @@ fn each(
     task: Task,
     paths: &[PathBuf],
     progress: &Progress,
-    is_ko: bool,
+    lang: Language,
     out: &mut Outcome,
     external: bool,
     ask: impl FnMut(&ChatRequest) -> Result<String, AiError>,
 ) {
-    let thumb = |path: &Path| thumbnail_data_url(path, is_ko);
-    each_with(task, paths, progress, is_ko, out, external, thumb, ask);
+    let thumb = |path: &Path| thumbnail_data_url(path, lang);
+    each_with(task, paths, progress, lang, out, external, thumb, ask);
 }
 
 /// [`each`] with the reduced copy made by `thumb`.
@@ -529,7 +628,7 @@ fn each_with(
     task: Task,
     paths: &[PathBuf],
     progress: &Progress,
-    is_ko: bool,
+    lang: Language,
     out: &mut Outcome,
     external: bool,
     mut thumb: impl FnMut(&Path) -> Result<String, String>,
@@ -539,7 +638,7 @@ fn each_with(
     for path in paths {
         // Checked before every image: a consent revoked mid-run sends nothing more.
         if let Err(halt) = guard.check() {
-            stop(halt, is_ko, out);
+            stop(halt, lang, out);
             return;
         }
         let url = thumb(path);
@@ -547,30 +646,45 @@ fn each_with(
         // retry) goes through: a big image takes seconds to decode, and a cancel or a
         // revoked consent meanwhile must keep it here.
         let answer = url.map(|url| match guard.check() {
-            Ok(()) => ask(&request(task, url, is_ko)),
+            // The prompt only asks the model to answer in Korean or English.
+            Ok(()) => ask(&request(task, url, lang == Language::Korean)),
             Err(halt) => Err(AiError::Stopped(halt)),
         });
         let result = match answer {
             Err(e) => Err(e),
             Ok(Err(AiError::Stopped(halt))) => {
-                let why = stop(halt, is_ko, out);
+                let why = stop(halt, lang, out);
                 out.answers.push((path.clone(), Err(why)));
                 return;
             }
             Ok(Err(e)) => {
-                let who = match (external, is_ko) {
-                    (true, true) => "외부 AI 연결",
-                    (true, false) => "external AI connection",
-                    (false, true) => "로컬 AI",
-                    (false, false) => "local AI",
+                let who = if external {
+                    lang.pick([
+                        "외부 AI 연결",
+                        "external AI connection",
+                        "外部 AI 接続",
+                        "外部 AI 连接",
+                        "conexión de IA externa",
+                        "externe KI-Verbindung",
+                    ])
+                } else {
+                    lang.pick([
+                        "로컬 AI",
+                        "local AI",
+                        "ローカル AI",
+                        "本地 AI",
+                        "IA local",
+                        "lokale KI",
+                    ])
                 };
-                let e = format!("({who}) {}", e.message(is_ko));
+                let why = e.message(lang);
+                let e = format!("({who}) {why}");
                 out.answers.push((path.clone(), Err(e.clone())));
                 progress.done.fetch_add(1, Ordering::SeqCst);
                 out.note = Some(e);
                 return;
             }
-            Ok(Ok(text)) => read_answer(task, &text, path, is_ko),
+            Ok(Ok(text)) => read_answer(task, &text, path, lang),
         };
         out.answers.push((path.clone(), result));
         progress.done.fetch_add(1, Ordering::SeqCst);
@@ -578,23 +692,32 @@ fn each_with(
 }
 
 /// Records in `out` why the run stopped; returns the line for an image not sent.
-fn stop(halt: Halt, is_ko: bool, out: &mut Outcome) -> String {
+fn stop(halt: Halt, lang: Language, out: &mut Outcome) -> String {
     match halt {
         Halt::Cancelled => {
             out.cancelled = true;
-            if is_ko {
-                "취소되어 보내지 않았습니다.".into()
-            } else {
-                "Cancelled; not sent.".into()
-            }
+            lang.pick([
+                "취소되어 보내지 않았습니다.",
+                "Cancelled; not sent.",
+                "キャンセルされたため、送信しませんでした。",
+                "已取消，未发送。",
+                "Cancelado; no se envió.",
+                "Abgebrochen; nicht gesendet.",
+            ])
+            .to_string()
         }
         Halt::ConsentRevoked => {
             out.consent_revoked = true;
-            let note: String = if is_ko {
-                "중단됨: 이미지 설명 동의가 철회되어 남은 이미지는 보내지 않았습니다.".into()
-            } else {
-                "Stopped: the consent for image description was revoked, so the remaining images were not sent.".into()
-            };
+            let note = lang
+                .pick([
+                    "중단됨: 이미지 설명 동의가 철회되어 남은 이미지는 보내지 않았습니다.",
+                    "Stopped: the consent for image description was revoked, so the remaining images were not sent.",
+                    "中断しました: 画像説明の同意が撤回されたため、残りの画像は送りませんでした。",
+                    "已停止：图片说明的同意已撤回，因此剩余图片未发送。",
+                    "Detenido: se revocó el consentimiento para la descripción de imágenes, así que las imágenes restantes no se enviaron.",
+                    "Angehalten: Die Einwilligung zur Bildbeschreibung wurde widerrufen, daher wurden die übrigen Bilder nicht gesendet.",
+                ])
+                .to_string();
             out.note = Some(note.clone());
             note
         }
@@ -602,13 +725,17 @@ fn stop(halt: Halt, is_ko: bool, out: &mut Outcome) -> String {
 }
 
 /// The description or the file name in a model's answer.
-fn read_answer(task: Task, text: &str, path: &Path, is_ko: bool) -> Result<String, String> {
+fn read_answer(task: Task, text: &str, path: &Path, lang: Language) -> Result<String, String> {
     let unusable = || {
-        if is_ko {
-            "모델의 답에서 쓸 수 있는 내용을 찾지 못했습니다.".to_string()
-        } else {
-            "The model's answer had nothing usable.".to_string()
-        }
+        lang.pick([
+            "모델의 답에서 쓸 수 있는 내용을 찾지 못했습니다.",
+            "The model's answer had nothing usable.",
+            "モデルの答えから使える内容が見つかりませんでした。",
+            "在模型的回答中没有找到可用内容。",
+            "La respuesta del modelo no tenía nada utilizable.",
+            "Die Antwort des Modells enthielt nichts Verwendbares.",
+        ])
+        .to_string()
     };
     match task {
         Task::Describe => Some(clean_answer(text))
@@ -637,7 +764,7 @@ impl Running {
         paths: Vec<PathBuf>,
         route: Route,
         health: ConnectionHealth,
-        is_ko: bool,
+        lang: Language,
         limits: Limits,
         done: impl FnOnce() + Send + 'static,
     ) -> Result<Self, String> {
@@ -648,7 +775,7 @@ impl Running {
         std::thread::Builder::new()
             .name("vision".into())
             .spawn(move || {
-                let out = run(task, &paths, route, &health, &p, is_ko, limits);
+                let out = run(task, &paths, route, &health, &p, lang, limits);
                 if let Ok(mut slot) = r.lock() {
                     *slot = Some(out);
                 }
@@ -761,12 +888,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("photo.png");
         image::RgbImage::new(1024, 768).save(&path).unwrap();
-        let url = thumbnail_data_url(&path, true).unwrap();
+        let url = thumbnail_data_url(&path, Language::Korean).unwrap();
         let b64 = url.strip_prefix("data:image/jpeg;base64,").unwrap();
         assert!(b64.len().is_multiple_of(4));
-        assert!(thumbnail_data_url(&dir.path().join("missing.png"), true)
-            .unwrap_err()
-            .contains("이미지를 열 수 없습니다"));
+        assert!(
+            thumbnail_data_url(&dir.path().join("missing.png"), Language::Korean)
+                .unwrap_err()
+                .contains("이미지를 열 수 없습니다")
+        );
     }
 
     /// A JPEG of `img` at `path`, with an EXIF Orientation tag when `orientation` is set.
@@ -890,7 +1019,7 @@ mod tests {
         std::fs::write(&path, png_header(40_000, 40_000)).unwrap();
         let err = upright_thumbnail(&path).unwrap_err();
         assert!(matches!(err, image::ImageError::Limits(_)), "{err:?}");
-        assert!(thumbnail_data_url(&path, false)
+        assert!(thumbnail_data_url(&path, Language::English)
             .unwrap_err()
             .starts_with("Cannot open the image"));
 
@@ -1024,11 +1153,13 @@ mod tests {
         cfg.set_route(AiFeature::Vision, FeatureRoute::Local);
         let blocked = route(&cfg, not_installed()).unwrap_err();
         assert!(blocked.wants_install());
-        assert!(blocked.message(true).contains("설치되어 있지 않습니다"));
+        assert!(blocked
+            .message(Language::Korean)
+            .contains("설치되어 있지 않습니다"));
         let damaged = line(LocalModel::Status(FeatureStatus::Damaged("m.gguf".into())));
         let blocked = route(&cfg, damaged).unwrap_err();
         assert!(blocked.wants_install());
-        assert!(blocked.message(true).contains("m.gguf"));
+        assert!(blocked.message(Language::Korean).contains("m.gguf"));
         let blocked = route(&cfg, line(LocalModel::Installing)).unwrap_err();
         assert!(!blocked.wants_install());
         let update = line(LocalModel::Status(FeatureStatus::UpdateAvailable));
@@ -1056,7 +1187,9 @@ mod tests {
         let (cfg, _) = external_config(false);
         let blocked = route(&cfg, installed()).unwrap_err();
         assert_eq!(blocked, Blocked::NoConsent("Team server".into()));
-        assert!(blocked.message(true).contains("아무것도 보내지 않았습니다"));
+        assert!(blocked
+            .message(Language::Korean)
+            .contains("아무것도 보내지 않았습니다"));
 
         let (mut cfg, id) = external_config(true);
         assert!(matches!(route(&cfg, installed()), Ok(Route::External(t)) if t.id == id));
@@ -1131,7 +1264,7 @@ mod tests {
             Task::Name,
             &paths,
             &progress,
-            true,
+            Language::Korean,
             &mut out,
             false,
             |req| {
@@ -1165,7 +1298,7 @@ mod tests {
             Task::Describe,
             &paths,
             &Progress::default(),
-            true,
+            Language::Korean,
             &mut out,
             true,
             |_| {
@@ -1193,7 +1326,7 @@ mod tests {
             Task::Describe,
             &paths[..1],
             &Progress::default(),
-            true,
+            Language::Korean,
             &mut out,
             false,
             |_| Ok("<think>hmm</think>  ".into()),
@@ -1212,15 +1345,23 @@ mod tests {
             let progress = Progress::default();
             let mut out = Outcome::default();
             let mut asked = 0;
-            each(Task::Name, &paths, &progress, true, &mut out, true, |_| {
-                asked += 1;
-                if revoke {
-                    progress.consent_revoked.store(true, Ordering::SeqCst);
-                } else {
-                    progress.cancel.store(true, Ordering::SeqCst);
-                }
-                Ok("name".into())
-            });
+            each(
+                Task::Name,
+                &paths,
+                &progress,
+                Language::Korean,
+                &mut out,
+                true,
+                |_| {
+                    asked += 1;
+                    if revoke {
+                        progress.consent_revoked.store(true, Ordering::SeqCst);
+                    } else {
+                        progress.cancel.store(true, Ordering::SeqCst);
+                    }
+                    Ok("name".into())
+                },
+            );
             assert_eq!(asked, 1);
             assert_eq!(out.answers.len(), 1);
             assert_eq!(out.cancelled, !revoke);
@@ -1248,7 +1389,7 @@ mod tests {
                 Task::Name,
                 &paths,
                 &progress,
-                true,
+                Language::Korean,
                 &mut out,
                 true,
                 thumb,
@@ -1278,10 +1419,18 @@ mod tests {
         let progress = Progress::default();
         let mut out = Outcome::default();
         let mut asked = 0;
-        each(Task::Name, &paths, &progress, false, &mut out, true, |_| {
-            asked += 1;
-            Err(AiError::Stopped(Halt::ConsentRevoked))
-        });
+        each(
+            Task::Name,
+            &paths,
+            &progress,
+            Language::English,
+            &mut out,
+            true,
+            |_| {
+                asked += 1;
+                Err(AiError::Stopped(Halt::ConsentRevoked))
+            },
+        );
         assert_eq!(asked, 1);
         assert!(out.consent_revoked && !out.cancelled);
         assert_eq!(out.answers.len(), 1);
@@ -1301,7 +1450,7 @@ mod tests {
             Vec::new(),
             r,
             ConnectionHealth::default(),
-            true,
+            Language::Korean,
             Limits::default(),
             move || tx.send(()).unwrap(),
         )
