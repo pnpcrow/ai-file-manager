@@ -8,6 +8,7 @@ pub mod ai_window;
 pub mod app;
 pub mod archive_list;
 mod archive_more;
+mod audio_decode;
 pub mod classify;
 pub mod config;
 pub mod conflict_auto;
@@ -29,11 +30,14 @@ pub mod model_download;
 pub mod nofollow;
 pub mod notice_queue;
 pub mod notices;
+#[cfg(windows)]
+mod ole_drag;
 pub mod open_documents;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod os_clipboard;
 pub mod os_drag;
 pub mod picture_frames;
+mod picture_webp;
 mod pinned_write;
 pub mod preview;
 pub mod reveal_os;
@@ -44,6 +48,7 @@ pub mod search_ui;
 pub mod secrets;
 pub mod selection;
 pub mod svg_draw;
+mod svg_resvg;
 pub mod tabs_windows;
 #[cfg(all(test, unix))]
 mod test_perm;
@@ -52,5 +57,6 @@ pub mod trash;
 pub mod tty;
 pub mod ui_icons;
 pub mod ui_kit;
+mod video_play;
 pub mod vision;
 pub mod wav_play;

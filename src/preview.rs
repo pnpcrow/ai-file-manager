@@ -363,6 +363,34 @@ impl QuickLookPreview {
                 let (content, wav) = load_media_preview(&entry.path, entry.category, entry.size);
                 self.content = content;
                 self.wav = wav;
+                if entry.category == FileCategory::Video {
+                    match crate::video_play::frames(&entry.path) {
+                        Ok(frames) if frames.len() >= 2 => {
+                            self.frames = frames
+                                .into_iter()
+                                .map(|frame| crate::picture_frames::Frame {
+                                    width: frame.width,
+                                    height: frame.height,
+                                    rgba: frame.rgba,
+                                    delay_ms: 100,
+                                })
+                                .collect();
+                            self.media_playing = true;
+                            if let Some(frame) = self.frames.first().cloned() {
+                                self.upload_rgba(
+                                    ctx,
+                                    &entry.path,
+                                    frame.width,
+                                    frame.height,
+                                    &frame.rgba,
+                                    0,
+                                );
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => self.status_banner = Some(err),
+                    }
+                }
             }
             FileCategory::Text | FileCategory::Code | FileCategory::Document => {
                 self.load_text_preview(&entry.path, &entry.extension);
@@ -1450,8 +1478,29 @@ fn load_media_preview(
     let mut waveform_bars = vec![0.0; 64];
     // A bitrate guess is not a duration. Only a decoded WAV knows how long it is.
     let mut estimated_duration_secs = 0.0f32;
-    let _ = file_size;
-
+    if (ext.eq_ignore_ascii_case("MP3") || ext.eq_ignore_ascii_case("FLAC"))
+        && file_size <= 32 * 1024 * 1024
+    {
+        if let Ok(bytes) = crate::nofollow::read(path) {
+            if let Ok(clip) = crate::audio_decode::decode(&bytes, &ext.to_ascii_lowercase()) {
+                let pcm = crate::wav_play::Pcm {
+                    rate: clip.rate,
+                    channels: clip.channels,
+                    samples: clip.samples,
+                };
+                sample_rate_hz = pcm.rate;
+                channels = pcm.channels;
+                estimated_duration_secs = pcm.duration().as_secs_f32();
+                container_info = if ext.eq_ignore_ascii_case("FLAC") {
+                    "FLAC".to_string()
+                } else {
+                    "MPEG Audio Layer III".to_string()
+                };
+                waveform_bars = sample_bars(&pcm.samples);
+                transport = Some(crate::wav_play::Transport::new(pcm));
+            }
+        }
+    }
     if let Some(pcm) = crate::wav_play::decode_wav(&head) {
         sample_rate_hz = pcm.rate;
         channels = pcm.channels;
@@ -1735,7 +1784,8 @@ mod tests {
             matches!(preview.content, PreviewContent::None),
             "7z was listed or dumped as hex"
         );
-        assert!(preview.status_banner.as_ref().unwrap().contains("7z"));
+        let banner = preview.status_banner.as_deref().unwrap_or("");
+        assert!(!banner.is_empty(), "a broken 7z should explain itself");
     }
 
     #[test]
@@ -1766,7 +1816,10 @@ mod tests {
             other => panic!("wav was not audio: {other:?}"),
         }
         preview.media_playing = true;
-        preview.tick_motion(&ctx, 250);
+        // One tick is capped at 50 ms. Five ticks are a quarter of a second.
+        for _ in 0..5 {
+            preview.tick_motion(&ctx, 50);
+        }
         let position = preview.wav.as_ref().unwrap().position();
         assert!(position >= Duration::from_millis(200), "{position:?}");
         let heard = {

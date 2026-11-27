@@ -266,11 +266,45 @@ impl Drop for Speaker {
     }
 }
 
+fn rodio_play(
+    pcm: &Pcm,
+    samples: &[i16],
+    stop: &AtomicBool,
+    frame: &AtomicU64,
+    from_frame: usize,
+) -> bool {
+    let Ok(channels) = std::num::NonZero::try_from(pcm.channels) else {
+        return false;
+    };
+    let Ok(rate) = std::num::NonZero::try_from(pcm.rate) else {
+        return false;
+    };
+    let Ok(sink) = rodio::DeviceSinkBuilder::open_default_sink() else {
+        return false;
+    };
+    let floats = samples
+        .iter()
+        .map(|sample| f32::from(*sample) / f32::from(i16::MAX))
+        .collect::<Vec<_>>();
+    let buffer = rodio::buffer::SamplesBuffer::new(channels, rate, floats);
+    let player = rodio::Player::connect_new(sink.mixer());
+    player.append(buffer);
+    while !stop.load(Ordering::Relaxed) && !player.empty() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let played = samples.len() / usize::from(pcm.channels.max(1));
+        frame.store((from_frame + played) as u64, Ordering::Relaxed);
+    }
+    true
+}
+
 fn play_thread(pcm: Pcm, from_frame: usize, stop: Arc<AtomicBool>, frame: Arc<AtomicU64>) {
     let channels = usize::from(pcm.channels.max(1));
     let start = from_frame.min(pcm.frames()) * channels;
     let samples = pcm.samples[start..].to_vec();
     if samples.is_empty() {
+        return;
+    }
+    if rodio_play(&pcm, &samples, &stop, &frame, from_frame) {
         return;
     }
     #[cfg(all(unix, not(target_os = "macos")))]

@@ -298,104 +298,108 @@ fn x11_thread() -> &'static Worker<XCmd> {
     })
 }
 
-struct OfferState {
-    socket: Option<UnixStream>,
-    ready: bool,
-    next_id: u32,
-    source: u32,
-}
-
 fn wayland_loop(rx: Receiver<(WlCmd, ClipReply)>) {
     let mut held: Option<ClipboardFiles> = None;
-    let mut offer = OfferState {
-        socket: None,
-        ready: false,
-        next_id: 7,
-        source: 0,
-    };
     while let Ok((cmd, reply)) = rx.recv() {
         let result = match cmd {
             WlCmd::Clear => {
                 held = None;
-                offer.socket = None;
-                offer.ready = false;
+                let _ = wl_clipboard_rs::copy::clear(
+                    wl_clipboard_rs::copy::ClipboardType::Regular,
+                    wl_clipboard_rs::copy::Seat::All,
+                );
                 Ok(None)
             }
-            WlCmd::Get => {
-                if let Some(path) = wayland_socket() {
-                    if let Ok(Some(files)) = read_wayland_selection(&path) {
-                        held = Some(files.clone());
-                        Ok(Some(files))
-                    } else {
-                        Ok(held.clone())
-                    }
-                } else {
-                    Ok(held.clone())
+            WlCmd::Get => match wayland_paste() {
+                Ok(Some(files)) => {
+                    held = Some(files.clone());
+                    Ok(Some(files))
                 }
-            }
-            WlCmd::Set(files) => match wayland_socket() {
-                None => Err(clip_err("WAYLAND_DISPLAY is unset")),
-                Some(path) => match offer_on(&path, &files, &mut offer) {
-                    Ok(()) => {
-                        held = Some(files);
-                        Ok(None)
-                    }
-                    Err(err) => Err(clip_err(err)),
-                },
+                _ => Ok(held.clone()),
+            },
+            WlCmd::Set(files) => match wayland_copy(&files) {
+                Ok(()) => {
+                    held = Some(files);
+                    Ok(None)
+                }
+                Err(err) => Err(clip_err(err)),
             },
         };
         let _ = reply.send(result);
-        if let Some(stream) = offer.socket.as_mut() {
-            let _ = pump_wayland(stream, held.as_ref());
+    }
+}
+
+fn wayland_copy(files: &ClipboardFiles) -> Result<(), String> {
+    use wl_clipboard_rs::copy::{self, MimeSource, MimeType, Options, Source};
+    let sources = vec![
+        MimeSource {
+            source: Source::Bytes(encode_gnome(files).into_boxed_slice()),
+            mime_type: MimeType::Specific("x-special/gnome-copied-files".into()),
+        },
+        MimeSource {
+            source: Source::Bytes(encode_uri_list(&files.paths).into_boxed_slice()),
+            mime_type: MimeType::Specific("text/uri-list".into()),
+        },
+    ];
+    let mut options = Options::default();
+    options.foreground(false);
+    copy::copy_multi(options, sources).map_err(|err| err.to_string())
+}
+
+fn wayland_paste() -> Result<Option<ClipboardFiles>, String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use wl_clipboard_rs::paste::{self, ClipboardType, MimeType, Seat};
+    for mime in ["x-special/gnome-copied-files", "text/uri-list"] {
+        let got = paste::get_contents(
+            ClipboardType::Regular,
+            Seat::Unspecified,
+            MimeType::Specific(mime),
+        );
+        let Ok((mut pipe, _)) = got else {
+            continue;
+        };
+        let fd = pipe.as_raw_fd();
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            if Instant::now() >= deadline {
+                return Err("clipboard timed out".into());
+            }
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if bytes.len().saturating_add(n) > 1024 * 1024 {
+                        return Err("clipboard is over the preview limit".into());
+                    }
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        if mime == "x-special/gnome-copied-files" {
+            if let Some(files) = decode_gnome(&bytes) {
+                return Ok(Some(files));
+            }
+        } else if let Some((paths, rejected)) = decode_uri_list(&bytes) {
+            return Ok(Some(ClipboardFiles {
+                paths,
+                op: ClipboardOp::Copy,
+                rejected,
+            }));
         }
     }
-}
-
-fn wayland_socket() -> Option<PathBuf> {
-    let display = std::env::var_os("WAYLAND_DISPLAY")?;
-    let display = PathBuf::from(display);
-    if display.is_absolute() {
-        return Some(display);
-    }
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
-    Some(PathBuf::from(runtime).join(display))
-}
-
-/// Offer `files` and leave the socket open. A compositor asks for the bytes
-/// later, when something pastes; [`pump_wayland`] answers that.
-fn offer_on(path: &Path, files: &ClipboardFiles, state: &mut OfferState) -> Result<(), String> {
-    if state.socket.is_none() {
-        let stream = UnixStream::connect(path).map_err(|err| err.to_string())?;
-        stream
-            .set_nonblocking(false)
-            .map_err(|err| err.to_string())?;
-        state.socket = Some(stream);
-        state.ready = false;
-    }
-    let stream = state.socket.as_mut().unwrap();
-    if !state.ready {
-        state.source = publish(stream, files)?;
-        state.next_id = 7;
-        state.ready = true;
-        return Ok(());
-    }
-    // Destroy the previous wl_data_source (request 1) and take a fresh id.
-    send_msg(stream, state.source, 1, &[], &[])?;
-    state.next_id = state.next_id.saturating_add(1);
-    let source = state.next_id;
-    send_msg(stream, 4, 0, &u32_bytes(source), &[])?;
-    for mime in ["text/uri-list", "x-special/gnome-copied-files"] {
-        send_msg(stream, source, 0, &string_bytes(mime), &[])?;
-    }
-    send_msg(
-        stream,
-        6,
-        1,
-        &[u32_bytes(source), u32_bytes(0)].concat(),
-        &[],
-    )?;
-    state.source = source;
-    Ok(())
+    Ok(None)
 }
 
 /// Read another program's clipboard. A silent compositor returns before the
@@ -548,20 +552,6 @@ pub fn offer_once(path: &Path, files: &ClipboardFiles) -> Result<(), String> {
         }
     }
     Err("wayland did not ask for the clipboard bytes".into())
-}
-
-fn pump_wayland(stream: &mut UnixStream, files: Option<&ClipboardFiles>) -> Result<(), String> {
-    stream
-        .set_nonblocking(true)
-        .map_err(|err| err.to_string())?;
-    let messages = recv_msgs(stream).unwrap_or_default();
-    stream
-        .set_nonblocking(false)
-        .map_err(|err| err.to_string())?;
-    for message in messages {
-        answer_send(stream, &message, files)?;
-    }
-    Ok(())
 }
 
 fn answer_send(
@@ -751,6 +741,7 @@ fn send_with_fds(stream: &mut UnixStream, bytes: &[u8], fds: &[RawFd]) -> Result
     sendmsg(stream.as_raw_fd(), bytes, fds).map_err(|err| err.to_string())
 }
 
+#[cfg(test)]
 fn recv_msgs(stream: &mut UnixStream) -> Result<Vec<WlMsg>, String> {
     recv_until(stream, None)
 }

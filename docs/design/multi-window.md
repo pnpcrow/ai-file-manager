@@ -1208,14 +1208,16 @@ preview or a drag is printed to stderr.
 | | Linux (X11) | Linux (Wayland) | Windows | macOS |
 |---|---|---|---|---|
 | GIF, APNG | Played frame by frame. A delay of 0 is 100 ms. Pause holds the frame. | Same. | Same. | Same. |
-| Animated WebP | Recognised. A still frame is not shown. | Same. | Same. | Same. |
-| SVG | Filled rect, circle, ellipse, and SMIL `animate` / `animateTransform`. CSS animation is not run. | Same. | Same. | Same. |
+| Animated WebP | Played with `image-webp`, up to 64 frames and a 2048-pixel edge. A header that does not decode is not drawn as a still. | Same. | Same. | Same. |
+| SVG | `resvg` 0.50 rasterises one state. Static CSS is `usvg`. SMIL `animate` is applied by rewriting the attribute at that time, then one raster. CSS `@keyframes` are not a player. Text uses the built-in font, not a font file. | Same. | Same. | Same. |
 | Markdown | Rendered subset (headings, lists, code, quotes, rules). The source is what an edit saves. | Same. | Same. | Same. |
-| Archives | zip, tar, tar.gz, tgz, and a single gzip member are listed. 7z, rar, xz, bz2, zst, cab, and iso say the decoder is not linked. | Same. | Same. | Same. |
-| Audio | WAV PCM is decoded and its duration is the sample count. On Linux the samples are written to PulseAudio when `libpulse-simple.so.0` is present. | Same, if Pulse is installed. | `PlaySound` from `winmm`, loaded at run time. | Not played in-process. |
-| Video, MP3, FLAC, and other compressed audio | No in-process picture or timeline. Play asks the system player. | Same. | Same. | Same. |
-| Clipboard | `text/uri-list` and `x-special/gnome-copied-files` on the CLIPBOARD selection. | Same two types on a client this process opens itself. The serial is 0, so a compositor that requires a real keyboard serial can ignore the offer. | `CF_HDROP` and Preferred DropEffect, already in the tree. | In-process list. |
+| Archives | zip, tar, tar.gz, tgz, gzip, 7z, bzip2, zstd, cabinet, and ISO are listed. Names are shown as stored, including `..`. xz and rar say the decoder is not linked. | Same. | Same. | Same. |
+| Audio | WAV, MP3, and FLAC are decoded. Playback uses `rodio`. On Linux, Pulse is still the fallback when `rodio` cannot open a device. | Same. | `rodio`, then `PlaySound` from `winmm` if that open fails. | `rodio`. |
+| Video | Up to 8 frames, scaled to 320×240, from the FFmpeg binary placed next to this program. PATH is not searched and nothing is downloaded. A missing binary is an error. | Same. | `ffmpeg.exe` next to this program, same caps. | Not bundled. |
+| Clipboard | `text/uri-list` and `x-special/gnome-copied-files` on the CLIPBOARD selection. | `wl-clipboard-rs` offers and reads those two types. The read stops after 1 MiB or 2 seconds. | `CF_HDROP` and Preferred DropEffect, already in the tree. | In-process list. |
 | Drop inside the window | Onto a folder row or a tab. No modifier moves on the same volume and copies across volumes. Ctrl copies. Shift moves. Alt, or Ctrl+Shift, writes a Shell Link (`.lnk`). | Same. | Same. The volume is the drive or UNC share written in the path. | Same, when a device id is available. |
-| Drop from another program | `egui` dropped paths, with the same modifiers. | Same. | Same. | Same. |
-| Drag out of the window | Xdnd. The offer is Move when the source has a device id and no modifier, because the destination path is not known until the other program answers. The `XdndSelection` serves the same two mime types. | Not offered. A second Wayland client cannot use this window's `wl_surface`. | Not offered. `DoDragDrop` needs COM interfaces this binary does not link. | Not offered. |
+| Drop from another program | `egui` dropped paths, with the same modifiers. | Same. | `IDropTarget` reads `CF_HDROP` and the OLE key bits, then the same modifier table. The cursor during the drag assumes the same volume. | Same as X11. |
+| Drag out of the window | Xdnd. The offer is Move when the source has a device id and no modifier, because the destination path is not known until the other program answers. The `XdndSelection` serves the same two mime types. | Not offered. A second Wayland client cannot use this window's `wl_surface`. | `DoDragDrop` offers copy, move, and link together, so Explorer picks from the keys. | Not offered. |
 | Open in the file manager | `dbus-send` to `org.freedesktop.FileManager1`. A file uses `ShowItems`. A folder uses `ShowFolders`. The path is the one that was clicked. | Same. | `explorer.exe /select,<path>` for a file, and the folder path for a folder. | Not wired. |
+
+xz stays “decoder not linked”. `xz2` is LGPL, and the pure-Rust candidate `lzma-rs` 0.3.0 (MIT, LZMA/LZMA2 and a subset of `.xz`) was not taken in this round. rar stays “decoder not linked” because no rar crate was approved. Cabinet listing reads names and sizes only; Quantum-compressed cabinets are not decoded by `cab` 0.6.

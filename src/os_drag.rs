@@ -1,11 +1,9 @@
-//! Drag files out of the window on X11.
+//! Drag files out of the window.
 //!
-//! The gesture uses the Xdnd messages a file manager already understands.
-//! The action is the one Explorer would pick: Move with no modifier on the
-//! same volume, Copy with Ctrl, Link with Alt or Ctrl+Shift. Wayland cannot
-//! see this process's `wl_surface` from a second client, and Windows
-//! `DoDragDrop` needs COM interfaces this binary does not link. Those two
-//! stay inside the window.
+//! X11 uses the Xdnd messages a file manager already understands. Windows
+//! calls `DoDragDrop` and offers Copy, Move, and Link together, so Explorer
+//! picks from the keys. Wayland cannot see this process's `wl_surface` from
+//! a second client, so a drag that leaves the window stays inside the app.
 
 use crate::file_drag::Effect;
 use std::path::PathBuf;
@@ -36,7 +34,9 @@ pub fn drop_data(source: u32, time: u32) -> [u32; 5] {
     [source, 0, time, 0, 0]
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
 static OFFERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(all(unix, not(target_os = "macos")))]
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The first XdndAware window from the leaf toward the root.
@@ -67,13 +67,19 @@ pub fn offer(paths: Vec<PathBuf>, effect: Effect) {
             STOP.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    #[cfg(windows)]
+    {
+        let _ = effect;
+        crate::ole_drag::start(&paths);
+    }
+    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
     {
         let _ = (paths, effect);
     }
 }
 
 pub fn finish() {
+    #[cfg(all(unix, not(target_os = "macos")))]
     STOP.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 

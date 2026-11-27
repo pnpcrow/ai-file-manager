@@ -48,6 +48,19 @@ pub fn effect(mods: Mods, same_volume: bool) -> Effect {
     }
 }
 
+/// OLE `MODIFIERKEYS_FLAGS` bits. `MK_SHIFT` is 4, `MK_CONTROL` is 8, and
+/// `MK_ALT` is `0x20`. The volume is decided by the caller.
+pub fn effect_from_ole_keys(keys: u32, same_volume: bool) -> Effect {
+    effect(
+        Mods {
+            ctrl: keys & 0x0008 != 0,
+            shift: keys & 0x0004 != 0,
+            alt: keys & 0x0020 != 0,
+        },
+        same_volume,
+    )
+}
+
 /// Same volume without resolving a link. Unix compares device ids from a
 /// no-follow stat. Windows compares the drive or UNC share written in the path.
 pub fn same_volume(left: &Path, right: &Path) -> bool {
@@ -206,6 +219,16 @@ pub fn spot_at(spots: &[Spot], pos: egui::Pos2) -> Option<&Spot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ole_keys_match_explorer() {
+        assert_eq!(effect_from_ole_keys(0, true), Effect::Move);
+        assert_eq!(effect_from_ole_keys(0, false), Effect::Copy);
+        assert_eq!(effect_from_ole_keys(0x0008, true), Effect::Copy);
+        assert_eq!(effect_from_ole_keys(0x0004, false), Effect::Move);
+        assert_eq!(effect_from_ole_keys(0x0020, true), Effect::Link);
+        assert_eq!(effect_from_ole_keys(0x0008 | 0x0004, false), Effect::Link);
+    }
 
     #[test]
     fn copy_key_is_ctrl_only_off_macos() {

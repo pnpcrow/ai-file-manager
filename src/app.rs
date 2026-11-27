@@ -1844,6 +1844,14 @@ impl AiCommanderApp {
 
     /// Files the operating system dropped on this window, into the active folder.
     fn take_os_file_drop(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        if let Some((sources, mods)) = crate::ole_drag::take_incoming() {
+            let Some(dest) = self.drop_target(ctx).map(|spot| spot.dest.clone()) else {
+                return;
+            };
+            self.apply_explorer_drop(sources, dest, mods);
+            return;
+        }
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
         if dropped.is_empty() {
             return;
@@ -8154,6 +8162,8 @@ impl eframe::App for AiCommanderApp {
                 .collect();
             crate::menu_key::poll(frame, &windows)
         };
+        #[cfg(windows)]
+        crate::ole_drag::install_from_frame(frame);
         if let Some(window_id) = pressed {
             self.note_menu_key(window_id);
         }

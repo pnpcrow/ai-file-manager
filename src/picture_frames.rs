@@ -33,7 +33,10 @@ pub fn classify(bytes: &[u8], ext: &str) -> Result<Picture, String> {
     let ext = ext.to_ascii_lowercase();
     if ext == "webp" || is_webp(bytes) && ext != "gif" && ext != "png" {
         return if is_animated_webp(bytes) {
-            Ok(Picture::AnimatedWebp)
+            match crate::picture_webp::decode(bytes) {
+                Ok(frames) if !frames.is_empty() => Ok(animation_or_still(frames)),
+                _ => Ok(Picture::AnimatedWebp),
+            }
         } else {
             Ok(Picture::Still)
         };

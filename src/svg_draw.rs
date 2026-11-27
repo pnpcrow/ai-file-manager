@@ -16,6 +16,9 @@ pub struct Raster {
 /// Draw `svg` at `time_ms`. A document with no SMIL animation looks the same
 /// at every time. One that animates does not.
 pub fn raster_at(svg: &str, time_ms: u32) -> Result<Raster, String> {
+    if let Ok(raster) = crate::svg_resvg::raster_at(svg, time_ms) {
+        return Ok(raster);
+    }
     let scene = parse(svg)?;
     let bytes = crate::picture_frames::rgba_bytes(scene.width, scene.height)
         .ok_or_else(|| "svg is too large".to_string())?;
