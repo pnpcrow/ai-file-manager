@@ -310,13 +310,7 @@ fn wayland_loop(rx: Receiver<(WlCmd, ClipReply)>) {
                 );
                 Ok(None)
             }
-            WlCmd::Get => match wayland_paste() {
-                Ok(Some(files)) => {
-                    held = Some(files.clone());
-                    Ok(Some(files))
-                }
-                _ => Ok(held.clone()),
-            },
+            WlCmd::Get => wayland_get(wayland_paste(), &mut held),
             WlCmd::Set(files) => match wayland_copy(&files) {
                 Ok(()) => {
                     held = Some(files);
@@ -344,6 +338,22 @@ fn wayland_copy(files: &ClipboardFiles) -> Result<(), String> {
     let mut options = Options::default();
     options.foreground(false);
     copy::copy_multi(options, sources).map_err(|err| err.to_string())
+}
+
+/// A failed paste is an error. It does not hand back the list this process
+/// last copied.
+fn wayland_get(
+    paste: Result<Option<ClipboardFiles>, String>,
+    held: &mut Option<ClipboardFiles>,
+) -> Result<Option<ClipboardFiles>, ClipboardError> {
+    match paste {
+        Ok(Some(files)) => {
+            *held = Some(files.clone());
+            Ok(Some(files))
+        }
+        Ok(None) => Ok(None),
+        Err(err) => Err(clip_err(err)),
+    }
 }
 
 fn wayland_paste() -> Result<Option<ClipboardFiles>, String> {
@@ -1254,6 +1264,21 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn a_failed_wayland_paste_does_not_return_this_process_list() {
+        let path = std::env::temp_dir().join("aifm-held.txt");
+        let held_files = ClipboardFiles {
+            paths: vec![path.clone()],
+            op: ClipboardOp::Copy,
+            rejected: 0,
+        };
+        let mut held = Some(held_files);
+        let err = super::wayland_get(Err("clipboard closed".into()), &mut held).unwrap_err();
+        assert!(err.to_string().contains("clipboard closed"), "{err}");
+        assert_eq!(held.as_ref().unwrap().paths, vec![path]);
+        assert!(super::wayland_get(Ok(None), &mut held).unwrap().is_none());
+    }
 
     #[test]
     fn gnome_and_uri_list_round_trip_a_cut() {
