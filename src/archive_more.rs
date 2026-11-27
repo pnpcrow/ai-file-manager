@@ -61,12 +61,12 @@ fn admit_7z(bytes: &[u8]) -> Result<(), ListError> {
             "7z header is over the preview limit".into(),
         ));
     }
-    let start = 32u64.checked_add(offset).ok_or_else(|| {
-        ListError::Broken("7z header is over the preview limit".into())
-    })?;
-    let end = start.checked_add(size).ok_or_else(|| {
-        ListError::Broken("7z header is over the preview limit".into())
-    })?;
+    let start = 32u64
+        .checked_add(offset)
+        .ok_or_else(|| ListError::Broken("7z header is over the preview limit".into()))?;
+    let end = start
+        .checked_add(size)
+        .ok_or_else(|| ListError::Broken("7z header is over the preview limit".into()))?;
     if end > bytes.len() as u64 {
         return Err(ListError::Broken(
             "7z header is over the preview limit".into(),
@@ -93,7 +93,9 @@ fn decode_encoded_header(file: &[u8], body: &[u8]) -> Result<Vec<u8>, ListError>
     let pack_pos = cur.u64()?;
     let streams = cur.u64()?;
     if streams != 1 {
-        return Err(ListError::Broken("7z header is over the preview limit".into()));
+        return Err(ListError::Broken(
+            "7z header is over the preview limit".into(),
+        ));
     }
     if cur.u8()? != 0x09 {
         return Err(ListError::Broken("7z: broken header".into()));
@@ -114,12 +116,12 @@ fn decode_encoded_header(file: &[u8], body: &[u8]) -> Result<Vec<u8>, ListError>
     let (method, props, unpack) = one_coder(&mut cur)?;
     // Substreams and the encoded-header end. They are not the file count.
     let _ = cur;
-    let at = 32u64.checked_add(pack_pos).ok_or_else(|| {
-        ListError::Broken("7z header is over the preview limit".into())
-    })?;
-    let pack_end = at.checked_add(pack_size).ok_or_else(|| {
-        ListError::Broken("7z header is over the preview limit".into())
-    })?;
+    let at = 32u64
+        .checked_add(pack_pos)
+        .ok_or_else(|| ListError::Broken("7z header is over the preview limit".into()))?;
+    let pack_end = at
+        .checked_add(pack_size)
+        .ok_or_else(|| ListError::Broken("7z header is over the preview limit".into()))?;
     if pack_end > file.len() as u64 {
         return Err(ListError::Broken(
             "7z header is over the preview limit".into(),
@@ -149,11 +151,15 @@ fn one_coder(cur: &mut Cur<'_>) -> Result<(Vec<u8>, Vec<u8>, u64), ListError> {
     }
     let folders = cur.u64()?;
     if folders != 1 || cur.u8()? != 0 {
-        return Err(ListError::Broken("7z header is over the preview limit".into()));
+        return Err(ListError::Broken(
+            "7z header is over the preview limit".into(),
+        ));
     }
     let coders = cur.u64()?;
     if coders != 1 {
-        return Err(ListError::Broken("7z header is over the preview limit".into()));
+        return Err(ListError::Broken(
+            "7z header is over the preview limit".into(),
+        ));
     }
     let bits = cur.u8()?;
     let id_size = (bits & 0x0F) as usize;
@@ -172,7 +178,9 @@ fn one_coder(cur: &mut Cur<'_>) -> Result<(Vec<u8>, Vec<u8>, u64), ListError> {
     let props = if bits & 0x20 != 0 {
         let len = cur.u64()?;
         if len > 16 {
-            return Err(ListError::Broken("7z header is over the preview limit".into()));
+            return Err(ListError::Broken(
+                "7z header is over the preview limit".into(),
+            ));
         }
         cur.take(len as usize)?.to_vec()
     } else {
@@ -317,9 +325,9 @@ fn skip_streams(cur: &mut Cur<'_>) -> Result<(), ListError> {
             0x06 => skip_pack(cur)?,
             0x07 => folder_crc = Some(skip_unpack(cur)?),
             0x08 => {
-                let crc = folder_crc.as_deref().ok_or_else(|| {
-                    ListError::Broken("7z: broken header".into())
-                })?;
+                let crc = folder_crc
+                    .as_deref()
+                    .ok_or_else(|| ListError::Broken("7z: broken header".into()))?;
                 skip_substreams(cur, crc)?;
             }
             _ => return Err(ListError::Broken("7z: broken header".into())),
@@ -515,9 +523,10 @@ impl<'a> Cur<'a> {
     }
 
     fn take(&mut self, len: usize) -> Result<&'a [u8], ListError> {
-        let end = self.at.checked_add(len).ok_or_else(|| {
-            ListError::Broken("7z header is over the preview limit".into())
-        })?;
+        let end = self
+            .at
+            .checked_add(len)
+            .ok_or_else(|| ListError::Broken("7z header is over the preview limit".into()))?;
         if end > self.data.len() {
             return Err(ListError::Broken("7z: broken header".into()));
         }
@@ -731,7 +740,8 @@ fn reject_huge_zstd_window(bytes: &[u8]) -> Result<(), ListError> {
             if offset + 8 > bytes.len() {
                 return Err(ListError::Broken("zstd header is short".into()));
             }
-            let skip = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+            let skip =
+                u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
             offset = offset
                 .checked_add(8)
                 .and_then(|next| next.checked_add(skip))

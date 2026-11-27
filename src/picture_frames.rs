@@ -126,8 +126,7 @@ fn decode_gif(bytes: &[u8]) -> Result<Vec<Frame>, String> {
     if rgba_bytes(width, height).is_none() {
         return Err("image is too large".into());
     }
-    let mut decoder =
-        image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(image_err)?;
+    let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(image_err)?;
     decoder.set_limits(preview_limits()).map_err(image_err)?;
     let mut sequence = image::AnimationDecoder::into_frames(decoder);
     let mut out = Vec::new();
@@ -796,8 +795,7 @@ mod tests {
             encoder.set_repeat(Repeat::Infinite).expect("repeat");
             for _ in 0..count {
                 let image = RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]));
-                let frame =
-                    GifFrame::from_parts(image, 0, 0, Delay::from_numer_denom_ms(10, 1));
+                let frame = GifFrame::from_parts(image, 0, 0, Delay::from_numer_denom_ms(10, 1));
                 encoder.encode_frame(frame).expect("frame");
             }
         }
