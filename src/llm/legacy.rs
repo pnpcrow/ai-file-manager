@@ -80,10 +80,11 @@ pub fn find_for_this_run(data_root: Option<&Path>) -> Vec<LegacyModels> {
 }
 
 /// The notice shown for leftover folders, or `None` when there are none.
-pub fn notice(found: &[LegacyModels], is_ko: bool) -> Option<String> {
+pub fn notice(found: &[LegacyModels], lang: crate::config::Language) -> Option<String> {
     if found.is_empty() {
         return None;
     }
+    let unit = lang.pick(["개", "files", "件", "个", "archivos", "Dateien"]);
     let list: Vec<String> = found
         .iter()
         .map(|l| {
@@ -91,20 +92,17 @@ pub fn notice(found: &[LegacyModels], is_ko: bool) -> Option<String> {
                 "{} ({} {}, {:.1} MB)",
                 l.dir.display(),
                 l.files,
-                if is_ko { "개" } else { "files" },
+                unit,
                 l.bytes as f64 / 1e6
             )
         })
         .collect();
-    Some(if is_ko {
-        format!(
+    Some(crate::config::fill(lang, [
             "ℹ 이전 버전이 쓰던 모델 폴더가 있습니다. 이 앱은 이제 그 파일을 쓰지 않습니다. 필요 없으면 직접 지워도 됩니다(앱은 지우지 않습니다): {}",
-            list.join(", ")
-        )
-    } else {
-        format!(
             "ℹ Model folders from an earlier version were found. The app no longer uses those files. You can delete them yourself if you do not need them (the app does not delete them): {}",
-            list.join(", ")
-        )
-    })
+            "ℹ 以前のバージョンが使っていたモデルフォルダーがあります。このアプリはもうそのファイルを使いません。不要なら自分で削除できます（アプリは削除しません）: {}",
+            "ℹ 发现早期版本使用的模型文件夹。本应用已不再使用这些文件。不需要的话可以自行删除（应用不会删除）: {}",
+            "ℹ Hay carpetas de modelos de una versión anterior. La aplicación ya no usa esos archivos. Puede eliminarlos si no los necesita (la aplicación no los borra): {}",
+            "ℹ Es gibt Modellordner einer älteren Version. Die App benutzt diese Dateien nicht mehr. Sie können sie selbst löschen, wenn sie nicht mehr gebraucht werden (die App löscht sie nicht): {}",
+        ], &[&list.join(", ")]))
 }

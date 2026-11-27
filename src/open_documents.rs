@@ -45,19 +45,49 @@ pub enum Rejected {
 }
 
 impl Rejected {
-    pub fn reason(self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Rejected::NotFileUrl, true) => "파일 주소가 아님",
-            (Rejected::NotFileUrl, false) => "not a file address",
-            (Rejected::NotLocal, true) => "이 컴퓨터의 경로가 아님",
-            (Rejected::NotLocal, false) => "not a path on this computer",
-            (Rejected::Missing, true) => "없음",
-            (Rejected::Missing, false) => "not found",
-            (Rejected::NotFolder, true) => "폴더가 아님",
-            (Rejected::NotFolder, false) => "not a folder",
-            (Rejected::Unreadable, true) => "읽을 권한 없음",
-            (Rejected::Unreadable, false) => "no permission to read",
-        }
+    pub fn reason(self, lang: crate::config::Language) -> &'static str {
+        lang.pick(match self {
+            Rejected::NotFileUrl => [
+                "파일 주소가 아님",
+                "not a file address",
+                "ファイルアドレスではない",
+                "不是文件地址",
+                "no es una dirección de archivo",
+                "keine Dateiadresse",
+            ],
+            Rejected::NotLocal => [
+                "이 컴퓨터의 경로가 아님",
+                "not a path on this computer",
+                "このコンピュータのパスではない",
+                "不是这台电脑上的路径",
+                "no es una ruta de este equipo",
+                "kein Pfad auf diesem Computer",
+            ],
+            Rejected::Missing => [
+                "없음",
+                "not found",
+                "ない",
+                "不存在",
+                "no encontrado",
+                "nicht gefunden",
+            ],
+            Rejected::NotFolder => [
+                "폴더가 아님",
+                "not a folder",
+                "フォルダーではない",
+                "不是文件夹",
+                "no es una carpeta",
+                "kein Ordner",
+            ],
+            Rejected::Unreadable => [
+                "읽을 권한 없음",
+                "no permission to read",
+                "読み取り権限がない",
+                "没有读取权限",
+                "sin permiso de lectura",
+                "keine Leseberechtigung",
+            ],
+        })
     }
 }
 
@@ -119,19 +149,32 @@ impl Batch {
     }
 
     /// One status-bar line about the items left out, if any.
-    pub fn notice(&self, is_ko: bool) -> Option<String> {
+    pub fn notice(&self, lang: crate::config::Language) -> Option<String> {
         let (first, why) = self.rejected.first()?;
         let more = self.rejected.len() - 1;
-        let reason = why.reason(is_ko);
-        Some(match (is_ko, more) {
-            (true, 0) => format!("Finder에서 연 항목을 열지 못했습니다: {first} ({reason})"),
-            (true, n) => {
-                format!("Finder에서 연 항목을 열지 못했습니다: {first} ({reason}) 외 {n}개")
-            }
-            (false, 0) => format!("Could not open the item from Finder: {first} ({reason})"),
-            (false, n) => {
-                format!("Could not open the item from Finder: {first} ({reason}) and {n} more")
-            }
+        let reason = why.reason(lang);
+        Some(if more == 0 {
+            crate::config::fill(
+                lang,
+                [
+                    "Finder에서 연 항목을 열지 못했습니다: {} ({})",
+                    "Could not open the item from Finder: {} ({})",
+                    "Finder から開いた項目を開けませんでした: {} ({})",
+                    "无法打开从 Finder 打开的项目: {} ({})",
+                    "No se pudo abrir el elemento de Finder: {} ({})",
+                    "Das aus dem Finder geöffnete Element konnte nicht geöffnet werden: {} ({})",
+                ],
+                &[&first, &reason],
+            )
+        } else {
+            crate::config::fill(lang, [
+                    "Finder에서 연 항목을 열지 못했습니다: {} ({}) 외 {}개",
+                    "Could not open the item from Finder: {} ({}) and {} more",
+                    "Finder から開いた項目を開けませんでした: {} ({})、ほか {} 件",
+                    "无法打开从 Finder 打开的项目: {} ({})，另有 {} 个",
+                    "No se pudo abrir el elemento de Finder: {} ({}) y {} más",
+                    "Das aus dem Finder geöffnete Element konnte nicht geöffnet werden: {} ({}) und {} weitere",
+                ], &[&first, &reason, &more])
         })
     }
 }
@@ -576,20 +619,23 @@ mod tests {
             ]
         );
         assert_eq!(
-            batch.notice(true).unwrap(),
+            batch.notice(crate::config::Language::Korean).unwrap(),
             format!(
                 "Finder에서 연 항목을 열지 못했습니다: {} (폴더가 아님) 외 1개",
                 file.display()
             )
         );
         assert_eq!(
-            batch.notice(false).unwrap(),
+            batch.notice(crate::config::Language::English).unwrap(),
             format!(
                 "Could not open the item from Finder: {} (not a folder) and 1 more",
                 file.display()
             )
         );
-        assert_eq!(Batch::default().notice(true), None);
+        assert_eq!(
+            Batch::default().notice(crate::config::Language::Korean),
+            None
+        );
     }
 
     /// The commands are the ones a second launch on these folders sends.

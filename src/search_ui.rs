@@ -1043,7 +1043,7 @@ impl SearchSettings {
                 let line = hub.local_model_line(f);
                 let ready = line.is_ready();
                 ui_kit::chip(ui, "Apache-2.0", Tone::Neutral)
-                    .on_hover_text(crate::llm::manifest::license_of(f, i18n.is_ko()).1);
+                    .on_hover_text(crate::llm::manifest::license_of(f, i18n.lang).1);
                 ui_kit::chip(ui, crate::llm::installer::gb(line.size), Tone::Neutral);
                 ui_kit::chip(
                     ui,

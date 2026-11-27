@@ -274,7 +274,10 @@ fn failing_key_store_asks_and_honours_both_choices() {
             "{:?}",
             cfg.ai.script_key_status()
         );
-        assert!(cfg.ai.key_notice(false).is_some());
+        assert!(cfg
+            .ai
+            .key_notice(ai_file_manager::config::Language::English)
+            .is_some());
         assert_eq!(cfg.ai.script_key().expose(), KEY, "usable while undecided");
         assert!(
             fs::read_to_string(&path).unwrap().contains(KEY),
@@ -299,7 +302,10 @@ fn failing_key_store_asks_and_honours_both_choices() {
             LegacyKeyChoice::Later => {
                 assert!(text.contains(KEY));
                 assert_eq!(*cfg.ai.script_key_status(), KeyStatus::LegacyInFile);
-                assert!(cfg.ai.key_notice(true).is_some());
+                assert!(cfg
+                    .ai
+                    .key_notice(ai_file_manager::config::Language::Korean)
+                    .is_some());
                 // Once the key store works, the next run moves the key.
                 store.set_failing(false);
                 let next = load(&path, &store);
@@ -496,7 +502,10 @@ fn replaced_key_that_could_not_be_deleted_is_never_loaded_again() {
         next.ai.script_key_status(),
         KeyStatus::StaleKeyNotRemoved(_)
     ));
-    assert!(next.ai.key_notice(true).is_some());
+    assert!(next
+        .ai
+        .key_notice(ai_file_manager::config::Language::Korean)
+        .is_some());
 
     // Once deleting works, K1 is removed first and the marker leaves the file.
     store.set_failing_deletes(false);
@@ -686,7 +695,11 @@ fn typing_a_new_key_settles_the_pending_plaintext_question() {
     cfg.save_with_key_store(&path).unwrap();
     assert!(!cfg.ai.needs_legacy_key_decision(), "dialog must close");
     assert_eq!(*cfg.ai.script_key_status(), KeyStatus::Stored);
-    assert_eq!(cfg.ai.key_notice(true), None, "no 'plaintext remains' text");
+    assert_eq!(
+        cfg.ai.key_notice(ai_file_manager::config::Language::Korean),
+        None,
+        "no 'plaintext remains' text"
+    );
     let text = fs::read_to_string(&path).unwrap();
     assert!(!text.contains(KEY) && !text.contains("sk-replacement"));
 }
@@ -698,7 +711,11 @@ fn first_key_without_any_key_store_leaves_no_stale_marker() {
     let run = || AppConfig::load_with_key_store(&path, KeyStoreHandle(Arc::new(NoKeyStore)));
     for _ in 0..2 {
         let mut cfg = run();
-        assert_eq!(cfg.ai.key_notice(true), None, "warning at start");
+        assert_eq!(
+            cfg.ai.key_notice(ai_file_manager::config::Language::Korean),
+            None,
+            "warning at start"
+        );
         assert_eq!(*cfg.ai.script_key_status(), KeyStatus::NoKey);
         *cfg.ai.script_key_mut() = "sk-session-0123456789".into();
         cfg.save_with_key_store(&path).unwrap();
@@ -717,7 +734,12 @@ fn first_key_without_any_key_store_leaves_no_stale_marker() {
     *cfg.ai.script_key_mut() = "".into();
     cfg.save_with_key_store(&path).unwrap();
     assert_eq!(*cfg.ai.script_key_status(), KeyStatus::NoKey);
-    assert_eq!(run().ai.key_notice(false), None);
+    assert_eq!(
+        run()
+            .ai
+            .key_notice(ai_file_manager::config::Language::English),
+        None
+    );
 }
 
 #[test]
@@ -746,7 +768,11 @@ fn key_written_late_after_a_timeout_is_deleted_on_the_next_run() {
     let next = load(&path, &store);
     assert_eq!(next.ai.script_key().expose(), "", "late key was loaded");
     assert_eq!(store.peek(&id), None);
-    assert_eq!(next.ai.key_notice(true), None);
+    assert_eq!(
+        next.ai
+            .key_notice(ai_file_manager::config::Language::Korean),
+        None
+    );
     assert!(!fs::read_to_string(&path)
         .unwrap()
         .contains("stale_key_in_store"));
@@ -1033,7 +1059,11 @@ fn classify_consent_says_what_is_sent_and_is_asked_again_when_that_changes() {
     c.base_url = "https://llm.example.com/v1".into();
 
     // The question names the fields, what is not sent, the connection and the host.
-    let text = consent_text(c, AiFeature::Classify, true);
+    let text = consent_text(
+        c,
+        AiFeature::Classify,
+        ai_file_manager::config::Language::Korean,
+    );
     assert!(
         text.contains("파일 이름, 크기, 수정일(폴더 경로와 파일 내용은 보내지 않음)"),
         "{text}"
@@ -1042,7 +1072,11 @@ fn classify_consent_says_what_is_sent_and_is_asked_again_when_that_changes() {
         text.contains("'Team server'") && text.contains("llm.example.com"),
         "{text}"
     );
-    let text = consent_text(c, AiFeature::Classify, false);
+    let text = consent_text(
+        c,
+        AiFeature::Classify,
+        ai_file_manager::config::Language::English,
+    );
     assert!(
         text.contains("no folder paths and no file contents"),
         "{text}"
@@ -1190,7 +1224,11 @@ fn the_old_key_goes_only_to_the_migrated_connection_of_the_same_provider() {
         );
         assert_eq!(cfg.ai.key(LEGACY_CONNECTION_ID).expose(), "");
         assert!(cfg.ai.legacy_key_in_file.is_some());
-        assert!(cfg.ai.key_notice(false).unwrap().contains("old settings"));
+        assert!(cfg
+            .ai
+            .key_notice(ai_file_manager::config::Language::English)
+            .unwrap()
+            .contains("old settings"));
     }
 }
 
@@ -1246,8 +1284,14 @@ fn a_damaged_pending_delete_list_is_set_aside_with_a_notice() {
     let aside = data.join("pending-key-deletes.json.corrupt");
     assert_eq!(fs::read(&aside).unwrap(), b"{not json");
     assert!(!data.join("pending-key-deletes.json").exists());
-    assert!(cfg.startup_notice(false).unwrap().contains("set aside"));
-    assert!(cfg.startup_notice(true).unwrap().contains("손상"));
+    assert!(cfg
+        .startup_notice(ai_file_manager::config::Language::English)
+        .unwrap()
+        .contains("set aside"));
+    assert!(cfg
+        .startup_notice(ai_file_manager::config::Language::Korean)
+        .unwrap()
+        .contains("손상"));
 
     // A second damaged file does not overwrite the first one set aside.
     fs::write(data.join("pending-key-deletes.json"), b"[1,2").unwrap();

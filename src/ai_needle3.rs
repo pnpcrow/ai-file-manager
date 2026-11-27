@@ -4,7 +4,7 @@ use crate::ai_runtime::{
     BuiltInOrganizeTemplate, ModelInstallerHub,
 };
 use crate::classify::{self, FileFacts, Guess, Progress, Route, Source};
-use crate::config::{AiConfig, ConflictCriterion, FeatureRoute, NoticeHide};
+use crate::config::{AiConfig, ConflictCriterion, FeatureRoute, Language, NoticeHide};
 use crate::fs_engine::{
     compute_checksums, copy_path_recursive, format_bytes, kept_link_copy, lost_link_copy,
     move_path, settled_kept_path, EntryStamp, FileCategory, FileEntry, LinkCopyReclaim,
@@ -746,7 +746,7 @@ pub struct Needle3Engine {
     /// The "could not save" warning is already in the queue.
     notice_save_warned: bool,
     /// Language for that warning. The app sets it from the user's settings.
-    notice_ko: bool,
+    notice_lang: crate::config::Language,
     /// Set when a damaged notice file could not be moved aside. The original
     /// path must not be replaced.
     notice_backup_error: Option<String>,
@@ -859,7 +859,7 @@ impl Default for Needle3Engine {
             auto_conflicts_dir: None,
             notice_save_error: None,
             notice_save_warned: false,
-            notice_ko: true,
+            notice_lang: crate::config::Language::Korean,
             notice_backup_error: None,
             origin: None,
             modal_opener: None,
@@ -944,7 +944,7 @@ impl Needle3Engine {
     /// Those rows are removed. Nothing is copied, moved, or applied.
     /// A scan row, a transfer with no window, and a transfer still owned by
     /// an open window stay, including the decision the user had picked.
-    pub fn drop_transfer_conflicts_for_closed_windows(&mut self, open: &[usize], is_ko: bool) {
+    pub fn drop_transfer_conflicts_for_closed_windows(&mut self, open: &[usize], lang: Language) {
         let mut dropped = 0usize;
         self.pending_conflicts.retain(|item| {
             let gone = item.tag.queued_by().is_some_and(|id| !open.contains(&id));
@@ -960,14 +960,25 @@ impl Needle3Engine {
             kind: NoticeKind::ConflictScan,
             class: NoticeClass::Attention,
             persist: false,
-            text: if is_ko {
-                format!(
+            text: match lang {
+                Language::Korean => format!(
                     "창을 닫아 대기 중이던 복사·이동 충돌 {dropped}건을 정리했습니다. 파일은 옮기지 않았습니다."
-                )
-            } else {
-                format!(
+                ),
+                Language::English => format!(
                     "The window closed, so {dropped} pending copy or move conflict(s) were discarded. No files were moved."
-                )
+                ),
+                Language::Japanese => format!(
+                    "ウィンドウを閉じたため、保留中のコピー・移動の衝突 {dropped} 件を破棄しました。ファイルは移動していません。"
+                ),
+                Language::ChineseSimplified => format!(
+                    "窗口已关闭，因此已清除 {dropped} 项待处理的复制或移动冲突。文件未被移动。"
+                ),
+                Language::Spanish => format!(
+                    "La ventana se cerró, así que se descartaron {dropped} conflicto(s) de copia o movimiento pendientes. No se movió ningún archivo."
+                ),
+                Language::German => format!(
+                    "Das Fenster wurde geschlossen, daher wurden {dropped} ausstehende Kopier- oder Verschiebekonflikt(e) verworfen. Es wurden keine Dateien verschoben."
+                ),
             },
             dedup: Dedup::WhileSameText,
             suppress: false,
@@ -1040,7 +1051,7 @@ impl Needle3Engine {
 
     /// The plan is not the folder on screen. Move nothing, drop the plan, and
     /// say so. Undo and the conflict list stay.
-    fn refuse_plan_that_left_its_folder(&mut self, is_ko: bool, paths: &[PathBuf]) -> bool {
+    fn refuse_plan_that_left_its_folder(&mut self, lang: Language, paths: &[PathBuf]) -> bool {
         if !self.plan_left_the_hint(paths) {
             return false;
         }
@@ -1049,11 +1060,16 @@ impl Needle3Engine {
             kind: NoticeKind::OrganizeBlocked,
             class: NoticeClass::Attention,
             persist: false,
-            text: if is_ko {
-                "지금 폴더와 다른 계획이라 파일을 옮기지 않았습니다.".to_string()
-            } else {
-                "Nothing was moved. The plan is not the current folder.".to_string()
-            },
+            text: I18n::new(lang)
+                .pick([
+                    "지금 폴더와 다른 계획이라 파일을 옮기지 않았습니다.",
+                    "Nothing was moved. The plan is not the current folder.",
+                    "今のフォルダーとは別の計画のため、ファイルは移動しませんでした。",
+                    "计划与当前文件夹不一致，因此未移动文件。",
+                    "No se movió nada. El plan no es la carpeta actual.",
+                    "Es wurde nichts verschoben. Der Plan gehört nicht zum aktuellen Ordner.",
+                ])
+                .to_string(),
             dedup: Dedup::WhileSameText,
             suppress: false,
         });
@@ -1208,8 +1224,8 @@ impl Needle3Engine {
     }
 
     /// Which language the "could not save notices" line uses.
-    pub fn set_notice_language(&mut self, korean: bool) {
-        self.notice_ko = korean;
+    pub fn set_notice_language(&mut self, lang: crate::config::Language) {
+        self.notice_lang = lang;
     }
 
     /// The primary notice file, when this session could read neither its
@@ -1225,15 +1241,18 @@ impl Needle3Engine {
     /// not replaced; saving it must not then replace the original.
     pub fn backup_failure_notice(&self) -> Option<String> {
         let err = self.notice_backup_error.as_deref()?;
-        Some(if self.notice_ko {
-            format!(
-                "⚠ 손상된 안내 파일을 따로 보관하지 못했습니다. 원본은 지우거나 덮지 않았습니다. ({err})"
-            )
-        } else {
-            format!(
-                "⚠ Could not set the damaged notice file aside. The original was not deleted or replaced. ({err})"
-            )
-        })
+        Some(crate::config::fill(
+            self.notice_lang,
+            [
+                "⚠ 손상된 안내 파일을 따로 보관하지 못했습니다. 원본은 지우거나 덮지 않았습니다. ({})",
+                "⚠ Could not set the damaged notice file aside. The original was not deleted or replaced. ({})",
+                "⚠ 壊れた案内ファイルを別に保管できませんでした。原本は消したり上書きしたりしていません。({})",
+                "⚠ 未能另行保存损坏的通知文件。原文件没有被删除或覆盖。({})",
+                "⚠ No se pudo apartar el archivo de avisos dañado. El original no se borró ni se reemplazó. ({})",
+                "⚠ Die beschädigte Hinweisdatei konnte nicht beiseitegelegt werden. Das Original wurde nicht gelöscht oder ersetzt. ({})",
+            ],
+            &[&err],
+        ))
     }
 
     /// The `.held` file from an earlier session contributed notices at load.
@@ -1472,15 +1491,18 @@ impl Needle3Engine {
             return;
         }
         self.notice_save_warned = true;
-        let text = if self.notice_ko {
-            format!(
-                "⚠ 안내를 디스크에 쓰지 못했습니다. 기존 안내 파일은 덮지 않았고, 이번 실행의 중요 안내가 저장되지 않았습니다. ({err})"
-            )
-        } else {
-            format!(
-                "⚠ Could not write the notice file. The existing file was not replaced, and this session's important notices were not saved. ({err})"
-            )
-        };
+        let text = crate::config::fill(
+            self.notice_lang,
+            [
+                "⚠ 안내를 디스크에 쓰지 못했습니다. 기존 안내 파일은 덮지 않았고, 이번 실행의 중요 안내가 저장되지 않았습니다. ({})",
+                "⚠ Could not write the notice file. The existing file was not replaced, and this session's important notices were not saved. ({})",
+                "⚠ 案内をディスクに書けませんでした。既存の案内ファイルは上書きせず、この実行の重要な案内は保存されませんでした。({})",
+                "⚠ 未能把通知写入磁盘。没有覆盖原有通知文件，本次运行的重要通知也没有保存。({})",
+                "⚠ No se pudo escribir el archivo de avisos. El archivo existente no se reemplazó y los avisos importantes de esta sesión no se guardaron. ({})",
+                "⚠ Die Hinweisdatei konnte nicht geschrieben werden. Die vorhandene Datei wurde nicht ersetzt, und die wichtigen Hinweise dieser Sitzung wurden nicht gespeichert. ({})",
+            ],
+            &[&err],
+        );
         let _ = self.notice_queue.accept(Post {
             kind: NoticeKind::NoticeStore,
             class: NoticeClass::Attention,
@@ -1535,7 +1557,7 @@ impl Needle3Engine {
     // ------------------------------------------------------------------------
     // Feature 1: Auto Folder Classification (built-in template rules + file-kind rules)
     // ------------------------------------------------------------------------
-    pub fn generate_organize_plan(&mut self, dir: &Path, entries: &[FileEntry], is_ko: bool) {
+    pub fn generate_organize_plan(&mut self, dir: &Path, entries: &[FileEntry], lang: Language) {
         // The answer is already off the worker and waiting to be drawn.
         // Replacing the plan in that gap would let flush zip the old guesses
         // onto these new rows. A running job is not this case: cancel below
@@ -1571,12 +1593,12 @@ impl Needle3Engine {
                 if self.organize_strategy == OrganizeStrategy::TemplateRules {
                     // Template rules first; anything they do not cover falls back to the
                     // file-kind rule. No model runs here: every reason names its rule.
-                    tpl.and_then(|t| template_rule_match(t, entry, is_ko))
+                    tpl.and_then(|t| template_rule_match(t, entry, lang))
                         .unwrap_or_else(|| {
-                            classify_single_file(entry, OrganizeStrategy::ByFileCategory, is_ko)
+                            classify_single_file(entry, OrganizeStrategy::ByFileCategory, lang)
                         })
                 } else {
-                    classify_single_file(entry, self.organize_strategy, is_ko)
+                    classify_single_file(entry, self.organize_strategy, lang)
                 };
 
             let target_path = dir.join(&subfolder).join(&entry.name);
@@ -1647,7 +1669,7 @@ impl Needle3Engine {
         let local = classify::local_state(&mut self.runtime);
         let route = classify::route_for(ai_cfg, &local, &self.health, Instant::now());
         if let Route::Rules(why) = &route {
-            self.organize_note = why.message(is_ko);
+            self.organize_note = why.message(i18n.lang);
             self.organize_install_hint = why.wants_install();
             return;
         }
@@ -1693,11 +1715,17 @@ impl Needle3Engine {
                 ctx2.request_repaint();
             });
         if spawned.is_err() {
-            self.organize_note = Some(if is_ko {
-                "AI 분류를 시작하지 못해 규칙으로 분류했습니다".to_string()
-            } else {
-                "Could not start the AI classification; rules were used".to_string()
-            });
+            self.organize_note = Some(
+                i18n.pick([
+                    "AI 분류를 시작하지 못해 규칙으로 분류했습니다",
+                    "Could not start the AI classification; rules were used",
+                    "AI 分類を開始できなかったため、ルールで分類しました",
+                    "无法启动 AI 分类，已改用规则分类",
+                    "No se pudo iniciar la clasificación con IA; se usaron reglas",
+                    "Die KI-Klassifizierung konnte nicht gestartet werden; es wurden Regeln verwendet",
+                ])
+                .to_string(),
+            );
             return;
         }
         self.organize_job = Some(OrganizeJob {
@@ -1711,7 +1739,7 @@ impl Needle3Engine {
     }
 
     /// Applies a finished classification to the plan, keeping what the user ticked.
-    fn poll_organize_classify(&mut self, ai_cfg: &mut AiConfig, is_ko: bool) {
+    fn poll_organize_classify(&mut self, ai_cfg: &mut AiConfig, lang: Language) {
         let Some(job) = &self.organize_job else {
             return;
         };
@@ -1751,10 +1779,10 @@ impl Needle3Engine {
             });
             return;
         }
-        self.paint_classify(job.dir, out, is_ko);
+        self.paint_classify(job.dir, out, lang);
     }
 
-    fn paint_classify(&mut self, dir: PathBuf, out: classify::Outcome, is_ko: bool) {
+    fn paint_classify(&mut self, dir: PathBuf, out: classify::Outcome, lang: Language) {
         for (p, g) in self.organize_proposals.iter_mut().zip(out.guesses) {
             p.target_path = dir.join(&g.folder).join(&p.file_name);
             p.target_subfolder = g.folder;
@@ -1769,12 +1797,25 @@ impl Needle3Engine {
             .filter(|p| p.ai_conflict.is_some())
             .count();
         self.organize_note = out.note.or_else(|| {
-            (conflicts > 0).then(|| {
-                if is_ko {
-                    format!("규칙과 AI 답이 다른 파일 {conflicts}개는 규칙대로 두었습니다. '충돌' 표시를 확인하세요.")
-                } else {
-                    format!("{conflicts} file(s) where the AI disagreed with a confident rule keep the rule's folder. Please review the rows marked 'conflict'.")
-                }
+            (conflicts > 0).then(|| match lang {
+                Language::Korean => format!(
+                    "규칙과 AI 답이 다른 파일 {conflicts}개는 규칙대로 두었습니다. '충돌' 표시를 확인하세요."
+                ),
+                Language::English => format!(
+                    "{conflicts} file(s) where the AI disagreed with a confident rule keep the rule's folder. Please review the rows marked 'conflict'."
+                ),
+                Language::Japanese => format!(
+                    "ルールと AI の答えが違うファイル {conflicts} 件はルールのままにしました。「衝突」表示を確認してください。"
+                ),
+                Language::ChineseSimplified => format!(
+                    "有 {conflicts} 个文件的规则与 AI 回答不一致，已保留规则所定文件夹。请查看标有“冲突”的行。"
+                ),
+                Language::Spanish => format!(
+                    "{conflicts} archivo(s) en los que la IA no coincidió con una regla segura conservan la carpeta de la regla. Revise las filas marcadas como 'conflicto'."
+                ),
+                Language::German => format!(
+                    "{conflicts} Datei(en), bei denen die KI von einer sicheren Regel abwich, behalten den Ordner der Regel. Bitte die als 'Konflikt' markierten Zeilen prüfen."
+                ),
             })
         });
         self.organize_install_hint = out.install_hint;
@@ -1832,7 +1873,7 @@ impl Needle3Engine {
         }
     }
 
-    pub fn execute_organize_plan(&mut self, is_ko: bool) -> usize {
+    pub fn execute_organize_plan(&mut self, lang: Language) -> usize {
         // The AI may still change the plan: move nothing yet (the button is off too).
         // The line is not kept after exit. It names a job that exists only in
         // this process, and no file has been moved.
@@ -1841,11 +1882,16 @@ impl Needle3Engine {
                 kind: NoticeKind::OrganizeBlocked,
                 class: NoticeClass::Attention,
                 persist: false,
-                text: if is_ko {
-                    "AI 분류가 끝난 뒤 실행하세요.".to_string()
-                } else {
-                    "Run it after the AI classification ends.".to_string()
-                },
+                text: I18n::new(lang)
+                    .pick([
+                        "AI 분류가 끝난 뒤 실행하세요.",
+                        "Run it after the AI classification ends.",
+                        "AI 分類が終わってから実行してください。",
+                        "请在 AI 分类结束后再执行。",
+                        "Ejecútelo cuando termine la clasificación con IA.",
+                        "Führen Sie es aus, nachdem die KI-Klassifizierung beendet ist.",
+                    ])
+                    .to_string(),
                 dedup: Dedup::WhileSameText,
                 suppress: false,
             });
@@ -1856,7 +1902,7 @@ impl Needle3Engine {
             .iter()
             .map(|prop| prop.source_path.clone())
             .collect();
-        if self.refuse_plan_that_left_its_folder(is_ko, &sources) {
+        if self.refuse_plan_that_left_its_folder(lang, &sources) {
             return 0;
         }
         self.organize_pending = None;
@@ -1896,10 +1942,17 @@ impl Needle3Engine {
             (
                 NoticeClass::Success,
                 false,
-                if is_ko {
-                    format!("✅ {count}개 파일을 폴더별로 분류했습니다.")
-                } else {
-                    format!("✅ Organized {count} files into folders.")
+                match lang {
+                    Language::Korean => format!("✅ {count}개 파일을 폴더별로 분류했습니다."),
+                    Language::English => format!("✅ Organized {count} files into folders."),
+                    Language::Japanese => {
+                        format!("✅ {count} 個のファイルをフォルダー別に分類しました。")
+                    }
+                    Language::ChineseSimplified => format!("✅ 已按文件夹分类 {count} 个文件。"),
+                    Language::Spanish => format!("✅ Se organizaron {count} archivos en carpetas."),
+                    Language::German => {
+                        format!("✅ {count} Dateien wurden in Ordner eingeordnet.")
+                    }
                 },
             )
         } else {
@@ -1907,10 +1960,25 @@ impl Needle3Engine {
             (
                 NoticeClass::Attention,
                 true,
-                if is_ko {
-                    format!("⚠ {count}개 파일을 분류했습니다. 옮기지 못한 파일: {names}")
-                } else {
-                    format!("⚠ Organized {count} files. Could not move: {names}")
+                match lang {
+                    Language::Korean => {
+                        format!("⚠ {count}개 파일을 분류했습니다. 옮기지 못한 파일: {names}")
+                    }
+                    Language::English => {
+                        format!("⚠ Organized {count} files. Could not move: {names}")
+                    }
+                    Language::Japanese => {
+                        format!("⚠ {count} 個のファイルを分類しました。移動できなかったファイル: {names}")
+                    }
+                    Language::ChineseSimplified => {
+                        format!("⚠ 已分类 {count} 个文件。未能移动的文件: {names}")
+                    }
+                    Language::Spanish => {
+                        format!("⚠ Se organizaron {count} archivos. No se pudo mover: {names}")
+                    }
+                    Language::German => format!(
+                        "⚠ {count} Dateien wurden eingeordnet. Konnte nicht verschoben werden: {names}"
+                    ),
                 },
             )
         };
@@ -1925,7 +1993,7 @@ impl Needle3Engine {
         count
     }
 
-    pub fn undo_last_organize(&mut self, is_ko: bool) -> usize {
+    pub fn undo_last_organize(&mut self, lang: Language) -> usize {
         let Some(pairs) = self.organize_undo_stack.pop() else {
             self.organize_undo_seq.pop();
             return 0;
@@ -1945,10 +2013,21 @@ impl Needle3Engine {
             (
                 NoticeClass::Success,
                 false,
-                if is_ko {
-                    format!("↩ {restored}개 파일의 폴더 분류를 원래대로 되돌렸습니다.")
-                } else {
-                    format!("↩ Reverted {restored} organized files.")
+                match lang {
+                    Language::Korean => {
+                        format!("↩ {restored}개 파일의 폴더 분류를 원래대로 되돌렸습니다.")
+                    }
+                    Language::English => format!("↩ Reverted {restored} organized files."),
+                    Language::Japanese => {
+                        format!("↩ {restored} 個のファイルのフォルダー分類を元に戻しました。")
+                    }
+                    Language::ChineseSimplified => format!("↩ 已将 {restored} 个已分类文件还原。"),
+                    Language::Spanish => {
+                        format!("↩ Se revirtieron {restored} archivos organizados.")
+                    }
+                    Language::German => {
+                        format!("↩ {restored} eingeordnete Dateien wurden zurückgesetzt.")
+                    }
                 },
             )
         } else {
@@ -1956,12 +2035,25 @@ impl Needle3Engine {
             (
                 NoticeClass::Attention,
                 true,
-                if is_ko {
-                    format!(
+                match lang {
+                    Language::Korean => format!(
                         "⚠ {restored}개 파일의 분류를 되돌렸습니다. 되돌리지 못한 파일: {names}"
-                    )
-                } else {
-                    format!("⚠ Reverted {restored} organized files. Could not move back: {names}")
+                    ),
+                    Language::English => format!(
+                        "⚠ Reverted {restored} organized files. Could not move back: {names}"
+                    ),
+                    Language::Japanese => format!(
+                        "⚠ {restored} 個のファイルの分類を元に戻しました。戻せなかったファイル: {names}"
+                    ),
+                    Language::ChineseSimplified => {
+                        format!("⚠ 已还原 {restored} 个文件的分类。未能移回的文件: {names}")
+                    }
+                    Language::Spanish => format!(
+                        "⚠ Se revirtieron {restored} archivos organizados. No se pudo devolver: {names}"
+                    ),
+                    Language::German => format!(
+                        "⚠ {restored} eingeordnete Dateien wurden zurückgesetzt. Konnte nicht zurückverschoben werden: {names}"
+                    ),
                 },
             )
         };
@@ -2001,19 +2093,15 @@ impl Needle3Engine {
         (folder, kept)
     }
 
-    pub fn generate_rename_plan(&mut self, entries: &[FileEntry], is_ko: bool) {
+    pub fn generate_rename_plan(&mut self, entries: &[FileEntry], lang: Language) {
         // Editing the preview drops a confirmation that was about the old rows.
         self.rename_apply_armed = false;
         let (folder, actionable) = self.entries_in_rename_folder(entries);
         // Image names are the empty-stack bar only. A stored step, including
         // ImageContent, goes through `apply_step` (that mode keeps the stem).
         if self.rename_steps.is_empty() && self.rename_mode == SmartRenameMode::ImageContent {
-            self.rename_proposals = image_name_plan(
-                &actionable,
-                &self.image_names,
-                &self.rename_proposals,
-                is_ko,
-            );
+            self.rename_proposals =
+                image_name_plan(&actionable, &self.image_names, &self.rename_proposals, lang);
             self.stamp_session_priors();
             if let Some(folder) = folder {
                 self.pin_plan(&folder);
@@ -2027,7 +2115,7 @@ impl Needle3Engine {
         for (idx, entry) in actionable.iter().enumerate() {
             // Steps fold onto the disk name. A collision suffix is decided once,
             // after that fold (Elektro: used_names at the end, not per step).
-            let folded = fold_rename_steps(entry, idx + 1, &steps, is_ko);
+            let folded = fold_rename_steps(entry, idx + 1, &steps, lang);
             let mut new_name = folded.name;
             let conf = folded.confidence;
             let reason = folded.reason;
@@ -2101,7 +2189,7 @@ impl Needle3Engine {
     /// At [`MAX_RENAME_STEPS`] this is a no-op: the list, the preview, and the
     /// disk stay, and the status line says the 11th was not added.
     /// Does not call [`Self::execute_rename_plan`] or undo.
-    fn add_rename_step(&mut self, entries: &[FileEntry], is_ko: bool) -> bool {
+    fn add_rename_step(&mut self, entries: &[FileEntry], lang: Language) -> bool {
         if self.rename_steps.len() >= MAX_RENAME_STEPS {
             // The stack is memory and the disk is unchanged, so this refusal
             // is not written out: after a restart there is no 11th step.
@@ -2109,11 +2197,16 @@ impl Needle3Engine {
                 kind: NoticeKind::RenameStepLimit,
                 class: NoticeClass::Attention,
                 persist: false,
-                text: if is_ko {
-                    "이름 바꾸기 단계는 최대 10개입니다. 11번째는 추가하지 않았습니다.".to_string()
-                } else {
-                    "A rename stack holds at most 10 steps. The 11th was not added.".to_string()
-                },
+                text: I18n::new(lang)
+                    .pick([
+                        "이름 바꾸기 단계는 최대 10개입니다. 11번째는 추가하지 않았습니다.",
+                        "A rename stack holds at most 10 steps. The 11th was not added.",
+                        "名前変更の段階は最大10個です。11個目は追加しませんでした。",
+                        "重命名步骤最多 10 个。未添加第 11 个。",
+                        "Una pila de renombrado tiene como máximo 10 pasos. No se añadió el undécimo.",
+                        "Ein Umbenennungsstapel fasst höchstens 10 Schritte. Der 11. wurde nicht hinzugefügt.",
+                    ])
+                    .to_string(),
                 dedup: Dedup::WhileSameText,
                 suppress: false,
             });
@@ -2121,7 +2214,7 @@ impl Needle3Engine {
         }
         self.rename_steps.push(self.bar_step());
         self.rename_step_edit = None;
-        self.generate_rename_plan(entries, is_ko);
+        self.generate_rename_plan(entries, lang);
         true
     }
 
@@ -2146,7 +2239,7 @@ impl Needle3Engine {
     /// Copies the bar into the step being edited, then rebuilds the preview.
     /// With no edit in progress the stored list is left alone, so a draft bar
     /// does not become an extra fold. Does not rename.
-    fn note_rename_bar_changed(&mut self, entries: &[FileEntry], is_ko: bool) {
+    fn note_rename_bar_changed(&mut self, entries: &[FileEntry], lang: Language) {
         if let Some(index) = self.rename_step_edit {
             if index < self.rename_steps.len() {
                 self.rename_steps[index] = self.bar_step();
@@ -2154,12 +2247,12 @@ impl Needle3Engine {
                 self.rename_step_edit = None;
             }
         }
-        self.generate_rename_plan(entries, is_ko);
+        self.generate_rename_plan(entries, lang);
     }
 
     /// Drops step `index` and refreshes the preview from what remains.
     /// An empty list falls back to the bar as the one step. Does not rename.
-    fn delete_rename_step(&mut self, index: usize, entries: &[FileEntry], is_ko: bool) -> bool {
+    fn delete_rename_step(&mut self, index: usize, entries: &[FileEntry], lang: Language) -> bool {
         if index >= self.rename_steps.len() {
             return false;
         }
@@ -2169,7 +2262,7 @@ impl Needle3Engine {
             Some(editing) if editing > index => Some(editing - 1),
             other => other,
         };
-        self.generate_rename_plan(entries, is_ko);
+        self.generate_rename_plan(entries, lang);
         true
     }
 
@@ -2212,7 +2305,7 @@ impl Needle3Engine {
     /// ([`Self::end_rename_orphan_visit`]). A temp that could not be moved is
     /// remembered for the whole process and is not tried again.
     /// See [`reclaim_orphans_in`].
-    fn reclaim_rename_orphans(&mut self, dir: &Path, is_ko: bool, hide_notice: bool) -> bool {
+    fn reclaim_rename_orphans(&mut self, dir: &Path, lang: Language, hide_notice: bool) -> bool {
         let Some(report) = reclaim_orphans_in(dir, &self.rename_orphan_failed) else {
             return false;
         };
@@ -2239,7 +2332,7 @@ impl Needle3Engine {
                     NoticeClass::Success
                 },
                 persist: attention,
-                text: rename_orphan_status(is_ko, &report),
+                text: rename_orphan_status(lang, &report),
                 dedup: Dedup::Lifetime(keys),
                 suppress: hide_notice,
             });
@@ -2253,12 +2346,25 @@ impl Needle3Engine {
                     kind: NoticeKind::RenameOrphan,
                     class: NoticeClass::Attention,
                     persist: true,
-                    text: if is_ko {
-                        format!(
+                    text: match lang {
+                        Language::Korean => format!(
                             "⚠ aifm 임시 파일을 옮기지 못했습니다. 그 파일은 그대로 두었습니다: {name}"
-                        )
-                    } else {
-                        format!("⚠ Could not move an aifm temp. Left it in place: {name}")
+                        ),
+                        Language::English => {
+                            format!("⚠ Could not move an aifm temp. Left it in place: {name}")
+                        }
+                        Language::Japanese => format!(
+                            "⚠ aifm の一時ファイルを移動できませんでした。そのファイルはそのまま残しました: {name}"
+                        ),
+                        Language::ChineseSimplified => format!(
+                            "⚠ 未能移动 aifm 临时文件。已将其留在原处: {name}"
+                        ),
+                        Language::Spanish => format!(
+                            "⚠ No se pudo mover un temporal de aifm. Se dejó en su sitio: {name}"
+                        ),
+                        Language::German => format!(
+                            "⚠ Eine aifm-Temporärdatei konnte nicht verschoben werden. Sie blieb an ihrem Platz: {name}"
+                        ),
                     },
                     dedup: Dedup::Lifetime(vec![format!("fail:{id}")]),
                     suppress: hide_notice,
@@ -2320,7 +2426,7 @@ impl Needle3Engine {
         ctx: &egui::Context,
         entries: &[FileEntry],
         ai_cfg: &AiConfig,
-        is_ko: bool,
+        lang: Language,
     ) {
         if let Some(job) = &self.image_names_job {
             job.check_consent(ai_cfg);
@@ -2333,7 +2439,7 @@ impl Needle3Engine {
                     if self.postpone_screen {
                         self.held_images = Some(HeldImages { window_id, out });
                     } else {
-                        self.paint_images(out, entries, is_ko);
+                        self.paint_images(out, entries, lang);
                     }
                 }
             }
@@ -2353,7 +2459,7 @@ impl Needle3Engine {
                         paths,
                         route,
                         self.health.clone(),
-                        is_ko,
+                        lang,
                         Limits::default(),
                         move || ctx.request_repaint(),
                     ) {
@@ -2380,7 +2486,7 @@ impl Needle3Engine {
         self.modal_opener
     }
 
-    fn paint_images(&mut self, out: vision::Outcome, entries: &[FileEntry], is_ko: bool) {
+    fn paint_images(&mut self, out: vision::Outcome, entries: &[FileEntry], lang: Language) {
         self.add_image_names(out.answers);
         self.image_names_note = out.note;
         self.image_names_install_hint = out.install_hint;
@@ -2391,13 +2497,18 @@ impl Needle3Engine {
             && self.rename_mode == SmartRenameMode::ImageContent
             && self.auto_rename_refresh_allowed(entries)
         {
-            self.generate_rename_plan(entries, is_ko);
+            self.generate_rename_plan(entries, lang);
         }
     }
 
     /// Shows results held while a child window could still press ✕.
     /// A window that did press it does not get the screen update.
-    pub fn flush_held_results(&mut self, ctx: &egui::Context, entries: &[FileEntry], is_ko: bool) {
+    pub fn flush_held_results(
+        &mut self,
+        ctx: &egui::Context,
+        entries: &[FileEntry],
+        lang: Language,
+    ) {
         self.postpone_screen = false;
         if let Some(held) = self.held_classify.take() {
             // Received for this plan, and the plan is still that one. A
@@ -2408,7 +2519,7 @@ impl Needle3Engine {
             let same_generation = held.generation == self.organize_generation;
             let same_length = held.out.guesses.len() == self.organize_proposals.len();
             if self.result_visible(held.window_id) && same_generation && same_length {
-                self.paint_classify(held.dir, held.out, is_ko);
+                self.paint_classify(held.dir, held.out, lang);
                 // This frame already drew the rule folders. One more frame
                 // shows the AI folders without waiting for the pointer.
                 ctx.request_repaint();
@@ -2416,7 +2527,7 @@ impl Needle3Engine {
         }
         if let Some(held) = self.held_images.take() {
             if self.result_visible(held.window_id) {
-                self.paint_images(held.out, entries, is_ko);
+                self.paint_images(held.out, entries, lang);
                 // This frame already drew the image bar without this result.
                 // One more frame shows the names without waiting for the pointer.
                 ctx.request_repaint();
@@ -2426,7 +2537,6 @@ impl Needle3Engine {
 
     /// The bar of the image content mode: ask, progress, why it is off, install.
     fn render_image_names_bar(&mut self, ui: &mut egui::Ui, entries: &[FileEntry], i18n: &I18n) {
-        let is_ko = i18n.is_ko();
         ui.horizontal_wrapped(|ui| {
             if let Some(job) = &self.image_names_job {
                 ui.spinner();
@@ -2509,7 +2619,7 @@ impl Needle3Engine {
                 self.image_names_ask = ImageNamesAsk::Start;
             }
             if let Some(why) = &self.image_names_blocked {
-                ui.small(why.message(is_ko));
+                ui.small(why.message(i18n.lang));
             } else if todo.is_empty() {
                 ui.small(i18n.pick([
                     "이 폴더에 이미지가 없습니다.",
@@ -2556,14 +2666,14 @@ impl Needle3Engine {
     /// `Copy of notes.txt → notes.txt` before `notes.txt → notes_2.txt` would
     /// destroy the second file's bytes. Paths that cannot move without replacing
     /// a file outside the batch stay in the preview.
-    pub fn execute_rename_plan(&mut self, is_ko: bool) -> usize {
+    pub fn execute_rename_plan(&mut self, lang: Language) -> usize {
         self.rename_apply_armed = false;
         let sources: Vec<PathBuf> = self
             .rename_proposals
             .iter()
             .map(|prop| prop.original_path.clone())
             .collect();
-        if self.refuse_plan_that_left_its_folder(is_ko, &sources) {
+        if self.refuse_plan_that_left_its_folder(lang, &sources) {
             return 0;
         }
         let mut pairs = Vec::new();
@@ -2612,7 +2722,7 @@ impl Needle3Engine {
                 NoticeClass::Success
             },
             persist: failed,
-            text: rename_apply_status(is_ko, count, &batch.failed),
+            text: rename_apply_status(lang, count, &batch.failed),
             dedup: Dedup::None,
             suppress: false,
         });
@@ -2623,7 +2733,7 @@ impl Needle3Engine {
         count
     }
 
-    pub fn undo_last_rename(&mut self, is_ko: bool) -> usize {
+    pub fn undo_last_rename(&mut self, lang: Language) -> usize {
         // The names on disk are about to move; a pending confirm would write the old plan.
         self.rename_apply_armed = false;
         let Some(pairs) = self.rename_undo_stack.pop() else {
@@ -2653,17 +2763,35 @@ impl Needle3Engine {
             },
             persist: failed,
             text: if !failed {
-                if is_ko {
-                    format!("↩ {restored}개 파일 이름을 원래대로 복원했습니다.")
-                } else {
-                    format!("↩ Reverted {restored} filenames.")
+                match lang {
+                    Language::Korean => format!("↩ {restored}개 파일 이름을 원래대로 복원했습니다."),
+                    Language::English => format!("↩ Reverted {restored} filenames."),
+                    Language::Japanese => format!("↩ {restored} 個のファイル名を元に戻しました。"),
+                    Language::ChineseSimplified => format!("↩ 已将 {restored} 个文件名还原。"),
+                    Language::Spanish => format!("↩ Se revirtieron {restored} nombres de archivo."),
+                    Language::German => format!("↩ {restored} Dateinamen wurden zurückgesetzt."),
                 }
             } else {
                 let names = join_rename_pairs(&batch.failed);
-                if is_ko {
-                    format!("↩ {restored}개 이름을 되돌렸습니다. 되돌리지 못한 파일: {names}")
-                } else {
-                    format!("↩ Reverted {restored} filenames. Could not move back: {names}")
+                match lang {
+                    Language::Korean => {
+                        format!("↩ {restored}개 이름을 되돌렸습니다. 되돌리지 못한 파일: {names}")
+                    }
+                    Language::English => {
+                        format!("↩ Reverted {restored} filenames. Could not move back: {names}")
+                    }
+                    Language::Japanese => format!(
+                        "↩ {restored} 個の名前を元に戻しました。戻せなかったファイル: {names}"
+                    ),
+                    Language::ChineseSimplified => {
+                        format!("↩ 已还原 {restored} 个名称。未能移回的文件: {names}")
+                    }
+                    Language::Spanish => format!(
+                        "↩ Se revirtieron {restored} nombres. No se pudo devolver: {names}"
+                    ),
+                    Language::German => format!(
+                        "↩ {restored} Dateinamen wurden zurückgesetzt. Konnte nicht zurückverschoben werden: {names}"
+                    ),
                 }
             },
             dedup: Dedup::None,
@@ -2689,11 +2817,11 @@ impl Needle3Engine {
 
     /// Writes the armed preview to disk. A call without a preceding
     /// [`Self::arm_rename_apply`] (cancel, or Apply never clicked) changes nothing.
-    pub fn confirm_rename_apply(&mut self, is_ko: bool) -> usize {
+    pub fn confirm_rename_apply(&mut self, lang: Language) -> usize {
         if !self.rename_apply_armed {
             return 0;
         }
-        self.execute_rename_plan(is_ko)
+        self.execute_rename_plan(lang)
     }
 
     /// Drops the confirmation. Disk and proposals stay as they are.
@@ -2708,7 +2836,7 @@ impl Needle3Engine {
         source: &Path,
         dest: &Path,
         is_move_op: bool,
-        is_ko: bool,
+        lang: Language,
     ) -> ConflictItemAnalysis {
         let file_name = source
             .file_name()
@@ -2742,11 +2870,16 @@ impl Needle3Engine {
         }
 
         if exact_sha256_match {
-            let explanation = if is_ko {
-                "SHA-256 해시와 파일 크기가 100% 일치하는 완전히 동일한 파일입니다. 불필요한 중복 작업을 피하기 위해 [건너뛰기]를 강력히 권장합니다.".to_string()
-            } else {
-                "100% identical SHA-256 hash and byte size. Strongly recommend [Skip] to avoid redundant I/O.".to_string()
-            };
+            let explanation = I18n::new(lang)
+                .pick([
+                    "SHA-256 해시와 파일 크기가 100% 일치하는 완전히 동일한 파일입니다. 불필요한 중복 작업을 피하기 위해 [건너뛰기]를 강력히 권장합니다.",
+                    "100% identical SHA-256 hash and byte size. Strongly recommend [Skip] to avoid redundant I/O.",
+                    "SHA-256 ハッシュとファイルサイズが 100% 一致する、まったく同じファイルです。無駄な重複処理を避けるため [スキップ] を強くおすすめします。",
+                    "SHA-256 哈希与文件大小 100% 一致，是完全相同的文件。为避免多余的重复操作，强烈建议 [跳过]。",
+                    "Hash SHA-256 y tamaño en bytes idénticos al 100 %. Se recomienda encarecidamente [Omitir] para evitar E/S redundante.",
+                    "SHA-256-Hash und Dateigröße stimmen zu 100 % überein. [Überspringen] wird dringend empfohlen, um überflüssige E/A zu vermeiden.",
+                ])
+                .to_string();
             return ConflictItemAnalysis {
                 source_path: source.to_path_buf(),
                 dest_path: dest.to_path_buf(),
@@ -2791,32 +2924,62 @@ impl Needle3Engine {
                 (
                     ConflictDecision::OverwriteWithSource,
                     0.89,
-                    if is_ko {
-                        format!(
+                    match lang {
+                        Language::Korean => format!(
                             "내용 유사도가 {:.0}%로 같은 문서/미디어의 수정본으로 판단되며, 원본(Source)이 더 최신이거나 상세합니다. [덮어쓰기]를 권장합니다.",
                             similarity * 100.0
-                        )
-                    } else {
-                        format!(
+                        ),
+                        Language::English => format!(
                             "High content similarity ({:.0}%) and source is newer/larger. Recommend [Overwrite with Source].",
                             similarity * 100.0
-                        )
+                        ),
+                        Language::Japanese => format!(
+                            "内容の類似度が {:.0}% で、同じ文書・メディアの修正版と判断されます。元(Source)の方が新しいか詳しいです。[上書き] をおすすめします。",
+                            similarity * 100.0
+                        ),
+                        Language::ChineseSimplified => format!(
+                            "内容相似度为 {:.0}%，判断为同一文档或媒体的修订版，来源 (Source) 更新或更详细。建议 [覆盖]。",
+                            similarity * 100.0
+                        ),
+                        Language::Spanish => format!(
+                            "Similitud de contenido alta ({:.0} %) y el origen es más reciente o más grande. Se recomienda [Sobrescribir con el origen].",
+                            similarity * 100.0
+                        ),
+                        Language::German => format!(
+                            "Hohe Inhaltsähnlichkeit ({:.0} %) und die Quelle ist neuer oder größer. Empfehlung: [Mit Quelle überschreiben].",
+                            similarity * 100.0
+                        ),
                     },
                 )
             } else {
                 (
                     ConflictDecision::Skip,
                     0.85,
-                    if is_ko {
-                        format!(
+                    match lang {
+                        Language::Korean => format!(
                             "내용 유사도가 {:.0}%로 거의 동일하며 대상 폴더의 파일이 이미 최신 상태입니다. [건너뛰기]를 권장합니다.",
                             similarity * 100.0
-                        )
-                    } else {
-                        format!(
+                        ),
+                        Language::English => format!(
                             "High content similarity ({:.0}%) and destination is already newer. Recommend [Skip].",
                             similarity * 100.0
-                        )
+                        ),
+                        Language::Japanese => format!(
+                            "内容の類似度が {:.0}% でほぼ同じであり、対象フォルダーのファイルはすでに新しい状態です。[スキップ] をおすすめします。",
+                            similarity * 100.0
+                        ),
+                        Language::ChineseSimplified => format!(
+                            "内容相似度为 {:.0}%，几乎相同，目标文件夹中的文件已经较新。建议 [跳过]。",
+                            similarity * 100.0
+                        ),
+                        Language::Spanish => format!(
+                            "Similitud de contenido alta ({:.0} %) y el destino ya es más reciente. Se recomienda [Omitir].",
+                            similarity * 100.0
+                        ),
+                        Language::German => format!(
+                            "Hohe Inhaltsähnlichkeit ({:.0} %) und das Ziel ist bereits neuer. Empfehlung: [Überspringen].",
+                            similarity * 100.0
+                        ),
                     },
                 )
             }
@@ -2824,16 +2987,31 @@ impl Needle3Engine {
             (
                 ConflictDecision::KeepBothWithSuffix,
                 0.93,
-                if is_ko {
-                    format!(
+                match lang {
+                    Language::Korean => format!(
                         "파일 이름은 같지만 내용 유사도가 {:.0}%로 낮아 서로 다른 별개의 파일로 판단됩니다. 데이터 손실 방지를 위해 [둘 다 유지(새 이름 저장)]를 권장합니다.",
                         similarity * 100.0
-                    )
-                } else {
-                    format!(
+                    ),
+                    Language::English => format!(
                         "Low content similarity ({:.0}%) indicates two distinct files sharing the same name. Recommend [Keep Both (Auto-Rename)] to prevent data loss.",
                         similarity * 100.0
-                    )
+                    ),
+                    Language::Japanese => format!(
+                        "ファイル名は同じでも内容の類似度は {:.0}% と低く、別々のファイルと判断されます。データの消失を防ぐため [両方残す (新しい名前で保存)] をおすすめします。",
+                        similarity * 100.0
+                    ),
+                    Language::ChineseSimplified => format!(
+                        "文件名相同，但内容相似度仅为 {:.0}%，判断为两个不同的文件。为防止数据丢失，建议 [两者都保留（自动重命名）]。",
+                        similarity * 100.0
+                    ),
+                    Language::Spanish => format!(
+                        "Una similitud de contenido baja ({:.0} %) indica dos archivos distintos con el mismo nombre. Se recomienda [Conservar ambos (renombrar automáticamente)] para evitar pérdida de datos.",
+                        similarity * 100.0
+                    ),
+                    Language::German => format!(
+                        "Geringe Inhaltsähnlichkeit ({:.0} %) bedeutet zwei verschiedene Dateien mit demselben Namen. Empfehlung: [Beide behalten (automatisch umbenennen)], damit nichts verloren geht.",
+                        similarity * 100.0
+                    ),
                 },
             )
         };
@@ -3012,13 +3190,16 @@ impl Needle3Engine {
             kind: NoticeKind::ConflictResolved,
             class: NoticeClass::Attention,
             persist: false,
-            text: if i18n.is_ko() {
-                "덮어쓰지 않았습니다. 대상이 이 창의 폴더 밖이거나 폴더가 바뀌었습니다. 파일은 그대로입니다."
-                    .to_string()
-            } else {
-                "Nothing was overwritten. The file is outside this window's folder, or the folder changed. The files were left as they are."
-                    .to_string()
-            },
+            text: i18n
+                .pick([
+                    "덮어쓰지 않았습니다. 대상이 이 창의 폴더 밖이거나 폴더가 바뀌었습니다. 파일은 그대로입니다.",
+                    "Nothing was overwritten. The file is outside this window's folder, or the folder changed. The files were left as they are.",
+                    "上書きしませんでした。対象がこのウィンドウのフォルダーの外にあるか、フォルダーが変わりました。ファイルはそのままです。",
+                    "未进行覆盖。目标在此窗口的文件夹之外，或文件夹已改变。文件保持原样。",
+                    "No se sobrescribió nada. El archivo está fuera de la carpeta de esta ventana, o la carpeta cambió. Los archivos se dejaron como estaban.",
+                    "Nichts wurde überschrieben. Die Datei liegt außerhalb des Ordners dieses Fensters, oder der Ordner hat sich geändert. Die Dateien blieben unverändert.",
+                ])
+                .to_string(),
             dedup: Dedup::WhileSameText,
             suppress: false,
         });
@@ -3032,21 +3213,29 @@ impl Needle3Engine {
             self.notice_overwrite_left_alone(i18n);
             return;
         }
-        let mut text = if i18n.is_ko() {
-            "덮어쓰지 않았습니다. ".to_string()
-        } else {
-            "Nothing was overwritten. ".to_string()
-        };
+        let mut text = i18n
+            .pick([
+                "덮어쓰지 않았습니다. ",
+                "Nothing was overwritten. ",
+                "上書きしませんでした。 ",
+                "未进行覆盖。 ",
+                "No se sobrescribió nada. ",
+                "Nichts wurde überschrieben. ",
+            ])
+            .to_string();
         if refused_pin > 0 {
             text.push_str(&i18n.status_conflicts_outside_pin(refused_pin));
             text.push(' ');
         }
         text.push_str(&i18n.status_conflicts_through_link(refused_link));
-        if i18n.is_ko() {
-            text.push_str(" 파일은 그대로입니다.");
-        } else {
-            text.push_str(" The files were left as they are.");
-        }
+        text.push_str(i18n.pick([
+            " 파일은 그대로입니다.",
+            " The files were left as they are.",
+            " ファイルはそのままです。",
+            " 文件保持原样。",
+            " Los archivos se dejaron como estaban.",
+            " Die Dateien blieben unverändert.",
+        ]));
         self.post_notice(Post {
             kind: NoticeKind::ConflictResolved,
             class: NoticeClass::Attention,
@@ -3465,7 +3654,7 @@ impl Needle3Engine {
             .rewrite_kind(NoticeKind::ConflictResolved, text);
     }
 
-    pub fn apply_conflict_template(&mut self, template_idx: usize, is_ko: bool) {
+    pub fn apply_conflict_template(&mut self, template_idx: usize, lang: Language) {
         let templates = builtin_conflict_templates();
         if template_idx >= templates.len() {
             return;
@@ -3527,10 +3716,26 @@ impl Needle3Engine {
             kind: NoticeKind::ConflictTemplate,
             class: NoticeClass::Success,
             persist: false,
-            text: if is_ko {
-                format!("⚖ 내장 충돌 해결 템플릿 적용됨: {}", tpl.name_ko)
-            } else {
-                format!("⚖ Applied built-in conflict template: {}", tpl.name_en)
+            text: {
+                let tpl_name = tpl.name(&I18n::new(lang));
+                match lang {
+                    Language::Korean => format!("⚖ 내장 충돌 해결 템플릿 적용됨: {tpl_name}"),
+                    Language::English => {
+                        format!("⚖ Applied built-in conflict template: {tpl_name}")
+                    }
+                    Language::Japanese => {
+                        format!("⚖ 内蔵の衝突解決テンプレートを適用しました: {tpl_name}")
+                    }
+                    Language::ChineseSimplified => {
+                        format!("⚖ 已应用内置冲突处理模板: {tpl_name}")
+                    }
+                    Language::Spanish => {
+                        format!("⚖ Plantilla de conflictos integrada aplicada: {tpl_name}")
+                    }
+                    Language::German => {
+                        format!("⚖ Eingebaute Konfliktvorlage angewendet: {tpl_name}")
+                    }
+                }
             },
             dedup: Dedup::WhileSameText,
             suppress: false,
@@ -3601,7 +3806,7 @@ impl Needle3Engine {
         Some(folder)
     }
 
-    pub fn scan_folder_for_conflicts(&mut self, entries: &[FileEntry], is_ko: bool) {
+    pub fn scan_folder_for_conflicts(&mut self, entries: &[FileEntry], lang: Language) {
         // Copy and move rows stay. The scan replaces only the rows it found itself.
         // The template below is applied to the scan rows, then the copy and move
         // rows are put back, so the template does not rewrite their decision.
@@ -3656,7 +3861,7 @@ impl Needle3Engine {
                 let same_non_zero_size = f1.size > 0 && f1.size == f2.size;
 
                 if same_canonical_stem || same_non_zero_size {
-                    let item = Self::analyze_conflict(&f2.path, &f1.path, false, is_ko);
+                    let item = Self::analyze_conflict(&f2.path, &f1.path, false, lang);
                     if same_canonical_stem
                         || item.exact_sha256_match
                         || item.content_similarity >= 0.80
@@ -3671,32 +3876,43 @@ impl Needle3Engine {
         // Put the copy and move rows back before the notice and the template.
         // The count above is the scan only. The template skips these rows.
         self.pending_conflicts.extend(kept_copy_moves);
-        let (class, text) = if is_ko {
-            if found == 0 {
-                (
-                    NoticeClass::Success,
-                    "✅ 현재 폴더에서 중복되거나 이름이 충돌하는 파일 쌍이 발견되지 않았습니다."
-                        .to_string(),
-                )
-            } else {
-                (
-                    NoticeClass::Attention,
-                    format!(
-                        "🔍 현재 폴더에서 중복/유사 충돌 후보 {found}건을 찾아 해시·유사도 분석을 마쳤습니다."
-                    ),
-                )
-            }
-        } else if found == 0 {
+        let (class, text) = if found == 0 {
             (
                 NoticeClass::Success,
-                "✅ No duplicate or colliding file pairs found in current folder.".to_string(),
+                I18n::new(lang)
+                    .pick([
+                        "✅ 현재 폴더에서 중복되거나 이름이 충돌하는 파일 쌍이 발견되지 않았습니다.",
+                        "✅ No duplicate or colliding file pairs found in current folder.",
+                        "✅ 現在のフォルダーに重複または名前が衝突するファイルの組は見つかりませんでした。",
+                        "✅ 当前文件夹中未发现重复或名称冲突的文件对。",
+                        "✅ No se encontraron pares de archivos duplicados o en conflicto en la carpeta actual.",
+                        "✅ Im aktuellen Ordner wurden keine doppelten oder kollidierenden Dateipaare gefunden.",
+                    ])
+                    .to_string(),
             )
         } else {
             (
                 NoticeClass::Attention,
-                format!(
-                    "🔍 Found and analyzed {found} duplicate/colliding file pairs in current folder."
-                ),
+                match lang {
+                    Language::Korean => format!(
+                        "🔍 현재 폴더에서 중복/유사 충돌 후보 {found}건을 찾아 해시·유사도 분석을 마쳤습니다."
+                    ),
+                    Language::English => format!(
+                        "🔍 Found and analyzed {found} duplicate/colliding file pairs in current folder."
+                    ),
+                    Language::Japanese => format!(
+                        "🔍 現在のフォルダーで重複・類似の衝突候補 {found} 件を見つけ、ハッシュと類似度の分析を終えました。"
+                    ),
+                    Language::ChineseSimplified => format!(
+                        "🔍 在当前文件夹中找到 {found} 组重复或相似冲突候选，并已完成哈希与相似度分析。"
+                    ),
+                    Language::Spanish => format!(
+                        "🔍 Se encontraron y analizaron {found} pares duplicados o en conflicto en la carpeta actual."
+                    ),
+                    Language::German => format!(
+                        "🔍 {found} doppelte oder kollidierende Dateipaare im aktuellen Ordner gefunden und analysiert."
+                    ),
+                },
             )
         };
         // The rows are the work. This line only says they were found, and it
@@ -3715,7 +3931,7 @@ impl Needle3Engine {
         // current template is the follow-up, so its success line waits behind.
         // Copy and move rows are already back and the template leaves them.
         let tpl_idx = self.active_conflict_template_idx;
-        self.apply_conflict_template(tpl_idx, is_ko);
+        self.apply_conflict_template(tpl_idx, lang);
     }
 
     /// Renders the local organize tools window (rule-based organize, rename, conflict resolver, model downloads)
@@ -3731,14 +3947,13 @@ impl Needle3Engine {
         inert: bool,
         notices: &NoticeHide,
     ) -> bool {
-        let is_ko = i18n.is_ko();
         self.shown_folder = Some(current_dir.to_path_buf());
         if !self.open_modal {
             // Closed: a running classification is stale.
             self.cancel_organize_classify();
             self.cancel_image_names();
         }
-        self.drive_image_names(ctx, entries, ai_cfg, is_ko);
+        self.drive_image_names(ctx, entries, ai_cfg, i18n.lang);
         self.check_organize_consent(ai_cfg);
         if !self.open_modal && self.pending_conflicts.is_empty() {
             self.end_rename_orphan_visit();
@@ -3762,7 +3977,7 @@ impl Needle3Engine {
         }
 
         // Poll before starting, so a result is seen at the earliest one frame later.
-        self.poll_organize_classify(ai_cfg, is_ko);
+        self.poll_organize_classify(ai_cfg, i18n.lang);
         self.start_organize_classify(ctx, ai_cfg, i18n);
         let route_label = Self::organize_route_label(ai_cfg, i18n);
 
@@ -3785,7 +4000,7 @@ impl Needle3Engine {
                 .rename_orphan_visit
                 .as_ref()
                 .is_some_and(|p| paths_equal(p, current_dir));
-            if !seen && self.reclaim_rename_orphans(current_dir, is_ko, notices.rename_orphan) {
+            if !seen && self.reclaim_rename_orphans(current_dir, i18n.lang, notices.rename_orphan) {
                 disk_changed = true;
             }
         } else {
@@ -3955,7 +4170,6 @@ impl Needle3Engine {
         entries: &[FileEntry],
         i18n: &I18n,
     ) -> bool {
-        let is_ko = i18n.is_ko();
         let mut changed = false;
         // An answer is about to be drawn. Template, strategy, and regenerate
         // would rebuild the plan before that draw.
@@ -3984,7 +4198,7 @@ impl Needle3Engine {
                     {
                         self.active_organize_template_idx = idx;
                         self.organize_strategy = OrganizeStrategy::TemplateRules;
-                        self.generate_organize_plan(current_dir, entries, is_ko);
+                        self.generate_organize_plan(current_dir, entries, i18n.lang);
                     }
                 }
             });
@@ -4019,7 +4233,7 @@ impl Needle3Engine {
                     .clicked();
                 if clicked {
                     self.organize_strategy = strat;
-                    self.generate_organize_plan(current_dir, entries, is_ko);
+                    self.generate_organize_plan(current_dir, entries, i18n.lang);
                 }
             }
         });
@@ -4040,7 +4254,7 @@ impl Needle3Engine {
                 )
                 .clicked()
             {
-                self.generate_organize_plan(current_dir, entries, is_ko);
+                self.generate_organize_plan(current_dir, entries, i18n.lang);
             }
 
             // Not while the AI is still changing the plan.
@@ -4059,7 +4273,7 @@ impl Needle3Engine {
                 )
                 .clicked()
             {
-                if self.execute_organize_plan(is_ko) > 0 {
+                if self.execute_organize_plan(i18n.lang) > 0 {
                     changed = true;
                 }
             }
@@ -4080,7 +4294,7 @@ impl Needle3Engine {
                     None => base.to_string(),
                 };
                 if ui.button(label).clicked() {
-                    if self.undo_last_organize(is_ko) > 0 {
+                    if self.undo_last_organize(i18n.lang) > 0 {
                         changed = true;
                     }
                 }
@@ -4195,7 +4409,6 @@ impl Needle3Engine {
 
     /// The progress of the classification, or why the rules were used.
     fn render_organize_classify_status(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
-        let is_ko = i18n.is_ko();
         let mut cancel = false;
         if let Some(job) = &self.organize_job {
             ui.horizontal(|ui| {
@@ -4211,10 +4424,14 @@ impl Needle3Engine {
                     ]));
                 } else {
                     let done = job.progress.done.load(Ordering::SeqCst).min(job.total);
-                    ui.label(if is_ko {
-                        format!("AI 분류 중… {done}/{}", job.total)
-                    } else {
-                        format!("AI classifying… {done}/{}", job.total)
+                    let total = job.total;
+                    ui.label(match i18n.lang {
+                        Language::Korean => format!("AI 분류 중… {done}/{total}"),
+                        Language::English => format!("AI classifying… {done}/{total}"),
+                        Language::Japanese => format!("AI 分類中… {done}/{total}"),
+                        Language::ChineseSimplified => format!("AI 分类中… {done}/{total}"),
+                        Language::Spanish => format!("Clasificando con IA… {done}/{total}"),
+                        Language::German => format!("KI-Klassifizierung… {done}/{total}"),
                     });
                 }
                 cancel = ui
@@ -4267,7 +4484,6 @@ impl Needle3Engine {
     /// Step list: add, edit, and delete refresh the preview only.
     /// Confirm Apply, later, is what writes the final names.
     fn render_rename_steps(&mut self, ui: &mut egui::Ui, entries: &[FileEntry], i18n: &I18n) {
-        let is_ko = i18n.is_ko();
         let step_count = self.rename_steps.len();
         let editing = self.rename_step_edit;
         let summaries: Vec<String> = self
@@ -4403,18 +4619,17 @@ impl Needle3Engine {
         });
 
         if let Some(idx) = delete_clicked {
-            self.delete_rename_step(idx, entries, is_ko);
+            self.delete_rename_step(idx, entries, i18n.lang);
         } else if let Some(idx) = edit_clicked {
             self.begin_rename_step_edit(idx);
         } else if done_clicked {
             self.finish_rename_step_edit();
         } else if add_clicked {
-            self.add_rename_step(entries, is_ko);
+            self.add_rename_step(entries, i18n.lang);
         }
     }
 
     fn render_rename_tab(&mut self, ui: &mut egui::Ui, entries: &[FileEntry], i18n: &I18n) -> bool {
-        let is_ko = i18n.is_ko();
         let mut changed = false;
 
         // Built-in Smart Rename Templates Bar
@@ -4454,7 +4669,7 @@ impl Needle3Engine {
                                 _ => SmartRenameMode::AutoClean,
                             }
                         };
-                        self.note_rename_bar_changed(entries, is_ko);
+                        self.note_rename_bar_changed(entries, i18n.lang);
                     }
                 }
             });
@@ -4482,7 +4697,7 @@ impl Needle3Engine {
                     .selectable_value(&mut self.rename_mode, mode, mode.name(i18n))
                     .clicked()
                 {
-                    self.note_rename_bar_changed(entries, is_ko);
+                    self.note_rename_bar_changed(entries, i18n.lang);
                 }
             }
         });
@@ -4504,14 +4719,14 @@ impl Needle3Engine {
                 .add(egui::TextEdit::singleline(&mut self.rename_custom_prefix).desired_width(90.0))
                 .changed()
             {
-                self.note_rename_bar_changed(entries, is_ko);
+                self.note_rename_bar_changed(entries, i18n.lang);
             }
             ui.label(i18n.pick(["찾기:", "Find:", "検索:", "查找:", "Buscar:", "Suchen:"]));
             if ui
                 .add(egui::TextEdit::singleline(&mut self.rename_custom_find).desired_width(90.0))
                 .changed()
             {
-                self.note_rename_bar_changed(entries, is_ko);
+                self.note_rename_bar_changed(entries, i18n.lang);
             }
             ui.label(i18n.pick([
                 "바꾸기:",
@@ -4527,7 +4742,7 @@ impl Needle3Engine {
                 )
                 .changed()
             {
-                self.note_rename_bar_changed(entries, is_ko);
+                self.note_rename_bar_changed(entries, i18n.lang);
             }
         });
 
@@ -4545,7 +4760,7 @@ impl Needle3Engine {
                 ]))
                 .clicked()
             {
-                self.note_rename_bar_changed(entries, is_ko);
+                self.note_rename_bar_changed(entries, i18n.lang);
             }
 
             if self.rename_apply_armed {
@@ -4562,7 +4777,7 @@ impl Needle3Engine {
                     ]),
                 )
                 .clicked();
-                if confirm_clicked && self.confirm_rename_apply(is_ko) > 0 {
+                if confirm_clicked && self.confirm_rename_apply(i18n.lang) > 0 {
                     changed = true;
                 }
                 if ui
@@ -4609,7 +4824,7 @@ impl Needle3Engine {
                     ]))
                     .clicked()
             {
-                if self.undo_last_rename(is_ko) > 0 {
+                if self.undo_last_rename(i18n.lang) > 0 {
                     changed = true;
                 }
             }
@@ -4760,7 +4975,6 @@ impl Needle3Engine {
         i18n: &I18n,
         criterion: ConflictCriterion,
     ) -> bool {
-        let is_ko = i18n.is_ko();
         let mut changed = self.render_conflict_followups(ui, i18n);
 
         // Built-in Conflict Resolution Templates Bar
@@ -4783,7 +4997,7 @@ impl Needle3Engine {
                         .on_hover_text(tpl.desc(i18n))
                         .clicked()
                     {
-                        self.apply_conflict_template(idx, is_ko);
+                        self.apply_conflict_template(idx, i18n.lang);
                     }
                 }
             });
@@ -4807,7 +5021,7 @@ impl Needle3Engine {
                 ]))
                 .clicked()
             {
-                self.scan_folder_for_conflicts(entries, is_ko);
+                self.scan_folder_for_conflicts(entries, i18n.lang);
             }
         });
 
@@ -5014,28 +5228,45 @@ impl Needle3Engine {
 fn template_rule_match(
     t: &BuiltInOrganizeTemplate,
     entry: &FileEntry,
-    is_ko: bool,
+    lang: Language,
 ) -> Option<(String, f32, String)> {
     let lower = entry.name.to_lowercase();
-    let tpl_name = if is_ko { t.name_ko } else { t.name_en };
+    let tpl_name = t.name(&I18n::new(lang));
     for (folder, keywords, cat_filter) in &t.folder_rules {
         let reason = if let Some(k) = keywords.iter().find(|k| lower.contains(*k)) {
-            if is_ko {
-                format!("[{}] 규칙: 이름에 '{}' 포함 → {}", tpl_name, k, folder)
-            } else {
-                format!("[{}] Rule: name contains '{}' → {}", tpl_name, k, folder)
+            match lang {
+                Language::Korean => format!("[{tpl_name}] 규칙: 이름에 '{k}' 포함 → {folder}"),
+                Language::English => {
+                    format!("[{tpl_name}] Rule: name contains '{k}' → {folder}")
+                }
+                Language::Japanese => {
+                    format!("[{tpl_name}] ルール: 名前に '{k}' を含む → {folder}")
+                }
+                Language::ChineseSimplified => {
+                    format!("[{tpl_name}] 规则: 名称包含 '{k}' → {folder}")
+                }
+                Language::Spanish => {
+                    format!("[{tpl_name}] Regla: el nombre contiene '{k}' → {folder}")
+                }
+                Language::German => format!("[{tpl_name}] Regel: Name enthält '{k}' → {folder}"),
             }
         } else if t.id != "tpl_org_smart_standard" && *cat_filter == Some(entry.category) {
-            if is_ko {
-                format!(
-                    "[{}] 규칙: 파일 종류 {:?} → {}",
-                    tpl_name, entry.category, folder
-                )
-            } else {
-                format!(
-                    "[{}] Rule: file kind {:?} → {}",
-                    tpl_name, entry.category, folder
-                )
+            let kind = entry.category;
+            match lang {
+                Language::Korean => format!("[{tpl_name}] 규칙: 파일 종류 {kind:?} → {folder}"),
+                Language::English => {
+                    format!("[{tpl_name}] Rule: file kind {kind:?} → {folder}")
+                }
+                Language::Japanese => {
+                    format!("[{tpl_name}] ルール: ファイルの種類 {kind:?} → {folder}")
+                }
+                Language::ChineseSimplified => {
+                    format!("[{tpl_name}] 规则: 文件类型 {kind:?} → {folder}")
+                }
+                Language::Spanish => {
+                    format!("[{tpl_name}] Regla: tipo de archivo {kind:?} → {folder}")
+                }
+                Language::German => format!("[{tpl_name}] Regel: Dateiart {kind:?} → {folder}"),
             }
         } else {
             continue;
@@ -5048,7 +5279,7 @@ fn template_rule_match(
 fn classify_single_file(
     entry: &FileEntry,
     strategy: OrganizeStrategy,
-    is_ko: bool,
+    lang: Language,
 ) -> (String, f32, String) {
     match strategy {
         // TemplateRules never reaches here with its own name: generate_organize_plan tries the
@@ -5066,11 +5297,25 @@ fn classify_single_file(
                 FileCategory::Executable => "Executables",
                 _ => "Misc_Files",
             };
-            let reason = match (entry.extension.is_empty(), is_ko) {
-                (false, true) => format!("규칙: 확장자 .{} → {}", entry.extension, folder),
-                (false, false) => format!("Rule: extension .{} → {}", entry.extension, folder),
-                (true, true) => format!("규칙: 확장자 없음 → {}", folder),
-                (true, false) => format!("Rule: no extension → {}", folder),
+            let ext = &entry.extension;
+            let reason = if ext.is_empty() {
+                match lang {
+                    Language::Korean => format!("규칙: 확장자 없음 → {folder}"),
+                    Language::English => format!("Rule: no extension → {folder}"),
+                    Language::Japanese => format!("ルール: 拡張子なし → {folder}"),
+                    Language::ChineseSimplified => format!("规则: 无扩展名 → {folder}"),
+                    Language::Spanish => format!("Regla: sin extensión → {folder}"),
+                    Language::German => format!("Regel: keine Erweiterung → {folder}"),
+                }
+            } else {
+                match lang {
+                    Language::Korean => format!("규칙: 확장자 .{ext} → {folder}"),
+                    Language::English => format!("Rule: extension .{ext} → {folder}"),
+                    Language::Japanese => format!("ルール: 拡張子 .{ext} → {folder}"),
+                    Language::ChineseSimplified => format!("规则: 扩展名 .{ext} → {folder}"),
+                    Language::Spanish => format!("Regla: extensión .{ext} → {folder}"),
+                    Language::German => format!("Regel: Erweiterung .{ext} → {folder}"),
+                }
             };
             (folder.to_string(), 0.98, reason)
         }
@@ -5083,11 +5328,16 @@ fn classify_single_file(
             (
                 folder,
                 0.99,
-                if is_ko {
-                    "파일 수정 타임스탬프(연-월) 기준 분류".to_string()
-                } else {
-                    "Grouped by modification Year-Month".to_string()
-                },
+                I18n::new(lang)
+                    .pick([
+                        "파일 수정 타임스탬프(연-월) 기준 분류",
+                        "Grouped by modification Year-Month",
+                        "ファイルの更新タイムスタンプ (年-月) で分類",
+                        "按文件修改时间 (年-月) 分类",
+                        "Agrupado por año y mes de modificación",
+                        "Nach Änderungsjahr und -monat gruppiert",
+                    ])
+                    .to_string(),
             )
         }
         OrganizeStrategy::ByProjectPrefix => {
@@ -5103,10 +5353,19 @@ fn classify_single_file(
             (
                 format!("Topic_{}", clean_token),
                 0.86,
-                if is_ko {
-                    format!("공통 주제 토큰 '{}' 클러스터링", clean_token)
-                } else {
-                    format!("Clustered by prefix token '{}'", clean_token)
+                match lang {
+                    Language::Korean => format!("공통 주제 토큰 '{clean_token}' 클러스터링"),
+                    Language::English => format!("Clustered by prefix token '{clean_token}'"),
+                    Language::Japanese => {
+                        format!("共通の主題トークン '{clean_token}' でまとめました")
+                    }
+                    Language::ChineseSimplified => format!("按共同主题词 '{clean_token}' 归组"),
+                    Language::Spanish => {
+                        format!("Agrupado por el token de prefijo '{clean_token}'")
+                    }
+                    Language::German => {
+                        format!("Nach dem Präfix-Token '{clean_token}' gruppiert")
+                    }
                 },
             )
         }
@@ -5120,7 +5379,7 @@ pub fn compute_needle3_smart_name(
     custom_prefix: &str,
     custom_find: &str,
     custom_replace: &str,
-    is_ko: bool,
+    lang: Language,
 ) -> (String, f32, String) {
     let raw_stem = Path::new(&entry.name)
         .file_stem()
@@ -5138,11 +5397,14 @@ pub fn compute_needle3_smart_name(
     // second date is put in front and the one there is not changed.
     let bare = without_tags(&unbracketed_dates(&without_noise(&raw_stem)));
     if dated && starts_with_date(bare.trim().trim_start_matches(['_', '-', '.'])) {
-        let reason = if is_ko {
-            "이름에 이미 날짜가 있어 건너뜀"
-        } else {
-            "Skipped: the name already has a date"
-        };
+        let reason = I18n::new(lang).pick([
+            "이름에 이미 날짜가 있어 건너뜀",
+            "Skipped: the name already has a date",
+            "名前にすでに日付があるため飛ばしました",
+            "名称中已有日期，已跳过",
+            "Omitido: el nombre ya tiene una fecha",
+            "Übersprungen: der Name hat bereits ein Datum",
+        ]);
         return (entry.name.clone(), 0.94, reason.to_string());
     }
 
@@ -5242,11 +5504,16 @@ pub fn compute_needle3_smart_name(
         format!("{}.{}", with_prefix, ext)
     };
 
-    let reason = if is_ko {
-        "불필요한 중복/괄호 토큰 제거 및 구분자/케이스 정규화 완료".to_string()
-    } else {
-        "Removed noise/duplicate tokens and normalized delimiters & casing".to_string()
-    };
+    let reason = I18n::new(lang)
+        .pick([
+            "불필요한 중복/괄호 토큰 제거 및 구분자/케이스 정규화 완료",
+            "Removed noise/duplicate tokens and normalized delimiters & casing",
+            "不要な重複・括弧トークンを除き、区切りと大文字小文字を整えました",
+            "已去除多余的重复和括号标记，并统一了分隔符与大小写",
+            "Se quitaron tokens de ruido o duplicados y se normalizaron separadores y mayúsculas",
+            "Stör- und Duplikat-Token entfernt und Trennzeichen sowie Groß-/Kleinschreibung vereinheitlicht",
+        ])
+        .to_string();
 
     (final_name, 0.94, reason)
 }
@@ -5618,7 +5885,7 @@ fn read_chunk(file: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(filled)
 }
 
-fn rename_orphan_status(is_ko: bool, report: &OrphanReclaim) -> String {
+fn rename_orphan_status(lang: Language, report: &OrphanReclaim) -> String {
     let restored = report.restored.join(", ");
     let aside = report
         .quarantined
@@ -5627,37 +5894,66 @@ fn rename_orphan_status(is_ko: bool, report: &OrphanReclaim) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     match (report.restored.is_empty(), report.quarantined.is_empty()) {
-        (false, true) => {
-            if is_ko {
+        (false, true) => match lang {
+            Language::Korean => {
                 format!("↩ aifm 임시 파일로 보여 원래 이름으로 되돌렸습니다: {restored}")
-            } else {
-                format!(
-                    "↩ Looked like an aifm temp and was restored to the intended name: {restored}"
-                )
             }
-        }
-        (true, false) => {
-            if is_ko {
-                format!(
-                    "⚠ aifm 임시 파일로 보여, 원래 이름이 이미 있어 따로 옮겨 두었습니다: {aside}"
-                )
-            } else {
-                format!(
-                    "⚠ Looked like an aifm temp. The intended name is already in use, so it was moved aside: {aside}"
-                )
+            Language::English => format!(
+                "↩ Looked like an aifm temp and was restored to the intended name: {restored}"
+            ),
+            Language::Japanese => {
+                format!("↩ aifm の一時ファイルに見えたため、元の名前に戻しました: {restored}")
             }
-        }
-        _ => {
-            if is_ko {
-                format!(
-                    "↩ aifm 임시 파일로 보여 되돌렸습니다: {restored}. ⚠ 이미 있는 이름은 따로 옮겼습니다: {aside}"
-                )
-            } else {
-                format!(
-                    "↩ Looked like an aifm temp and was restored: {restored}. ⚠ Moved aside because the name is already in use: {aside}"
-                )
+            Language::ChineseSimplified => {
+                format!("↩ 看起来是 aifm 临时文件，已恢复为原定名称: {restored}")
             }
-        }
+            Language::Spanish => {
+                format!("↩ Parecía un temporal de aifm y se restauró al nombre previsto: {restored}")
+            }
+            Language::German => format!(
+                "↩ Sah nach einer aifm-Temporärdatei aus und wurde auf den vorgesehenen Namen zurückgesetzt: {restored}"
+            ),
+        },
+        (true, false) => match lang {
+            Language::Korean => format!(
+                "⚠ aifm 임시 파일로 보여, 원래 이름이 이미 있어 따로 옮겨 두었습니다: {aside}"
+            ),
+            Language::English => format!(
+                "⚠ Looked like an aifm temp. The intended name is already in use, so it was moved aside: {aside}"
+            ),
+            Language::Japanese => format!(
+                "⚠ aifm の一時ファイルに見え、元の名前がすでに使われているため別に移しました: {aside}"
+            ),
+            Language::ChineseSimplified => format!(
+                "⚠ 看起来是 aifm 临时文件。原定名称已被占用，因此已将其移到一旁: {aside}"
+            ),
+            Language::Spanish => format!(
+                "⚠ Parecía un temporal de aifm. El nombre previsto ya está en uso, así que se apartó: {aside}"
+            ),
+            Language::German => format!(
+                "⚠ Sah nach einer aifm-Temporärdatei aus. Der vorgesehene Name ist schon vergeben, daher wurde sie beiseitegelegt: {aside}"
+            ),
+        },
+        _ => match lang {
+            Language::Korean => format!(
+                "↩ aifm 임시 파일로 보여 되돌렸습니다: {restored}. ⚠ 이미 있는 이름은 따로 옮겼습니다: {aside}"
+            ),
+            Language::English => format!(
+                "↩ Looked like an aifm temp and was restored: {restored}. ⚠ Moved aside because the name is already in use: {aside}"
+            ),
+            Language::Japanese => format!(
+                "↩ aifm の一時ファイルに見えたため戻しました: {restored}. ⚠ すでに使われている名前は別に移しました: {aside}"
+            ),
+            Language::ChineseSimplified => format!(
+                "↩ 看起来是 aifm 临时文件，已恢复: {restored}. ⚠ 已被占用的名称已移到一旁: {aside}"
+            ),
+            Language::Spanish => format!(
+                "↩ Parecía un temporal de aifm y se restauró: {restored}. ⚠ Se apartó porque el nombre ya está en uso: {aside}"
+            ),
+            Language::German => format!(
+                "↩ Sah nach einer aifm-Temporärdatei aus und wurde zurückgesetzt: {restored}. ⚠ Beiseitegelegt, weil der Name schon vergeben ist: {aside}"
+            ),
+        },
     }
 }
 
@@ -6168,21 +6464,37 @@ fn join_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> String {
         .join(", ")
 }
 
-fn rename_apply_status(is_ko: bool, renamed: usize, failed: &[(PathBuf, PathBuf)]) -> String {
+fn rename_apply_status(lang: Language, renamed: usize, failed: &[(PathBuf, PathBuf)]) -> String {
     if failed.is_empty() {
-        return if is_ko {
-            format!("✅ {renamed}개 파일 이름을 일괄 정리했습니다.")
-        } else {
-            format!("✅ Renamed {renamed} files.")
+        return match lang {
+            Language::Korean => format!("✅ {renamed}개 파일 이름을 일괄 정리했습니다."),
+            Language::English => format!("✅ Renamed {renamed} files."),
+            Language::Japanese => format!("✅ {renamed} 個のファイル名をまとめて整えました。"),
+            Language::ChineseSimplified => format!("✅ 已批量整理 {renamed} 个文件名。"),
+            Language::Spanish => format!("✅ Se renombraron {renamed} archivos."),
+            Language::German => format!("✅ {renamed} Dateien wurden umbenannt."),
         };
     }
     let names = join_rename_pairs(failed);
-    if is_ko {
-        format!("⚠ {renamed}개 이름을 바꿨습니다. 대상이 이미 있어 그대로 둔 파일: {names}")
-    } else {
-        format!(
+    match lang {
+        Language::Korean => {
+            format!("⚠ {renamed}개 이름을 바꿨습니다. 대상이 이미 있어 그대로 둔 파일: {names}")
+        }
+        Language::English => format!(
             "⚠ Renamed {renamed} files. Left in place because the target already exists: {names}"
-        )
+        ),
+        Language::Japanese => format!(
+            "⚠ {renamed} 個の名前を変更しました。対象がすでにあり、そのまま残したファイル: {names}"
+        ),
+        Language::ChineseSimplified => {
+            format!("⚠ 已重命名 {renamed} 个。因目标已存在而保留原样的文件: {names}")
+        }
+        Language::Spanish => format!(
+            "⚠ Se renombraron {renamed} archivos. Se dejaron en su sitio porque el destino ya existe: {names}"
+        ),
+        Language::German => format!(
+            "⚠ {renamed} Dateien wurden umbenannt. An Ort und Stelle gelassen, weil das Ziel schon existiert: {names}"
+        ),
     }
 }
 
@@ -6206,7 +6518,7 @@ fn apply_step(
     entry: &FileEntry,
     seq_index: usize,
     step: &RenameStep,
-    is_ko: bool,
+    lang: Language,
 ) -> (String, f32, String) {
     compute_needle3_smart_name(
         entry,
@@ -6215,7 +6527,7 @@ fn apply_step(
         &step.prefix,
         &step.find,
         &step.replace,
-        is_ko,
+        lang,
     )
 }
 
@@ -6249,7 +6561,7 @@ fn fold_rename_steps(
     entry: &FileEntry,
     seq_index: usize,
     steps: &[RenameStep],
-    is_ko: bool,
+    lang: Language,
 ) -> FoldedRename {
     let steps = &steps[..steps.len().min(MAX_RENAME_STEPS)];
     let Some((first, rest)) = steps.split_first() else {
@@ -6260,7 +6572,7 @@ fn fold_rename_steps(
             prior_step_changed: false,
         };
     };
-    let (mut name, mut confidence, mut reason) = apply_step(entry, seq_index, first, is_ko);
+    let (mut name, mut confidence, mut reason) = apply_step(entry, seq_index, first, lang);
     let mut prior_step_changed = false;
     for (i, step) in rest.iter().enumerate() {
         let last = i + 1 == rest.len();
@@ -6268,7 +6580,7 @@ fn fold_rename_steps(
             prior_step_changed = name != entry.name;
         }
         let input = entry_with_name(entry, &name);
-        let (next, conf, why) = apply_step(&input, seq_index, step, is_ko);
+        let (next, conf, why) = apply_step(&input, seq_index, step, lang);
         name = next;
         confidence = conf;
         reason = why;
@@ -6552,15 +6864,9 @@ pub fn image_name_plan(
     entries: &[FileEntry],
     names: &HashMap<PathBuf, Result<String, String>>,
     previous: &[RenameProposal],
-    is_ko: bool,
+    lang: Language,
 ) -> Vec<RenameProposal> {
-    let tr = |ko: &str, en: &str| {
-        if is_ko {
-            ko.to_string()
-        } else {
-            en.to_string()
-        }
-    };
+    let tr = |texts: [&'static str; 6]| I18n::new(lang).pick(texts).to_string();
     let mut taken = HashSet::new();
     let mut plan = Vec::new();
     for entry in entries
@@ -6582,20 +6888,47 @@ pub fn image_name_plan(
         let answer =
             (!entry.is_dir && vision::is_image(&entry.path)).then(|| names.get(&entry.path));
         match answer {
-            None => prop.reason = tr("이미지가 아니어서 그대로 둡니다", "Not an image; kept"),
+            None => {
+                prop.reason = tr([
+                    "이미지가 아니어서 그대로 둡니다",
+                    "Not an image; kept",
+                    "画像ではないためそのままにします",
+                    "不是图像，因此保持原样",
+                    "No es una imagen; se conserva",
+                    "Kein Bild; unverändert gelassen",
+                ])
+            }
             Some(None) => {
-                prop.reason = tr("아직 추천을 받지 않았습니다", "No suggestion asked for yet")
+                prop.reason = tr([
+                    "아직 추천을 받지 않았습니다",
+                    "No suggestion asked for yet",
+                    "まだ提案を受け取っていません",
+                    "尚未获取建议",
+                    "Aún no se ha pedido una sugerencia",
+                    "Noch kein Vorschlag angefragt",
+                ])
             }
             Some(Some(Err(e))) => prop.reason = format!("❌ {}", e),
             Some(Some(Ok(name))) if *name == entry.name => {
-                prop.reason = tr(
+                prop.reason = tr([
                     "추천 이름이 지금 이름과 같습니다",
                     "The suggestion is the current name",
-                )
+                    "提案された名前は今の名前と同じです",
+                    "建议的名称与当前名称相同",
+                    "La sugerencia es el nombre actual",
+                    "Der Vorschlag ist der aktuelle Name",
+                ])
             }
-            Some(Some(Ok(name))) => match free_name(parent, name, &entry.path, &taken, is_ko) {
+            Some(Some(Ok(name))) => match free_name(parent, name, &entry.path, &taken, lang) {
                 Ok((name, path)) => {
-                    prop.reason = tr("AI 추천 (확인 후 체크)", "AI suggestion (tick to use)");
+                    prop.reason = tr([
+                        "AI 추천 (확인 후 체크)",
+                        "AI suggestion (tick to use)",
+                        "AI の提案 (確認してからチェック)",
+                        "AI 建议 (确认后勾选)",
+                        "Sugerencia de IA (marcar para usar)",
+                        "KI-Vorschlag (zum Übernehmen anhaken)",
+                    ]);
                     prop.proposed_name = name;
                     prop.proposed_path = path;
                 }
@@ -6620,7 +6953,7 @@ fn free_name(
     name: &str,
     own: &Path,
     taken: &HashSet<String>,
-    is_ko: bool,
+    lang: Language,
 ) -> Result<(String, PathBuf), String> {
     let stem = Path::new(name)
         .file_stem()
@@ -6639,11 +6972,16 @@ fn free_name(
             return Ok((candidate, path));
         }
     }
-    Err(if is_ko {
-        "같은 이름의 파일이 너무 많습니다".to_string()
-    } else {
-        "Too many files with this name".to_string()
-    })
+    Err(I18n::new(lang)
+        .pick([
+            "같은 이름의 파일이 너무 많습니다",
+            "Too many files with this name",
+            "同じ名前のファイルが多すぎます",
+            "同名文件太多",
+            "Hay demasiados archivos con este nombre",
+            "Zu viele Dateien mit diesem Namen",
+        ])
+        .to_string())
 }
 
 #[cfg(test)]
@@ -6785,16 +7123,16 @@ mod tests {
         let dst = dir.path().join("b.txt");
         fs::write(&src, b"same").unwrap();
         fs::write(&dst, b"same").unwrap();
-        let mut copy = Needle3Engine::analyze_conflict(&src, &dst, true, true);
+        let mut copy = Needle3Engine::analyze_conflict(&src, &dst, true, Language::Korean);
         copy.tag = ConflictTag::CopyMove { queued_by: Some(1) };
         copy.chosen_decision = ConflictDecision::OverwriteWithSource;
-        let mut scan = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        let mut scan = Needle3Engine::analyze_conflict(&src, &dst, false, Language::Korean);
         scan.chosen_decision = ConflictDecision::OverwriteWithSource;
         let mut engine = Needle3Engine {
             pending_conflicts: vec![copy, scan],
             ..Default::default()
         };
-        engine.apply_conflict_template(0, true);
+        engine.apply_conflict_template(0, Language::Korean);
         assert_eq!(
             engine.pending_conflicts[0].chosen_decision,
             ConflictDecision::OverwriteWithSource,
@@ -6827,7 +7165,7 @@ mod tests {
             ..Default::default()
         };
         engine.pin_plan_for_test(1, &a);
-        engine.generate_rename_plan(&entries, true);
+        engine.generate_rename_plan(&entries, Language::Korean);
         let names: Vec<_> = engine
             .rename_proposals
             .iter()
@@ -6848,7 +7186,7 @@ mod tests {
         let dest = folder.join("b.txt");
         fs::write(&src, b"new").unwrap();
         fs::write(&dest, b"old").unwrap();
-        let mut item = Needle3Engine::analyze_conflict(&src, &dest, false, true);
+        let mut item = Needle3Engine::analyze_conflict(&src, &dest, false, Language::Korean);
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         let mut engine = Needle3Engine::default();
         engine.pin_plan_for_test(1, folder);
@@ -6869,7 +7207,7 @@ mod tests {
             "an unreadable open was applied"
         );
 
-        let mut item = Needle3Engine::analyze_conflict(&src, &dest, false, true);
+        let mut item = Needle3Engine::analyze_conflict(&src, &dest, false, Language::Korean);
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![item];
         force_last_open_error(std::io::ErrorKind::NotFound);
@@ -6909,7 +7247,7 @@ mod tests {
         fs::write(&inside, b"old").unwrap();
         fs::write(&escaped, b"safe").unwrap();
         let dest = sub.join("..").join("escaped.txt");
-        let mut item = Needle3Engine::analyze_conflict(&src, &dest, false, true);
+        let mut item = Needle3Engine::analyze_conflict(&src, &dest, false, Language::Korean);
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         let mut engine = Needle3Engine::default();
         engine.pin_plan_for_test(1, &pin);
@@ -6943,7 +7281,7 @@ mod tests {
             eprintln!("skipped: hard links are not available");
             return;
         }
-        let mut item = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        let mut item = Needle3Engine::analyze_conflict(&src, &dst, false, Language::Korean);
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         let mut engine = Needle3Engine::default();
         engine.pin_plan_for_test(1, &pin);
@@ -7010,7 +7348,7 @@ mod tests {
         fs::write(&escaped, b"safe").unwrap();
         set_mtime(&src, 1_800_000_000);
         set_mtime(&inside, 1_700_000_000);
-        let item = Needle3Engine::analyze_conflict(&src, &inside, false, true);
+        let item = Needle3Engine::analyze_conflict(&src, &inside, false, Language::Korean);
         let mut engine = Needle3Engine::default();
         engine.pin_plan_for_test(1, &pin);
         engine.pending_conflicts = vec![item];
@@ -7061,7 +7399,7 @@ mod tests {
         fs::write(&escaped, b"safe").unwrap();
         set_mtime(&src, 1_800_000_000);
         set_mtime(&inside, 1_700_000_000);
-        let item = Needle3Engine::analyze_conflict(&src, &inside, false, true);
+        let item = Needle3Engine::analyze_conflict(&src, &inside, false, Language::Korean);
         let mut engine = Needle3Engine::default();
         engine.pin_plan_for_test(1, &pin);
         engine.pending_conflicts = vec![item];
@@ -7145,7 +7483,7 @@ mod tests {
         std::os::unix::fs::symlink("missing", src.join("note.txt")).unwrap();
         #[cfg(windows)]
         std::os::windows::fs::symlink_file("missing", src.join("note.txt")).unwrap();
-        let item = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        let item = Needle3Engine::analyze_conflict(&src, &dst, false, Language::Korean);
         let mut engine = Needle3Engine::default();
         engine.pin_plan_for_test(1, &pin);
         engine.pending_conflicts = vec![item];
@@ -7223,7 +7561,7 @@ mod tests {
                 eprintln!("skipped: the planted directory link was not visible");
                 return;
             }
-            let mut item = Needle3Engine::analyze_conflict(&src, &dest, is_move, true);
+            let mut item = Needle3Engine::analyze_conflict(&src, &dest, is_move, Language::Korean);
             item.chosen_decision = ConflictDecision::OverwriteWithSource;
             let mut engine = Needle3Engine::default();
             engine.pin_plan_for_test(1, &pin);
@@ -7266,7 +7604,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(engine.execute_rename_plan(true), 0);
+        assert_eq!(engine.execute_rename_plan(Language::Korean), 0);
         assert_eq!(fs::read(&src).unwrap(), b"bytes");
         assert!(!dst.exists());
         let text = engine.queued_notice_texts().join("\n");
@@ -7312,7 +7650,7 @@ mod tests {
                 ("b.png", Err("timed out")),
             ],
         );
-        let plan = image_name_plan(&entries, &names, &[], false);
+        let plan = image_name_plan(&entries, &names, &[], Language::English);
         let rows: Vec<(&str, &str)> = plan
             .iter()
             .map(|p| (p.original_name.as_str(), p.proposed_name.as_str()))
@@ -7340,7 +7678,7 @@ mod tests {
             dir.path(),
             &[("a.jpg", Ok("Cat.jpg")), ("b.jpg", Ok("Cat.jpg"))],
         );
-        let plan = image_name_plan(&entries, &names, &[], true);
+        let plan = image_name_plan(&entries, &names, &[], Language::Korean);
         let proposed: Vec<&str> = plan.iter().map(|p| p.proposed_name.as_str()).collect();
         assert_eq!(proposed, ["Cat.jpg", "Cat_2.jpg", "Cat_3.jpg"]);
     }
@@ -7350,7 +7688,7 @@ mod tests {
         let (dir, mut entries) = folder(&["a.jpg", "Cat.jpg"]);
         entries.retain(|e| e.name == "a.jpg");
         let names = named(dir.path(), &[("a.jpg", Ok("Cat.jpg"))]);
-        let plan = image_name_plan(&entries, &names, &[], true);
+        let plan = image_name_plan(&entries, &names, &[], Language::Korean);
         assert_eq!(plan[0].proposed_name, "Cat_2.jpg");
     }
 
@@ -7358,7 +7696,7 @@ mod tests {
     fn a_name_that_leaves_the_folder_is_refused() {
         let (dir, entries) = folder(&["a.jpg"]);
         let names = named(dir.path(), &[("a.jpg", Ok("../a2.jpg"))]);
-        let plan = image_name_plan(&entries, &names, &[], true);
+        let plan = image_name_plan(&entries, &names, &[], Language::Korean);
         assert_eq!(plan[0].proposed_path, entries[0].path);
         assert!(plan[0].reason.starts_with("❌"), "{}", plan[0].reason);
     }
@@ -7370,14 +7708,14 @@ mod tests {
             dir.path(),
             &[("a.jpg", Ok("Dog.jpg")), ("b.jpg", Ok("Bus.jpg"))],
         );
-        let mut plan = image_name_plan(&entries, &names, &[], true);
+        let mut plan = image_name_plan(&entries, &names, &[], Language::Korean);
         plan[0].selected = true;
         plan[1].selected = true;
         let names = named(
             dir.path(),
             &[("a.jpg", Ok("Dog.jpg")), ("b.jpg", Ok("Tram.jpg"))],
         );
-        let again = image_name_plan(&entries, &names, &plan, true);
+        let again = image_name_plan(&entries, &names, &plan, Language::Korean);
         assert!(again[0].selected);
         assert!(!again[1].selected);
     }
@@ -7397,13 +7735,13 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        n3.generate_rename_plan(&entries, true);
+        n3.generate_rename_plan(&entries, Language::Korean);
         for p in &mut n3.rename_proposals {
             p.selected = true;
         }
         fs::write(dir.path().join("Bus.jpg"), b"someone else's").unwrap();
         n3.pin_plan_for_test(1, dir.path());
-        assert_eq!(n3.execute_rename_plan(true), 1);
+        assert_eq!(n3.execute_rename_plan(Language::Korean), 1);
         assert!(dir.path().join("Dog.jpg").exists());
         assert!(dir.path().join("b.jpg").exists());
         let kept = fs::read(dir.path().join("Bus.jpg")).unwrap();
@@ -7456,7 +7794,7 @@ mod tests {
         replace: &str,
     ) -> String {
         let entry = file(name, modified_str);
-        compute_needle3_smart_name(&entry, 0, mode, "", find, replace, false).0
+        compute_needle3_smart_name(&entry, 0, mode, "", find, replace, Language::English).0
     }
 
     const DATED: [SmartRenameMode; 2] = [
@@ -7508,7 +7846,7 @@ mod tests {
             ] {
                 let entry = file(name, "2026-10-28 09:00");
                 let (renamed, _, why) =
-                    compute_needle3_smart_name(&entry, 0, mode, "", "", "", true);
+                    compute_needle3_smart_name(&entry, 0, mode, "", "", "", Language::Korean);
                 assert_eq!(renamed, name, "{mode:?}");
                 assert!(why.contains("날짜"), "{why}");
             }
@@ -7677,13 +8015,13 @@ mod tests {
             assert_eq!(rename("notes.txt", modified, DATED[0]), "notes.txt");
             let entry = file("notes.txt", modified);
             let strategy = OrganizeStrategy::ByModifiedYearMonth;
-            let (folder, _, _) = classify_single_file(&entry, strategy, true);
+            let (folder, _, _) = classify_single_file(&entry, strategy, Language::Korean);
             assert!(!folder.is_empty(), "{modified}");
         }
         let entry = file("notes.txt", "２０２６-10-28 09:00");
         let by_month = OrganizeStrategy::ByModifiedYearMonth;
         assert_eq!(
-            classify_single_file(&entry, by_month, true).0,
+            classify_single_file(&entry, by_month, Language::Korean).0,
             "Unknown_Date"
         );
     }
@@ -7706,11 +8044,11 @@ mod tests {
             rename_mode: SmartRenameMode::DatePrefixedClean,
             ..Default::default()
         };
-        n3.generate_rename_plan(&entries, true);
+        n3.generate_rename_plan(&entries, Language::Korean);
         let to = n3.rename_proposals[0].proposed_path.clone();
         assert_ne!(to, path);
         n3.pin_plan_for_test(1, dir.path());
-        assert_eq!(n3.execute_rename_plan(true), 1);
+        assert_eq!(n3.execute_rename_plan(Language::Korean), 1);
         let after = fs::metadata(&to).unwrap();
         assert_eq!(after.modified().unwrap(), then);
         // Not every file system keeps a birth time; where it does, it stays.
@@ -7797,8 +8135,17 @@ mod tests {
         for (name, modified, mode, prefix, find, replace) in samples {
             let entry = file(name, modified);
             let one = step(mode, prefix, find, replace);
-            let folded = fold_rename_steps(&entry, 3, std::slice::from_ref(&one), false);
-            let direct = compute_needle3_smart_name(&entry, 3, mode, prefix, find, replace, false);
+            let folded =
+                fold_rename_steps(&entry, 3, std::slice::from_ref(&one), Language::English);
+            let direct = compute_needle3_smart_name(
+                &entry,
+                3,
+                mode,
+                prefix,
+                find,
+                replace,
+                Language::English,
+            );
             assert_eq!(folded.name, direct.0, "{name} {mode:?}");
             assert_eq!(folded.confidence, direct.1, "{name}");
             assert_eq!(folded.reason, direct.2, "{name}");
@@ -7808,7 +8155,7 @@ mod tests {
             );
         }
         let entry = file("notes.txt", "2026-10-28 09:00");
-        let none = fold_rename_steps(&entry, 1, &[], false);
+        let none = fold_rename_steps(&entry, 1, &[], Language::English);
         assert_eq!(none.name, entry.name);
         assert!(!none.prior_step_changed);
     }
@@ -7825,7 +8172,7 @@ mod tests {
             ..Default::default()
         };
         n3.rename_steps = vec![step(SmartRenameMode::AutoClean, "", "2026", "1999")];
-        n3.generate_rename_plan(&entries, false);
+        n3.generate_rename_plan(&entries, Language::English);
         assert_eq!(
             proposal(&n3, "notes_2026.txt").proposed_name,
             "notes_1999.txt"
@@ -7853,7 +8200,7 @@ mod tests {
             rename_mode: SmartRenameMode::AutoClean,
             ..Default::default()
         };
-        n3.generate_rename_plan(&entries, false);
+        n3.generate_rename_plan(&entries, Language::English);
         let names: Vec<&str> = n3
             .rename_proposals
             .iter()
@@ -7866,7 +8213,7 @@ mod tests {
 
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        assert_eq!(n3.confirm_rename_apply(false), 2);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 2);
         let notes_2 = dir.path().join("notes_2.txt");
         assert_eq!(fs::read(&notes).unwrap(), b"COPY");
         assert_eq!(fs::read(&notes_2).unwrap(), b"ORIG");
@@ -7877,7 +8224,7 @@ mod tests {
             .to_string_lossy()
             .contains("aifm-rename")));
 
-        assert_eq!(n3.undo_last_rename(false), 2);
+        assert_eq!(n3.undo_last_rename(Language::English), 2);
         assert_eq!(fs::read(&copy).unwrap(), b"COPY");
         assert_eq!(fs::read(&notes).unwrap(), b"ORIG");
         assert!(!notes_2.exists());
@@ -7897,10 +8244,10 @@ mod tests {
         };
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        assert_eq!(n3.confirm_rename_apply(false), 2);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 2);
         assert_eq!(fs::read(&a).unwrap(), b"BBB");
         assert_eq!(fs::read(&b).unwrap(), b"AAA");
-        assert_eq!(n3.undo_last_rename(false), 2);
+        assert_eq!(n3.undo_last_rename(Language::English), 2);
         assert_eq!(fs::read(&a).unwrap(), b"AAA");
         assert_eq!(fs::read(&b).unwrap(), b"BBB");
     }
@@ -7920,7 +8267,7 @@ mod tests {
         };
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        assert_eq!(n3.confirm_rename_apply(false), 0);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 0);
         assert_eq!(fs::read(&notes).unwrap(), b"ORIG");
         assert_eq!(fs::read(&taken).unwrap(), b"OTHER");
         assert_eq!(n3.rename_proposals.len(), 1);
@@ -7947,7 +8294,7 @@ mod tests {
         };
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        assert_eq!(n3.confirm_rename_apply(false), 1);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 1);
         assert_eq!(fs::read(&a2).unwrap(), b"AAA");
         assert!(!a.exists());
         assert_eq!(fs::read(&b).unwrap(), b"BBB");
@@ -7991,7 +8338,7 @@ mod tests {
             rename_custom_replace: "1999-2026".into(),
             ..Default::default()
         };
-        n3.generate_rename_plan(&entries, true);
+        n3.generate_rename_plan(&entries, Language::Korean);
 
         let planned = {
             let notes = proposal(&n3, "notes_2026.txt");
@@ -8014,20 +8361,20 @@ mod tests {
         n3.cancel_rename_apply();
         assert_eq!(fs::read(&disk).unwrap(), b"x");
         assert_eq!(proposal(&n3, "notes_2026.txt").proposed_name, planned);
-        assert_eq!(n3.confirm_rename_apply(true), 0);
+        assert_eq!(n3.confirm_rename_apply(Language::Korean), 0);
         assert_eq!(fs::read(&disk).unwrap(), b"x");
 
         // Regenerating the preview is not a confirm.
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        n3.generate_rename_plan(&entries, true);
-        assert_eq!(n3.confirm_rename_apply(true), 0);
+        n3.generate_rename_plan(&entries, Language::Korean);
+        assert_eq!(n3.confirm_rename_apply(Language::Korean), 0);
         assert_eq!(fs::read(&disk).unwrap(), b"x");
         assert_eq!(proposal(&n3, "notes_2026.txt").proposed_name, planned);
 
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        assert_eq!(n3.confirm_rename_apply(true), 1);
+        assert_eq!(n3.confirm_rename_apply(Language::Korean), 1);
         let once = dir.path().join("notes_1999_2026.txt");
         assert_eq!(fs::read(&once).unwrap(), b"x");
         assert!(!disk.exists());
@@ -8037,7 +8384,7 @@ mod tests {
             FileEntry::from_path(once.clone()).unwrap(),
             FileEntry::from_path(dir.path().join("other.txt")).unwrap(),
         ];
-        n3.generate_rename_plan(&again_entries, true);
+        n3.generate_rename_plan(&again_entries, Language::Korean);
         {
             let notes = proposal(&n3, "notes_1999_2026.txt");
             assert!(notes.prior_step_changed);
@@ -8051,7 +8398,7 @@ mod tests {
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert!(once.is_file());
-        assert_eq!(n3.confirm_rename_apply(true), 1);
+        assert_eq!(n3.confirm_rename_apply(Language::Korean), 1);
         let twice = dir.path().join("notes_1999_1999_2026.txt");
         assert_eq!(fs::read(&twice).unwrap(), b"x");
         assert!(!once.exists());
@@ -8067,15 +8414,15 @@ mod tests {
             rename_custom_replace: "1999".into(),
             ..Default::default()
         };
-        n3.generate_rename_plan(&entries, false);
+        n3.generate_rename_plan(&entries, Language::English);
         assert!(!proposal(&n3, "notes_2026.txt").prior_step_changed);
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        assert_eq!(n3.confirm_rename_apply(false), 1);
-        assert_eq!(n3.undo_last_rename(false), 1);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 1);
+        assert_eq!(n3.undo_last_rename(Language::English), 1);
         assert!(dir.path().join("notes_2026.txt").is_file());
         assert!(!dir.path().join("notes_1999.txt").exists());
-        n3.generate_rename_plan(&entries, false);
+        n3.generate_rename_plan(&entries, Language::English);
         assert!(proposal(&n3, "notes_2026.txt").prior_step_changed);
         assert_eq!(
             proposal(&n3, "notes_2026.txt").proposed_name,
@@ -8093,7 +8440,7 @@ mod tests {
             step(SmartRenameMode::AutoClean, "", "2026", "1999"),
             step(SmartRenameMode::AutoClean, "", "notes", "memo"),
         ];
-        let folded = fold_rename_steps(&entry, 1, &changed_first, false);
+        let folded = fold_rename_steps(&entry, 1, &changed_first, Language::English);
         assert_eq!(folded.name, "memo_1999.txt");
         assert!(folded.prior_step_changed);
 
@@ -8101,7 +8448,7 @@ mod tests {
             step(SmartRenameMode::AutoClean, "", "zzzz", "qqqq"),
             step(SmartRenameMode::AutoClean, "", "notes", "memo"),
         ];
-        let folded = fold_rename_steps(&entry, 1, &unchanged_first, false);
+        let folded = fold_rename_steps(&entry, 1, &unchanged_first, Language::English);
         assert_eq!(folded.name, "memo_2026.txt");
         assert!(
             !folded.prior_step_changed,
@@ -8119,10 +8466,10 @@ mod tests {
             rename_custom_replace: "1999".into(),
             ..Default::default()
         };
-        n3.generate_rename_plan(&entries, false);
+        n3.generate_rename_plan(&entries, Language::English);
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        assert_eq!(n3.confirm_rename_apply(false), 1);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 1);
         let renamed = dir.path().join("shot_1999.jpg");
         let other = dir.path().join("other.jpg");
         assert!(renamed.is_file());
@@ -8131,7 +8478,7 @@ mod tests {
             FileEntry::from_path(other).unwrap(),
         ];
         n3.rename_mode = SmartRenameMode::ImageContent;
-        n3.generate_rename_plan(&again, false);
+        n3.generate_rename_plan(&again, Language::English);
         assert!(proposal(&n3, "shot_1999.jpg").prior_step_changed);
         assert!(!proposal(&n3, "other.jpg").prior_step_changed);
     }
@@ -8180,7 +8527,7 @@ mod tests {
             rename_mode: SmartRenameMode::SnakeCase,
             ..Default::default()
         };
-        assert!(n3.add_rename_step(&entries, false));
+        assert!(n3.add_rename_step(&entries, Language::English));
         assert_eq!(
             proposal(&n3, "My Report (1).pdf").proposed_name,
             "my_report.pdf"
@@ -8194,7 +8541,7 @@ mod tests {
         n3.rename_custom_prefix = "v2_".into();
         n3.rename_custom_find = "report".into();
         n3.rename_custom_replace = "report_final".into();
-        assert!(n3.add_rename_step(&entries, false));
+        assert!(n3.add_rename_step(&entries, Language::English));
         assert_eq!(
             proposal(&n3, "My Report (1).pdf").proposed_name,
             "v2_my_report_final.pdf"
@@ -8211,7 +8558,7 @@ mod tests {
         n3.rename_custom_prefix.clear();
         n3.rename_custom_find.clear();
         n3.rename_custom_replace.clear();
-        assert!(n3.add_rename_step(&entries, false));
+        assert!(n3.add_rename_step(&entries, Language::English));
         let row = proposal(&n3, "My Report (1).pdf");
         assert_eq!(row.original_name, "My Report (1).pdf");
         assert_eq!(row.proposed_name, "v2-my-report-final.pdf");
@@ -8227,14 +8574,14 @@ mod tests {
             step(SmartRenameMode::AutoClean, "v2_", "report", "report_final"),
             step(SmartRenameMode::KebabCase, "", "", ""),
         ];
-        let folded = fold_rename_steps(&entries[0], 1, &steps, false);
+        let folded = fold_rename_steps(&entries[0], 1, &steps, Language::English);
         assert_eq!(folded.name, "v2-my-report-final.pdf");
         assert_ne!(folded.name, "my_report.pdf");
         assert_ne!(folded.name, "my-report.pdf");
         assert!(folded.prior_step_changed);
 
         n3.rename_mode = SmartRenameMode::ImageContent;
-        n3.generate_rename_plan(&entries, false);
+        n3.generate_rename_plan(&entries, Language::English);
         assert_eq!(
             proposal(&n3, "My Report (1).pdf").proposed_name,
             "v2-my-report-final.pdf"
@@ -8254,12 +8601,12 @@ mod tests {
             rename_custom_replace: "1999-2026".into(),
             ..Default::default()
         };
-        assert!(n3.add_rename_step(&entries, false));
+        assert!(n3.add_rename_step(&entries, Language::English));
         assert_eq!(
             proposal(&n3, "notes_2026.txt").proposed_name,
             "notes_1999_2026.txt"
         );
-        assert!(n3.add_rename_step(&entries, false));
+        assert!(n3.add_rename_step(&entries, Language::English));
         assert_eq!(
             proposal(&n3, "notes_2026.txt").proposed_name,
             "notes_1999_1999_2026.txt"
@@ -8273,7 +8620,7 @@ mod tests {
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert_eq!(fs::read(&src).unwrap(), b"x");
-        assert_eq!(n3.confirm_rename_apply(false), 1);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 1);
         let final_path = dir.path().join("notes_1999_1999_2026.txt");
         assert_eq!(fs::read(&final_path).unwrap(), b"x");
         assert!(!src.exists());
@@ -8294,11 +8641,11 @@ mod tests {
             rename_custom_replace: "1999".into(),
             ..Default::default()
         };
-        assert!(n3.add_rename_step(&entries, false));
+        assert!(n3.add_rename_step(&entries, Language::English));
         n3.rename_custom_find.clear();
         n3.rename_custom_replace.clear();
         n3.rename_custom_prefix = "p_".into();
-        assert!(n3.add_rename_step(&entries, false));
+        assert!(n3.add_rename_step(&entries, Language::English));
         assert_eq!(
             proposal(&n3, "notes_2026.txt").proposed_name,
             "p_notes_1999.txt"
@@ -8307,7 +8654,7 @@ mod tests {
 
         assert!(n3.begin_rename_step_edit(0));
         n3.rename_custom_replace = "2000".into();
-        n3.note_rename_bar_changed(&entries, false);
+        n3.note_rename_bar_changed(&entries, Language::English);
         assert_eq!(n3.rename_steps[0].replace, "2000");
         assert_eq!(
             proposal(&n3, "notes_2026.txt").proposed_name,
@@ -8320,27 +8667,27 @@ mod tests {
 
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        assert!(n3.delete_rename_step(1, &entries, false));
+        assert!(n3.delete_rename_step(1, &entries, Language::English));
         assert_eq!(n3.rename_steps.len(), 1);
         assert_eq!(
             proposal(&n3, "notes_2026.txt").proposed_name,
             "notes_2000.txt"
         );
-        assert_eq!(n3.confirm_rename_apply(false), 0);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 0);
         assert_eq!(fs::read(&src).unwrap(), b"x");
 
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         n3.cancel_rename_apply();
-        assert_eq!(n3.confirm_rename_apply(false), 0);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 0);
         assert_eq!(
             proposal(&n3, "notes_2026.txt").proposed_name,
             "notes_2000.txt"
         );
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        n3.generate_rename_plan(&entries, false);
-        assert_eq!(n3.confirm_rename_apply(false), 0);
+        n3.generate_rename_plan(&entries, Language::English);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 0);
         assert_eq!(fs::read(&src).unwrap(), b"x");
         assert_eq!(
             proposal(&n3, "notes_2026.txt").proposed_name,
@@ -8351,7 +8698,7 @@ mod tests {
         n3.rename_custom_prefix.clear();
         n3.rename_custom_find = "notes".into();
         n3.rename_custom_replace = "memo".into();
-        n3.note_rename_bar_changed(&entries, false);
+        n3.note_rename_bar_changed(&entries, Language::English);
         assert_eq!(
             proposal(&n3, "notes_2026.txt").proposed_name,
             "notes_2000.txt",
@@ -8359,7 +8706,7 @@ mod tests {
         );
         assert_eq!(n3.rename_steps[0].replace, "2000");
 
-        assert!(n3.delete_rename_step(0, &entries, false));
+        assert!(n3.delete_rename_step(0, &entries, Language::English));
         assert!(n3.rename_steps.is_empty());
         assert_eq!(
             proposal(&n3, "notes_2026.txt").proposed_name,
@@ -8370,7 +8717,7 @@ mod tests {
 
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        assert_eq!(n3.confirm_rename_apply(false), 1);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 1);
         assert_eq!(fs::read(dir.path().join("memo_2026.txt")).unwrap(), b"x");
         assert!(!src.exists());
         assert_eq!(n3.rename_undo_stack.len(), 1);
@@ -8397,12 +8744,12 @@ mod tests {
             rename_mode: SmartRenameMode::AutoClean,
             ..Default::default()
         };
-        assert!(n3.add_rename_step(&entries, false));
+        assert!(n3.add_rename_step(&entries, Language::English));
         // This step deletes `_`. It would eat a suffix written between steps.
         n3.rename_custom_prefix.clear();
         n3.rename_custom_find = "_".into();
         n3.rename_custom_replace.clear();
-        assert!(n3.add_rename_step(&entries, false));
+        assert!(n3.add_rename_step(&entries, Language::English));
         let names: Vec<&str> = n3
             .rename_proposals
             .iter()
@@ -8420,13 +8767,13 @@ mod tests {
         n3.arm_rename_apply();
         assert_eq!(fs::read(&copy).unwrap(), b"COPY");
         assert_eq!(fs::read(&same).unwrap(), b"ORIG");
-        assert_eq!(n3.confirm_rename_apply(false), 2);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 2);
         assert_eq!(fs::read(dir.path().join("same.txt")).unwrap(), b"COPY");
         assert_eq!(fs::read(dir.path().join("same_2.txt")).unwrap(), b"ORIG");
         assert!(!copy.exists());
         assert_eq!(names_on_disk(dir.path()), ["same.txt", "same_2.txt"]);
         assert_eq!(n3.rename_undo_stack.len(), 1);
-        assert_eq!(n3.undo_last_rename(false), 2);
+        assert_eq!(n3.undo_last_rename(Language::English), 2);
         assert_eq!(fs::read(&copy).unwrap(), b"COPY");
         assert_eq!(fs::read(&same).unwrap(), b"ORIG");
         assert!(!dir.path().join("same_2.txt").exists());
@@ -8445,11 +8792,11 @@ mod tests {
             rename_custom_replace: "1999".into(),
             ..Default::default()
         };
-        n3.generate_rename_plan(&entries, false);
+        n3.generate_rename_plan(&entries, Language::English);
         assert!(!proposal(&n3, "notes_2026.txt").prior_step_changed);
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        assert_eq!(n3.confirm_rename_apply(false), 1);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 1);
         let renamed = dir.path().join("notes_1999.txt");
         assert!(renamed.is_file());
         assert!(n3.session_has(&renamed));
@@ -8459,7 +8806,7 @@ mod tests {
         n3.active_tab = 0;
         n3.active_tab = 2;
         let (other_dir, other_entries) = folder(&["elsewhere.txt"]);
-        n3.generate_rename_plan(&other_entries, false);
+        n3.generate_rename_plan(&other_entries, Language::English);
         assert!(n3.session_has(&renamed));
         assert!(!n3.session_has(&other_dir.path().join("elsewhere.txt")));
         assert_eq!(n3.rename_session_paths.len(), 1);
@@ -8473,10 +8820,10 @@ mod tests {
         ];
         n3.rename_custom_find = "zzzz".into();
         n3.rename_custom_replace = "qqqq".into();
-        assert!(n3.add_rename_step(&again, false));
+        assert!(n3.add_rename_step(&again, Language::English));
         n3.rename_custom_find = "notes".into();
         n3.rename_custom_replace = "memo".into();
-        assert!(n3.add_rename_step(&again, false));
+        assert!(n3.add_rename_step(&again, Language::English));
         assert_eq!(
             proposal(&n3, "notes_1999.txt").proposed_name,
             "memo_1999.txt"
@@ -8489,7 +8836,7 @@ mod tests {
                 step(SmartRenameMode::AutoClean, "", "zzzz", "qqqq"),
                 step(SmartRenameMode::AutoClean, "", "notes", "memo"),
             ],
-            false,
+            Language::English,
         );
         assert_eq!(no_stack_prior.name, "memo_1999.txt");
         assert!(!no_stack_prior.prior_step_changed);
@@ -8505,10 +8852,10 @@ mod tests {
             rename_custom_replace: "1999".into(),
             ..Default::default()
         };
-        assert!(n2.add_rename_step(&entries2, false));
+        assert!(n2.add_rename_step(&entries2, Language::English));
         n2.rename_custom_find = "notes".into();
         n2.rename_custom_replace = "memo".into();
-        assert!(n2.add_rename_step(&entries2, false));
+        assert!(n2.add_rename_step(&entries2, Language::English));
         assert!(n2.rename_session_paths.is_empty());
         assert!(proposal(&n2, "notes_2026.txt").prior_step_changed);
         assert_eq!(
@@ -8521,10 +8868,10 @@ mod tests {
         n3.rename_steps.clear();
         n3.rename_custom_find = "1999".into();
         n3.rename_custom_replace = "2000".into();
-        assert!(n3.add_rename_step(&again, false));
+        assert!(n3.add_rename_step(&again, Language::English));
         n3.rename_custom_find = "notes".into();
         n3.rename_custom_replace = "memo".into();
-        assert!(n3.add_rename_step(&again, false));
+        assert!(n3.add_rename_step(&again, Language::English));
         assert!(proposal(&n3, "notes_1999.txt").prior_step_changed);
         assert_eq!(
             proposal(&n3, "notes_1999.txt").proposed_name,
@@ -8546,17 +8893,17 @@ mod tests {
             ..Default::default()
         };
         for n in 1..=MAX_RENAME_STEPS {
-            assert!(n3.add_rename_step(&entries, false), "step {n}");
+            assert!(n3.add_rename_step(&entries, Language::English), "step {n}");
             assert_eq!(n3.rename_steps.len(), n);
             assert!(n3.rename_undo_stack.is_empty());
             assert!(dir.path().join("a.txt").is_file());
         }
         let ten = format!("a{}.txt", "b".repeat(MAX_RENAME_STEPS));
         assert_eq!(proposal(&n3, "a.txt").proposed_name, ten);
-        assert!(!n3.add_rename_step(&entries, false));
+        assert!(!n3.add_rename_step(&entries, Language::English));
         let status = n3.status_line().unwrap().to_string();
         assert!(status.contains("10") && status.contains("11th"), "{status}");
-        assert!(!n3.add_rename_step(&entries, true));
+        assert!(!n3.add_rename_step(&entries, Language::Korean));
         let texts: Vec<String> = n3
             .notice_queue
             .views()
@@ -8579,11 +8926,11 @@ mod tests {
 
         n3.rename_steps
             .push(step(SmartRenameMode::AutoClean, "", "a", "ab"));
-        n3.generate_rename_plan(&entries, false);
+        n3.generate_rename_plan(&entries, Language::English);
         assert_eq!(proposal(&n3, "a.txt").proposed_name, ten);
         let eleven = vec![step(SmartRenameMode::AutoClean, "", "a", "ab"); 11];
         assert_eq!(
-            fold_rename_steps(&file("a.txt", "-"), 1, &eleven, false).name,
+            fold_rename_steps(&file("a.txt", "-"), 1, &eleven, Language::English).name,
             ten
         );
         assert_ne!(ten, format!("a{}.txt", "b".repeat(11)));
@@ -8609,15 +8956,15 @@ mod tests {
             n3.rename_custom_prefix.clear();
             n3.rename_custom_find.clear();
             n3.rename_custom_replace.clear();
-            assert!(n3.add_rename_step(&entries, false), "{mode:?}");
+            assert!(n3.add_rename_step(&entries, Language::English), "{mode:?}");
             assert_eq!(n3.rename_steps.last().unwrap().mode, mode);
             assert!(n3.rename_undo_stack.is_empty());
         }
         assert_eq!(n3.rename_steps.len(), modes.len());
         assert!(dir.path().join("notes.txt").is_file());
-        let folded = fold_rename_steps(&entries[0], 1, &n3.rename_steps, false);
+        let folded = fold_rename_steps(&entries[0], 1, &n3.rename_steps, Language::English);
         n3.rename_mode = SmartRenameMode::ImageContent;
-        n3.generate_rename_plan(&entries, false);
+        n3.generate_rename_plan(&entries, Language::English);
         assert_eq!(proposal(&n3, "notes.txt").proposed_name, folded.name);
         assert_eq!(names_on_disk(dir.path()), ["notes.txt"]);
     }
@@ -8713,7 +9060,7 @@ mod tests {
         let orphan = dir.path().join(".notes.txt.aifm-rename-1");
         fs::write(&orphan, b"TEMP").unwrap();
         let mut n3 = Needle3Engine::default();
-        assert!(n3.reclaim_rename_orphans(dir.path(), false, false));
+        assert!(n3.reclaim_rename_orphans(dir.path(), Language::English, false));
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"KEEP");
         assert!(!orphan.exists());
         let aside = dir.path().join("notes.txt.aifm-orphan");
@@ -8728,7 +9075,7 @@ mod tests {
         assert!(!status.to_lowercase().contains("restored"), "{status}");
 
         let mut again = Needle3Engine::default();
-        assert!(!again.reclaim_rename_orphans(dir.path(), false, false));
+        assert!(!again.reclaim_rename_orphans(dir.path(), Language::English, false));
         assert_eq!(fs::read(&aside).unwrap(), b"TEMP");
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"KEEP");
         assert!(again.status_line().is_none());
@@ -8737,7 +9084,7 @@ mod tests {
         fs::write(dir_ko.path().join("notes.txt"), b"KEEP").unwrap();
         fs::write(dir_ko.path().join(".notes.txt.aifm-rename-0"), b"TEMP").unwrap();
         let mut nko = Needle3Engine::default();
-        assert!(nko.reclaim_rename_orphans(dir_ko.path(), true, false));
+        assert!(nko.reclaim_rename_orphans(dir_ko.path(), Language::Korean, false));
         let status = nko.status_line().unwrap().to_string();
         assert!(status.contains("따로"), "{status}");
         assert!(status.contains("aifm"), "{status}");
@@ -8765,7 +9112,7 @@ mod tests {
         fs::write(&weird, b"WEIRD").unwrap();
         fs::write(dir.path().join("stay.txt"), b"STAY").unwrap();
         let mut n3 = Needle3Engine::default();
-        assert!(!n3.reclaim_rename_orphans(dir.path(), false, false));
+        assert!(!n3.reclaim_rename_orphans(dir.path(), Language::English, false));
         assert!(n3.status_line().is_none());
         assert_eq!(fs::read(&buried).unwrap(), b"BURIED");
         assert_eq!(fs::read(&lookalike).unwrap(), b"PLAIN");
@@ -8833,7 +9180,7 @@ mod tests {
         fs::write(&orphan, b"HELLO").unwrap();
         assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
         assert!(orphan.is_file());
-        assert_eq!(n3.execute_rename_plan(false), 0);
+        assert_eq!(n3.execute_rename_plan(Language::English), 0);
         let apply_status = n3.status_line().unwrap().to_string();
         assert!(frame_rename_tab(&mut n3, dir.path(), 1));
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
@@ -8865,7 +9212,7 @@ mod tests {
         let looked_id = temp_fingerprint(&looked);
         assert!(!frame_rename_tab(&mut n3, here.path(), 1));
         assert!(looked.is_file());
-        assert_eq!(n3.execute_rename_plan(false), 0);
+        assert_eq!(n3.execute_rename_plan(Language::English), 0);
         let apply_status = n3.status_line().unwrap().to_string();
         assert!(frame_rename_tab(&mut n3, here.path(), 1));
         assert_eq!(fs::read(here.path().join("notes.txt")).unwrap(), b"HELLO");
@@ -9020,7 +9367,7 @@ mod tests {
 
         n3.rename_undo_stack
             .push(vec![(dir.path().join("gone-a"), dir.path().join("gone-b"))]);
-        let _ = n3.undo_last_rename(false);
+        let _ = n3.undo_last_rename(Language::English);
         assert!(n3.rename_orphan_visit.is_none());
         let undo_status = n3.status_line().unwrap().to_string();
         n3.end_rename_orphan_visit();
@@ -9083,7 +9430,7 @@ mod tests {
 
         let not_a_dir = dir.path().join("notes.txt");
         fs::write(&not_a_dir, b"x").unwrap();
-        assert!(!n3.reclaim_rename_orphans(&not_a_dir, false, false));
+        assert!(!n3.reclaim_rename_orphans(&not_a_dir, Language::English, false));
         assert!(n3.rename_orphan_visit.is_none());
 
         let other = tempfile::tempdir().unwrap();
@@ -9184,7 +9531,7 @@ mod tests {
         fs::write(&orphan, b"HELLO").unwrap();
         let stamp = fs::metadata(&orphan).unwrap().modified().unwrap();
         let mut n3 = Needle3Engine::default();
-        assert!(n3.reclaim_rename_orphans(dir.path(), false, false));
+        assert!(n3.reclaim_rename_orphans(dir.path(), Language::English, false));
         assert!(n3.status_line().unwrap().contains("notes.txt"));
         assert_eq!(n3.notice_queue.visible_len(), 1);
         assert!(!n3.notice_queue.front_rendered());
@@ -9198,7 +9545,7 @@ mod tests {
             .set_modified(stamp)
             .unwrap();
         assert_eq!(fs::metadata(&orphan).unwrap().modified().unwrap(), stamp);
-        assert!(n3.reclaim_rename_orphans(dir.path(), false, false));
+        assert!(n3.reclaim_rename_orphans(dir.path(), Language::English, false));
         assert_eq!(n3.notice_queue.visible_len(), 1);
         assert!(n3.status_line().unwrap().contains("notes.txt"));
         assert!(!orphan.exists());
@@ -9212,7 +9559,7 @@ mod tests {
             .unwrap()
             .set_modified(later)
             .unwrap();
-        assert!(n3.reclaim_rename_orphans(dir.path(), false, false));
+        assert!(n3.reclaim_rename_orphans(dir.path(), Language::English, false));
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"AGAIN");
         assert_eq!(n3.notice_queue.visible_len(), 2);
         let again = n3.notice_queue.views().pop().unwrap();
@@ -9252,7 +9599,7 @@ mod tests {
         let orphan = dir.path().join(".notes.txt.aifm-rename-1");
         fs::write(&orphan, b"TEMP").unwrap();
         let mut n3 = Needle3Engine::default();
-        assert!(n3.reclaim_rename_orphans(dir.path(), false, false));
+        assert!(n3.reclaim_rename_orphans(dir.path(), Language::English, false));
         let aside = dir.path().join("notes.txt.aifm-orphan-3");
         assert_eq!(fs::read(&aside).unwrap(), b"TEMP");
         assert!(!orphan.exists());
@@ -9279,7 +9626,7 @@ mod tests {
         fs::write(dir.path().join("b.txt"), b"KEEP").unwrap();
         fs::write(dir.path().join(".b.txt.aifm-rename-0"), b"TEMP").unwrap();
         let mut n3 = Needle3Engine::default();
-        assert!(n3.reclaim_rename_orphans(dir.path(), false, false));
+        assert!(n3.reclaim_rename_orphans(dir.path(), Language::English, false));
         assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"HI");
         assert_eq!(fs::read(dir.path().join("b.txt")).unwrap(), b"KEEP");
         assert_eq!(
@@ -9298,7 +9645,7 @@ mod tests {
         fs::write(dir_ko.path().join("b.txt"), b"KEEP").unwrap();
         fs::write(dir_ko.path().join(".b.txt.aifm-rename-0"), b"TEMP").unwrap();
         let mut nko = Needle3Engine::default();
-        assert!(nko.reclaim_rename_orphans(dir_ko.path(), true, false));
+        assert!(nko.reclaim_rename_orphans(dir_ko.path(), Language::Korean, false));
         let status = nko.status_line().unwrap().to_string();
         assert!(status.contains("되돌"), "{status}");
         assert!(status.contains("따로"), "{status}");
@@ -9326,7 +9673,7 @@ mod tests {
         fs::write(&dot, b"DOT").unwrap();
         fs::write(&dotdot, b"DOTDOT").unwrap();
         let mut n3 = Needle3Engine::default();
-        assert!(!n3.reclaim_rename_orphans(dir.path(), false, false));
+        assert!(!n3.reclaim_rename_orphans(dir.path(), Language::English, false));
         assert!(n3.status_line().is_none());
         assert_eq!(fs::read(&dot).unwrap(), b"DOT");
         assert_eq!(fs::read(&dotdot).unwrap(), b"DOTDOT");
@@ -9374,21 +9721,21 @@ mod tests {
             rename_custom_replace: "1999".into(),
             ..Default::default()
         };
-        assert!(n3.add_rename_step(&entries, false));
+        assert!(n3.add_rename_step(&entries, Language::English));
         n3.rename_custom_find.clear();
         n3.rename_custom_replace.clear();
         n3.rename_custom_prefix = "p_".into();
-        assert!(n3.add_rename_step(&entries, false));
+        assert!(n3.add_rename_step(&entries, Language::English));
         n3.rename_custom_prefix.clear();
         n3.rename_custom_find = "notes".into();
         n3.rename_custom_replace = "memo".into();
-        assert!(n3.add_rename_step(&entries, false));
+        assert!(n3.add_rename_step(&entries, Language::English));
         assert_eq!(
             proposal(&n3, "notes_2026.txt").proposed_name,
             "p_memo_1999.txt"
         );
         assert!(n3.begin_rename_step_edit(2));
-        assert!(n3.delete_rename_step(0, &entries, false));
+        assert!(n3.delete_rename_step(0, &entries, Language::English));
         assert_eq!(n3.rename_steps.len(), 2);
         assert_eq!(n3.rename_step_edit, Some(1));
         assert_eq!(n3.rename_steps[0].prefix, "p_");
@@ -9403,7 +9750,7 @@ mod tests {
         assert!(n3.rename_undo_stack.is_empty());
 
         n3.rename_custom_replace = "letter".into();
-        n3.note_rename_bar_changed(&entries, false);
+        n3.note_rename_bar_changed(&entries, Language::English);
         assert_eq!(n3.rename_step_edit, Some(1));
         assert_eq!(n3.rename_steps[0].prefix, "p_");
         assert!(n3.rename_steps[0].replace.is_empty());
@@ -9421,21 +9768,21 @@ mod tests {
             rename_custom_replace: "1999".into(),
             ..Default::default()
         };
-        assert!(later.add_rename_step(&entries2, false));
+        assert!(later.add_rename_step(&entries2, Language::English));
         later.rename_custom_find.clear();
         later.rename_custom_replace.clear();
         later.rename_custom_prefix = "p_".into();
-        assert!(later.add_rename_step(&entries2, false));
+        assert!(later.add_rename_step(&entries2, Language::English));
         later.rename_custom_prefix.clear();
         later.rename_custom_find = "notes".into();
         later.rename_custom_replace = "memo".into();
-        assert!(later.add_rename_step(&entries2, false));
+        assert!(later.add_rename_step(&entries2, Language::English));
         assert!(later.begin_rename_step_edit(0));
-        assert!(later.delete_rename_step(2, &entries2, false));
+        assert!(later.delete_rename_step(2, &entries2, Language::English));
         assert_eq!(later.rename_step_edit, Some(0));
         assert_eq!(later.rename_steps[0].replace, "1999");
         later.rename_custom_replace = "2001".into();
-        later.note_rename_bar_changed(&entries2, false);
+        later.note_rename_bar_changed(&entries2, Language::English);
         assert_eq!(later.rename_steps[0].replace, "2001");
         assert_eq!(later.rename_steps[1].prefix, "p_");
         assert_eq!(
@@ -9445,7 +9792,7 @@ mod tests {
         assert!(dir2.path().join("notes_2026.txt").is_file());
 
         assert!(n3.begin_rename_step_edit(1));
-        assert!(n3.delete_rename_step(1, &entries, false));
+        assert!(n3.delete_rename_step(1, &entries, Language::English));
         assert_eq!(n3.rename_step_edit, None);
         assert_eq!(n3.rename_steps.len(), 1);
         assert_eq!(n3.rename_steps[0].prefix, "p_");
@@ -9526,14 +9873,14 @@ mod tests {
         };
         let other_case = path.parent().unwrap().join("NOTES_2026.TXT");
         n3.rename_session_paths.insert(other_case);
-        n3.generate_rename_plan(&entries, false);
+        n3.generate_rename_plan(&entries, Language::English);
         #[cfg(windows)]
         assert!(proposal(&n3, "notes_2026.txt").prior_step_changed);
         #[cfg(not(windows))]
         assert!(!proposal(&n3, "notes_2026.txt").prior_step_changed);
 
         n3.rename_session_paths.insert(path);
-        n3.generate_rename_plan(&entries, false);
+        n3.generate_rename_plan(&entries, Language::English);
         assert!(proposal(&n3, "notes_2026.txt").prior_step_changed);
         assert_eq!(
             proposal(&n3, "notes_2026.txt").proposed_name,
@@ -9592,7 +9939,7 @@ mod tests {
         };
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        assert_eq!(n3.confirm_rename_apply(false), 1);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 1);
         assert_eq!(fs::read(&a).unwrap(), b"AAA");
         assert!(!dir.path().join("a2.txt").exists());
         assert_eq!(fs::read(dir.path().join("b2.txt")).unwrap(), b"BBB");
@@ -9616,9 +9963,9 @@ mod tests {
         };
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        assert_eq!(n3.confirm_rename_apply(false), 2);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 2);
         fs::write(&a, b"BLOCK").unwrap();
-        assert_eq!(n3.undo_last_rename(false), 1);
+        assert_eq!(n3.undo_last_rename(Language::English), 1);
         assert_eq!(fs::read(&b).unwrap(), b"BBB");
         assert!(!b2.exists());
         assert_eq!(fs::read(&a2).unwrap(), b"AAA");
@@ -9638,7 +9985,7 @@ mod tests {
             "apply stays until it is closed"
         );
         fs::remove_file(&a).unwrap();
-        assert_eq!(n3.undo_last_rename(false), 1);
+        assert_eq!(n3.undo_last_rename(Language::English), 1);
         assert_eq!(fs::read(&a).unwrap(), b"AAA");
         assert!(!a2.exists());
         assert_eq!(fs::read(&b).unwrap(), b"BBB");
@@ -9669,7 +10016,7 @@ mod tests {
         };
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
-        assert_eq!(n3.confirm_rename_apply(false), 1);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 1);
         assert_eq!(fs::read(&done).unwrap(), b"NOTES");
         assert!(!src.exists());
         assert_eq!(fs::read(&occupied).unwrap(), b"KEEP0");
@@ -9715,7 +10062,7 @@ mod tests {
         fs::write(&orphan, b"HELLO").unwrap();
         assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
         assert!(orphan.is_file());
-        assert_eq!(n3.execute_rename_plan(false), 0);
+        assert_eq!(n3.execute_rename_plan(Language::English), 0);
         let apply = n3.status_line().unwrap().to_string();
         assert!(!apply.to_lowercase().contains("aifm"), "{apply}");
         assert!(!n3.notice_queue.front_rendered());
@@ -9756,11 +10103,11 @@ mod tests {
         n3.pin_plan_for_test(1, dir.path());
         n3.arm_rename_apply();
         assert!(n3.status_line().is_none(), "confirm is not a notice");
-        assert_eq!(n3.confirm_rename_apply(false), 1);
+        assert_eq!(n3.confirm_rename_apply(Language::English), 1);
         assert!(!a.exists());
         fs::write(dir.path().join("notes.txt"), b"KEEP").unwrap();
         fs::write(dir.path().join(".notes.txt.aifm-rename-0"), b"TEMP").unwrap();
-        assert_eq!(n3.undo_last_rename(false), 1);
+        assert_eq!(n3.undo_last_rename(Language::English), 1);
         assert_eq!(fs::read(&a).unwrap(), b"AAA");
         assert!(!b.exists());
         assert!(!n3.notice_queue.front_rendered());
@@ -9822,7 +10169,7 @@ mod tests {
             active_tab: 1,
             ..Default::default()
         };
-        assert_eq!(n3.execute_rename_plan(false), 0);
+        assert_eq!(n3.execute_rename_plan(Language::English), 0);
         let ctx = egui::Context::default();
         let heard = crate::ui_kit::heard(&ctx, |ctx| {
             let mut ai = crate::config::AiConfig::default();
@@ -10109,7 +10456,7 @@ mod tests {
         assert_eq!(next.notice_queue.completed_count(), 0);
         assert!(!next.notice_queue.front_rendered());
 
-        assert!(next.reclaim_rename_orphans(dir.path(), false, false));
+        assert!(next.reclaim_rename_orphans(dir.path(), Language::English, false));
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
         assert!(!orphan.exists());
         assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
@@ -10384,7 +10731,7 @@ mod tests {
     #[test]
     fn a_conflict_scan_reports_its_result_before_the_template_line() {
         let mut n3 = Needle3Engine::default();
-        n3.scan_folder_for_conflicts(&[], false);
+        n3.scan_folder_for_conflicts(&[], Language::English);
         let texts = n3.queued_notice_texts();
         assert!(
             texts[0].contains("No duplicate"),
@@ -10404,7 +10751,7 @@ mod tests {
 
     fn load_announced(path: &Path) -> Needle3Engine {
         let mut n3 = Needle3Engine::default();
-        n3.set_notice_language(true);
+        n3.set_notice_language(crate::config::Language::Korean);
         n3.set_notice_path(Some(path.to_path_buf()));
         assert!(
             n3.load_notice_file(&NoticeHide::default()).is_none(),
@@ -11001,7 +11348,7 @@ mod tests {
         engine.postpone_screen = true;
         engine.plant_classify_answer(window_id, "FromAi", "AI-NOTE");
         let mut cfg = crate::config::AiConfig::default();
-        engine.poll_organize_classify(&mut cfg, true);
+        engine.poll_organize_classify(&mut cfg, Language::Korean);
         assert!(
             engine.held_classify.is_some(),
             "the answer was not held for the open window"
@@ -11069,7 +11416,7 @@ mod tests {
             "execute stayed enabled while the answer was held"
         );
 
-        assert_eq!(engine.execute_organize_plan(true), 0);
+        assert_eq!(engine.execute_organize_plan(Language::Korean), 0);
         assert!(
             src.is_file(),
             "execute moved the file before the AI folder was applied"
@@ -11087,7 +11434,7 @@ mod tests {
         );
 
         let (dir, entries) = folder(&["b.txt", "c.txt"]);
-        engine.generate_organize_plan(dir.path(), &entries, true);
+        engine.generate_organize_plan(dir.path(), &entries, Language::Korean);
         assert_eq!(
             engine
                 .organize_proposals
@@ -11100,7 +11447,7 @@ mod tests {
         assert!(engine.organize_classifying());
         assert!(engine.held_classify.is_some());
 
-        engine.flush_held_results(&egui::Context::default(), &[], true);
+        engine.flush_held_results(&egui::Context::default(), &[], Language::Korean);
         assert_eq!(engine.organize_proposals[0].file_name, "a.txt");
         assert_eq!(engine.organize_proposals[0].target_subfolder, "FromAi");
         assert_eq!(
@@ -11123,7 +11470,7 @@ mod tests {
         let held = engine.held_classify.take().expect("held");
         assert_eq!(held.out.guesses[0].folder, "FromAi");
         let (dir, entries) = folder(&["b.txt"]);
-        engine.generate_organize_plan(dir.path(), &entries, true);
+        engine.generate_organize_plan(dir.path(), &entries, Language::Korean);
         assert_eq!(
             engine.organize_proposals.len(),
             held.out.guesses.len(),
@@ -11133,7 +11480,7 @@ mod tests {
         assert_ne!(engine.organize_proposals[0].target_subfolder, "FromAi");
         let before = plan_rows(&engine);
         engine.held_classify = Some(held);
-        engine.flush_held_results(&egui::Context::default(), &[], true);
+        engine.flush_held_results(&egui::Context::default(), &[], Language::Korean);
         assert_eq!(
             plan_rows(&engine),
             before,
@@ -11158,7 +11505,7 @@ mod tests {
             .push(engine.organize_proposals[0].clone());
         engine.organize_proposals[1].file_name = "extra.txt".into();
         assert_ne!(engine.organize_proposals.len(), guesses);
-        engine.flush_held_results(&egui::Context::default(), &[], true);
+        engine.flush_held_results(&egui::Context::default(), &[], Language::Korean);
         assert_eq!(
             plan_rows(&engine)[0],
             before_first,
@@ -11180,7 +11527,7 @@ mod tests {
         let mut engine = hold_planted_answer(4);
         let ctx = egui::Context::default();
         assert!(!ctx.has_requested_repaint());
-        engine.flush_held_results(&ctx, &[], true);
+        engine.flush_held_results(&ctx, &[], Language::Korean);
         assert_eq!(engine.organize_proposals[0].target_subfolder, "FromAi");
         assert!(
             ctx.has_requested_repaint(),
@@ -11197,7 +11544,7 @@ mod tests {
             .organize_proposals
             .push(engine.organize_proposals[0].clone());
         let ctx = egui::Context::default();
-        engine.flush_held_results(&ctx, &[], true);
+        engine.flush_held_results(&ctx, &[], Language::Korean);
         assert_eq!(engine.organize_proposals[0].target_subfolder, "Rules");
         assert!(
             !ctx.has_requested_repaint(),
@@ -11212,7 +11559,7 @@ mod tests {
         let mut engine = hold_planted_answer(4);
         engine.set_open_windows(&[0]);
         let ctx = egui::Context::default();
-        engine.flush_held_results(&ctx, &[], true);
+        engine.flush_held_results(&ctx, &[], Language::Korean);
         assert_eq!(engine.organize_proposals[0].target_subfolder, "Rules");
         assert_eq!(engine.organize_note, None);
         assert!(
@@ -11227,7 +11574,7 @@ mod tests {
         let mut engine = hold_planted_answer(4);
         let held = engine.held_classify.take().expect("held");
         let (dir, entries) = folder(&["b.txt"]);
-        engine.generate_organize_plan(dir.path(), &entries, true);
+        engine.generate_organize_plan(dir.path(), &entries, Language::Korean);
         assert_eq!(
             engine.organize_proposals.len(),
             held.out.guesses.len(),
@@ -11237,7 +11584,7 @@ mod tests {
         let before = plan_rows(&engine);
         engine.held_classify = Some(held);
         let ctx = egui::Context::default();
-        engine.flush_held_results(&ctx, &[], true);
+        engine.flush_held_results(&ctx, &[], Language::Korean);
         assert_eq!(
             plan_rows(&engine),
             before,
@@ -11258,7 +11605,7 @@ mod tests {
         engine.plant_image_name(window_id, path.clone(), "Cat");
         let ctx = egui::Context::default();
         let cfg = crate::config::AiConfig::default();
-        engine.drive_image_names(&ctx, &[], &cfg, true);
+        engine.drive_image_names(&ctx, &[], &cfg, Language::Korean);
         assert!(
             engine.held_images.is_some(),
             "the image answer was not held"
@@ -11275,7 +11622,7 @@ mod tests {
         let (mut engine, path) = hold_planted_image(4);
         let ctx = egui::Context::default();
         assert!(!ctx.has_requested_repaint());
-        engine.flush_held_results(&ctx, &[], true);
+        engine.flush_held_results(&ctx, &[], Language::Korean);
         assert_eq!(engine.image_name(&path), Some("Cat"));
         assert!(
             ctx.has_requested_repaint(),
@@ -11290,7 +11637,7 @@ mod tests {
         let (mut engine, path) = hold_planted_image(4);
         engine.set_open_windows(&[0]);
         let ctx = egui::Context::default();
-        engine.flush_held_results(&ctx, &[], true);
+        engine.flush_held_results(&ctx, &[], Language::Korean);
         assert_eq!(engine.image_name(&path), None);
         assert!(
             !ctx.has_requested_repaint(),
@@ -11304,7 +11651,7 @@ mod tests {
         is_move: bool,
         decision: ConflictDecision,
     ) -> ConflictItemAnalysis {
-        let mut item = Needle3Engine::analyze_conflict(src, dst, is_move, true);
+        let mut item = Needle3Engine::analyze_conflict(src, dst, is_move, Language::Korean);
         item.chosen_decision = decision;
         item
     }
@@ -11411,7 +11758,7 @@ mod tests {
         fs::create_dir(tmp.path().join("dest")).unwrap();
         fs::write(&src, b"newer-bytes").unwrap();
         fs::write(&dst, b"old").unwrap();
-        let item = Needle3Engine::analyze_conflict(&src, &dst, true, true);
+        let item = Needle3Engine::analyze_conflict(&src, &dst, true, Language::Korean);
         assert_eq!(item.file_name, "note.txt");
         assert_eq!(item.source_size, b"newer-bytes".len() as u64);
         assert_eq!(item.dest_size, b"old".len() as u64);

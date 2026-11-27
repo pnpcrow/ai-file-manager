@@ -829,12 +829,15 @@ struct AiUiFlight {
 }
 
 /// The notice a secondary window shows while a dialog is open in the main window.
-fn handoff_notice(is_ko: bool) -> &'static str {
-    if is_ko {
-        "메인 창에서 확인하세요 (Esc: 취소)"
-    } else {
-        "Confirm in the main window (Esc: cancel)"
-    }
+fn handoff_notice(lang: Language) -> &'static str {
+    I18n::new(lang).pick([
+        "메인 창에서 확인하세요 (Esc: 취소)",
+        "Confirm in the main window (Esc: cancel)",
+        "メインウィンドウで確認してください (Esc: キャンセル)",
+        "请在主窗口中确认 (Esc: 取消)",
+        "Confirme en la ventana principal (Esc: cancelar)",
+        "Im Hauptfenster bestätigen (Esc: Abbrechen)",
+    ])
 }
 
 impl AiCommanderApp {
@@ -846,7 +849,7 @@ impl AiCommanderApp {
     pub fn with_config(initial_dir: PathBuf, mut config: AppConfig) -> Self {
         let mut needle3 = Needle3Engine::default();
         needle3.set_notice_path(config.notice_queue_path());
-        needle3.set_notice_language(config.language == Language::Korean);
+        needle3.set_notice_language(config.language);
         if let Some(aside) = needle3.load_notice_file(&config.layout.notice_hide) {
             config.notices_corrupt = Some(aside);
         }
@@ -858,11 +861,10 @@ impl AiCommanderApp {
         // line also shows them until something else replaces that line. The
         // queue keeps them until the user closes them, including when the
         // organize window has not been opened yet.
-        let is_ko = config.language == Language::Korean;
-        if let Some(text) = config.notices_file_notice(is_ko) {
+        if let Some(text) = config.notices_file_notice(config.language) {
             needle3.announce_persisted_issue("store:corrupt", text);
         }
-        if let Some(text) = config.notices_unreadable_notice(is_ko) {
+        if let Some(text) = config.notices_unreadable_notice(config.language) {
             needle3.announce_persisted_issue("store:unreadable", text);
         }
         if let Some(text) = needle3.backup_failure_notice() {
@@ -878,7 +880,7 @@ impl AiCommanderApp {
                 reason
             ),
             None => config
-                .startup_notice(config.language == Language::Korean)
+                .startup_notice(config.language)
                 .unwrap_or_default(),
         };
         let legacy_key_prompt_open = config.ai.needs_legacy_key_decision();
@@ -1051,8 +1053,7 @@ impl AiCommanderApp {
     }
 
     fn open_documents(&mut self, batch: crate::open_documents::Batch) {
-        let is_ko = self.config.language == Language::Korean;
-        if let Some(notice) = batch.notice(is_ko) {
+        if let Some(notice) = batch.notice(self.config.language) {
             self.status_text = notice;
         }
         if batch.reopen {
@@ -1302,9 +1303,8 @@ impl AiCommanderApp {
             .filter(|win| win.open)
             .map(|win| win.window_id)
             .collect();
-        let is_ko = self.config.language == Language::Korean;
         self.needle3
-            .drop_transfer_conflicts_for_closed_windows(&open, is_ko);
+            .drop_transfer_conflicts_for_closed_windows(&open, self.config.language);
     }
 
     pub fn active_dir(&self, win_idx: usize) -> PathBuf {
@@ -1929,7 +1929,6 @@ impl AiCommanderApp {
         opener: Option<usize>,
         force_conflict: bool,
     ) -> file_clipboard::TransferCounts {
-        let is_ko = self.config.language == Language::Korean;
         let plan = file_clipboard::paste_plan(&sources, &dst_dir);
         let mut conflicts = Vec::new();
         let mut completed = 0usize;
@@ -1950,7 +1949,7 @@ impl AiCommanderApp {
                     &job.source,
                     &job.dest,
                     is_move,
-                    is_ko,
+                    self.config.language,
                 ));
             } else {
                 let res = if is_move {
@@ -2403,12 +2402,11 @@ impl AiCommanderApp {
             self.undo_trash();
             return;
         }
-        let is_ko = self.config.language == Language::Korean;
         let i18n = I18n::new(self.config.language);
         let restored = if organize == Some(newest) {
-            self.needle3.undo_last_organize(is_ko)
+            self.needle3.undo_last_organize(self.config.language)
         } else {
-            self.needle3.undo_last_rename(is_ko)
+            self.needle3.undo_last_rename(self.config.language)
         };
         let failed = self.needle3.last_undo_failures;
         self.status_text = if failed == 0 {
@@ -2805,12 +2803,16 @@ impl AiCommanderApp {
         let mut asked_move = false;
         let mut pane_right_after_keys: Option<usize> = None;
         let mut trigger_mkdir = false;
+        let mut trigger_new_file = false;
         let mut trigger_new_tab = false;
         let mut trigger_new_win = false;
         let mut trigger_toggle_preview = false;
         let mut trigger_open_preview = false;
         let mut trigger_edit_preview = false;
         let mut trigger_row_menu = false;
+        let mut trigger_refresh = false;
+        let mut trigger_search = false;
+        let mut trigger_pack = false;
 
         // One Space, Delete, F8, or Ctrl+Z for the whole frame. Embedded windows
         // share this input, so a later window must not act on the same press.
@@ -2844,8 +2846,25 @@ impl AiCommanderApp {
             if i.key_pressed(egui::Key::F3) {
                 trigger_open_preview = true;
             }
-            if i.key_pressed(egui::Key::F4) {
-                trigger_edit_preview = true;
+            // Plain F4 edits. Shift+F4 is the new-file command on the menu.
+            // `key_pressed` is true for both, so Shift has to be split here.
+            let plain_key =
+                !i.modifiers.shift && !i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command;
+            let alt_only =
+                i.modifiers.alt && !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.command;
+            if i.key_pressed(egui::Key::F2) && plain_key {
+                trigger_refresh = true;
+            }
+            if i.key_pressed(egui::Key::F4)
+                && !i.modifiers.alt
+                && !i.modifiers.ctrl
+                && !i.modifiers.command
+            {
+                if i.modifiers.shift {
+                    trigger_new_file = true;
+                } else {
+                    trigger_edit_preview = true;
+                }
             }
             // Shift+F10 opens the shortcut menu for the selected item, or the
             // folder background menu when nothing is selected. Plain F10 does
@@ -2881,8 +2900,16 @@ impl AiCommanderApp {
                     _ => {}
                 }
             }
-            if i.key_pressed(egui::Key::F7) {
+            // Plain F7 makes a folder. Alt+F7 is the search command. Alt+F5
+            // packs, and `pane_action` already leaves Alt+F5 alone.
+            if i.key_pressed(egui::Key::F7) && plain_key {
                 trigger_mkdir = true;
+            }
+            if i.key_pressed(egui::Key::F7) && alt_only {
+                trigger_search = true;
+            }
+            if i.key_pressed(egui::Key::F5) && alt_only {
+                trigger_pack = true;
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::T) {
                 trigger_new_tab = true;
@@ -2947,11 +2974,25 @@ impl AiCommanderApp {
                 } else if i.key_pressed(egui::Key::Backspace) {
                     tab.go_up(show_hidden);
                 } else if i.key_pressed(egui::Key::ArrowLeft) {
-                    if !single {
+                    // Alt+Left is Back on the navigation button. Plain Left
+                    // still switches panes.
+                    if i.modifiers.alt
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.shift
+                        && !i.modifiers.command
+                    {
+                        tab.go_back(show_hidden);
+                    } else if !single && !i.modifiers.alt {
                         win.active_pane = 0;
                     }
                 } else if i.key_pressed(egui::Key::ArrowRight) {
-                    if !single {
+                    if i.modifiers.alt
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.shift
+                        && !i.modifiers.command
+                    {
+                        tab.go_forward(show_hidden);
+                    } else if !single && !i.modifiers.alt {
                         win.active_pane = 1;
                     }
                 } else if i.key_pressed(egui::Key::Tab) && !i.modifiers.ctrl {
@@ -3031,6 +3072,18 @@ impl AiCommanderApp {
                 folder_name: "New_Folder".to_string(),
             };
         }
+        if trigger_new_file {
+            self.execute_toolbar_action(ToolbarActionKind::NewFile, ctx, win_idx);
+        }
+        if trigger_refresh {
+            self.window_mgr.refresh_all_windows(show_hidden);
+        }
+        if trigger_search {
+            self.execute_toolbar_action(ToolbarActionKind::SearchFiles, ctx, win_idx);
+        }
+        if trigger_pack {
+            self.execute_toolbar_action(ToolbarActionKind::PackZip, ctx, win_idx);
+        }
         if trigger_permanent {
             if let Some(win) = self.window_mgr.windows.get(win_idx) {
                 let targets = win.active_pane().active_tab().actionable_paths();
@@ -3097,12 +3150,12 @@ impl AiCommanderApp {
         let open = self.open_ids_for_ai(ctx);
         self.large_ai.set_open_windows(&open);
         self.needle3.set_open_windows(&open);
-        let is_ko = self.config.language == Language::Korean;
-        self.needle3.flush_held_results(ctx, entries, is_ko);
-        self.large_ai.poll(&self.config.ai, is_ko);
+        self.needle3
+            .flush_held_results(ctx, entries, self.config.language);
+        self.large_ai.poll(&self.config.ai, self.config.language);
         // A plan and a script can both be finished already. One call takes one.
         let mut finished = false;
-        while self.large_ai.poll_execution(is_ko) {
+        while self.large_ai.poll_execution(self.config.language) {
             finished = true;
         }
         if finished {
@@ -3150,7 +3203,6 @@ impl AiCommanderApp {
         ctx: &egui::Context,
         win_idx: usize,
     ) {
-        let is_ko = self.config.language == Language::Korean;
         let show_hidden = self.config.layout.show_hidden_files;
         if let Some(id) = self.window_mgr.windows.get(win_idx).map(|w| w.window_id) {
             self.needle3.set_origin(id);
@@ -3274,7 +3326,8 @@ impl AiCommanderApp {
                         .active_tab()
                         .entries
                         .clone();
-                    self.needle3.generate_organize_plan(&dir, &entries, is_ko);
+                    self.needle3
+                        .generate_organize_plan(&dir, &entries, self.config.language);
                     self.needle3.open_modal = true;
                     self.needle3.active_tab = 0;
                 }
@@ -3286,7 +3339,8 @@ impl AiCommanderApp {
                     .active_tab()
                     .entries
                     .clone();
-                self.needle3.generate_rename_plan(&entries, is_ko);
+                self.needle3
+                    .generate_rename_plan(&entries, self.config.language);
                 self.needle3.open_modal = true;
                 self.needle3.active_tab = 1;
             }
@@ -3493,17 +3547,7 @@ impl AiCommanderApp {
                                 ui.close_menu();
                             }
                             ui.separator();
-                            if ui
-                                .button(i18n.pick([
-                                    "새로고침 (F2)",
-                                    "Refresh All (F2)",
-                                    "すべて更新 (F2)",
-                                    "全部刷新 (F2)",
-                                    "Actualizar todo (F2)",
-                                    "Alles aktualisieren (F2)",
-                                ]))
-                                .clicked()
-                            {
+                            if ui.button(i18n.menu_refresh_all()).clicked() {
                                 self.window_mgr.refresh_all_windows(show_hidden);
                                 ui.close_menu();
                             }
@@ -4474,10 +4518,9 @@ impl AiCommanderApp {
                         .truncate(),
                     );
                 }
-                let is_ko = self.config.language == Language::Korean;
                 let (tone, runtime, passing) = crate::ai_runtime::runtime_status_line(
                     self.needle3.runtime.layout.as_ref(),
-                    is_ko,
+                    self.config.language,
                 );
                 if passing {
                     ctx.request_repaint_after(std::time::Duration::from_millis(500));
@@ -4903,11 +4946,14 @@ impl AiCommanderApp {
         let palette = crate::ui_kit::Palette::of(ui);
         let commander = self.config.layout.pane_orientation != PaneOrientation::SinglePane;
         let i18n = I18n::new(self.config.language);
-        let is_ko = self.config.language == Language::Korean;
         let show_hidden = self.config.layout.show_hidden_files;
         self.show_link_copy_note(win_idx, pane_idx, &i18n);
 
         let mut deferred_actions: Vec<DeferredPaneAction> = Vec::new();
+        // The refresh button shows F2. F2 and the File menu re-read every
+        // window, so the click has to do that too. `tab` is borrowed for the
+        // whole frame, so the call waits until the frame returns.
+        let mut refresh_every_window = false;
         let total_windows = self.window_mgr.windows.len();
         let window_titles: Vec<(usize, String)> = self
             .window_mgr
@@ -4957,11 +5003,14 @@ impl AiCommanderApp {
                             ui,
                             VectorIcon::DriveDisk,
                             &label,
-                            if is_ko {
-                                "드라이브로 이동"
-                            } else {
-                                "Switch to drive"
-                            },
+                            i18n.pick([
+                                "드라이브로 이동",
+                                "Switch to drive",
+                                "ドライブに移動",
+                                "切换到驱动器",
+                                "Cambiar a la unidad",
+                                "Zum Laufwerk wechseln",
+                            ]),
                             "",
                             true,
                             borderless,
@@ -5115,7 +5164,14 @@ impl AiCommanderApp {
                 if explorer_action_button(
                     ui,
                     VectorIcon::Plus,
-                    if is_ko { "새 탭" } else { "New Tab" },
+                    i18n.pick([
+                        "새 탭",
+                        "New Tab",
+                        "新しいタブ",
+                        "新建标签页",
+                        "Nueva pestaña",
+                        "Neuer Tab",
+                    ]),
                     i18n.menu_new_tab(),
                     "Ctrl+T",
                     show_labels,
@@ -5181,12 +5237,15 @@ impl AiCommanderApp {
                 if explorer_action_button(
                     ui,
                     VectorIcon::Back,
-                    if is_ko { "뒤로" } else { "Back" },
-                    if is_ko {
-                        "이전 폴더로 이동"
-                    } else {
-                        "Go back to previous directory"
-                    },
+                    i18n.pick(["뒤로", "Back", "戻る", "后退", "Atrás", "Zurück"]),
+                    i18n.pick([
+                        "이전 폴더로 이동",
+                        "Go back to previous directory",
+                        "前のフォルダーに戻る",
+                        "返回上一个文件夹",
+                        "Volver a la carpeta anterior",
+                        "Zum vorherigen Ordner",
+                    ]),
                     "Alt+Left",
                     show_labels,
                     borderless,
@@ -5200,12 +5259,15 @@ impl AiCommanderApp {
                 if explorer_action_button(
                     ui,
                     VectorIcon::Forward,
-                    if is_ko { "앞으로" } else { "Forward" },
-                    if is_ko {
-                        "다음 폴더로 이동"
-                    } else {
-                        "Go forward to next directory"
-                    },
+                    i18n.pick(["앞으로", "Forward", "進む", "前进", "Adelante", "Vor"]),
+                    i18n.pick([
+                        "다음 폴더로 이동",
+                        "Go forward to next directory",
+                        "次のフォルダーに進む",
+                        "前往下一个文件夹",
+                        "Ir a la carpeta siguiente",
+                        "Zum nächsten Ordner",
+                    ]),
                     "Alt+Right",
                     show_labels,
                     borderless,
@@ -5219,12 +5281,15 @@ impl AiCommanderApp {
                 if explorer_action_button(
                     ui,
                     VectorIcon::UpDir,
-                    if is_ko { "상위" } else { "Up" },
-                    if is_ko {
-                        "상위 폴더로 이동"
-                    } else {
-                        "Go to parent directory"
-                    },
+                    i18n.pick(["상위", "Up", "上位", "上级", "Subir", "Hoch"]),
+                    i18n.pick([
+                        "상위 폴더로 이동",
+                        "Go to parent directory",
+                        "親フォルダーに移動",
+                        "转到上级文件夹",
+                        "Ir a la carpeta superior",
+                        "Zum übergeordneten Ordner",
+                    ]),
                     "Backspace",
                     show_labels,
                     borderless,
@@ -5238,13 +5303,23 @@ impl AiCommanderApp {
                 if explorer_action_button(
                     ui,
                     VectorIcon::Refresh,
-                    if is_ko { "새로고침" } else { "Refresh" },
-                    if is_ko {
-                        "폴더 목록 새로고침"
-                    } else {
-                        "Refresh folder contents"
-                    },
-                    "",
+                    i18n.pick([
+                        "새로고침",
+                        "Refresh",
+                        "更新",
+                        "刷新",
+                        "Actualizar",
+                        "Aktualisieren",
+                    ]),
+                    i18n.pick([
+                        "폴더 목록 새로고침",
+                        "Refresh folder contents",
+                        "フォルダーの一覧を更新",
+                        "刷新文件夹列表",
+                        "Actualizar el contenido de la carpeta",
+                        "Ordnerinhalt aktualisieren",
+                    ]),
+                    "F2",
                     show_labels,
                     borderless,
                     None,
@@ -5252,7 +5327,7 @@ impl AiCommanderApp {
                 )
                 .clicked()
                 {
-                    tab.refresh(show_hidden);
+                    refresh_every_window = true;
                 }
                 // The path shows as clickable folders; clicking beside them (or
                 // turning breadcrumbs off) gives a field to type a path.
@@ -5657,7 +5732,7 @@ impl AiCommanderApp {
                                         selection_has_folder,
                                     ) {
                                         if let Some(edit_res) =
-                                            render_image_context_menu(ui, &entry.path, &i18n, is_ko)
+                                            render_image_context_menu(ui, &entry.path, &i18n)
                                         {
                                             match edit_res {
                                                 Ok(out_path) => {
@@ -6027,6 +6102,10 @@ impl AiCommanderApp {
             }
         });
 
+        if refresh_every_window {
+            self.window_mgr.refresh_all_windows(show_hidden);
+        }
+
         // Process Deferred Actions
         for act in deferred_actions {
             match act {
@@ -6170,34 +6249,43 @@ impl AiCommanderApp {
         if !self.legacy_key_prompt_open {
             return;
         }
-        let is_ko = self.config.language == Language::Korean;
+        let i18n = I18n::new(self.config.language);
         let mut choice = None;
-        egui::Window::new(if is_ko {
-            "🔑 API 키 저장"
-        } else {
-            "🔑 API key storage"
-        })
+        egui::Window::new(i18n.pick([
+            "🔑 API 키 저장",
+            "🔑 API key storage",
+            "🔑 API キーの保存",
+            "🔑 API 密钥存储",
+            "🔑 Guardar la clave de API",
+            "🔑 API-Schlüssel speichern",
+        ]))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            if let Some(notice) = self.config.ai.key_notice(is_ko) {
+            if let Some(notice) = self.config.ai.key_notice(i18n.lang) {
                 ui.label(notice);
             }
             ui.horizontal(|ui| {
-                let this_run = if is_ko {
-                    "이번 실행만 쓰고 파일에서 지우기(권장)"
-                } else {
-                    "Use it this run only and remove it from the file (recommended)"
-                };
+                let this_run = i18n.pick([
+                    "이번 실행만 쓰고 파일에서 지우기(권장)",
+                    "Use it this run only and remove it from the file (recommended)",
+                    "この実行だけで使い、ファイルからは削除する（推奨）",
+                    "仅本次运行使用，并从文件中删除（推荐）",
+                    "Usarla solo en esta ejecución y quitarla del archivo (recomendado)",
+                    "Nur für diesen Start verwenden und aus der Datei entfernen (empfohlen)",
+                ]);
                 if ui.button(this_run).clicked() {
                     choice = Some(LegacyKeyChoice::ThisRunOnly);
                 }
-                let later = if is_ko {
-                    "나중에(파일에 그대로 두고 경고 계속 표시)"
-                } else {
-                    "Later (keep it in the file and keep warning)"
-                };
+                let later = i18n.pick([
+                    "나중에(파일에 그대로 두고 경고 계속 표시)",
+                    "Later (keep it in the file and keep warning)",
+                    "後で（ファイルに残し、警告も出し続ける）",
+                    "稍后（留在文件中并继续警告）",
+                    "Más tarde (dejarla en el archivo y seguir avisando)",
+                    "Später (in der Datei lassen und weiter warnen)",
+                ]);
                 if ui.button(later).clicked() {
                     choice = Some(LegacyKeyChoice::Later);
                 }
@@ -6208,7 +6296,7 @@ impl AiCommanderApp {
             self.legacy_key_prompt_open = false;
             if let Err(e) = self.config.save() {
                 self.status_text = format!("⚠ {}", e);
-            } else if let Some(notice) = self.config.ai.key_notice(is_ko) {
+            } else if let Some(notice) = self.config.ai.key_notice(i18n.lang) {
                 self.status_text = notice;
             }
         }
@@ -7169,7 +7257,6 @@ impl AiCommanderApp {
         let window_id = self.window_mgr.windows[win_idx].window_id;
         let active_dir = self.active_dir(win_idx);
         let i18n = I18n::new(self.config.language);
-        let is_ko = self.config.language == Language::Korean;
         let mut height = self.dock_height(win_idx);
         let mut hide = false;
         match self.config.layout.tty_position {
@@ -7180,7 +7267,7 @@ impl AiCommanderApp {
                         crate::ui_kit::inert_behind_modal(ui, inert);
                         let mgr = self.terminal_mut(win_idx);
                         mgr.window_id = window_id;
-                        mgr.render_ui(ui, &active_dir, &mut height, true, &i18n, is_ko);
+                        mgr.render_ui(ui, &active_dir, &mut height, true, &i18n);
                     });
             }
             DockPosition::Top => {
@@ -7190,7 +7277,7 @@ impl AiCommanderApp {
                         crate::ui_kit::inert_behind_modal(ui, inert);
                         let mgr = self.terminal_mut(win_idx);
                         mgr.window_id = window_id;
-                        mgr.render_ui(ui, &active_dir, &mut height, true, &i18n, is_ko);
+                        mgr.render_ui(ui, &active_dir, &mut height, true, &i18n);
                     });
             }
             DockPosition::Floating => {
@@ -7206,7 +7293,7 @@ impl AiCommanderApp {
                     .show(ctx, |ui| {
                         let mgr = self.terminal_mut(win_idx);
                         mgr.window_id = window_id;
-                        mgr.render_ui(ui, &active_dir, &mut height, false, &i18n, is_ko);
+                        mgr.render_ui(ui, &active_dir, &mut height, false, &i18n);
                     });
                 if !open {
                     hide = true;
@@ -7346,7 +7433,6 @@ impl AiCommanderApp {
             let border_color = ThemeEngine::to_color32(self.config.theme.border);
             let window_id = self.window_mgr.windows[win_idx].window_id;
             let focus = self.focus_window == Some(window_id);
-            let is_ko = self.config.language == Language::Korean;
             // The root already wrote its own delay. This viewport's begin_pass
             // copies whatever is current, so the child gets its own value here.
             self.sync_touch_menu_delay_for(ctx, vp_id);
@@ -7407,7 +7493,10 @@ impl AiCommanderApp {
                         .interactable(false)
                         .show(ctx, |ui| {
                             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                ui.label(egui::RichText::new(handoff_notice(is_ko)).strong());
+                                ui.label(
+                                    egui::RichText::new(handoff_notice(self.config.language))
+                                        .strong(),
+                                );
                             });
                         });
                 }
@@ -8684,8 +8773,7 @@ impl AiCommanderApp {
         let inert = self.modal_open();
         let root_id = self.window_mgr.windows[0].window_id;
         if let Some(why) = &self.emergency {
-            let text =
-                crate::ai_runtime::emergency_message(why, self.config.language == Language::Korean);
+            let text = crate::ai_runtime::emergency_message(why, self.config.language);
             egui::TopBottomPanel::top(chrome_id("emergency_banner", root_id)).show(ctx, |ui| {
                 ui.colored_label(crate::ui_kit::Palette::of(ui).warning, text);
             });
@@ -8718,12 +8806,13 @@ impl AiCommanderApp {
         // (only while an AI task is open) and the preview of the selected file.
         self.render_side_panels(ctx, 0, inert);
 
+        let lang = self.config.language;
         self.ai_settings.render(
             ctx,
             &mut self.config,
             &self.large_ai.health,
             &mut self.needle3.runtime,
-            is_ko,
+            lang,
             inert,
         );
         if let Some(notice) = self.ai_settings.notice.take() {
@@ -9548,6 +9637,118 @@ mod shortcut_guard_tests {
         assert!(file.exists());
     }
 
+    fn alt() -> egui::Modifiers {
+        egui::Modifiers {
+            alt: true,
+            ctrl: false,
+            shift: false,
+            mac_cmd: false,
+            command: false,
+        }
+    }
+
+    fn shift() -> egui::Modifiers {
+        egui::Modifiers {
+            alt: false,
+            ctrl: false,
+            shift: true,
+            mac_cmd: false,
+            command: false,
+        }
+    }
+
+    /// Shift+F4 opens the new-file dialog. Plain F4 still edits.
+    #[test]
+    fn shift_f4_opens_a_new_file_and_plain_f4_still_edits() {
+        let (_tmp, _file, mut app) = app_with_a_selected_file();
+        press_mods(&mut app, egui::Key::F4, shift());
+        assert!(
+            matches!(app.modal, ModalDialog::CreateFile { .. }),
+            "Shift+F4 did not open a new file"
+        );
+        app.modal = ModalDialog::None;
+        press(&mut app, &[egui::Key::F4]);
+        assert!(app.preview.open, "plain F4 no longer edits the selection");
+        assert!(
+            !matches!(app.modal, ModalDialog::CreateFile { .. }),
+            "plain F4 opened a new file"
+        );
+    }
+
+    /// F2 re-reads the folder. A file written after the listing is shown.
+    #[test]
+    fn f2_refreshes_the_folder() {
+        let (_tmp, file, mut app) = app_with_a_selected_file();
+        let extra = file.parent().unwrap().join("d.txt");
+        std::fs::write(&extra, "d").unwrap();
+        press(&mut app, &[egui::Key::F2]);
+        let names: Vec<_> = app.window_mgr.windows[0]
+            .active_pane()
+            .active_tab()
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"d.txt"),
+            "F2 left the new file out: {names:?}"
+        );
+    }
+
+    /// Alt+F7 opens search. Alt+F5 packs the selection. Neither is a plain F key.
+    #[test]
+    fn alt_f7_searches_and_alt_f5_packs() {
+        let (tmp, _file, mut app) = app_with_a_selected_file();
+        press_mods(&mut app, egui::Key::F7, alt());
+        assert!(
+            matches!(app.modal, ModalDialog::FileSearchModal { .. }),
+            "Alt+F7 did not open search"
+        );
+        assert!(
+            !matches!(app.modal, ModalDialog::CreateFolder { .. }),
+            "Alt+F7 also created a folder"
+        );
+        app.modal = ModalDialog::None;
+        press_mods(&mut app, egui::Key::F5, alt());
+        let zip = std::fs::read_dir(tmp.path().join("files"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "zip"));
+        assert!(zip, "Alt+F5 did not pack a zip");
+        let copied = crate::file_clipboard::files()
+            .ok()
+            .flatten()
+            .is_some_and(|clip| !clip.paths.is_empty());
+        assert!(!copied, "Alt+F5 copied onto the clipboard");
+    }
+
+    /// Alt+Left goes back in the active pane. It does not switch panes.
+    #[test]
+    fn alt_left_goes_back_and_does_not_switch_panes() {
+        let (_tmp, _file, mut app) = app_with_a_selected_file();
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        app.window_mgr.windows[0].active_pane = 1;
+        let before = app.window_mgr.windows[0].panes[1]
+            .active_tab()
+            .current_dir
+            .clone();
+        let child = before.join("sub");
+        std::fs::create_dir(&child).unwrap();
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(child, false);
+        press_mods(&mut app, egui::Key::ArrowLeft, alt());
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane, 1,
+            "Alt+Left switched panes"
+        );
+        assert_eq!(
+            app.window_mgr.windows[0].panes[1].active_tab().current_dir,
+            before,
+            "Alt+Left did not go back"
+        );
+    }
+
     #[test]
     fn f8_does_nothing_while_the_remove_files_dialog_is_open() {
         let (_tmp, _file, mut app) = app_with_a_selected_file();
@@ -10348,7 +10549,7 @@ mod legacy_key_prompt_tests {
 #[cfg(test)]
 mod dialog_handoff_tests {
     use super::{AiCommanderApp, ModalDialog, HANDOFF_FOCUS_TIMEOUT};
-    use crate::config::AppConfig;
+    use crate::config::{AppConfig, Language};
     use eframe::egui::{self, ViewportCommand};
     use std::path::PathBuf;
 
@@ -10507,8 +10708,13 @@ mod dialog_handoff_tests {
         frame(&mut app, &ctx, &[], false);
         assert!(ctx.memory(|m| m.area_rect(notice)).is_some());
         assert_eq!(
-            super::handoff_notice(true),
+            super::handoff_notice(Language::Korean),
             "메인 창에서 확인하세요 (Esc: 취소)"
+        );
+        assert_ne!(
+            super::handoff_notice(Language::Japanese),
+            super::handoff_notice(Language::English),
+            "the handoff notice was left in English"
         );
     }
 
@@ -11906,14 +12112,15 @@ mod quick_look_cursor_tests {
         assert_eq!(app.preview.current_path, shown);
     }
 
-    /// The close test joins its viewport thread. This frame is the check
-    /// that the renderer did not stay on this thread. Removing
-    /// `thread::spawn` inside the close test installs the renderer here,
-    /// and this frame then closes the preview.
+    /// The close test joins its viewport thread and then runs the frame
+    /// that checks this thread. Removing `thread::spawn` inside the close
+    /// test installs the renderer here, and that frame closes the preview.
+    /// This test does not run that frame a second time.
     #[test]
     fn the_next_frame_does_not_inherit_a_viewport_renderer() {
+        // The close test already runs the frame that checks this thread.
+        // Calling that frame again here repeated the same check.
         a_quick_look_viewport_close_request_closes_it();
-        a_frame_with_no_renderer_leaves_quick_look_open();
     }
 
     /// `embed_viewports` is off and this thread installs no renderer. A
@@ -14004,6 +14211,50 @@ mod range_selection_tests {
             .iter()
             .map(|entry| entry.name.clone())
             .collect()
+    }
+
+    /// The toolbar button shows F2, so it re-reads every window, and the Korean
+    /// File menu says so too.
+    #[test]
+    fn the_refresh_button_rereads_every_open_window() {
+        let menu = crate::i18n::I18n::new(crate::config::Language::Korean).menu_refresh_all();
+        assert!(
+            menu.contains("모두") && menu.contains("F2"),
+            "{menu} does not name every window"
+        );
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("kept.txt"), b"k").unwrap();
+        app.window_mgr
+            .spawn_window(other.clone(), other.clone(), false);
+        std::fs::write(other.join("later.txt"), b"n").unwrap();
+        let first = tab(&app, 0, 0).current_dir.clone();
+        std::fs::write(first.join("later.txt"), b"n").unwrap();
+        assert!(!names(&app, 0, 0).iter().any(|name| name == "later.txt"));
+        assert!(!names(&app, 1, 0).iter().any(|name| name == "later.txt"));
+        let ctx = egui::Context::default();
+        // A bare context embeds the second window into the root pass, so the
+        // two toolbars share widget ids and neither click lands. The second
+        // window stays in the model; only its pixels are left undrawn.
+        ctx.set_embed_viewports(false);
+        warm(&mut app, &ctx);
+        click_named(
+            &mut app,
+            &ctx,
+            "새로고침",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            names(&app, 0, 0).iter().any(|name| name == "later.txt"),
+            "the active window was not reread"
+        );
+        assert!(
+            names(&app, 1, 0).iter().any(|name| name == "later.txt"),
+            "the other window stayed stale: {:?}",
+            names(&app, 1, 0)
+        );
     }
 
     fn marked(app: &AiCommanderApp, win: usize, pane: usize) -> Vec<String> {
@@ -19973,11 +20224,19 @@ mod range_selection_tests {
         let right_ok = right.join("ok.txt");
         let left_dir = left.join("src-dir");
         let right_link = right.join("src-dir");
-        let mut ok =
-            crate::ai_needle3::Needle3Engine::analyze_conflict(&left_ok, &right_ok, false, true);
+        let mut ok = crate::ai_needle3::Needle3Engine::analyze_conflict(
+            &left_ok,
+            &right_ok,
+            false,
+            crate::config::Language::Korean,
+        );
         ok.chosen_decision = crate::ai_needle3::ConflictDecision::OverwriteWithSource;
-        let mut dir =
-            crate::ai_needle3::Needle3Engine::analyze_conflict(&left_dir, &right_link, false, true);
+        let mut dir = crate::ai_needle3::Needle3Engine::analyze_conflict(
+            &left_dir,
+            &right_link,
+            false,
+            crate::config::Language::Korean,
+        );
         dir.chosen_decision = crate::ai_needle3::ConflictDecision::OverwriteWithSource;
         app.needle3.pending_conflicts = vec![ok, dir];
         app.needle3.open_modal = true;
@@ -20023,8 +20282,12 @@ mod range_selection_tests {
         let right = tab(&app, 0, 0).current_dir.clone();
         let left_dir = left.join("src-dir");
         let right_link = right.join("src-dir");
-        let mut dir =
-            crate::ai_needle3::Needle3Engine::analyze_conflict(&left_dir, &right_link, false, true);
+        let mut dir = crate::ai_needle3::Needle3Engine::analyze_conflict(
+            &left_dir,
+            &right_link,
+            false,
+            crate::config::Language::Korean,
+        );
         dir.chosen_decision = crate::ai_needle3::ConflictDecision::OverwriteWithSource;
         app.needle3.pending_conflicts = vec![dir];
         app.needle3.open_modal = true;
@@ -26191,7 +26454,14 @@ mod single_pane_copy_tests {
         let mut agent = crate::ai_agent::LargeAiAgent::default();
         agent.prompt_input = "hello there".to_string();
         let target = app.target_dir(0);
-        agent.request_script_generation(&app.config.ai, active, target.as_deref(), &[], &[], true);
+        agent.request_script_generation(
+            &app.config.ai,
+            active,
+            target.as_deref(),
+            &[],
+            &[],
+            crate::config::Language::Korean,
+        );
         agent.pending_review.unwrap().script_code
     }
 
@@ -26610,7 +26880,7 @@ mod single_pane_copy_tests {
             app.target_dir(0).as_deref(),
             &[],
             &[],
-            true,
+            crate::config::Language::Korean,
         );
         assert!(
             !code.contains(&hidden_text),
@@ -26746,7 +27016,7 @@ mod single_pane_copy_tests {
             app.target_dir(0).as_deref(),
             &[],
             &[],
-            true,
+            crate::config::Language::Korean,
         );
         assert!(
             code.contains(&hidden_text),
@@ -26955,7 +27225,8 @@ mod organize_window_pin_tests {
         // What the in-window button plans from: the folder `render_window`
         // is given, which is the opener's active folder.
         let (_id, dir, entries) = app.organize_window_view();
-        app.needle3.generate_organize_plan(&dir, &entries, true);
+        app.needle3
+            .generate_organize_plan(&dir, &entries, crate::config::Language::Korean);
         run(&mut app, &ctx, &[]);
 
         let b = pane_dir(&app, 1, 1);
@@ -27167,7 +27438,8 @@ mod organize_window_pin_tests {
     }
 
     fn transfer_conflict(src: &Path, dst: &Path) -> crate::ai_needle3::ConflictItemAnalysis {
-        let mut item = Needle3Engine::analyze_conflict(src, dst, true, true);
+        let mut item =
+            Needle3Engine::analyze_conflict(src, dst, true, crate::config::Language::Korean);
         item.tag = ConflictTag::CopyMove { queued_by: None };
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         item
@@ -27289,7 +27561,7 @@ mod organize_window_pin_tests {
             &folders.root.join("root.txt"),
             &folders.a.join("a.txt"),
             false,
-            true,
+            crate::config::Language::Korean,
         );
         app.needle3.pending_conflicts = vec![child, root, scan];
         let a_before = std::fs::read(folders.a.join("a.txt")).unwrap();
@@ -27382,7 +27654,8 @@ mod organize_window_pin_tests {
         app.needle3.organize_strategy = OrganizeStrategy::ByFileCategory;
         let (id, dir, entries) = app.organize_window_view();
         assert_eq!(id, root_id);
-        app.needle3.generate_organize_plan(&dir, &entries, true);
+        app.needle3
+            .generate_organize_plan(&dir, &entries, crate::config::Language::Korean);
         assert!(
             organize_names(&app).iter().any(|name| name == "root.txt"),
             "generate did not plan the root: {}",
@@ -27401,7 +27674,11 @@ mod organize_window_pin_tests {
             "the root plan survived the folder change: {}",
             organize_names(&app).join(", ")
         );
-        assert_eq!(app.needle3.execute_organize_plan(true), 0);
+        assert_eq!(
+            app.needle3
+                .execute_organize_plan(crate::config::Language::Korean),
+            0
+        );
         assert!(
             folders.root.join("root.txt").is_file(),
             "root.txt was moved"
@@ -27423,7 +27700,7 @@ mod organize_window_pin_tests {
         engine.open_modal = true;
         engine.organize_strategy = OrganizeStrategy::ByFileCategory;
         let root_file = FileEntry::from_path(folders.root.join("root.txt")).unwrap();
-        engine.generate_organize_plan(&folders.root, &[root_file], true);
+        engine.generate_organize_plan(&folders.root, &[root_file], crate::config::Language::Korean);
         assert!(organize_names_of(&engine).contains(&"root.txt".to_string()));
         let b_file = FileEntry::from_path(folders.b.join("b.txt")).unwrap();
         render_engine(&mut engine, &folders.b, &[b_file]);
@@ -27431,7 +27708,10 @@ mod organize_window_pin_tests {
             organize_names_of(&engine).contains(&"root.txt".to_string()),
             "drawing the hint cleared the rows before execute"
         );
-        assert_eq!(engine.execute_organize_plan(true), 0);
+        assert_eq!(
+            engine.execute_organize_plan(crate::config::Language::Korean),
+            0
+        );
         assert!(folders.root.join("root.txt").is_file());
         assert!(engine.organize_proposals.is_empty());
         assert!(engine
@@ -27454,7 +27734,7 @@ mod organize_window_pin_tests {
         engine.rename_proposals = vec![renamed];
         engine.generate_rename_plan(
             &[FileEntry::from_path(folders.root.join("root.txt")).unwrap()],
-            true,
+            crate::config::Language::Korean,
         );
         render_engine(&mut engine, &folders.b, &[]);
         engine.rename_proposals = vec![RenameProposal {
@@ -27468,7 +27748,10 @@ mod organize_window_pin_tests {
             never_overwrite: false,
             prior_step_changed: false,
         }];
-        assert_eq!(engine.execute_rename_plan(true), 0);
+        assert_eq!(
+            engine.execute_rename_plan(crate::config::Language::Korean),
+            0
+        );
         assert!(folders.root.join("root.txt").is_file());
         assert!(!folders.root.join("root-new.txt").exists());
         let _ = folders.tmp;
@@ -27564,7 +27847,7 @@ mod organize_window_pin_tests {
             FileEntry::from_path(folders.a.join("a.txt")).unwrap(),
             FileEntry::from_path(folders.root.join("root.txt")).unwrap(),
         ];
-        engine.generate_organize_plan(&folders.a, &entries, true);
+        engine.generate_organize_plan(&folders.a, &entries, crate::config::Language::Korean);
         assert!(organize_names_of(&engine).contains(&"a.txt".to_string()));
         assert!(
             !organize_names_of(&engine).contains(&"root.txt".to_string()),
@@ -27584,7 +27867,10 @@ mod organize_window_pin_tests {
         engine.open_modal = true;
         engine.rename_mode = SmartRenameMode::ImageContent;
         let a_file = FileEntry::from_path(folders.a.join("a.txt")).unwrap();
-        engine.generate_rename_plan(std::slice::from_ref(&a_file), true);
+        engine.generate_rename_plan(
+            std::slice::from_ref(&a_file),
+            crate::config::Language::Korean,
+        );
         assert!(!engine.rename_proposals.is_empty());
         engine.break_pin_if_folder_changed(4, &folders.b);
         assert!(engine.rename_proposals.is_empty());
@@ -27615,7 +27901,7 @@ mod organize_window_pin_tests {
         engine.note_modal_opener(4);
         engine.organize_strategy = OrganizeStrategy::ByFileCategory;
         let a_file = FileEntry::from_path(folders.a.join("a.txt")).unwrap();
-        engine.generate_organize_plan(&folders.a, &[a_file], true);
+        engine.generate_organize_plan(&folders.a, &[a_file], crate::config::Language::Korean);
         let picture = folders.a.join("pic.png");
         std::fs::write(&picture, b"png").unwrap();
         engine.plant_image_name(9, picture.clone(), "Cat");
@@ -27640,8 +27926,13 @@ mod organize_window_pin_tests {
         run(&mut app, &ctx, &[]);
         app.needle3.organize_strategy = OrganizeStrategy::ByFileCategory;
         let (_id, dir, entries) = app.organize_window_view();
-        app.needle3.generate_organize_plan(&dir, &entries, true);
-        assert!(app.needle3.execute_organize_plan(true) > 0);
+        app.needle3
+            .generate_organize_plan(&dir, &entries, crate::config::Language::Korean);
+        assert!(
+            app.needle3
+                .execute_organize_plan(crate::config::Language::Korean)
+                > 0
+        );
         assert!(!folders.a.join("a.txt").is_file());
         app.window_mgr.windows[1].active_pane = 1;
         run(&mut app, &ctx, &[]);
@@ -27685,7 +27976,7 @@ mod organize_window_pin_tests {
             &folders.a.join("a.txt"),
             &folders.root.join("root.txt"),
         )];
-        engine.scan_folder_for_conflicts(&[], true);
+        engine.scan_folder_for_conflicts(&[], crate::config::Language::Korean);
         assert_eq!(engine.pending_conflicts.len(), 1);
         assert!(engine.pending_conflicts[0].tag.is_copy_move());
         assert_eq!(
@@ -27720,7 +28011,11 @@ mod organize_window_pin_tests {
             prior_step_changed: false,
         }];
         app.needle3.pin_plan_for_test(1, &folders.a);
-        assert_eq!(app.needle3.execute_rename_plan(true), 1);
+        assert_eq!(
+            app.needle3
+                .execute_rename_plan(crate::config::Language::Korean),
+            1
+        );
         assert_eq!(app.needle3.rename_undo_stack.len(), 1);
         assert!(renamed.is_file());
 
@@ -27730,8 +28025,13 @@ mod organize_window_pin_tests {
         run(&mut app, &ctx, &[]);
         app.needle3.organize_strategy = OrganizeStrategy::ByFileCategory;
         let (_id, dir, entries) = app.organize_window_view();
-        app.needle3.generate_organize_plan(&dir, &entries, true);
-        assert!(app.needle3.execute_organize_plan(true) > 0);
+        app.needle3
+            .generate_organize_plan(&dir, &entries, crate::config::Language::Korean);
+        assert!(
+            app.needle3
+                .execute_organize_plan(crate::config::Language::Korean)
+                > 0
+        );
         assert!(!folders.a.join("a.txt").is_file());
         assert_eq!(app.needle3.organize_undo_stack.len(), 1);
 
@@ -27862,7 +28162,7 @@ mod organize_window_pin_tests {
         let mut engine = Needle3Engine::default();
         engine.note_modal_opener(4);
         let a_file = FileEntry::from_path(folders.a.join("a.txt")).unwrap();
-        engine.generate_organize_plan(&folders.a, &[a_file], true);
+        engine.generate_organize_plan(&folders.a, &[a_file], crate::config::Language::Korean);
         assert_eq!(engine.plan_pin(), Some((4, folders.a.clone())));
         let mixed = vec![
             FileEntry::from_path(folders.a.join("a.txt")).unwrap(),
@@ -27870,7 +28170,7 @@ mod organize_window_pin_tests {
             FileEntry::from_path(folders.root.join("root.txt")).unwrap(),
             FileEntry::from_path(folders.root.join("root (1).txt")).unwrap(),
         ];
-        engine.scan_folder_for_conflicts(&mixed, true);
+        engine.scan_folder_for_conflicts(&mixed, crate::config::Language::Korean);
         assert!(!engine.pending_conflicts.is_empty());
         assert!(engine.pending_conflicts.iter().all(|item| {
             item.tag.is_scan()
@@ -27893,10 +28193,11 @@ mod organize_window_pin_tests {
         let mut engine = Needle3Engine::default();
         engine.note_modal_opener(4);
         let a_file = FileEntry::from_path(folders.a.join("a.txt")).unwrap();
-        engine.generate_organize_plan(&folders.a, &[a_file], true);
+        engine.generate_organize_plan(&folders.a, &[a_file], crate::config::Language::Korean);
         let src = folders.a.join("a.txt");
         let dst = folders.b.join("b.txt");
-        let mut waiting = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        let mut waiting =
+            Needle3Engine::analyze_conflict(&src, &dst, false, crate::config::Language::Korean);
         waiting.tag = ConflictTag::CopyMove { queued_by: Some(4) };
         waiting.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![waiting];
@@ -27906,7 +28207,7 @@ mod organize_window_pin_tests {
             FileEntry::from_path(folders.root.join("root.txt")).unwrap(),
             FileEntry::from_path(folders.root.join("root (1).txt")).unwrap(),
         ];
-        engine.scan_folder_for_conflicts(&mixed, true);
+        engine.scan_folder_for_conflicts(&mixed, crate::config::Language::Korean);
         let kept = engine
             .pending_conflicts
             .iter()
@@ -27949,15 +28250,21 @@ mod organize_window_pin_tests {
         run(&mut app, &ctx, &[]);
         app.needle3.organize_strategy = OrganizeStrategy::ByFileCategory;
         let (_id, dir, entries) = app.organize_window_view();
-        app.needle3.generate_organize_plan(&dir, &entries, true);
-        assert!(app.needle3.execute_organize_plan(true) > 0);
+        app.needle3
+            .generate_organize_plan(&dir, &entries, crate::config::Language::Korean);
+        assert!(
+            app.needle3
+                .execute_organize_plan(crate::config::Language::Korean)
+                > 0
+        );
         let before = app.needle3.organize_undo_stack.clone();
         assert!(
             !before.is_empty() && before.iter().all(|batch| !batch.is_empty()),
             "organize did not record an undo path"
         );
         let (_id, _dir, entries) = app.organize_window_view();
-        app.needle3.scan_folder_for_conflicts(&entries, true);
+        app.needle3
+            .scan_folder_for_conflicts(&entries, crate::config::Language::Korean);
         assert_eq!(
             app.needle3.organize_undo_stack, before,
             "the scan cleared the organize undo paths"
@@ -27980,7 +28287,8 @@ mod organize_window_pin_tests {
         run(&mut app, &ctx, &[]);
         let (id, dir, entries) = app.organize_window_view();
         assert_eq!(id, root_id);
-        app.needle3.scan_folder_for_conflicts(&entries, true);
+        app.needle3
+            .scan_folder_for_conflicts(&entries, crate::config::Language::Korean);
 
         let root = pane_dir(&app, 0, 0);
         assert_eq!(dir, root);
@@ -28123,12 +28431,13 @@ mod conflict_pin_tests {
         let mut engine = Needle3Engine::default();
         engine.note_modal_opener(7);
         let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
-        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        engine.generate_organize_plan(&dirs.a, &[entry], crate::config::Language::Korean);
         assert_eq!(engine.plan_pin(), Some((7, dirs.a.clone())));
 
         let src = dirs.a.join("a.txt");
         let dst = dirs.root.join("root.txt");
-        let mut item = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        let mut item =
+            Needle3Engine::analyze_conflict(&src, &dst, false, crate::config::Language::Korean);
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![item];
         let root_before = read(&dst);
@@ -28158,12 +28467,13 @@ mod conflict_pin_tests {
         let mut engine = Needle3Engine::default();
         engine.note_modal_opener(7);
         let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
-        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        engine.generate_organize_plan(&dirs.a, &[entry], crate::config::Language::Korean);
         engine.break_pin_if_folder_changed(7, &dirs.b);
         assert!(engine.plan_pin().is_none());
 
         let src = dirs.a.join("a.txt");
-        let mut item = Needle3Engine::analyze_conflict(&src, &kept, false, true);
+        let mut item =
+            Needle3Engine::analyze_conflict(&src, &kept, false, crate::config::Language::Korean);
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![item];
         let kept_before = read(&kept);
@@ -28340,13 +28650,19 @@ mod conflict_pin_tests {
         let mut engine = Needle3Engine::default();
         engine.note_modal_opener(7);
         let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
-        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        engine.generate_organize_plan(&dirs.a, &[entry], crate::config::Language::Korean);
 
         let src = dirs.a.join("a.txt");
-        let mut scan = Needle3Engine::analyze_conflict(&src, &kept, false, true);
+        let mut scan =
+            Needle3Engine::analyze_conflict(&src, &kept, false, crate::config::Language::Korean);
         scan.chosen_decision = ConflictDecision::OverwriteWithSource;
         assert!(scan.tag.is_scan());
-        let mut waiting = Needle3Engine::analyze_conflict(&src, &dirs.b.join("b.txt"), false, true);
+        let mut waiting = Needle3Engine::analyze_conflict(
+            &src,
+            &dirs.b.join("b.txt"),
+            false,
+            crate::config::Language::Korean,
+        );
         waiting.tag = ConflictTag::CopyMove { queued_by: Some(7) };
         waiting.chosen_decision = ConflictDecision::Skip;
         engine.pending_conflicts = vec![scan, waiting];
@@ -28354,7 +28670,7 @@ mod conflict_pin_tests {
         engine.break_pin_if_folder_changed(7, &dirs.b);
         assert!(engine.plan_pin().is_none());
         let ancestor = dirs.a.parent().unwrap().to_path_buf();
-        engine.generate_organize_plan(&ancestor, &[], true);
+        engine.generate_organize_plan(&ancestor, &[], crate::config::Language::Korean);
         assert_eq!(engine.plan_pin(), Some((7, ancestor)));
         assert_eq!(engine.pending_conflicts.len(), 1);
         assert_eq!(engine.pending_conflicts[0].source_path, src);
@@ -28401,8 +28717,13 @@ mod conflict_pin_tests {
         let mut engine = Needle3Engine::default();
         engine.note_modal_opener(7);
         let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
-        engine.generate_organize_plan(&dirs.a, &[entry], true);
-        let mut scan = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        engine.generate_organize_plan(&dirs.a, &[entry], crate::config::Language::Korean);
+        let mut scan = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &kept,
+            false,
+            crate::config::Language::Korean,
+        );
         scan.chosen_decision = ConflictDecision::KeepBothWithSuffix;
         engine.pending_conflicts = vec![scan];
         engine.break_pin_if_folder_changed(7, &dirs.b);
@@ -28437,9 +28758,13 @@ mod conflict_pin_tests {
         let mut engine = Needle3Engine::default();
         engine.note_modal_opener(7);
         let entry = FileEntry::from_path(newer.clone()).unwrap();
-        engine.generate_organize_plan(&dirs.a, &[entry], true);
-        engine.pending_conflicts =
-            vec![Needle3Engine::analyze_conflict(&newer, &older, false, true)];
+        engine.generate_organize_plan(&dirs.a, &[entry], crate::config::Language::Korean);
+        engine.pending_conflicts = vec![Needle3Engine::analyze_conflict(
+            &newer,
+            &older,
+            false,
+            crate::config::Language::Korean,
+        )];
         engine.break_pin_if_folder_changed(7, &dirs.b);
         let _ = engine
             .auto_resolve_conflicts(&I18n::new(Language::Korean), ConflictCriterion::Modified);
@@ -28461,12 +28786,14 @@ mod conflict_pin_tests {
         let src = dirs.a.join("a.txt");
         let dst = dirs.b.join("b.txt");
         let mut engine = Needle3Engine::default();
-        let mut scan = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        let mut scan =
+            Needle3Engine::analyze_conflict(&src, &dst, false, crate::config::Language::Korean);
         scan.chosen_decision = ConflictDecision::Skip;
         scan.through_link = true;
         engine.pending_conflicts = vec![scan];
 
-        let incoming = Needle3Engine::analyze_conflict(&src, &dst, true, true);
+        let incoming =
+            Needle3Engine::analyze_conflict(&src, &dst, true, crate::config::Language::Korean);
         let added = engine.queue_copy_move_conflicts(vec![incoming], Some(9));
         assert_eq!(added, 0, "the scan pair was added a second time");
         assert_eq!(engine.pending_conflicts.len(), 1);
@@ -28486,7 +28813,8 @@ mod conflict_pin_tests {
         );
         assert!(engine.pending_conflicts[0].is_move_op);
 
-        let again = Needle3Engine::analyze_conflict(&src, &dst, false, true);
+        let again =
+            Needle3Engine::analyze_conflict(&src, &dst, false, crate::config::Language::Korean);
         let added = engine.queue_copy_move_conflicts(vec![again], Some(3));
         assert_eq!(added, 0);
         assert_eq!(engine.pending_conflicts.len(), 1);
@@ -28512,15 +28840,20 @@ mod conflict_pin_tests {
         let mut engine = Needle3Engine::default();
         engine.note_modal_opener(7);
         let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
-        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        engine.generate_organize_plan(&dirs.a, &[entry], crate::config::Language::Korean);
 
-        let mut inside = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        let mut inside = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &kept,
+            false,
+            crate::config::Language::Korean,
+        );
         inside.chosen_decision = ConflictDecision::OverwriteWithSource;
         let mut outside = Needle3Engine::analyze_conflict(
             &dirs.a.join("a.txt"),
             &dirs.root.join("root.txt"),
             false,
-            true,
+            crate::config::Language::Korean,
         );
         outside.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![inside, outside];
@@ -28567,7 +28900,7 @@ mod conflict_pin_tests {
         let mut engine = Needle3Engine::default();
         engine.note_modal_opener(7);
         let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
-        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        engine.generate_organize_plan(&dirs.a, &[entry], crate::config::Language::Korean);
 
         let escaped = dirs
             .a
@@ -28576,8 +28909,12 @@ mod conflict_pin_tests {
             .join("..")
             .join("root")
             .join("root.txt");
-        let mut item =
-            Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &escaped, false, true);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &escaped,
+            false,
+            crate::config::Language::Korean,
+        );
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![item];
         let root_before = read(&dirs.root.join("root.txt"));
@@ -28590,7 +28927,12 @@ mod conflict_pin_tests {
         assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
 
         let inside = dirs.a.join("sub").join("..").join("kept.txt");
-        let mut item = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &inside, false, true);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &inside,
+            false,
+            crate::config::Language::Korean,
+        );
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![item];
         let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
@@ -28657,7 +28999,7 @@ mod conflict_pin_tests {
         let mut engine = Needle3Engine::default();
         engine.note_modal_opener(7);
         let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
-        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        engine.generate_organize_plan(&dirs.a, &[entry], crate::config::Language::Korean);
         engine
     }
 
@@ -28672,7 +29014,12 @@ mod conflict_pin_tests {
         }
         let mut engine = pin_a(&dirs);
         let dest = via.join("root.txt");
-        let mut item = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &dest, false, true);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &dest,
+            false,
+            crate::config::Language::Korean,
+        );
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![item];
         let root_before = read(&dirs.root.join("root.txt"));
@@ -28720,14 +29067,14 @@ mod conflict_pin_tests {
             &dirs.a.join("a.txt"),
             &self_link.join("nope.txt"),
             false,
-            true,
+            crate::config::Language::Korean,
         );
         self_item.chosen_decision = ConflictDecision::OverwriteWithSource;
         let mut cycle_item = Needle3Engine::analyze_conflict(
             &dirs.a.join("a.txt"),
             &cyc_a.join("nope.txt"),
             false,
-            true,
+            crate::config::Language::Korean,
         );
         cycle_item.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![self_item, cycle_item];
@@ -28765,7 +29112,12 @@ mod conflict_pin_tests {
             return;
         }
         let mut engine = pin_a(&dirs);
-        let mut item = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &link, false, true);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &link,
+            false,
+            crate::config::Language::Korean,
+        );
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![item];
         let root_before = read(&dirs.root.join("root.txt"));
@@ -28802,7 +29154,12 @@ mod conflict_pin_tests {
         let kept = dirs.a.join("kept.txt");
         std::fs::write(&kept, b"kept-bytes").unwrap();
         let mut engine = pin_a(&dirs);
-        let mut item = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &kept,
+            false,
+            crate::config::Language::Korean,
+        );
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![item];
 
@@ -28838,8 +29195,12 @@ mod conflict_pin_tests {
         }
         let escaped = jump.join("..").join("folder-a").join("kept.txt");
         let mut engine = pin_a(&dirs);
-        let mut item =
-            Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &escaped, false, true);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &escaped,
+            false,
+            crate::config::Language::Korean,
+        );
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![item];
         let started = std::time::Instant::now();
@@ -28875,8 +29236,12 @@ mod conflict_pin_tests {
             return;
         }
         let self_dest = self_link.join("..").join("folder-a").join("kept.txt");
-        let mut item =
-            Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &self_dest, false, true);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &self_dest,
+            false,
+            crate::config::Language::Korean,
+        );
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![item];
         let started = std::time::Instant::now();
@@ -28896,11 +29261,16 @@ mod conflict_pin_tests {
         let mut engine = Needle3Engine::default();
         engine.note_modal_opener(7);
         let entry = FileEntry::from_path(dirs.a.join("a.txt")).unwrap();
-        engine.generate_organize_plan(&dirs.a, &[entry], true);
+        engine.generate_organize_plan(&dirs.a, &[entry], crate::config::Language::Korean);
         engine.break_pin_if_folder_changed(7, &dirs.b);
         assert!(engine.plan_pin().is_none());
 
-        let mut scan = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        let mut scan = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &kept,
+            false,
+            crate::config::Language::Korean,
+        );
         scan.chosen_decision = ConflictDecision::KeepBothWithSuffix;
         engine.pending_conflicts = vec![scan];
         let applies = engine.conflict_applies();
@@ -28924,7 +29294,12 @@ mod conflict_pin_tests {
         assert!(!engine.pending_conflicts[0].through_link);
 
         engine.pending_conflicts.clear();
-        let mut scan = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        let mut scan = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &kept,
+            false,
+            crate::config::Language::Korean,
+        );
         scan.through_link = true;
         scan.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![scan];
@@ -28953,7 +29328,8 @@ mod conflict_pin_tests {
             .unwrap()
             .set_modified(newer_time)
             .unwrap();
-        let mut scan = Needle3Engine::analyze_conflict(&newer, &kept, false, true);
+        let mut scan =
+            Needle3Engine::analyze_conflict(&newer, &kept, false, crate::config::Language::Korean);
         scan.chosen_decision = ConflictDecision::KeepBothWithSuffix;
         engine.pending_conflicts = vec![scan];
         let _ = engine
@@ -28968,8 +29344,12 @@ mod conflict_pin_tests {
 
         let copy_dst = dirs.b.join("copied.txt");
         std::fs::write(&copy_dst, b"there").unwrap();
-        let mut waiting =
-            Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &copy_dst, false, true);
+        let mut waiting = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &copy_dst,
+            false,
+            crate::config::Language::Korean,
+        );
         waiting.tag = ConflictTag::CopyMove { queued_by: Some(7) };
         waiting.chosen_decision = ConflictDecision::KeepBothWithSuffix;
         engine.pending_conflicts = vec![waiting];
@@ -29028,7 +29408,12 @@ mod conflict_pin_tests {
         }
         std::fs::remove_file(&probe).unwrap();
         let mut engine = pin_a(&dirs);
-        let mut item = Needle3Engine::analyze_conflict(&dirs.a.join("a.txt"), &kept, false, true);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &kept,
+            false,
+            crate::config::Language::Korean,
+        );
         item.chosen_decision = ConflictDecision::OverwriteWithSource;
         engine.pending_conflicts = vec![item];
         RECHECK_SWAP.with(|slot| {

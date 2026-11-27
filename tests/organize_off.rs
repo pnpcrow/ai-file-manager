@@ -122,7 +122,12 @@ fn dump() -> String {
         for is_ko in [true, false] {
             engine.organize_strategy = strategy;
             engine.active_organize_template_idx = tpl;
-            engine.generate_organize_plan(&dir, &entries, is_ko);
+            let lang = if is_ko {
+                ai_file_manager::config::Language::Korean
+            } else {
+                ai_file_manager::config::Language::English
+            };
+            engine.generate_organize_plan(&dir, &entries, lang);
             writeln!(out, "## {:?} {} ko={}", strategy, tpl, is_ko).unwrap();
             for p in &engine.organize_proposals {
                 writeln!(

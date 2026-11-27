@@ -177,8 +177,19 @@ fn agent(w: &World) -> LargeAiAgent {
 
 fn ask(agent: &mut LargeAiAgent, cfg: &AiConfig, w: &World) {
     let dir = w.tmp.path();
-    agent.request_script_generation(cfg, dir, Some(dir), &[], &[], true);
-    agent.wait(cfg, true, Duration::from_secs(40));
+    agent.request_script_generation(
+        cfg,
+        dir,
+        Some(dir),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
+    agent.wait(
+        cfg,
+        ai_file_manager::config::Language::Korean,
+        Duration::from_secs(40),
+    );
     assert!(!agent.is_busy(), "the request did not finish");
 }
 
@@ -241,8 +252,19 @@ fn the_local_model_writes_a_plan_that_the_app_runs() {
     fs::create_dir_all(&work).unwrap();
     fs::write(work.join("a.pdf"), "pdf").unwrap();
     agent.runs_dir = Some(w.tmp.path().join("runs"));
-    agent.request_script_generation(&cfg, &work, Some(&work), &[], &[], true);
-    agent.wait(&cfg, true, Duration::from_secs(40));
+    agent.request_script_generation(
+        &cfg,
+        &work,
+        Some(&work),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
+    agent.wait(
+        &cfg,
+        ai_file_manager::config::Language::Korean,
+        Duration::from_secs(40),
+    );
     sup.shutdown();
     assert!(agent.pending_review.is_none(), "no script");
     let review = agent.plan_review.as_ref().expect("a plan to review");
@@ -255,8 +277,11 @@ fn the_local_model_writes_a_plan_that_the_app_runs() {
         "{system}"
     );
     assert!(retries(&w).is_empty());
-    assert!(agent.approve_plan(true));
-    assert!(agent.wait_execution(true, Duration::from_secs(20)));
+    assert!(agent.approve_plan(ai_file_manager::config::Language::Korean));
+    assert!(agent.wait_execution(
+        ai_file_manager::config::Language::Korean,
+        Duration::from_secs(20)
+    ));
     assert_eq!(
         fs::read_to_string(work.join("Documents/a.pdf")).unwrap(),
         "pdf"
@@ -274,8 +299,19 @@ fn a_refused_plan_goes_back_to_the_model_once_with_its_reasons() {
     let work = w.tmp.path().join("work");
     fs::create_dir_all(&work).unwrap();
     fs::write(work.join("a.pdf"), "pdf").unwrap();
-    asker.request_script_generation(&cfg, &work, Some(&work), &[], &[], true);
-    asker.wait(&cfg, true, Duration::from_secs(40));
+    asker.request_script_generation(
+        &cfg,
+        &work,
+        Some(&work),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
+    asker.wait(
+        &cfg,
+        ai_file_manager::config::Language::Korean,
+        Duration::from_secs(40),
+    );
     let review = asker.plan_review.clone().expect("the fixed plan");
     assert!(review.can_approve(), "{:?}", review.checked.problems);
     let again = retries(&w);
@@ -291,8 +327,19 @@ fn a_refused_plan_goes_back_to_the_model_once_with_its_reasons() {
     let mut stubborn = agent(&w);
     fs::create_dir_all(w.tmp.path().join("work")).unwrap();
     let work = w.tmp.path().join("work");
-    stubborn.request_script_generation(&cfg, &work, Some(&work), &[], &[], true);
-    stubborn.wait(&cfg, true, Duration::from_secs(40));
+    stubborn.request_script_generation(
+        &cfg,
+        &work,
+        Some(&work),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
+    stubborn.wait(
+        &cfg,
+        ai_file_manager::config::Language::Korean,
+        Duration::from_secs(40),
+    );
     sup.shutdown();
     assert_eq!(retries(&w).len(), 1);
     assert_eq!(w.script_requests().len(), 1);
@@ -315,8 +362,19 @@ fn a_command_written_as_a_path_is_refused_and_rewritten_once() {
     let mut asker = agent(&w);
     let work = w.tmp.path().join("work");
     fs::create_dir_all(work.join("docs")).unwrap();
-    asker.request_script_generation(&cfg, &work, Some(&work), &[], &[], true);
-    asker.wait(&cfg, true, Duration::from_secs(40));
+    asker.request_script_generation(
+        &cfg,
+        &work,
+        Some(&work),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
+    asker.wait(
+        &cfg,
+        ai_file_manager::config::Language::Korean,
+        Duration::from_secs(40),
+    );
     let review = asker.pending_review.clone().expect("the rewritten script");
     assert_eq!(review.script_code, good);
     assert!(review.plan.can_run(), "{:?}", review.plan.problems);
@@ -333,8 +391,19 @@ fn a_command_written_as_a_path_is_refused_and_rewritten_once() {
     let mut stubborn = agent(&w);
     let work = w.tmp.path().join("work");
     fs::create_dir_all(work.join("docs")).unwrap();
-    stubborn.request_script_generation(&cfg, &work, Some(&work), &[], &[], true);
-    stubborn.wait(&cfg, true, Duration::from_secs(40));
+    stubborn.request_script_generation(
+        &cfg,
+        &work,
+        Some(&work),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
+    stubborn.wait(
+        &cfg,
+        ai_file_manager::config::Language::Korean,
+        Duration::from_secs(40),
+    );
     sup.shutdown();
     assert_eq!(retries(&w).len(), 1);
     let review = stubborn.pending_review.expect("the refused script, listed");
@@ -345,8 +414,19 @@ fn a_command_written_as_a_path_is_refused_and_rewritten_once() {
     let mut other = agent(&w);
     let work = w.tmp.path().join("work");
     fs::create_dir_all(&work).unwrap();
-    other.request_script_generation(&cfg, &work, Some(&work), &[], &[], true);
-    other.wait(&cfg, true, Duration::from_secs(40));
+    other.request_script_generation(
+        &cfg,
+        &work,
+        Some(&work),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
+    other.wait(
+        &cfg,
+        ai_file_manager::config::Language::Korean,
+        Duration::from_secs(40),
+    );
     sup.shutdown();
     assert!(retries(&w).is_empty());
     assert!(!other.pending_review.expect("listed").plan.can_run());
@@ -391,13 +471,24 @@ fn a_slow_answer_times_out_and_try_again_asks_the_model_again() {
     // panel says "writing", not "getting ready", while it does.
     agent.local_timeout = Duration::from_secs(10);
     let dir = w.tmp.path();
-    agent.request_script_generation(&cfg, dir, Some(dir), &[], &[], true);
+    agent.request_script_generation(
+        &cfg,
+        dir,
+        Some(dir),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
     let until = std::time::Instant::now() + Duration::from_millis(1000);
     while agent.is_preparing() && std::time::Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(agent.is_busy() && !agent.is_preparing());
-    agent.wait(&cfg, true, Duration::from_secs(40));
+    agent.wait(
+        &cfg,
+        ai_file_manager::config::Language::Korean,
+        Duration::from_secs(40),
+    );
     sup.shutdown();
     assert_eq!(agent.pending_review.expect("a script").script_code, SCRIPT);
 }
@@ -411,9 +502,20 @@ fn a_model_still_loading_says_so_and_try_again_gets_the_script() {
     let mut agent = agent(&w);
     agent.local_ready_wait = Duration::from_millis(200);
     let dir = w.tmp.path();
-    agent.request_script_generation(&cfg, dir, Some(dir), &[], &[], true);
+    agent.request_script_generation(
+        &cfg,
+        dir,
+        Some(dir),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
     assert!(agent.is_preparing());
-    agent.wait(&cfg, true, Duration::from_secs(40));
+    agent.wait(
+        &cfg,
+        ai_file_manager::config::Language::Korean,
+        Duration::from_secs(40),
+    );
     assert!(agent.pending_review.is_none(), "no rule template instead");
     assert!(agent.can_retry);
     assert!(message(&agent).contains("준비 중"), "{}", message(&agent));
@@ -510,7 +612,14 @@ fn connection_config(srv: &Server) -> (AiConfig, String) {
 /// Starts a request to the connection of `cfg` and waits until the server has seen it.
 fn ask_until_sent(agent: &mut LargeAiAgent, cfg: &AiConfig, w: &World) {
     let dir = w.tmp.path();
-    agent.request_script_generation(cfg, dir, Some(dir), &[], &[], true);
+    agent.request_script_generation(
+        cfg,
+        dir,
+        Some(dir),
+        &[],
+        &[],
+        ai_file_manager::config::Language::Korean,
+    );
     assert!(agent.is_busy(), "{}", message(agent));
     let until = std::time::Instant::now() + Duration::from_secs(20);
     while w.script_requests().is_empty() {
@@ -530,7 +639,11 @@ fn a_connection_whose_consent_goes_during_a_429_wait_gets_no_retry() {
     let started = std::time::Instant::now();
     // The address moved: what was agreed to no longer holds.
     cfg.connection_mut(&id).unwrap().base_url = "http://127.0.0.1:9".into();
-    agent.wait(&cfg, true, Duration::from_secs(10));
+    agent.wait(
+        &cfg,
+        ai_file_manager::config::Language::Korean,
+        Duration::from_secs(10),
+    );
     assert!(!agent.is_busy());
     // The server asked for a 2 s wait; the revoke cut it short.
     assert!(
@@ -570,7 +683,11 @@ fn a_connection_that_stays_agreed_retries_after_the_429_wait() {
     let (cfg, _) = connection_config(&srv);
     let mut agent = agent(&w);
     ask_until_sent(&mut agent, &cfg, &w);
-    agent.wait(&cfg, true, Duration::from_secs(10));
+    agent.wait(
+        &cfg,
+        ai_file_manager::config::Language::Korean,
+        Duration::from_secs(10),
+    );
     assert!(!agent.is_busy());
     // Both tries were sent; the second 429 is the failure shown.
     assert_eq!(w.script_requests().len(), 2);

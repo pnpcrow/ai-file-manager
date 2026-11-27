@@ -1,4 +1,5 @@
 use crate::ai_connection::{AiEndpoint, ChatRequest};
+use crate::config::Language;
 use crate::fs_engine::FileCategory;
 use crate::i18n::I18n;
 use crate::llm::fetch::{self, Fetcher};
@@ -467,52 +468,102 @@ pub fn change_files_within(
     }
 }
 
+/// Substitutes `{}` placeholders, in order, in the sentence for `lang`.
+fn fill<const N: usize>(lang: Language, texts: [&'static str; 6], args: [&str; N]) -> String {
+    let template = I18n::new(lang).pick(texts);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    for arg in args {
+        match rest.split_once("{}") {
+            Some((head, tail)) => {
+                out.push_str(head);
+                out.push_str(arg);
+                rest = tail;
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The banner for a finished [`FileChange`] of `feature`.
-fn change_banner(feature: Feature, result: &Result<FileChangeDone, String>, is_ko: bool) -> String {
+fn change_banner(
+    feature: Feature,
+    result: &Result<FileChangeDone, String>,
+    lang: Language,
+) -> String {
+    let label = feature.label(lang);
     match result {
-        Err(e) => format!("❌ {}", lock::localize(e, is_ko)),
+        Err(e) => format!("❌ {}", lock::localize(e, lang)),
         Ok(FileChangeDone::Removed {
             deleted: true,
             freed,
         }) => {
-            if is_ko {
-                format!(
+            let freed = installer::gb(*freed);
+            fill(
+                lang,
+                [
                     "🗑 {}을(를) 껐고 {}를 지웠습니다.",
-                    feature.label(true),
-                    installer::gb(*freed)
-                )
-            } else {
-                format!(
                     "🗑 Turned off {} and deleted {}.",
-                    feature.label(false),
-                    installer::gb(*freed)
-                )
-            }
+                    "🗑 {} をオフにし、{} を削除しました。",
+                    "🗑 已关闭 {}，并删除了 {}。",
+                    "🗑 Se desactivó {} y se borró {}.",
+                    "🗑 {} wurde ausgeschaltet und {} gelöscht.",
+                ],
+                [&label, &freed],
+            )
         }
-        Ok(FileChangeDone::Removed { .. }) => {
-            if is_ko {
-                format!(
-                    "{}을(를) 껐습니다. 파일은 남겨 두었습니다.",
-                    feature.label(true)
-                )
+        Ok(FileChangeDone::Removed { .. }) => fill(
+            lang,
+            [
+                "{}을(를) 껐습니다. 파일은 남겨 두었습니다.",
+                "Turned off {}. Its files are kept.",
+                "{} をオフにしました。ファイルは残しています。",
+                "已关闭 {}。文件已保留。",
+                "Se desactivó {}. Sus archivos se conservan.",
+                "{} wurde ausgeschaltet. Die Dateien bleiben erhalten.",
+            ],
+            [&label],
+        ),
+        Ok(FileChangeDone::Verified(bad)) => {
+            if bad.is_empty() {
+                I18n::new(lang)
+                    .pick([
+                        "✅ 모든 파일이 맞습니다.",
+                        "✅ Every file matches.",
+                        "✅ すべてのファイルが一致しています。",
+                        "✅ 所有文件均匹配。",
+                        "✅ Todos los archivos coinciden.",
+                        "✅ Alle Dateien stimmen überein.",
+                    ])
+                    .to_string()
             } else {
-                format!("Turned off {}. Its files are kept.", feature.label(false))
+                let names = bad.join(", ");
+                fill(
+                    lang,
+                    [
+                        "⚠ 맞지 않아 지운 파일: {}. 다시 설치하세요.",
+                        "⚠ Deleted files that did not match: {}. Reinstall.",
+                        "⚠ 一致しないため削除したファイル: {}。再インストールしてください。",
+                        "⚠ 已删除不匹配的文件: {}。请重新安装。",
+                        "⚠ Archivos borrados por no coincidir: {}. Vuelva a instalar.",
+                        "⚠ Gelöschte Dateien, die nicht übereinstimmten: {}. Neu installieren.",
+                    ],
+                    [&names],
+                )
             }
         }
-        Ok(FileChangeDone::Verified(bad)) => match (bad.is_empty(), is_ko) {
-            (true, true) => "✅ 모든 파일이 맞습니다.".to_string(),
-            (true, false) => "✅ Every file matches.".to_string(),
-            (false, true) => format!(
-                "⚠ 맞지 않아 지운 파일: {}. 다시 설치하세요.",
-                bad.join(", ")
-            ),
-            (false, false) => format!(
-                "⚠ Deleted files that did not match: {}. Reinstall.",
-                bad.join(", ")
-            ),
-        },
-        Ok(FileChangeDone::RolledBack) if is_ko => "↩ 이전 버전으로 돌아갔습니다.".to_string(),
-        Ok(FileChangeDone::RolledBack) => "↩ Rolled back to the previous version.".to_string(),
+        Ok(FileChangeDone::RolledBack) => I18n::new(lang)
+            .pick([
+                "↩ 이전 버전으로 돌아갔습니다.",
+                "↩ Rolled back to the previous version.",
+                "↩ 前のバージョンに戻しました。",
+                "↩ 已回退到上一版本。",
+                "↩ Se volvió a la versión anterior.",
+                "↩ Auf die vorherige Version zurückgesetzt.",
+            ])
+            .to_string(),
     }
 }
 
@@ -529,62 +580,106 @@ struct Trial {
 }
 
 /// The banner of emergency mode (the instance lock could not be taken: `why`).
-pub fn emergency_message(why: &str, is_ko: bool) -> String {
-    if is_ko {
-        format!("⚠ 비상 모드: 앱 실행 잠금을 잡지 못해, 이번 실행에서는 로컬 AI와 설치를 끕니다. 파일 관리는 그대로 됩니다. ({})", why)
-    } else {
-        format!("⚠ Emergency mode: the app's run lock could not be taken, so the local AI and installs are off for this run. File management works as usual. ({})", why)
-    }
+pub fn emergency_message(why: &str, lang: Language) -> String {
+    fill(
+        lang,
+        [
+            "⚠ 비상 모드: 앱 실행 잠금을 잡지 못해, 이번 실행에서는 로컬 AI와 설치를 끕니다. 파일 관리는 그대로 됩니다. ({})",
+            "⚠ Emergency mode: the app's run lock could not be taken, so the local AI and installs are off for this run. File management works as usual. ({})",
+            "⚠ 緊急モード: アプリの実行ロックを取得できなかったため、今回の実行ではローカル AI とインストールをオフにします。ファイル管理はそのまま使えます。({})",
+            "⚠ 紧急模式: 未能取得应用运行锁，因此本次运行关闭本地 AI 和安装。文件管理仍可照常使用。({})",
+            "⚠ Modo de emergencia: no se pudo tomar el bloqueo de ejecución de la aplicación, así que la IA local y las instalaciones quedan desactivadas en esta ejecución. La gestión de archivos sigue funcionando. ({})",
+            "⚠ Notmodus: Die Ausführungssperre der App konnte nicht gesetzt werden, daher sind die lokale KI und Installationen für diesen Lauf aus. Die Dateiverwaltung funktioniert wie gewohnt. ({})",
+        ],
+        [why],
+    )
 }
 
 /// How the local runtime's state is named, in the status bar and the local AI panel.
 /// `Starting` is the "모델 준비 중" state of PR 7d: the model is loading and requests
 /// get [`supervisor::RuntimeError::Preparing`] instead of waiting.
-pub fn runtime_badge(state: &RuntimeState, is_ko: bool) -> (Tone, String) {
+pub fn runtime_badge(state: &RuntimeState, lang: Language) -> (Tone, String) {
     match state {
         RuntimeState::Stopped => (
             Tone::Neutral,
-            if is_ko { "꺼짐" } else { "Off" }.to_string(),
+            I18n::new(lang)
+                .pick(["꺼짐", "Off", "オフ", "关闭", "Apagado", "Aus"])
+                .to_string(),
         ),
         RuntimeState::Starting(r) => (
             Tone::Accent,
-            if is_ko {
-                format!("{} 모델 준비 중…", r.label(true))
-            } else {
-                format!("Getting the {} model ready…", r.label(false))
-            },
+            fill(
+                lang,
+                [
+                    "{} 모델 준비 중…",
+                    "Getting the {} model ready…",
+                    "{} モデルを準備中…",
+                    "正在准备{}模型…",
+                    "Preparando el modelo de {}…",
+                    "Das {}-Modell wird vorbereitet…",
+                ],
+                [r.label(lang)],
+            ),
         ),
         RuntimeState::Ready(r) => (
             Tone::Success,
-            if is_ko {
-                format!("{} 서버 실행 중", r.label(true))
-            } else {
-                format!("{} server running", r.label(false))
-            },
+            fill(
+                lang,
+                [
+                    "{} 서버 실행 중",
+                    "{} server running",
+                    "{} サーバー稼働中",
+                    "{}服务器运行中",
+                    "Servidor de {} en ejecución",
+                    "{}-Server läuft",
+                ],
+                [r.label(lang)],
+            ),
         ),
         RuntimeState::Stopping(r) => (
             Tone::Neutral,
-            if is_ko {
-                format!("{} 모델 내리는 중…", r.label(true))
-            } else {
-                format!("Unloading the {} model…", r.label(false))
-            },
+            fill(
+                lang,
+                [
+                    "{} 모델 내리는 중…",
+                    "Unloading the {} model…",
+                    "{} モデルを解放中…",
+                    "正在卸载{}模型…",
+                    "Descargando el modelo de {}…",
+                    "Das {}-Modell wird entladen…",
+                ],
+                [r.label(lang)],
+            ),
         ),
         RuntimeState::Restarting(r) => (
             Tone::Warning,
-            if is_ko {
-                format!("{} 서버가 멈춰 다시 시작하는 중…", r.label(true))
-            } else {
-                format!("The {} server stopped; starting it again…", r.label(false))
-            },
+            fill(
+                lang,
+                [
+                    "{} 서버가 멈춰 다시 시작하는 중…",
+                    "The {} server stopped; starting it again…",
+                    "{} サーバーが止まったため、再起動しています…",
+                    "{}服务器已停止，正在重新启动…",
+                    "El servidor de {} se detuvo; se está iniciando de nuevo…",
+                    "Der {}-Server ist stehen geblieben und wird neu gestartet…",
+                ],
+                [r.label(lang)],
+            ),
         ),
         RuntimeState::Failed(r) => (
             Tone::Danger,
-            if is_ko {
-                format!("{} 서버가 계속 실패해 멈춤", r.label(true))
-            } else {
-                format!("The {} server kept failing and was stopped", r.label(false))
-            },
+            fill(
+                lang,
+                [
+                    "{} 서버가 계속 실패해 멈춤",
+                    "The {} server kept failing and was stopped",
+                    "{} サーバーが繰り返し失敗したため停止しました",
+                    "{}服务器持续失败，已停止",
+                    "El servidor de {} falló una y otra vez y se detuvo",
+                    "Der {}-Server ist wiederholt fehlgeschlagen und wurde gestoppt",
+                ],
+                [r.label(lang)],
+            ),
         ),
     }
 }
@@ -592,7 +687,7 @@ pub fn runtime_badge(state: &RuntimeState, is_ko: bool) -> (Tone, String) {
 /// The status bar's "로컬 런타임" item for the server under `layout` ("off" when none
 /// was started in this run), and whether the state is passing, so the caller keeps
 /// repainting until it settles.
-pub fn runtime_status_line(layout: Option<&Layout>, is_ko: bool) -> (Tone, String, bool) {
+pub fn runtime_status_line(layout: Option<&Layout>, lang: Language) -> (Tone, String, bool) {
     let state = layout
         .and_then(|l| supervisor::existing(&l.root))
         .map_or(RuntimeState::Stopped, |s| s.status().state);
@@ -600,12 +695,15 @@ pub fn runtime_status_line(layout: Option<&Layout>, is_ko: bool) -> (Tone, Strin
         state,
         RuntimeState::Starting(_) | RuntimeState::Stopping(_) | RuntimeState::Restarting(_)
     );
-    let (tone, text) = runtime_badge(&state, is_ko);
-    let prefix = if is_ko {
-        "로컬 런타임"
-    } else {
-        "Local runtime"
-    };
+    let (tone, text) = runtime_badge(&state, lang);
+    let prefix = I18n::new(lang).pick([
+        "로컬 런타임",
+        "Local runtime",
+        "ローカルランタイム",
+        "本地运行时",
+        "Entorno local",
+        "Lokale Laufzeit",
+    ]);
     (tone, format!("{}: {}", prefix, text), passing)
 }
 
@@ -649,54 +747,121 @@ impl LocalModelLine {
     }
 
     /// The chip: "설치됨", "설치 안 됨", "업데이트 있음", "손상됨", "설치 중", "설치 못 함".
-    pub fn chip(&self, is_ko: bool) -> (Tone, &'static str) {
-        match (&self.model, is_ko) {
-            (LocalModel::Status(FeatureStatus::Installed), true) => (Tone::Success, "설치됨"),
-            (LocalModel::Status(FeatureStatus::Installed), false) => (Tone::Success, "Installed"),
-            (LocalModel::Status(FeatureStatus::NotInstalled), true) => {
-                (Tone::Neutral, "설치 안 됨")
-            }
-            (LocalModel::Status(FeatureStatus::NotInstalled), false) => {
-                (Tone::Neutral, "Not installed")
-            }
-            (LocalModel::Status(FeatureStatus::UpdateAvailable), true) => {
-                (Tone::Accent, "업데이트 있음")
-            }
-            (LocalModel::Status(FeatureStatus::UpdateAvailable), false) => {
-                (Tone::Accent, "Update available")
-            }
-            (LocalModel::Status(FeatureStatus::Damaged(_)), true) => (Tone::Danger, "손상됨"),
-            (LocalModel::Status(FeatureStatus::Damaged(_)), false) => (Tone::Danger, "Damaged"),
-            (LocalModel::Installing, true) => (Tone::Accent, "설치 중"),
-            (LocalModel::Installing, false) => (Tone::Accent, "Installing"),
-            (LocalModel::Unavailable, true) => (Tone::Neutral, "설치할 수 없음"),
-            (LocalModel::Unavailable, false) => (Tone::Neutral, "Cannot install"),
+    pub fn chip(&self, lang: Language) -> (Tone, &'static str) {
+        let i18n = I18n::new(lang);
+        match &self.model {
+            LocalModel::Status(FeatureStatus::Installed) => (
+                Tone::Success,
+                i18n.pick([
+                    "설치됨",
+                    "Installed",
+                    "インストール済み",
+                    "已安装",
+                    "Instalado",
+                    "Installiert",
+                ]),
+            ),
+            LocalModel::Status(FeatureStatus::NotInstalled) => (
+                Tone::Neutral,
+                i18n.pick([
+                    "설치 안 됨",
+                    "Not installed",
+                    "未インストール",
+                    "未安装",
+                    "No instalado",
+                    "Nicht installiert",
+                ]),
+            ),
+            LocalModel::Status(FeatureStatus::UpdateAvailable) => (
+                Tone::Accent,
+                i18n.pick([
+                    "업데이트 있음",
+                    "Update available",
+                    "アップデートあり",
+                    "有可用更新",
+                    "Actualización disponible",
+                    "Update verfügbar",
+                ]),
+            ),
+            LocalModel::Status(FeatureStatus::Damaged(_)) => (
+                Tone::Danger,
+                i18n.pick([
+                    "손상됨",
+                    "Damaged",
+                    "破損",
+                    "已损坏",
+                    "Dañado",
+                    "Beschädigt",
+                ]),
+            ),
+            LocalModel::Installing => (
+                Tone::Accent,
+                i18n.pick([
+                    "설치 중",
+                    "Installing",
+                    "インストール中",
+                    "安装中",
+                    "Instalando",
+                    "Wird installiert",
+                ]),
+            ),
+            LocalModel::Unavailable => (
+                Tone::Neutral,
+                i18n.pick([
+                    "설치할 수 없음",
+                    "Cannot install",
+                    "インストールできません",
+                    "无法安装",
+                    "No se puede instalar",
+                    "Installation nicht möglich",
+                ]),
+            ),
         }
     }
 
     /// The grey text after the chip: the model and its size once installed, the
     /// download size before.
-    pub fn detail(&self, is_ko: bool) -> String {
+    pub fn detail(&self, lang: Language) -> String {
         let size = installer::gb(self.size);
-        match (&self.model, is_ko) {
-            (LocalModel::Status(FeatureStatus::Installed), _) => match &self.name {
+        match &self.model {
+            LocalModel::Status(FeatureStatus::Installed) => match &self.name {
                 Some(name) => format!("{} · {}", name, size),
                 None => size,
             },
-            (LocalModel::Status(FeatureStatus::Damaged(file)), true) => {
-                format!("{} 파일을 다시 받아야 합니다", file)
-            }
-            (LocalModel::Status(FeatureStatus::Damaged(file)), false) => {
-                format!("{} has to be downloaded again", file)
-            }
-            (LocalModel::Unavailable, true) => {
-                "이 컴퓨터에서는 로컬 모델을 설치할 수 없습니다".to_string()
-            }
-            (LocalModel::Unavailable, false) => {
-                "Local models cannot be installed on this computer".to_string()
-            }
-            (_, true) => format!("로컬로 쓰려면 약 {}를 받습니다", size),
-            (_, false) => format!("About {} to download to use it locally", size),
+            LocalModel::Status(FeatureStatus::Damaged(file)) => fill(
+                lang,
+                [
+                    "{} 파일을 다시 받아야 합니다",
+                    "{} has to be downloaded again",
+                    "{} を再ダウンロードする必要があります",
+                    "必须重新下载 {}",
+                    "Hay que volver a descargar {}",
+                    "{} muss erneut heruntergeladen werden",
+                ],
+                [file],
+            ),
+            LocalModel::Unavailable => I18n::new(lang)
+                .pick([
+                    "이 컴퓨터에서는 로컬 모델을 설치할 수 없습니다",
+                    "Local models cannot be installed on this computer",
+                    "このコンピューターではローカルモデルをインストールできません",
+                    "无法在这台计算机上安装本地模型",
+                    "No se pueden instalar modelos locales en este equipo",
+                    "Auf diesem Computer können keine lokalen Modelle installiert werden",
+                ])
+                .to_string(),
+            _ => fill(
+                lang,
+                [
+                    "로컬로 쓰려면 약 {}를 받습니다",
+                    "About {} to download to use it locally",
+                    "ローカルで使うには約 {} をダウンロードします",
+                    "要在本地使用，大约需要下载 {}",
+                    "Hay que descargar unos {} para usarlo en local",
+                    "Etwa {} zum Herunterladen für die lokale Nutzung",
+                ],
+                [&size],
+            ),
         }
     }
 }
@@ -717,65 +882,169 @@ pub struct ConsentBox {
     pub sub: String,
 }
 
-fn consent_title(plan: &InstallPlan, is_ko: bool) -> String {
-    let label = plan.feature.label(is_ko);
-    match (plan.is_update, is_ko) {
-        (true, true) => format!("{} 업데이트", label),
-        (true, false) => format!("Update {}", label),
-        (false, true) => format!("{} 설치", label),
-        (false, false) => format!("Install {}", label),
+fn consent_title(plan: &InstallPlan, lang: Language) -> String {
+    let label = plan.feature.label(lang);
+    if plan.is_update {
+        fill(
+            lang,
+            [
+                "{} 업데이트",
+                "Update {}",
+                "{} をアップデート",
+                "更新 {}",
+                "Actualizar {}",
+                "{} aktualisieren",
+            ],
+            [label],
+        )
+    } else {
+        fill(
+            lang,
+            [
+                "{} 설치",
+                "Install {}",
+                "{} をインストール",
+                "安装 {}",
+                "Instalar {}",
+                "{} installieren",
+            ],
+            [label],
+        )
     }
 }
 
-fn consent_intro(feature: Feature, is_ko: bool) -> &'static str {
-    match (feature, is_ko) {
-        (Feature::Classify, true) => "파일 이름·종류·날짜를 보고 알맞은 폴더를 고르는 로컬 모델(d1)을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행됩니다.",
-        (Feature::Classify, false) => "Downloads a local model (d1) that picks a folder from a file's name, type and date. It runs only on this computer.",
-        (Feature::ClassifyImages, true) => "분류할 때 이미지 내용도 볼 수 있게 d1의 이미지 부품을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행됩니다.",
-        (Feature::ClassifyImages, false) => "Downloads d1's image part, so classification can also look at images. It runs only on this computer.",
-        (Feature::Vision, true) => "이미지 내용을 이해하는 로컬 모델을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행됩니다.",
-        (Feature::Vision, false) => "Downloads a local model that understands images. It runs only on this computer.",
-        (Feature::Script, true) => "작업 스크립트를 쓰는 로컬 모델을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행됩니다.",
-        (Feature::Script, false) => "Downloads a local model that writes task scripts. It runs only on this computer.",
-        (Feature::EmbedGemma2 | Feature::EmbedQwen3 | Feature::EmbedLfm, true) => "폴더 안 문서를 뜻으로 찾게 해 주는 로컬 임베딩 모델을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행되고, 문서 내용은 밖으로 나가지 않습니다.",
-        (Feature::EmbedGemma2 | Feature::EmbedQwen3 | Feature::EmbedLfm, false) => "Downloads a local embedding model that finds documents in the folder by meaning. It runs only on this computer; document text never leaves it.",
-        (Feature::QueryQwen3, true) => "규칙이 풀지 못한 검색 질문 속 날짜·종류·정렬·제외 조건을 읽어 내는 로컬 모델(Qwen3-4B-Instruct-2507, Apache-2.0)을 받습니다. 이 컴퓨터 안에서만 실행됩니다. 없어도 규칙으로 검색합니다.",
-        (Feature::QueryQwen3, false) => "Downloads a local model (Qwen3-4B-Instruct-2507, Apache-2.0) that reads dates, kinds, order and exclusions the rules could not read from search questions. It runs only on this computer. Without it, rules read them.",
-        (Feature::QueryGemma4, true) => "규칙이 풀지 못한 검색 질문 속 날짜·종류·정렬·제외 조건을 읽어 내는 로컬 모델(Gemma 4 E4B, Apache-2.0)을 받습니다. Qwen3-4B보다 크고 두 배쯤 느립니다. 이 컴퓨터 안에서만 실행됩니다. 없어도 규칙으로 검색합니다.",
-        (Feature::QueryGemma4, false) => "Downloads a local model (Gemma 4 E4B, Apache-2.0) that reads dates, kinds, order and exclusions the rules could not read from search questions. It is larger than Qwen3-4B and about twice as slow. It runs only on this computer. Without it, rules read them.",
+fn consent_intro(feature: Feature, lang: Language) -> &'static str {
+    let i18n = I18n::new(lang);
+    match feature {
+        Feature::Classify => i18n.pick([
+            "파일 이름·종류·날짜를 보고 알맞은 폴더를 고르는 로컬 모델(d1)을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행됩니다.",
+            "Downloads a local model (d1) that picks a folder from a file's name, type and date. It runs only on this computer.",
+            "ファイル名、種類、日付を見て適切なフォルダーを選ぶローカルモデル (d1) を受け取ります。受け取ったモデルはこのコンピューターの中だけで動きます。",
+            "下载根据文件名、类型和日期选择合适文件夹的本地模型 (d1)。下载的模型只在这台计算机上运行。",
+            "Descarga un modelo local (d1) que elige una carpeta a partir del nombre, el tipo y la fecha de un archivo. Solo se ejecuta en este equipo.",
+            "Lädt ein lokales Modell (d1) herunter, das anhand von Name, Art und Datum einer Datei einen Ordner wählt. Es läuft nur auf diesem Computer.",
+        ]),
+        Feature::ClassifyImages => i18n.pick([
+            "분류할 때 이미지 내용도 볼 수 있게 d1의 이미지 부품을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행됩니다.",
+            "Downloads d1's image part, so classification can also look at images. It runs only on this computer.",
+            "分類するとき画像の内容も見られるように、d1 の画像部品を受け取ります。受け取ったモデルはこのコンピューターの中だけで動きます。",
+            "下载 d1 的图像部件，使分类时也能查看图像内容。下载的模型只在这台计算机上运行。",
+            "Descarga la parte de imagen de d1, para que la clasificación también pueda mirar imágenes. Solo se ejecuta en este equipo.",
+            "Lädt den Bildteil von d1 herunter, damit die Klassifikation auch Bilder ansehen kann. Es läuft nur auf diesem Computer.",
+        ]),
+        Feature::Vision => i18n.pick([
+            "이미지 내용을 이해하는 로컬 모델을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행됩니다.",
+            "Downloads a local model that understands images. It runs only on this computer.",
+            "画像の内容を理解するローカルモデルを受け取ります。受け取ったモデルはこのコンピューターの中だけで動きます。",
+            "下载能理解图像内容的本地模型。下载的模型只在这台计算机上运行。",
+            "Descarga un modelo local que entiende el contenido de las imágenes. Solo se ejecuta en este equipo.",
+            "Lädt ein lokales Modell herunter, das Bildinhalte versteht. Es läuft nur auf diesem Computer.",
+        ]),
+        Feature::Script => i18n.pick([
+            "작업 스크립트를 쓰는 로컬 모델을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행됩니다.",
+            "Downloads a local model that writes task scripts. It runs only on this computer.",
+            "作業スクリプトを書くローカルモデルを受け取ります。受け取ったモデルはこのコンピューターの中だけで動きます。",
+            "下载用于编写任务脚本的本地模型。下载的模型只在这台计算机上运行。",
+            "Descarga un modelo local que escribe scripts de tareas. Solo se ejecuta en este equipo.",
+            "Lädt ein lokales Modell herunter, das Aufgabenskripte schreibt. Es läuft nur auf diesem Computer.",
+        ]),
+        Feature::EmbedGemma2 | Feature::EmbedQwen3 | Feature::EmbedLfm => i18n.pick([
+            "폴더 안 문서를 뜻으로 찾게 해 주는 로컬 임베딩 모델을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행되고, 문서 내용은 밖으로 나가지 않습니다.",
+            "Downloads a local embedding model that finds documents in the folder by meaning. It runs only on this computer; document text never leaves it.",
+            "フォルダー内の文書を意味で探せるローカル埋め込みモデルを受け取ります。受け取ったモデルはこのコンピューターの中だけで動き、文書の内容は外に出ません。",
+            "下载按含义查找文件夹内文档的本地嵌入模型。下载的模型只在这台计算机上运行，文档内容不会离开本机。",
+            "Descarga un modelo de incrustación local que encuentra documentos de la carpeta por su significado. Solo se ejecuta en este equipo; el texto de los documentos no sale de él.",
+            "Lädt ein lokales Einbettungsmodell herunter, das Dokumente im Ordner nach Bedeutung findet. Es läuft nur auf diesem Computer; der Dokumenttext verlässt ihn nicht.",
+        ]),
+        Feature::QueryQwen3 => i18n.pick([
+            "규칙이 풀지 못한 검색 질문 속 날짜·종류·정렬·제외 조건을 읽어 내는 로컬 모델(Qwen3-4B-Instruct-2507, Apache-2.0)을 받습니다. 이 컴퓨터 안에서만 실행됩니다. 없어도 규칙으로 검색합니다.",
+            "Downloads a local model (Qwen3-4B-Instruct-2507, Apache-2.0) that reads dates, kinds, order and exclusions the rules could not read from search questions. It runs only on this computer. Without it, rules read them.",
+            "ルールが読み取れなかった検索質問の日付・種類・並び・除外条件を読み取るローカルモデル (Qwen3-4B-Instruct-2507, Apache-2.0) を受け取ります。このコンピューターの中だけで動きます。なくてもルールで検索します。",
+            "下载本地模型 (Qwen3-4B-Instruct-2507, Apache-2.0)，用于读取规则未能解析的搜索问题中的日期、类型、排序和排除条件。只在这台计算机上运行。没有它时仍按规则搜索。",
+            "Descarga un modelo local (Qwen3-4B-Instruct-2507, Apache-2.0) que lee fechas, tipos, orden y exclusiones que las reglas no pudieron leer en las preguntas de búsqueda. Solo se ejecuta en este equipo. Sin él, las reglas las leen.",
+            "Lädt ein lokales Modell (Qwen3-4B-Instruct-2507, Apache-2.0) herunter, das Daten, Arten, Sortierung und Ausschlüsse liest, die Regeln aus Suchfragen nicht lesen konnten. Es läuft nur auf diesem Computer. Ohne es lesen die Regeln sie.",
+        ]),
+        Feature::QueryGemma4 => i18n.pick([
+            "규칙이 풀지 못한 검색 질문 속 날짜·종류·정렬·제외 조건을 읽어 내는 로컬 모델(Gemma 4 E4B, Apache-2.0)을 받습니다. Qwen3-4B보다 크고 두 배쯤 느립니다. 이 컴퓨터 안에서만 실행됩니다. 없어도 규칙으로 검색합니다.",
+            "Downloads a local model (Gemma 4 E4B, Apache-2.0) that reads dates, kinds, order and exclusions the rules could not read from search questions. It is larger than Qwen3-4B and about twice as slow. It runs only on this computer. Without it, rules read them.",
+            "ルールが読み取れなかった検索質問の日付・種類・並び・除外条件を読み取るローカルモデル (Gemma 4 E4B, Apache-2.0) を受け取ります。Qwen3-4B より大きく、およそ 2 倍遅いです。このコンピューターの中だけで動きます。なくてもルールで検索します。",
+            "下载本地模型 (Gemma 4 E4B, Apache-2.0)，用于读取规则未能解析的搜索问题中的日期、类型、排序和排除条件。它比 Qwen3-4B 更大，大约慢一倍。只在这台计算机上运行。没有它时仍按规则搜索。",
+            "Descarga un modelo local (Gemma 4 E4B, Apache-2.0) que lee fechas, tipos, orden y exclusiones que las reglas no pudieron leer en las preguntas de búsqueda. Es más grande que Qwen3-4B y unas dos veces más lento. Solo se ejecuta en este equipo. Sin él, las reglas las leen.",
+            "Lädt ein lokales Modell (Gemma 4 E4B, Apache-2.0) herunter, das Daten, Arten, Sortierung und Ausschlüsse liest, die Regeln aus Suchfragen nicht lesen konnten. Es ist größer als Qwen3-4B und etwa doppelt so langsam. Es läuft nur auf diesem Computer. Ohne es lesen die Regeln sie.",
+        ]),
     }
 }
 
 /// The consent screen's file table: the runtime archive first (when it is still
 /// needed), then the feature's files, each with what it is for and what is left to get.
-pub fn consent_rows(plan: &InstallPlan, is_ko: bool) -> Vec<ConsentRow> {
+pub fn consent_rows(plan: &InstallPlan, lang: Language) -> Vec<ConsentRow> {
+    let label = plan.feature.label(lang);
     plan.runtime
         .iter()
         .chain(plan.files.iter())
         .map(|f| {
-            let purpose = match (f.artifact.kind, is_ko) {
-                (ArtifactKind::RuntimeArchive, true) => "공통 런타임 · 한 번만 받음".to_string(),
-                (ArtifactKind::RuntimeArchive, false) => {
-                    "Shared runtime · downloaded once".to_string()
-                }
-                (ArtifactKind::License, true) => "라이선스 전문".to_string(),
-                (ArtifactKind::License, false) => "License text".to_string(),
-                (ArtifactKind::Model, true) => format!("{} 모델", plan.feature.label(true)),
-                (ArtifactKind::Model, false) => format!("{} model", plan.feature.label(false)),
+            let purpose = match f.artifact.kind {
+                ArtifactKind::RuntimeArchive => I18n::new(lang)
+                    .pick([
+                        "공통 런타임 · 한 번만 받음",
+                        "Shared runtime · downloaded once",
+                        "共通ランタイム · 一度だけ受け取り",
+                        "共享运行时 · 只下载一次",
+                        "Entorno compartido · se descarga una vez",
+                        "Gemeinsame Laufzeit · einmal heruntergeladen",
+                    ])
+                    .to_string(),
+                ArtifactKind::License => I18n::new(lang)
+                    .pick([
+                        "라이선스 전문",
+                        "License text",
+                        "ライセンス全文",
+                        "许可证全文",
+                        "Texto de la licencia",
+                        "Lizenztext",
+                    ])
+                    .to_string(),
+                ArtifactKind::Model => fill(
+                    lang,
+                    [
+                        "{} 모델",
+                        "{} model",
+                        "{} モデル",
+                        "{} 模型",
+                        "Modelo de {}",
+                        "{}-Modell",
+                    ],
+                    [label],
+                ),
             };
             let size = installer::gb(f.artifact.size);
             let size = if f.present {
-                if is_ko {
-                    format!("{} · 이미 있음", size)
-                } else {
-                    format!("{} · already here", size)
-                }
+                fill(
+                    lang,
+                    [
+                        "{} · 이미 있음",
+                        "{} · already here",
+                        "{} · すでにあります",
+                        "{} · 已存在",
+                        "{} · ya está aquí",
+                        "{} · bereits vorhanden",
+                    ],
+                    [&size],
+                )
             } else if f.partial > 0 {
-                if is_ko {
-                    format!("{} · {} 받아 둠", size, installer::gb(f.partial))
-                } else {
-                    format!("{} · {} downloaded", size, installer::gb(f.partial))
-                }
+                let partial = installer::gb(f.partial);
+                fill(
+                    lang,
+                    [
+                        "{} · {} 받아 둠",
+                        "{} · {} downloaded",
+                        "{} · {} 受け取り済み",
+                        "{} · 已下载 {}",
+                        "{} · {} descargado",
+                        "{} · {} heruntergeladen",
+                    ],
+                    [&size, &partial],
+                )
             } else {
                 size
             };
@@ -789,70 +1058,145 @@ pub fn consent_rows(plan: &InstallPlan, is_ko: bool) -> Vec<ConsentRow> {
 }
 
 /// The download, the disk use after install, and the free space.
-pub fn consent_summary(plan: &InstallPlan, is_ko: bool) -> [ConsentBox; 3] {
+pub fn consent_summary(plan: &InstallPlan, lang: Language) -> [ConsentBox; 3] {
     let partial: u64 = plan
         .files
         .iter()
         .chain(plan.runtime.as_ref())
         .map(|f| f.partial)
         .sum();
+    let downloaded = installer::gb(partial);
     let download = ConsentBox {
-        title: if is_ko {
-            "받을 다운로드"
-        } else {
-            "To download"
-        }
-        .to_string(),
+        title: I18n::new(lang)
+            .pick([
+                "받을 다운로드",
+                "To download",
+                "受け取るダウンロード",
+                "待下载",
+                "Por descargar",
+                "Herunterzuladen",
+            ])
+            .to_string(),
         value: installer::gb(plan.download_bytes),
-        sub: match (partial > 0, is_ko) {
-            (true, true) => format!("받아 둔 {}는 다시 받지 않음", installer::gb(partial)),
-            (true, false) => format!("{} already downloaded is kept", installer::gb(partial)),
-            (false, true) => "받다 만 파일 없음".to_string(),
-            (false, false) => "No unfinished downloads".to_string(),
+        sub: if partial > 0 {
+            fill(
+                lang,
+                [
+                    "받아 둔 {}는 다시 받지 않음",
+                    "{} already downloaded is kept",
+                    "受け取り済みの {} は再ダウンロードしません",
+                    "已下载的 {} 不会重新下载",
+                    "Lo ya descargado ({}) se conserva",
+                    "Bereits heruntergeladene {} werden behalten",
+                ],
+                [&downloaded],
+            )
+        } else {
+            I18n::new(lang)
+                .pick([
+                    "받다 만 파일 없음",
+                    "No unfinished downloads",
+                    "途中のダウンロードはありません",
+                    "没有未完成的下载",
+                    "No hay descargas incompletas",
+                    "Keine unfertigen Downloads",
+                ])
+                .to_string()
         },
     };
+    let disk_bytes = installer::gb(plan.disk_bytes);
+    let unpacked = installer::gb(plan.runtime_unpacked);
     let disk = ConsentBox {
-        title: if is_ko {
-            "설치 후 사용량"
+        title: I18n::new(lang)
+            .pick([
+                "설치 후 사용량",
+                "Disk use",
+                "インストール後の使用量",
+                "安装后占用",
+                "Uso de disco",
+                "Speicherbedarf",
+            ])
+            .to_string(),
+        value: fill(
+            lang,
+            ["약 {}", "About {}", "約 {}", "约 {}", "Unos {}", "Etwa {}"],
+            [&disk_bytes],
+        ),
+        sub: if plan.runtime_unpacked > 0 {
+            fill(
+                lang,
+                [
+                    "런타임 압축 해제 {} 포함 (어림값)",
+                    "Includes {} for the unpacked runtime (estimate)",
+                    "展開後のランタイム {} を含む (概算)",
+                    "含解压后的运行时 {} (估算)",
+                    "Incluye {} del entorno descomprimido (estimación)",
+                    "Enthält {} für die entpackte Laufzeit (Schätzung)",
+                ],
+                [&unpacked],
+            )
         } else {
-            "Disk use"
-        }
-        .to_string(),
-        value: if is_ko {
-            format!("약 {}", installer::gb(plan.disk_bytes))
-        } else {
-            format!("About {}", installer::gb(plan.disk_bytes))
-        },
-        sub: match (plan.runtime_unpacked > 0, is_ko) {
-            (true, true) => format!(
-                "런타임 압축 해제 {} 포함 (어림값)",
-                installer::gb(plan.runtime_unpacked)
-            ),
-            (true, false) => format!(
-                "Includes {} for the unpacked runtime (estimate)",
-                installer::gb(plan.runtime_unpacked)
-            ),
-            (false, true) => "런타임은 이미 있음".to_string(),
-            (false, false) => "The runtime is already here".to_string(),
+            I18n::new(lang)
+                .pick([
+                    "런타임은 이미 있음",
+                    "The runtime is already here",
+                    "ランタイムはすでにあります",
+                    "运行时已存在",
+                    "El entorno ya está aquí",
+                    "Die Laufzeit ist bereits vorhanden",
+                ])
+                .to_string()
         },
     };
     let free = ConsentBox {
-        title: if is_ko { "남은 공간" } else { "Free space" }.to_string(),
-        value: plan
-            .free_bytes
-            .map(installer::gb)
-            .unwrap_or_else(|| if is_ko { "알 수 없음" } else { "Unknown" }.to_string()),
-        sub: match (plan.free_bytes, is_ko) {
-            (Some(f), true) => format!(
-                "설치 후 약 {}",
-                installer::gb(f.saturating_sub(plan.disk_bytes))
-            ),
-            (Some(f), false) => format!(
-                "About {} after the install",
-                installer::gb(f.saturating_sub(plan.disk_bytes))
-            ),
-            (None, true) => "남은 공간을 읽지 못했습니다".to_string(),
-            (None, false) => "The free space could not be read".to_string(),
+        title: I18n::new(lang)
+            .pick([
+                "남은 공간",
+                "Free space",
+                "空き容量",
+                "剩余空间",
+                "Espacio libre",
+                "Freier Speicher",
+            ])
+            .to_string(),
+        value: plan.free_bytes.map(installer::gb).unwrap_or_else(|| {
+            I18n::new(lang)
+                .pick([
+                    "알 수 없음",
+                    "Unknown",
+                    "不明",
+                    "未知",
+                    "Desconocido",
+                    "Unbekannt",
+                ])
+                .to_string()
+        }),
+        sub: match plan.free_bytes {
+            Some(f) => {
+                let after = installer::gb(f.saturating_sub(plan.disk_bytes));
+                fill(
+                    lang,
+                    [
+                        "설치 후 약 {}",
+                        "About {} after the install",
+                        "インストール後は約 {}",
+                        "安装后约 {}",
+                        "Unos {} después de la instalación",
+                        "Etwa {} nach der Installation",
+                    ],
+                    [&after],
+                )
+            }
+            None => I18n::new(lang)
+                .pick([
+                    "남은 공간을 읽지 못했습니다",
+                    "The free space could not be read",
+                    "空き容量を読み取れませんでした",
+                    "无法读取剩余空间",
+                    "No se pudo leer el espacio libre",
+                    "Der freie Speicher konnte nicht gelesen werden",
+                ])
+                .to_string(),
         },
     };
     [download, disk, free]
@@ -951,7 +1295,7 @@ impl ModelInstallerHub {
     }
 
     /// Collects a finished file change.
-    fn poll_change(&mut self, is_ko: bool) {
+    fn poll_change(&mut self, lang: Language) {
         let Some(p) = &self.change else {
             return;
         };
@@ -963,7 +1307,7 @@ impl ModelInstallerHub {
         } else {
             self.armed_clears.clear();
         }
-        self.banner = Some(change_banner(p.feature, &done, is_ko));
+        self.banner = Some(change_banner(p.feature, &done, lang));
         self.change = None;
         self.refresh();
     }
@@ -1115,16 +1459,25 @@ impl ModelInstallerHub {
     }
 
     /// Collects a finished install.
-    pub fn poll_job(&mut self, is_ko: bool) {
+    pub fn poll_job(&mut self, lang: Language) {
         let Some(job) = &self.job else {
             return;
         };
         let outcome = match job.done.try_recv() {
             Ok(o) => o,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                InstallOutcome::Failed("The install thread ended without a result".to_string())
-            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => InstallOutcome::Failed(
+                I18n::new(lang)
+                    .pick([
+                        "설치 스레드가 결과 없이 끝났습니다",
+                        "The install thread ended without a result",
+                        "インストールスレッドが結果なしで終了しました",
+                        "安装线程未返回结果就结束了",
+                        "El hilo de instalación terminó sin un resultado",
+                        "Der Installations-Thread endete ohne Ergebnis",
+                    ])
+                    .to_string(),
+            ),
         };
         let feature = job.feature;
         self.job = None;
@@ -1139,47 +1492,60 @@ impl ModelInstallerHub {
                 s.reload_on_next_use();
             }
         }
-        let label = feature.label(is_ko);
+        let label = feature.label(lang);
         self.banner = Some(match outcome {
-            InstallOutcome::Installed => {
-                if is_ko {
-                    format!("✅ {} 설치 완료 (모든 파일의 크기·SHA-256 확인)", label)
-                } else {
-                    format!(
-                        "✅ {} installed (size and SHA-256 of every file checked)",
-                        label
-                    )
-                }
-            }
+            InstallOutcome::Installed => fill(
+                lang,
+                [
+                    "✅ {} 설치 완료 (모든 파일의 크기·SHA-256 확인)",
+                    "✅ {} installed (size and SHA-256 of every file checked)",
+                    "✅ {} のインストール完了 (すべてのファイルのサイズと SHA-256 を確認)",
+                    "✅ {} 安装完成 (已核对每个文件的大小和 SHA-256)",
+                    "✅ {} instalado (se comprobó el tamaño y el SHA-256 de cada archivo)",
+                    "✅ {} installiert (Größe und SHA-256 jeder Datei geprüft)",
+                ],
+                [&label],
+            ),
             InstallOutcome::Paused(why) => {
                 self.paused = Some(feature);
-                let why = lock::localize(&why, is_ko);
-                if is_ko {
-                    format!(
+                let why = lock::localize(&why, lang);
+                fill(
+                    lang,
+                    [
                         "⏸ {} 설치 일시 중지: {} (받은 부분은 남겨 둡니다)",
-                        label, why
-                    )
-                } else {
-                    format!(
                         "⏸ {} install paused: {} (what was downloaded is kept)",
-                        label, why
-                    )
-                }
+                        "⏸ {} のインストールを一時停止: {} (受け取った分は残します)",
+                        "⏸ {} 安装已暂停: {} (已下载的部分会保留)",
+                        "⏸ Instalación de {} en pausa: {} (lo descargado se conserva)",
+                        "⏸ Installation von {} pausiert: {} (Heruntergeladenes bleibt erhalten)",
+                    ],
+                    [&label, &why],
+                )
             }
-            InstallOutcome::Cancelled => {
-                if is_ko {
-                    format!("✖ {} 설치를 취소했습니다.", label)
-                } else {
-                    format!("✖ {} install cancelled.", label)
-                }
-            }
-            InstallOutcome::Failed(why) => {
-                if is_ko {
-                    format!("❌ {} 설치 실패: {}", label, why)
-                } else {
-                    format!("❌ {} install failed: {}", label, why)
-                }
-            }
+            InstallOutcome::Cancelled => fill(
+                lang,
+                [
+                    "✖ {} 설치를 취소했습니다.",
+                    "✖ {} install cancelled.",
+                    "✖ {} のインストールをキャンセルしました。",
+                    "✖ 已取消 {} 的安装。",
+                    "✖ Instalación de {} cancelada.",
+                    "✖ Installation von {} abgebrochen.",
+                ],
+                [&label],
+            ),
+            InstallOutcome::Failed(why) => fill(
+                lang,
+                [
+                    "❌ {} 설치 실패: {}",
+                    "❌ {} install failed: {}",
+                    "❌ {} のインストールに失敗: {}",
+                    "❌ {} 安装失败: {}",
+                    "❌ Falló la instalación de {}: {}",
+                    "❌ Installation von {} fehlgeschlagen: {}",
+                ],
+                [&label, &why],
+            ),
         });
     }
 
@@ -1192,19 +1558,19 @@ impl ModelInstallerHub {
         ai: &mut crate::config::AiConfig,
         search: &mut crate::search::models::SearchConfig,
     ) {
-        let is_ko = i18n.is_ko();
+        let lang = i18n.lang;
         if self.start_once() {
             ctx.request_repaint_after(STATUS_TTL);
         }
-        self.poll_job(is_ko);
-        self.poll_change(is_ko);
+        self.poll_job(lang);
+        self.poll_change(lang);
 
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.small(i18n.pick(["기능을 켤 때 그 기능에 필요한 파일(llama.cpp 서버와 LFM 모델)만 받습니다. 받기 전에 크기와 라이선스를 보여 주고 동의를 묻습니다. 설치한 모델은 쓸 때 이 컴퓨터 안에서만(127.0.0.1) 실행되고, 한 번에 하나만 올려 두며 15분 동안 쓰지 않으면 내립니다. 기능별 연결은 다음 버전에서 이루어지며, 지금 파일 분류는 규칙으로 동작합니다.", "Each feature downloads only the files it needs (the llama.cpp server and an LFM model), after showing sizes and the license and asking you. Installed models run only on this computer (127.0.0.1) when used, one at a time, and are unloaded after 15 minutes unused. Features are connected to them in the next version; file classification uses rules for now.", "機能をオンにすると、その機能に必要なファイル (llama.cpp サーバーと LFM モデル) だけを受け取ります。受け取る前にサイズとライセンスを示し、同意を求めます。インストールしたモデルは使うときにこのコンピューター内 (127.0.0.1) でのみ動き、一度に 1 つだけ読み込み、15 分使わないと解放します。機能との接続は次のバージョンで行い、今のファイル分類はルールで動きます。", "开启功能时，只下载该功能所需的文件 (llama.cpp 服务器和 LFM 模型)。下载前会显示大小和许可证并征求同意。已安装的模型仅在使用时于本机 (127.0.0.1) 运行，一次只加载一个，15 分钟未使用即卸载。与各功能的连接将在下一版本实现，目前文件分类按规则进行。", "Cada función descarga solo los archivos que necesita (el servidor llama.cpp y un modelo LFM), tras mostrar tamaños y licencia y pedirte permiso. Los modelos instalados se ejecutan solo en este equipo (127.0.0.1) al usarlos, de uno en uno, y se descargan de la memoria tras 15 minutos sin uso. Las funciones se conectarán a ellos en la próxima versión; por ahora la clasificación usa reglas.", "Jede Funktion lädt nur die Dateien, die sie braucht (den llama.cpp-Server und ein LFM-Modell), nachdem Größe und Lizenz angezeigt und du gefragt wurdest. Installierte Modelle laufen nur auf diesem Computer (127.0.0.1), wenn sie gebraucht werden, eines zur Zeit, und werden nach 15 Minuten ohne Nutzung entladen. Die Funktionen werden in der nächsten Version angebunden; die Dateiklassifizierung nutzt bis dahin Regeln."]));
         });
 
         if let Some(found) = &self.legacy {
-            if let Some(text) = legacy::notice(found, is_ko) {
+            if let Some(text) = legacy::notice(found, lang) {
                 ui.colored_label(crate::ui_kit::Palette::of(ui).warning, text);
             }
         }
@@ -1228,11 +1594,16 @@ impl ModelInstallerHub {
             ui.colored_label(
                 crate::ui_kit::Palette::of(ui).danger,
                 match installer::local_ai_off() {
-                    Some(why) => emergency_message(why, is_ko),
-                    None if is_ko => {
-                        "사용자 데이터 폴더를 찾을 수 없어 설치할 수 없습니다.".to_string()
-                    }
-                    None => "No per-user data folder was found, so nothing can be installed."
+                    Some(why) => emergency_message(why, lang),
+                    None => i18n
+                        .pick([
+                            "사용자 데이터 폴더를 찾을 수 없어 설치할 수 없습니다.",
+                            "No per-user data folder was found, so nothing can be installed.",
+                            "ユーザーデータフォルダーが見つからないため、インストールできません。",
+                            "找不到用户数据文件夹，因此无法安装。",
+                            "No se encontró la carpeta de datos del usuario, así que no se puede instalar nada.",
+                            "Der Benutzerdatenordner wurde nicht gefunden, daher kann nichts installiert werden.",
+                        ])
                         .to_string(),
                 },
             );
@@ -1243,7 +1614,7 @@ impl ModelInstallerHub {
             ui.colored_label(
                 crate::ui_kit::Palette::of(ui).danger,
                 installer::Blocked::StateUnreadable
-                    .message(is_ko)
+                    .message(lang)
                     .to_string(),
             );
             ui.small(e);
@@ -1269,19 +1640,20 @@ impl ModelInstallerHub {
             if !partial.is_empty() {
                 let bytes: u64 = partial.iter().map(|(_, b, _)| b).sum();
                 ui.horizontal_wrapped(|ui| {
-                    ui.small(if is_ko {
-                        format!(
+                    let count = partial.len().to_string();
+                    let size = installer::gb(bytes);
+                    ui.small(fill(
+                        lang,
+                        [
                             "받다 만 파일 {}개 ({})",
-                            partial.len(),
-                            installer::gb(bytes)
-                        )
-                    } else {
-                        format!(
                             "{} unfinished downloads ({})",
-                            partial.len(),
-                            installer::gb(bytes)
-                        )
-                    });
+                            "未完了のダウンロード {} 件 ({})",
+                            "{} 个未完成的下载 ({})",
+                            "{} descargas incompletas ({})",
+                            "{} unfertige Downloads ({})",
+                        ],
+                        [&count, &size],
+                    ));
                     if ui
                         .small_button(i18n.pick([
                             "받다 만 파일 정리",
@@ -1295,7 +1667,7 @@ impl ModelInstallerHub {
                     {
                         match installer::clear_partial_downloads(&layout) {
                             Ok(_) => self.paused = None,
-                            Err(e) => self.banner = Some(lock::localize(&e, is_ko).to_string()),
+                            Err(e) => self.banner = Some(lock::localize(&e, lang).to_string()),
                         }
                         self.refresh();
                     }
@@ -1314,9 +1686,8 @@ impl ModelInstallerHub {
         ai: &mut crate::config::AiConfig,
         search: &mut crate::search::models::SearchConfig,
     ) {
-        let is_ko = i18n.is_ko();
-        self.poll_job(is_ko);
-        self.poll_change(is_ko);
+        self.poll_job(i18n.lang);
+        self.poll_change(i18n.lang);
         self.apply_pending_clears(ai, search);
         let Some(dialog) = self.dialog.clone() else {
             return;
@@ -1345,7 +1716,6 @@ impl ModelInstallerHub {
     }
 
     fn render_job(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, i18n: &I18n) {
-        let is_ko = i18n.is_ko();
         let Some(job) = &self.job else {
             return;
         };
@@ -1369,7 +1739,7 @@ impl ModelInstallerHub {
                         "Instalando {}",
                         "{} wird installiert",
                     ])
-                    .replace("{}", job.feature.label(is_ko)),
+                    .replace("{}", job.feature.label(i18n.lang)),
                 );
                 ui.label(format!(
                     "{:.1} MB / {:.1} MB",
@@ -1431,25 +1801,33 @@ impl ModelInstallerHub {
         layout: &Layout,
         i18n: &I18n,
     ) {
-        let is_ko = i18n.is_ko();
+        let lang = i18n.lang;
         let sup = supervisor::existing(&layout.root);
         let status = sup.as_ref().map(|s| s.status());
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(i18n.pick(["로컬 AI 서버", "Local AI server", "ローカル AI サーバー", "本地 AI 服务器", "Servidor de IA local", "Lokaler KI-Server"]));
                 let state = status.as_ref().map_or(RuntimeState::Stopped, |s| s.state.clone());
-                let (tone, text) = runtime_badge(&state, is_ko);
+                let (tone, text) = runtime_badge(&state, lang);
                 ui_kit::chip(ui, text, tone);
                 if let Some(s) = &status {
                     if let (Some(pid), Some(port)) = (s.pid, s.port) {
                         ui.small(format!("pid {} · 127.0.0.1:{}", pid, port));
                     }
                     if s.in_flight > 0 {
-                        ui.small(if is_ko {
-                            format!("요청 {}건 처리 중", s.in_flight)
-                        } else {
-                            format!("{} requests running", s.in_flight)
-                        });
+                        let n = s.in_flight.to_string();
+                        ui.small(fill(
+                            lang,
+                            [
+                                "요청 {}건 처리 중",
+                                "{} requests running",
+                                "リクエスト {} 件を処理中",
+                                "正在处理 {} 个请求",
+                                "{} solicitudes en curso",
+                                "{} Anfragen laufen",
+                            ],
+                            [&n],
+                        ));
                     }
                 }
                 if let Some(sup) = &sup {
@@ -1473,7 +1851,7 @@ impl ModelInstallerHub {
             });
             if let Some(s) = &status {
                 if let Some(e) = &s.last_error {
-                    ui.small(e.message(is_ko));
+                    ui.small(e.message(lang));
                 }
                 if let Some(n) = &s.notice {
                     ui.colored_label(crate::ui_kit::Palette::of(ui).warning, n.text(i18n));
@@ -1553,7 +1931,6 @@ impl ModelInstallerHub {
         layout: &Layout,
         i18n: &I18n,
     ) {
-        let is_ko = i18n.is_ko();
         let lang = i18n.lang;
         let running = self
             .trial
@@ -1570,7 +1947,7 @@ impl ModelInstallerHub {
             ]));
             for role in Role::ALL {
                 if ui
-                    .add_enabled(!running, egui::Button::new(role.label(is_ko)).small())
+                    .add_enabled(!running, egui::Button::new(role.label(lang)).small())
                     .on_hover_text(i18n.pick([
                         "설치한 모델을 올려 짧은 답을 받아 봅니다.",
                         "Loads the installed model and asks it for a short answer.",
@@ -1590,7 +1967,7 @@ impl ModelInstallerHub {
                         .spawn(move || {
                             let answer = sup
                                 .endpoint(role)
-                                .map_err(|e| e.message(is_ko))
+                                .map_err(|e| e.message(lang))
                                 .and_then(|ep| Self::trial_answer(&ep, role, lang));
                             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
                             ctx.request_repaint();
@@ -1607,29 +1984,51 @@ impl ModelInstallerHub {
         };
         if let Some(t) = &self.trial {
             let result = t.result.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let label = t.role.label(is_ko);
+            let label = t.role.label(lang);
             match result {
                 // The model may take minutes to load; say so rather than "asking".
                 None if preparing(t.role) => {
-                    ui.small(if is_ko {
-                        format!("{} 모델 준비 중…", label)
-                    } else {
-                        format!("Getting the {} model ready…", label)
-                    });
+                    ui.small(fill(
+                        lang,
+                        [
+                            "{} 모델 준비 중…",
+                            "Getting the {} model ready…",
+                            "{} モデルを準備中…",
+                            "正在准备{}模型…",
+                            "Preparando el modelo de {}…",
+                            "Das {}-Modell wird vorbereitet…",
+                        ],
+                        [label],
+                    ));
                 }
                 None => {
-                    ui.small(if is_ko {
-                        format!("{} 모델에 묻는 중…", label)
-                    } else {
-                        format!("Asking the {} model…", label)
-                    });
+                    ui.small(fill(
+                        lang,
+                        [
+                            "{} 모델에 묻는 중…",
+                            "Asking the {} model…",
+                            "{} モデルに問い合わせ中…",
+                            "正在询问{}模型…",
+                            "Preguntando al modelo de {}…",
+                            "Frage das {}-Modell…",
+                        ],
+                        [label],
+                    ));
                 }
                 Some(Ok(answer)) => {
-                    ui.small(if is_ko {
-                        format!("{} 모델 답: {}", label, answer.trim())
-                    } else {
-                        format!("The {} model answered: {}", label, answer.trim())
-                    });
+                    let answer = answer.trim().to_string();
+                    ui.small(fill(
+                        lang,
+                        [
+                            "{} 모델 답: {}",
+                            "The {} model answered: {}",
+                            "{} モデルの答え: {}",
+                            "{}模型的回答: {}",
+                            "El modelo de {} respondió: {}",
+                            "Das {}-Modell antwortete: {}",
+                        ],
+                        [label, &answer],
+                    ));
                 }
                 Some(Err(e)) => {
                     ui.colored_label(crate::ui_kit::Palette::of(ui).danger, e.to_string());
@@ -1645,12 +2044,12 @@ impl ModelInstallerHub {
         plan: &InstallPlan,
         i18n: &I18n,
     ) {
-        let is_ko = i18n.is_ko();
+        let lang = i18n.lang;
         let p = ui_kit::Palette::of(ui);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui_kit::title(ui, &consent_title(plan, is_ko), None);
-                ui_kit::hint(ui, consent_intro(plan.feature, is_ko));
+                ui_kit::title(ui, &consent_title(plan, lang), None);
+                ui_kit::hint(ui, consent_intro(plan.feature, lang));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 let close = ui.small_button("✖");
@@ -1698,7 +2097,7 @@ impl ModelInstallerHub {
                             i18n.pick(["크기", "Size", "サイズ", "大小", "Tamaño", "Größe"]),
                         );
                         ui.end_row();
-                        for row in consent_rows(plan, is_ko) {
+                        for row in consent_rows(plan, lang) {
                             ui.label(egui::RichText::new(row.name).monospace().color(p.text));
                             ui_kit::hint(ui, row.purpose);
                             ui.label(egui::RichText::new(row.size).small().color(p.text));
@@ -1710,7 +2109,7 @@ impl ModelInstallerHub {
                 {
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new(Feature::ClassifyImages.label(is_ko)).small());
+                        ui.label(egui::RichText::new(Feature::ClassifyImages.label(lang)).small());
                         ui_kit::hint(
                             ui,
                             i18n.pick([
@@ -1742,7 +2141,7 @@ impl ModelInstallerHub {
 
         // Download, disk use and free space.
         ui.columns(3, |cols| {
-            for (col, b) in cols.iter_mut().zip(consent_summary(plan, is_ko)) {
+            for (col, b) in cols.iter_mut().zip(consent_summary(plan, lang)) {
                 ui_kit::card(col, |ui| {
                     ui.label(egui::RichText::new(b.title).small().color(p.text_3));
                     ui.label(
@@ -1796,7 +2195,7 @@ impl ModelInstallerHub {
         // License.
         ui_kit::card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong(manifest::license_of(plan.feature, is_ko).0);
+                ui.strong(manifest::license_of(plan.feature, lang).0);
                 if let Some(license) = self
                     .manifest
                     .feature(plan.feature)
@@ -1817,11 +2216,11 @@ impl ModelInstallerHub {
                     });
                 }
             });
-            ui_kit::hint(ui, manifest::license_of(plan.feature, is_ko).1);
+            ui_kit::hint(ui, manifest::license_of(plan.feature, lang).1);
         });
         if let Some(b) = plan.blocked {
             ui.add_space(6.0);
-            ui_kit::toned(ui, b.message(is_ko), Tone::Danger);
+            ui_kit::toned(ui, b.message(lang), Tone::Danger);
         }
         ui.add_space(10.0);
         ui.separator();
@@ -1884,7 +2283,6 @@ impl ModelInstallerHub {
         next: &[launch::RemovalNotice],
         i18n: &I18n,
     ) {
-        let is_ko = i18n.is_ko();
         ui.strong(
             i18n.pick([
                 "{}을(를) 끕니다. 모델 파일도 지울까요? (GB)",
@@ -1894,7 +2292,7 @@ impl ModelInstallerHub {
                 "Se desactivará {}. ¿Borrar también sus archivos de modelo? (GB)",
                 "{} wird ausgeschaltet. Auch die Modelldateien löschen? (GB)",
             ])
-            .replace("{}", feature.label(is_ko))
+            .replace("{}", feature.label(i18n.lang))
             .replace("GB", &installer::gb(freed)),
         );
         ui.small(i18n.pick([
@@ -2264,7 +2662,7 @@ impl ModelInstallerHub {
             }
             ui_kit::chip(ui, i18n.kind_badge(feature.kind()), ui_kit::Tone::Neutral);
             ui.small(installer::gb(feature.size(&self.manifest)));
-            let (lic_name, summary) = manifest::license_of(feature, i18n.is_ko());
+            let (lic_name, summary) = manifest::license_of(feature, i18n.lang);
             let lfm = feature.is_lfm_licensed();
             ui.colored_label(
                 if lfm { p.warning } else { p.text_3 },
@@ -2681,23 +3079,23 @@ mod tests {
 
     #[test]
     fn preparing_is_named_and_tinted_apart_from_running() {
-        let (tone, ko) = runtime_badge(&RuntimeState::Starting(Role::Classify), true);
+        let (tone, ko) = runtime_badge(&RuntimeState::Starting(Role::Classify), Language::Korean);
         assert_eq!(tone, Tone::Accent);
         assert!(ko.contains("준비 중"), "{}", ko);
-        let (tone, en) = runtime_badge(&RuntimeState::Starting(Role::Classify), false);
+        let (tone, en) = runtime_badge(&RuntimeState::Starting(Role::Classify), Language::English);
         assert_eq!(tone, Tone::Accent);
         assert!(en.contains("ready"), "{}", en);
-        let (tone, ko) = runtime_badge(&RuntimeState::Ready(Role::Classify), true);
+        let (tone, ko) = runtime_badge(&RuntimeState::Ready(Role::Classify), Language::Korean);
         assert_eq!(tone, Tone::Success);
         assert!(ko.contains("실행 중") && !ko.contains("준비"), "{}", ko);
     }
 
     #[test]
     fn every_state_has_its_own_text_in_both_languages() {
-        for is_ko in [true, false] {
+        for lang in [Language::Korean, Language::English] {
             let texts: Vec<String> = all(Role::Classify)
                 .iter()
-                .map(|s| runtime_badge(s, is_ko).1)
+                .map(|s| runtime_badge(s, lang).1)
                 .collect();
             for (i, a) in texts.iter().enumerate() {
                 assert!(!a.is_empty());
@@ -2706,13 +3104,16 @@ mod tests {
                 }
             }
         }
-        assert_eq!(runtime_badge(&RuntimeState::Stopped, true).1, "꺼짐");
         assert_eq!(
-            runtime_badge(&RuntimeState::Failed(Role::Classify), true).0,
+            runtime_badge(&RuntimeState::Stopped, Language::Korean).1,
+            "꺼짐"
+        );
+        assert_eq!(
+            runtime_badge(&RuntimeState::Failed(Role::Classify), Language::Korean).0,
             Tone::Danger
         );
         assert_eq!(
-            runtime_badge(&RuntimeState::Restarting(Role::Classify), true).0,
+            runtime_badge(&RuntimeState::Restarting(Role::Classify), Language::Korean).0,
             Tone::Warning
         );
     }
@@ -2720,10 +3121,10 @@ mod tests {
     #[test]
     fn the_status_line_is_off_without_a_server() {
         let layout = Layout::new(std::env::temp_dir().join("aifm-u1-no-supervisor-here"));
-        let (tone, text, passing) = runtime_status_line(Some(&layout), true);
+        let (tone, text, passing) = runtime_status_line(Some(&layout), Language::Korean);
         assert_eq!((tone, passing), (Tone::Neutral, false));
         assert_eq!(text, "로컬 런타임: 꺼짐");
-        let (_, text, _) = runtime_status_line(None, false);
+        let (_, text, _) = runtime_status_line(None, Language::English);
         assert_eq!(text, "Local runtime: Off");
     }
 
@@ -2779,19 +3180,22 @@ mod tests {
 
     #[test]
     fn the_consent_table_lists_the_runtime_first_with_what_is_left_to_get() {
-        let rows = consent_rows(&plan(), true);
+        let rows = consent_rows(&plan(), Language::Korean);
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["llama.zip", "d1.gguf", "LICENSE"]);
         assert_eq!(rows[0].purpose, "공통 런타임 · 한 번만 받음");
         assert_eq!(rows[1].purpose, "AI 분류 모델");
         assert_eq!(rows[1].size, "1.85 GB · 0.25 GB 받아 둠");
         assert_eq!(rows[2].size, "0.00 GB · 이미 있음");
-        assert_eq!(consent_rows(&plan(), false)[2].purpose, "License text");
+        assert_eq!(
+            consent_rows(&plan(), Language::English)[2].purpose,
+            "License text"
+        );
     }
 
     #[test]
     fn the_consent_summary_shows_download_disk_and_free_space() {
-        let [download, disk, free] = consent_summary(&plan(), true);
+        let [download, disk, free] = consent_summary(&plan(), Language::Korean);
         assert_eq!(download.value, "1.64 GB");
         assert!(download.sub.contains("0.25 GB"), "{}", download.sub);
         assert_eq!(disk.value, "약 1.95 GB");
@@ -2804,7 +3208,7 @@ mod tests {
         unknown.runtime = None;
         unknown.runtime_unpacked = 0;
         unknown.files[0].partial = 0;
-        let [download, disk, free] = consent_summary(&unknown, false);
+        let [download, disk, free] = consent_summary(&unknown, Language::English);
         assert_eq!(download.sub, "No unfinished downloads");
         assert_eq!(disk.sub, "The runtime is already here");
         assert_eq!(
@@ -2816,9 +3220,12 @@ mod tests {
     #[test]
     fn an_update_is_titled_as_one() {
         let mut p = plan();
-        assert_eq!(consent_title(&p, true), "AI 분류 설치");
+        assert_eq!(consent_title(&p, Language::Korean), "AI 분류 설치");
         p.is_update = true;
-        assert_eq!(consent_title(&p, false), "Update AI classification");
+        assert_eq!(
+            consent_title(&p, Language::English),
+            "Update AI classification"
+        );
     }
 
     #[test]
@@ -2828,23 +3235,29 @@ mod tests {
             name: Some("d1-2B-Q8_0.gguf".to_string()),
             size: 1_850_000_000,
         };
-        assert_eq!(installed.chip(true), (Tone::Success, "설치됨"));
-        assert_eq!(installed.detail(true), "d1-2B-Q8_0.gguf · 1.85 GB");
+        assert_eq!(installed.chip(Language::Korean), (Tone::Success, "설치됨"));
+        assert_eq!(
+            installed.detail(Language::Korean),
+            "d1-2B-Q8_0.gguf · 1.85 GB"
+        );
         assert!(!installed.can_install());
 
         let missing = LocalModelLine {
             model: LocalModel::Status(FeatureStatus::NotInstalled),
             ..installed.clone()
         };
-        assert_eq!(missing.chip(true).1, "설치 안 됨");
-        assert_eq!(missing.detail(true), "로컬로 쓰려면 약 1.85 GB를 받습니다");
+        assert_eq!(missing.chip(Language::Korean).1, "설치 안 됨");
+        assert_eq!(
+            missing.detail(Language::Korean),
+            "로컬로 쓰려면 약 1.85 GB를 받습니다"
+        );
         assert!(missing.can_install());
 
         let damaged = LocalModelLine {
             model: LocalModel::Status(FeatureStatus::Damaged("d1.gguf".to_string())),
             ..installed.clone()
         };
-        assert_eq!(damaged.chip(false), (Tone::Danger, "Damaged"));
+        assert_eq!(damaged.chip(Language::English), (Tone::Danger, "Damaged"));
         assert!(damaged.can_install());
 
         for model in [LocalModel::Installing, LocalModel::Unavailable] {

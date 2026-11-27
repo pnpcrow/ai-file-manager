@@ -319,12 +319,18 @@ fn http_errors_map_to_kinds_and_the_key_is_redacted_from_bodies() {
     assert!(matches!(errs[3], AiError::Server { status: 503, .. }));
     assert!(matches!(errs[4], AiError::Auth { status: 403, .. }));
     for e in &errs {
-        for text in [e.message(true), e.message(false), format!("{:?}", e)] {
+        for text in [
+            e.message(ai_file_manager::config::Language::Korean),
+            e.message(ai_file_manager::config::Language::English),
+            format!("{:?}", e),
+        ] {
             assert!(!text.contains(KEY), "key leaked: {}", text);
             assert!(text.contains("bad key"), "body kept: {}", text);
         }
     }
-    assert!(errs[0].message(true).contains("키 확인"));
+    assert!(errs[0]
+        .message(ai_file_manager::config::Language::Korean)
+        .contains("키 확인"));
 }
 
 #[test]
@@ -337,7 +343,7 @@ fn a_long_error_body_is_redacted_before_it_is_cut() {
     let err = OpenAiCompatClient::new(target(&base, KEY))
         .chat(&hello())
         .unwrap_err();
-    let text = err.message(false);
+    let text = err.message(ai_file_manager::config::Language::English);
     assert!(!text.contains(&KEY[..7]), "part of the key left: {}", text);
     assert!(text.chars().count() < 400, "{}", text);
 }
@@ -621,7 +627,10 @@ fn a_connection_test_sets_the_flags_the_server_supports() {
         "/v1/embeddings" => ok(r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#),
         _ => Some(("501 Not Implemented", Vec::new(), String::new())),
     });
-    let report = test_connection(&OpenAiCompatClient::new(target(&base, "")), false);
+    let report = test_connection(
+        &OpenAiCompatClient::new(target(&base, "")),
+        ai_file_manager::config::Language::English,
+    );
     assert!(report.caps.tested);
     assert!(report.caps.chat && report.caps.vision && report.caps.embeddings);
     assert!(!report.caps.systemone);
@@ -651,7 +660,10 @@ fn a_connection_test_turns_off_what_fails_and_stops_on_a_bad_key() {
     let mut t = target(&base, "");
     t.caps.vision = true;
     t.caps.embeddings = true;
-    let report = test_connection(&OpenAiCompatClient::new(t), false);
+    let report = test_connection(
+        &OpenAiCompatClient::new(t),
+        ai_file_manager::config::Language::English,
+    );
     // The chat step answers for the image too here (a server ignoring images).
     assert!(report.caps.chat && report.caps.systemone);
     assert!(!report.caps.embeddings, "404 turns embeddings off");
@@ -659,7 +671,10 @@ fn a_connection_test_turns_off_what_fails_and_stops_on_a_bad_key() {
     assert!(report.models.is_empty());
 
     let (base, seen) = fake_server(|_, _| Some(("401 Unauthorized", Vec::new(), String::new())));
-    let report = test_connection(&OpenAiCompatClient::new(target(&base, KEY)), false);
+    let report = test_connection(
+        &OpenAiCompatClient::new(target(&base, KEY)),
+        ai_file_manager::config::Language::English,
+    );
     assert!(report.auth_failed);
     assert_eq!(seen.lock().unwrap().len(), 1, "stops after the first step");
     assert!(report.steps[1..]
@@ -708,14 +723,26 @@ fn real_calls_turn_off_unsupported_features_only() {
 #[test]
 fn features_need_the_matching_capability() {
     let mut caps = Capabilities::default();
-    assert!(AiFeature::Script.supported_by(&caps, true).is_ok());
-    assert!(AiFeature::Vision.supported_by(&caps, true).is_err());
-    assert!(AiFeature::Embed.supported_by(&caps, false).is_err());
+    assert!(AiFeature::Script
+        .supported_by(&caps, ai_file_manager::config::Language::Korean)
+        .is_ok());
+    assert!(AiFeature::Vision
+        .supported_by(&caps, ai_file_manager::config::Language::Korean)
+        .is_err());
+    assert!(AiFeature::Embed
+        .supported_by(&caps, ai_file_manager::config::Language::English)
+        .is_err());
     caps.chat = false;
-    assert!(AiFeature::Classify.supported_by(&caps, true).is_err());
+    assert!(AiFeature::Classify
+        .supported_by(&caps, ai_file_manager::config::Language::Korean)
+        .is_err());
     caps.systemone = true;
-    assert!(AiFeature::Classify.supported_by(&caps, true).is_ok());
-    assert!(AiFeature::Script.supported_by(&caps, true).is_err());
+    assert!(AiFeature::Classify
+        .supported_by(&caps, ai_file_manager::config::Language::Korean)
+        .is_ok());
+    assert!(AiFeature::Script
+        .supported_by(&caps, ai_file_manager::config::Language::Korean)
+        .is_err());
 }
 
 #[test]
@@ -750,7 +777,10 @@ fn a_connection_test_without_a_model_uses_the_first_listed_one() {
     });
     let mut t = target(&base, "");
     t.model = String::new();
-    let report = test_connection(&OpenAiCompatClient::new(t), true);
+    let report = test_connection(
+        &OpenAiCompatClient::new(t),
+        ai_file_manager::config::Language::Korean,
+    );
     assert_eq!(report.model_used, "first-model");
     assert!(report.caps.chat && report.caps.embeddings);
     let seen = seen.lock().unwrap();
@@ -788,7 +818,10 @@ fn a_refused_chat_in_the_test_is_shown_as_refused_and_keeps_the_chat_flag() {
     });
     let mut t = target(&base, "");
     t.model = String::new();
-    let report = test_connection(&OpenAiCompatClient::new(t), false);
+    let report = test_connection(
+        &OpenAiCompatClient::new(t),
+        ai_file_manager::config::Language::English,
+    );
     let chat = &report.steps[1];
     assert_eq!(chat.0, TestStep::Chat);
     match &chat.1 {
@@ -804,7 +837,10 @@ fn a_refused_chat_in_the_test_is_shown_as_refused_and_keeps_the_chat_flag() {
     // In Korean, for the chat step and the steps after it.
     let mut t = target(&base, "");
     t.model = String::new();
-    let report = test_connection(&OpenAiCompatClient::new(t), true);
+    let report = test_connection(
+        &OpenAiCompatClient::new(t),
+        ai_file_manager::config::Language::Korean,
+    );
     for (step, want) in [
         (1, "서버가 요청을 거부했습니다 (HTTP 400)"),
         (2, "서버가 요청을 거부했습니다 (HTTP 400)"),
@@ -851,7 +887,12 @@ fn an_address_must_start_with_http_or_https() {
         "  http://127.0.0.1:1234/v1  ",
         "http://[::1]:8080/v1",
     ] {
-        assert_eq!(base_url_problem(ok, true), None, "{}", ok);
+        assert_eq!(
+            base_url_problem(ok, ai_file_manager::config::Language::Korean),
+            None,
+            "{}",
+            ok
+        );
     }
     for bad in [
         "localhost:8080/v1",
@@ -861,14 +902,14 @@ fn an_address_must_start_with_http_or_https() {
         "http:/localhost/v1",
         "",
     ] {
-        let ko = base_url_problem(bad, true).expect(bad);
+        let ko = base_url_problem(bad, ai_file_manager::config::Language::Korean).expect(bad);
         assert!(
             ko.contains("http:// 또는 https://로 시작해야"),
             "{}: {}",
             bad,
             ko
         );
-        let en = base_url_problem(bad, false).expect(bad);
+        let en = base_url_problem(bad, ai_file_manager::config::Language::English).expect(bad);
         assert!(
             en.contains("must start with http:// or https://"),
             "{}: {}",
@@ -877,7 +918,8 @@ fn an_address_must_start_with_http_or_https() {
         );
     }
     // A scheme but no host.
-    let msg = base_url_problem("http://", false).expect("no host");
+    let msg =
+        base_url_problem("http://", ai_file_manager::config::Language::English).expect("no host");
     assert!(!msg.contains("must start"), "{}", msg);
 }
 
@@ -893,7 +935,7 @@ fn a_connection_test_of_an_address_without_a_scheme_sends_nothing() {
     conn.model = "m-1".into();
 
     let mut window = AiSettingsWindow::default();
-    window.start_test(&cfg, &id, true);
+    window.start_test(&cfg, &id, ai_file_manager::config::Language::Korean);
     let notice = window.notice.take().expect("message");
     assert!(
         notice.contains("http:// 또는 https://로 시작해야"),
@@ -949,7 +991,7 @@ fn a_connection_test_sends_only_the_fixed_sample() {
     conn.name = format!("{} connection", PRIVATE);
 
     let mut window = AiSettingsWindow::default();
-    window.start_test(&cfg, &id, false);
+    window.start_test(&cfg, &id, ai_file_manager::config::Language::English);
     let health = ConnectionHealth::default();
     let end = Instant::now() + Duration::from_secs(20);
     while !window.poll_tests(&mut cfg, &health) {

@@ -105,7 +105,7 @@ fn role() {
         Start::Refused(r) => {
             println!(
                 "REFUSED {} pid {} at {}ms",
-                r.message(false),
+                r.message(ai_file_manager::config::Language::English),
                 std::process::id(),
                 began.elapsed().as_millis()
             );

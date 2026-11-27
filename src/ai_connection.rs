@@ -8,6 +8,7 @@
 //!   repeated failures.
 //! - [`test_connection`] finds out what a server can do.
 
+use crate::config::Language;
 use crate::secrets::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -16,6 +17,23 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// The `texts` entry for `lang` (Korean, English, Japanese, Simplified Chinese,
+/// Spanish, German), with each `{}` replaced by the next argument.
+fn fill(lang: Language, texts: [&str; 6], args: &[impl AsRef<str>]) -> String {
+    let mut text = lang.pick(texts).to_string();
+    let mut from = 0;
+    for arg in args {
+        let arg = arg.as_ref();
+        let Some(rel) = text[from..].find("{}") else {
+            break;
+        };
+        let at = from + rel;
+        text.replace_range(at..at + 2, arg);
+        from = at + arg.len();
+    }
+    text
+}
 
 /// What a connection can do. Filled by [`test_connection`]; the user can change it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,32 +89,80 @@ pub enum AiFeature {
 impl AiFeature {
     pub const ALL: [AiFeature; 4] = [Self::Classify, Self::Vision, Self::Script, Self::Embed];
 
-    pub fn label(self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Self::Classify, true) => "파일 분류",
-            (Self::Classify, false) => "File classification",
-            (Self::Vision, true) => "이미지 설명",
-            (Self::Vision, false) => "Image description",
-            (Self::Script, true) => "스크립트 생성",
-            (Self::Script, false) => "Script generation",
-            (Self::Embed, true) => "의미 검색(임베딩)",
-            (Self::Embed, false) => "Semantic search (embeddings)",
-        }
+    pub fn label(self, lang: Language) -> &'static str {
+        lang.pick(match self {
+            Self::Classify => [
+                "파일 분류",
+                "File classification",
+                "ファイル分類",
+                "文件分类",
+                "Clasificación de archivos",
+                "Dateiklassifizierung",
+            ],
+            Self::Vision => [
+                "이미지 설명",
+                "Image description",
+                "画像の説明",
+                "图片说明",
+                "Descripción de imágenes",
+                "Bildbeschreibung",
+            ],
+            Self::Script => [
+                "스크립트 생성",
+                "Script generation",
+                "スクリプト生成",
+                "脚本生成",
+                "Generación de scripts",
+                "Skripterzeugung",
+            ],
+            Self::Embed => [
+                "의미 검색(임베딩)",
+                "Semantic search (embeddings)",
+                "意味検索（埋め込み）",
+                "语义搜索（嵌入）",
+                "Búsqueda semántica (incrustaciones)",
+                "Semantische Suche (Einbettungen)",
+            ],
+        })
     }
 
     /// What this feature sends to a connection, as the consent question says it.
     /// Changing it means bumping [`Self::sent_fields_version`].
-    pub fn sent_fields(self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Self::Script, true) => "입력한 요청 문장, 현재 폴더와 대상 폴더의 전체 경로, 선택한 파일 이름(최대 30개)",
-            (Self::Script, false) => "your request, the full paths of the current and target folders, and the names of up to 30 selected files",
-            (Self::Classify, true) => "파일 이름, 크기, 수정일(폴더 경로와 파일 내용은 보내지 않음)",
-            (Self::Classify, false) => "file names, sizes and modification dates (no folder paths and no file contents)",
-            (Self::Vision, true) => "이미지 파일의 축소본",
-            (Self::Vision, false) => "reduced copies of image files",
-            (Self::Embed, true) => "파일 이름과 문서 내용 일부",
-            (Self::Embed, false) => "file names and parts of document text",
-        }
+    pub fn sent_fields(self, lang: Language) -> &'static str {
+        lang.pick(match self {
+            Self::Script => [
+                "입력한 요청 문장, 현재 폴더와 대상 폴더의 전체 경로, 선택한 파일 이름(최대 30개)",
+                "your request, the full paths of the current and target folders, and the names of up to 30 selected files",
+                "入力した依頼文、現在のフォルダーと対象フォルダーの完全なパス、選択したファイル名（最大30個）",
+                "您输入的请求、当前文件夹和目标文件夹的完整路径，以及最多 30 个所选文件的名称",
+                "su solicitud, las rutas completas de la carpeta actual y la de destino, y los nombres de hasta 30 archivos seleccionados",
+                "Ihre Anfrage, die vollständigen Pfade des aktuellen und des Zielordners und die Namen von bis zu 30 ausgewählten Dateien",
+            ],
+            Self::Classify => [
+                "파일 이름, 크기, 수정일(폴더 경로와 파일 내용은 보내지 않음)",
+                "file names, sizes and modification dates (no folder paths and no file contents)",
+                "ファイル名、サイズ、更新日（フォルダーのパスとファイルの内容は送りません）",
+                "文件名、大小、修改日期（不发送文件夹路径和文件内容）",
+                "nombres de archivo, tamaños y fechas de modificación (sin rutas de carpeta ni contenido de archivos)",
+                "Dateinamen, Größen und Änderungsdaten (keine Ordnerpfade und keine Dateiinhalte)",
+            ],
+            Self::Vision => [
+                "이미지 파일의 축소본",
+                "reduced copies of image files",
+                "画像ファイルの縮小版",
+                "图片文件的缩小副本",
+                "copias reducidas de archivos de imagen",
+                "verkleinerte Kopien von Bilddateien",
+            ],
+            Self::Embed => [
+                "파일 이름과 문서 내용 일부",
+                "file names and parts of document text",
+                "ファイル名と文書内容の一部",
+                "文件名和文档内容的一部分",
+                "nombres de archivo y partes del texto del documento",
+                "Dateinamen und Teile des Dokumenttexts",
+            ],
+        })
     }
 
     /// The version of [`Self::sent_fields`]. A consent counts only for the version it
@@ -111,7 +177,7 @@ impl AiFeature {
     }
 
     /// Whether a connection with `caps` can serve this feature, and if not, why.
-    pub fn supported_by(self, caps: &Capabilities, is_ko: bool) -> Result<(), &'static str> {
+    pub fn supported_by(self, caps: &Capabilities, lang: Language) -> Result<(), &'static str> {
         let ok = match self {
             Self::Classify => caps.chat || caps.systemone,
             Self::Vision => caps.vision,
@@ -121,13 +187,31 @@ impl AiFeature {
         if ok {
             return Ok(());
         }
-        Err(match (self, is_ko) {
-            (Self::Classify | Self::Script, true) => "채팅을 지원하지 않음",
-            (Self::Classify | Self::Script, false) => "no chat support",
-            (Self::Vision, true) => "이미지 입력을 지원하지 않음",
-            (Self::Vision, false) => "no image input",
-            (Self::Embed, true) => "임베딩을 지원하지 않음",
-            (Self::Embed, false) => "no embeddings",
+        Err(match self {
+            Self::Classify | Self::Script => lang.pick([
+                "채팅을 지원하지 않음",
+                "no chat support",
+                "チャットに対応していません",
+                "不支持聊天",
+                "sin soporte de chat",
+                "keine Chat-Unterstützung",
+            ]),
+            Self::Vision => lang.pick([
+                "이미지 입력을 지원하지 않음",
+                "no image input",
+                "画像入力に対応していません",
+                "不支持图像输入",
+                "sin entrada de imagen",
+                "keine Bildeingabe",
+            ]),
+            Self::Embed => lang.pick([
+                "임베딩을 지원하지 않음",
+                "no embeddings",
+                "埋め込みに対応していません",
+                "不支持嵌入",
+                "sin incrustaciones",
+                "keine Einbettungen",
+            ]),
         })
     }
 
@@ -182,26 +266,37 @@ pub fn url_host(base: &str) -> String {
 /// with `http://` or `https://` and name a host. Checked before consent is asked and
 /// before a connection test, so a typo such as `localhost:8080/v1` (which a URL parser
 /// reads as the scheme `localhost`) gets a clear message instead of a consent question.
-pub fn base_url_problem(base: &str, is_ko: bool) -> Option<String> {
+pub fn base_url_problem(base: &str, lang: Language) -> Option<String> {
     let base = base.trim();
     let has_scheme = ["http://", "https://"].iter().any(|s| {
         base.get(..s.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(s))
     });
     if !has_scheme {
-        return Some(if is_ko {
-            "❌ 주소는 http:// 또는 https://로 시작해야 합니다 (예: http://localhost:8080/v1)."
-                .to_string()
-        } else {
-            "❌ The address must start with http:// or https:// (for example http://localhost:8080/v1).".to_string()
-        });
+        return Some(
+            lang.pick([
+                "❌ 주소는 http:// 또는 https://로 시작해야 합니다 (예: http://localhost:8080/v1).",
+                "❌ The address must start with http:// or https:// (for example http://localhost:8080/v1).",
+                "❌ アドレスは http:// または https:// で始まってください（例: http://localhost:8080/v1）。",
+                "❌ 地址必须以 http:// 或 https:// 开头（例如 http://localhost:8080/v1）。",
+                "❌ La dirección debe empezar por http:// o https:// (por ejemplo http://localhost:8080/v1).",
+                "❌ Die Adresse muss mit http:// oder https:// beginnen (zum Beispiel http://localhost:8080/v1).",
+            ])
+            .to_string(),
+        );
     }
     if url_origin(base).is_empty() {
-        return Some(if is_ko {
-            "❌ 주소를 읽을 수 없습니다. 서버 이름이나 IP를 확인하세요.".to_string()
-        } else {
-            "❌ The address cannot be read. Check the server name or IP.".to_string()
-        });
+        return Some(
+            lang.pick([
+                "❌ 주소를 읽을 수 없습니다. 서버 이름이나 IP를 확인하세요.",
+                "❌ The address cannot be read. Check the server name or IP.",
+                "❌ アドレスを読めません。サーバー名か IP を確認してください。",
+                "❌ 无法读取地址。请检查服务器名称或 IP。",
+                "❌ No se puede leer la dirección. Compruebe el nombre del servidor o la IP.",
+                "❌ Die Adresse kann nicht gelesen werden. Prüfen Sie den Servernamen oder die IP.",
+            ])
+            .to_string(),
+        );
     }
     None
 }
@@ -375,86 +470,187 @@ impl AiError {
         )
     }
 
-    pub fn message(&self, is_ko: bool) -> String {
+    pub fn message(&self, lang: Language) -> String {
         let with_body = |head: String, body: &str| {
             if body.is_empty() {
                 head
             } else {
-                format!("{} — {}", head, body)
+                format!("{head} — {body}")
             }
         };
-        match (self, is_ko) {
-            (Self::Auth { status, body }, true) => with_body(
-                format!("키 확인: 서버가 API 키를 거부했습니다 (HTTP {})", status),
+        let http = |lang: Language, texts: [&str; 6], status: u16| {
+            let code = status.to_string();
+            fill(lang, texts, &[&code])
+        };
+        match self {
+            Self::Auth { status, body } => with_body(
+                http(
+                    lang,
+                    [
+                        "키 확인: 서버가 API 키를 거부했습니다 (HTTP {})",
+                        "Check the API key: the server refused it (HTTP {})",
+                        "キーを確認: サーバーが API キーを拒否しました (HTTP {})",
+                        "请核对密钥：服务器拒绝了 API 密钥 (HTTP {})",
+                        "Compruebe la clave de API: el servidor la rechazó (HTTP {})",
+                        "API-Schlüssel prüfen: der Server hat ihn abgelehnt (HTTP {})",
+                    ],
+                    *status,
+                ),
                 body,
             ),
-            (Self::Auth { status, body }, false) => with_body(
-                format!("Check the API key: the server refused it (HTTP {})", status),
-                body,
-            ),
-            (Self::RateLimited { retry_after, body }, true) => with_body(
+            Self::RateLimited { retry_after, body } => with_body(
                 match retry_after {
-                    Some(d) => format!("요청이 너무 많습니다. {}초 뒤에 다시 시도하세요", d.as_secs()),
-                    None => "요청이 너무 많습니다 (HTTP 429)".to_string(),
+                    Some(d) => {
+                        let secs = d.as_secs().to_string();
+                        fill(
+                            lang,
+                            [
+                                "요청이 너무 많습니다. {}초 뒤에 다시 시도하세요",
+                                "Too many requests. Try again in {} s",
+                                "要求が多すぎます。{} 秒後にもう一度試してください",
+                                "请求过多。请在 {} 秒后重试",
+                                "Demasiadas solicitudes. Inténtelo de nuevo en {} s",
+                                "Zu viele Anfragen. Versuchen Sie es in {} s erneut",
+                            ],
+                            &[&secs],
+                        )
+                    }
+                    None => lang
+                        .pick([
+                            "요청이 너무 많습니다 (HTTP 429)",
+                            "Too many requests (HTTP 429)",
+                            "要求が多すぎます (HTTP 429)",
+                            "请求过多 (HTTP 429)",
+                            "Demasiadas solicitudes (HTTP 429)",
+                            "Zu viele Anfragen (HTTP 429)",
+                        ])
+                        .to_string(),
                 },
                 body,
             ),
-            (Self::RateLimited { retry_after, body }, false) => with_body(
-                match retry_after {
-                    Some(d) => format!("Too many requests. Try again in {} s", d.as_secs()),
-                    None => "Too many requests (HTTP 429)".to_string(),
-                },
+            Self::Unsupported { status, body } => with_body(
+                http(
+                    lang,
+                    [
+                        "이 서버는 이 기능을 지원하지 않습니다 (HTTP {})",
+                        "The server does not support this (HTTP {})",
+                        "このサーバーはこの機能に対応していません (HTTP {})",
+                        "此服务器不支持此功能 (HTTP {})",
+                        "El servidor no admite esto (HTTP {})",
+                        "Der Server unterstützt dies nicht (HTTP {})",
+                    ],
+                    *status,
+                ),
                 body,
             ),
-            (Self::Unsupported { status, body }, true) => with_body(
-                format!("이 서버는 이 기능을 지원하지 않습니다 (HTTP {})", status),
+            Self::Rejected { status, body } => with_body(
+                http(
+                    lang,
+                    [
+                        "서버가 요청을 거부했습니다 (HTTP {})",
+                        "The server refused the request (HTTP {})",
+                        "サーバーが要求を拒否しました (HTTP {})",
+                        "服务器拒绝了请求 (HTTP {})",
+                        "El servidor rechazó la solicitud (HTTP {})",
+                        "Der Server hat die Anfrage abgelehnt (HTTP {})",
+                    ],
+                    *status,
+                ),
                 body,
             ),
-            (Self::Unsupported { status, body }, false) => with_body(
-                format!("The server does not support this (HTTP {})", status),
+            Self::Server { status, body } => with_body(
+                http(
+                    lang,
+                    [
+                        "서버 오류 (HTTP {})",
+                        "Server error (HTTP {})",
+                        "サーバーエラー (HTTP {})",
+                        "服务器错误 (HTTP {})",
+                        "Error del servidor (HTTP {})",
+                        "Serverfehler (HTTP {})",
+                    ],
+                    *status,
+                ),
                 body,
             ),
-            (Self::Rejected { status, body }, true) => {
-                with_body(format!("서버가 요청을 거부했습니다 (HTTP {})", status), body)
-            }
-            (Self::Rejected { status, body }, false) => {
-                with_body(format!("The server refused the request (HTTP {})", status), body)
-            }
-            (Self::Server { status, body }, true) => {
-                with_body(format!("서버 오류 (HTTP {})", status), body)
-            }
-            (Self::Server { status, body }, false) => {
-                with_body(format!("Server error (HTTP {})", status), body)
-            }
-            (Self::Timeout(why), true) => format!("응답 시간 초과: {}", why),
-            (Self::Timeout(why), false) => format!("Timed out: {}", why),
-            (Self::Connect(why), true) => format!("연결 실패: {}", why),
-            (Self::Connect(why), false) => format!("Could not connect: {}", why),
-            (Self::BadResponse(why), true) => format!("응답을 읽지 못했습니다: {}", why),
-            (Self::BadResponse(why), false) => format!("Unreadable answer: {}", why),
-            (Self::Disconnected { remaining }, true) => format!(
-                "연결 끊김: 연속으로 실패해 {}초 동안 쉬는 중입니다. 설정에서 [다시 연결]을 누르면 바로 다시 시도합니다",
-                remaining.as_secs()
+            Self::Timeout(why) => fill(
+                lang,
+                [
+                    "응답 시간 초과: {}",
+                    "Timed out: {}",
+                    "応答が時間切れです: {}",
+                    "响应超时：{}",
+                    "Tiempo de espera agotado: {}",
+                    "Zeitüberschreitung: {}",
+                ],
+                &[why.as_str()],
             ),
-            (Self::Disconnected { remaining }, false) => format!(
-                "Disconnected after repeated failures, pausing for {} s. Press [Reconnect] in the settings to try now",
-                remaining.as_secs()
+            Self::Connect(why) => fill(
+                lang,
+                [
+                    "연결 실패: {}",
+                    "Could not connect: {}",
+                    "接続に失敗しました: {}",
+                    "连接失败：{}",
+                    "No se pudo conectar: {}",
+                    "Verbindung fehlgeschlagen: {}",
+                ],
+                &[why.as_str()],
             ),
-            (Self::Stopped(Halt::ConsentRevoked), true) => {
-                "중단됨: 동의가 철회되어 보내지 않았습니다".to_string()
+            Self::BadResponse(why) => fill(
+                lang,
+                [
+                    "응답을 읽지 못했습니다: {}",
+                    "Unreadable answer: {}",
+                    "応答を読めませんでした: {}",
+                    "无法读取响应：{}",
+                    "Respuesta ilegible: {}",
+                    "Antwort nicht lesbar: {}",
+                ],
+                &[why.as_str()],
+            ),
+            Self::Disconnected { remaining } => {
+                let secs = remaining.as_secs().to_string();
+                fill(
+                    lang,
+                    [
+                        "연결 끊김: 연속으로 실패해 {}초 동안 쉬는 중입니다. 설정에서 [다시 연결]을 누르면 바로 다시 시도합니다",
+                        "Disconnected after repeated failures, pausing for {} s. Press [Reconnect] in the settings to try now",
+                        "接続が切れました: 連続して失敗したため {} 秒間休止しています。設定で [再接続] を押すとすぐに再試行します",
+                        "连接已断开：连续失败，暂停 {} 秒。在设置中按［重新连接］可立即重试",
+                        "Desconectado tras fallos repetidos, en pausa durante {} s. Pulse [Reconectar] en los ajustes para intentarlo ahora",
+                        "Getrennt nach wiederholten Fehlern, Pause für {} s. Drücken Sie [Erneut verbinden] in den Einstellungen, um es jetzt zu versuchen",
+                    ],
+                    &[&secs],
+                )
             }
-            (Self::Stopped(Halt::ConsentRevoked), false) => {
-                "Stopped: the consent was revoked, so nothing was sent".to_string()
-            }
-            (Self::Stopped(Halt::Cancelled), true) => "취소되어 보내지 않았습니다".to_string(),
-            (Self::Stopped(Halt::Cancelled), false) => "Cancelled; not sent".to_string(),
+            Self::Stopped(Halt::ConsentRevoked) => lang
+                .pick([
+                    "중단됨: 동의가 철회되어 보내지 않았습니다",
+                    "Stopped: the consent was revoked, so nothing was sent",
+                    "中断しました: 同意が撤回されたため、送信しませんでした",
+                    "已停止：同意已撤回，因此未发送",
+                    "Detenido: se revocó el consentimiento, así que no se envió nada",
+                    "Angehalten: Die Einwilligung wurde widerrufen, daher wurde nichts gesendet",
+                ])
+                .to_string(),
+            Self::Stopped(Halt::Cancelled) => lang
+                .pick([
+                    "취소되어 보내지 않았습니다",
+                    "Cancelled; not sent",
+                    "キャンセルされたため、送信しませんでした",
+                    "已取消，未发送",
+                    "Cancelado; no se envió",
+                    "Abgebrochen; nicht gesendet",
+                ])
+                .to_string(),
         }
     }
 }
 
 impl std::fmt::Display for AiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message(false))
+        f.write_str(&self.message(Language::English))
     }
 }
 
@@ -962,19 +1158,49 @@ pub enum TestStep {
 }
 
 impl TestStep {
-    pub fn label(self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Self::Models, true) => "모델 목록",
-            (Self::Models, false) => "Model list",
-            (Self::Chat, true) => "짧은 대화",
-            (Self::Chat, false) => "Short chat",
-            (Self::Vision, true) => "이미지 입력",
-            (Self::Vision, false) => "Image input",
-            (Self::Embeddings, true) => "임베딩",
-            (Self::Embeddings, false) => "Embeddings",
-            (Self::SystemOne, true) => "결정 API (/systemone)",
-            (Self::SystemOne, false) => "Decision API (/systemone)",
-        }
+    pub fn label(self, lang: Language) -> &'static str {
+        lang.pick(match self {
+            Self::Models => [
+                "모델 목록",
+                "Model list",
+                "モデル一覧",
+                "模型列表",
+                "Lista de modelos",
+                "Modellliste",
+            ],
+            Self::Chat => [
+                "짧은 대화",
+                "Short chat",
+                "短い会話",
+                "简短对话",
+                "Conversación breve",
+                "Kurzer Chat",
+            ],
+            Self::Vision => [
+                "이미지 입력",
+                "Image input",
+                "画像入力",
+                "图像输入",
+                "Entrada de imagen",
+                "Bildeingabe",
+            ],
+            Self::Embeddings => [
+                "임베딩",
+                "Embeddings",
+                "埋め込み",
+                "嵌入",
+                "Incrustaciones",
+                "Einbettungen",
+            ],
+            Self::SystemOne => [
+                "결정 API (/systemone)",
+                "Decision API (/systemone)",
+                "決定 API (/systemone)",
+                "决策 API (/systemone)",
+                "API de decisión (/systemone)",
+                "Entscheidungs-API (/systemone)",
+            ],
+        })
     }
 }
 
@@ -994,12 +1220,16 @@ pub struct TestReport {
 /// A 1×1 PNG for the image step.
 pub const TEST_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
-fn outcome<T>(r: &Result<T, AiError>, is_ko: bool, ok: impl FnOnce(&T) -> String) -> StepOutcome {
+fn outcome<T>(
+    r: &Result<T, AiError>,
+    lang: Language,
+    ok: impl FnOnce(&T) -> String,
+) -> StepOutcome {
     match r {
         Ok(v) => StepOutcome::Ok(ok(v)),
-        Err(e @ AiError::Unsupported { .. }) => StepOutcome::Unsupported(e.message(is_ko)),
-        Err(e @ AiError::Rejected { .. }) => StepOutcome::Rejected(e.message(is_ko)),
-        Err(e) => StepOutcome::Failed(e.message(is_ko)),
+        Err(e @ AiError::Unsupported { .. }) => StepOutcome::Unsupported(e.message(lang)),
+        Err(e @ AiError::Rejected { .. }) => StepOutcome::Rejected(e.message(lang)),
+        Err(e) => StepOutcome::Failed(e.message(lang)),
     }
 }
 
@@ -1014,7 +1244,7 @@ fn outcome<T>(r: &Result<T, AiError>, is_ko: bool, ok: impl FnOnce(&T) -> String
 /// A connection without a model uses the first model of the list for every step. A
 /// refused chat (400) leaves the chat flag as it was: it more often means a wrong model
 /// or parameter than a server without chat.
-pub fn test_connection(client: &OpenAiCompatClient, is_ko: bool) -> TestReport {
+pub fn test_connection(client: &OpenAiCompatClient, lang: Language) -> TestReport {
     let mut steps = Vec::new();
     let mut caps = Capabilities {
         embedding_dim: None,
@@ -1031,19 +1261,30 @@ pub fn test_connection(client: &OpenAiCompatClient, is_ko: bool) -> TestReport {
         TestStep::Models,
         match &models {
             Err(AiError::Unsupported { .. }) => StepOutcome::Unsupported(
-                if is_ko {
-                    "모델 목록 없음. 나머지 단계는 계속합니다"
-                } else {
-                    "no model list; the other steps still run"
-                }
+                lang.pick([
+                    "모델 목록 없음. 나머지 단계는 계속합니다",
+                    "no model list; the other steps still run",
+                    "モデル一覧がありません。残りの段階は続けます",
+                    "没有模型列表。其余步骤仍会继续",
+                    "no hay lista de modelos; los demás pasos siguen",
+                    "keine Modellliste; die übrigen Schritte laufen weiter",
+                ])
                 .to_string(),
             ),
-            r => outcome(r, is_ko, |m| {
-                if is_ko {
-                    format!("모델 {}개", m.len())
-                } else {
-                    format!("{} model(s)", m.len())
-                }
+            r => outcome(r, lang, |m| {
+                let n = m.len().to_string();
+                fill(
+                    lang,
+                    [
+                        "모델 {}개",
+                        "{} model(s)",
+                        "モデル {} 個",
+                        "{} 个模型",
+                        "{} modelo(s)",
+                        "{} Modell(e)",
+                    ],
+                    &[&n],
+                )
             }),
         },
     ));
@@ -1099,7 +1340,7 @@ pub fn test_connection(client: &OpenAiCompatClient, is_ko: bool) -> TestReport {
     }
     // Servers without a model list may refuse the key only here.
     auth_failed |= matches!(chat, Err(AiError::Auth { .. }));
-    steps.push((TestStep::Chat, outcome(&chat, is_ko, |_| ok_text())));
+    steps.push((TestStep::Chat, outcome(&chat, lang, |_| ok_text())));
 
     let vision = client.chat(&ChatRequest {
         system: "You are a connection test.".to_string(),
@@ -1109,7 +1350,7 @@ pub fn test_connection(client: &OpenAiCompatClient, is_ko: bool) -> TestReport {
         json_schema: None,
     });
     caps.vision = vision.is_ok();
-    steps.push((TestStep::Vision, outcome(&vision, is_ko, |_| ok_text())));
+    steps.push((TestStep::Vision, outcome(&vision, lang, |_| ok_text())));
 
     let embed = client.embeddings(&["connection test".to_string()]);
     let dim = embed
@@ -1123,15 +1364,31 @@ pub fn test_connection(client: &OpenAiCompatClient, is_ko: bool) -> TestReport {
     steps.push((
         TestStep::Embeddings,
         match (&embed, dim) {
-            (Ok(_), None) => {
-                StepOutcome::Unsupported(if is_ko { "빈 벡터" } else { "empty vector" }.to_string())
-            }
-            _ => outcome(&embed, is_ko, |_| {
-                if is_ko {
-                    format!("{}차원", dim.unwrap_or(0))
-                } else {
-                    format!("{} dimensions", dim.unwrap_or(0))
-                }
+            (Ok(_), None) => StepOutcome::Unsupported(
+                lang.pick([
+                    "빈 벡터",
+                    "empty vector",
+                    "空のベクトル",
+                    "空向量",
+                    "vector vacío",
+                    "leerer Vektor",
+                ])
+                .to_string(),
+            ),
+            _ => outcome(&embed, lang, |_| {
+                let n = dim.unwrap_or(0).to_string();
+                fill(
+                    lang,
+                    [
+                        "{}차원",
+                        "{} dimensions",
+                        "{} 次元",
+                        "{} 维",
+                        "{} dimensiones",
+                        "{} Dimensionen",
+                    ],
+                    &[&n],
+                )
             }),
         },
     ));
@@ -1145,14 +1402,17 @@ pub fn test_connection(client: &OpenAiCompatClient, is_ko: bool) -> TestReport {
         TestStep::SystemOne,
         match &decide {
             Ok(v) if v.get("answers").is_none() => StepOutcome::Unsupported(
-                if is_ko {
-                    "응답에 answers가 없음"
-                } else {
-                    "no answers in the reply"
-                }
+                lang.pick([
+                    "응답에 answers가 없음",
+                    "no answers in the reply",
+                    "応答に answers がありません",
+                    "响应中没有 answers",
+                    "no hay answers en la respuesta",
+                    "keine answers in der Antwort",
+                ])
                 .to_string(),
             ),
-            r => outcome(r, is_ko, |_| ok_text()),
+            r => outcome(r, lang, |_| ok_text()),
         },
     ));
 

@@ -68,35 +68,36 @@ pub enum Blocked {
 }
 
 impl Blocked {
-    pub fn message(self, is_ko: bool) -> String {
+    pub fn message(self, lang: crate::config::Language) -> String {
         match self {
-            Blocked::UnsupportedPlatform => if is_ko {
-                "이 운영체제에는 고정된 llama.cpp 빌드가 없어 설치할 수 없습니다."
-            } else {
-                "There is no pinned llama.cpp build for this system, so it cannot be installed."
-            }
-            .to_string(),
-            Blocked::NotEnoughSpace { needed, free } => {
-                if is_ko {
-                    format!(
-                        "남은 공간이 부족합니다: {} 필요(여유 1GB 포함), {} 남음.",
-                        gb(needed),
-                        gb(free)
-                    )
-                } else {
-                    format!(
-                        "Not enough free space: {} needed (including 1 GB to spare), {} free.",
-                        gb(needed),
-                        gb(free)
-                    )
-                }
-            }
-            Blocked::StateUnreadable => if is_ko {
-                "설치 기록(installed.json)을 읽을 수 없어 아무것도 바꾸지 않습니다."
-            } else {
-                "The install record (installed.json) cannot be read, so nothing is changed."
-            }
-            .to_string(),
+            Blocked::UnsupportedPlatform => lang
+                .pick([
+                    "이 운영체제에는 고정된 llama.cpp 빌드가 없어 설치할 수 없습니다.",
+                    "There is no pinned llama.cpp build for this system, so it cannot be installed.",
+                    "この OS には固定の llama.cpp ビルドがないため、インストールできません。",
+                    "此操作系统没有固定的 llama.cpp 构建，无法安装。",
+                    "No hay una compilación fija de llama.cpp para este sistema, así que no se puede instalar.",
+                    "Für dieses System gibt es keinen festen llama.cpp-Build, daher ist keine Installation möglich.",
+                ])
+                .to_string(),
+            Blocked::NotEnoughSpace { needed, free } => crate::config::fill(lang, [
+                    "남은 공간이 부족합니다: {} 필요(여유 1GB 포함), {} 남음.",
+                    "Not enough free space: {} needed (including 1 GB to spare), {} free.",
+                    "空き容量が足りません: {} 必要（予備 1GB を含む）、残り {}。",
+                    "剩余空间不足：需要 {}（含 1GB 余量），剩余 {}。",
+                    "No hay espacio libre suficiente: se necesitan {} (con 1 GB de margen), quedan {}.",
+                    "Nicht genug freier Speicher: {} nötig (einschließlich 1 GB Reserve), {} frei.",
+                ], &[&gb(needed), &gb(free)]),
+            Blocked::StateUnreadable => lang
+                .pick([
+                    "설치 기록(installed.json)을 읽을 수 없어 아무것도 바꾸지 않습니다.",
+                    "The install record (installed.json) cannot be read, so nothing is changed.",
+                    "インストール記録 (installed.json) を読めないため、何も変更しません。",
+                    "无法读取安装记录 (installed.json)，因此不做任何更改。",
+                    "No se puede leer el registro de instalación (installed.json), así que no se cambia nada.",
+                    "Der Installationsstand (installed.json) kann nicht gelesen werden, daher wird nichts geändert.",
+                ])
+                .to_string(),
         }
     }
 }

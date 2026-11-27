@@ -61,7 +61,12 @@ fn main() -> eframe::Result<()> {
     };
     let (primary, emergency) = match instance::start(layout.as_ref(), &cmd) {
         Start::Forwarded => return Ok(()),
-        Start::Refused(r) => return show_message(r.message(true), r.message(false)),
+        Start::Refused(r) => {
+            return show_message(
+                r.message(ai_file_manager::config::Language::Korean),
+                r.message(ai_file_manager::config::Language::English),
+            )
+        }
         Start::Primary(p) => {
             if let Some(e) = &p.channel_error {
                 eprintln!("Other launches cannot reach this app: {}", e);

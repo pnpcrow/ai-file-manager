@@ -110,3 +110,9 @@ test-support = []
 
 [dev-dependencies]
 ai-file-manager = { path = ".", features = ["test-support"] }
+
+# eframe 0.29.1 glow attaches AccessKit only to the root viewport. Child
+# windows are created hidden, `init_accesskit` runs once, then they are
+# shown. The crate version stays 0.29.1. See vendor/eframe-0.29.1-patched/PATCH.md.
+[patch.crates-io]
+eframe = { path = "vendor/eframe-0.29.1-patched" }

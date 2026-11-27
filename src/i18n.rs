@@ -181,6 +181,18 @@ impl I18n {
         }
     }
 
+    /// File menu. F2 re-reads every open window, the same as the key.
+    pub fn menu_refresh_all(&self) -> &'static str {
+        self.pick([
+            "모두 새로고침 (F2)",
+            "Refresh All (F2)",
+            "すべて更新 (F2)",
+            "全部刷新 (F2)",
+            "Actualizar todo (F2)",
+            "Alles aktualisieren (F2)",
+        ])
+    }
+
     /// Edit menu and the file-list menu. F5 and Ctrl+C are the same copy.
     pub fn menu_copy(&self) -> &'static str {
         self.pick([

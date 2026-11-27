@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod eframe_child_accesskit;
+
 pub mod action_plan;
 pub mod ai_agent;
 pub mod ai_connection;
