@@ -25,7 +25,9 @@ rodio = { version = "0.22.2", default-features = false, features = ["playback"] 
 # feature is off, so this does not link xz2 or fetch a binary.
 ffmpeg-sidecar = { version = "=2.5.2", default-features = false }
 # Archive listing. xz and rar are not linked.
-sevenz-rust = { version = "0.6.1", default-features = false, features = ["compress", "bzip2"] }
+# `compress` stays off so the release binary does not link the 7z encoder.
+# Tests read 7z bytes stored under tests/fixtures/.
+sevenz-rust = { version = "0.6.1", default-features = false, features = ["bzip2"] }
 bzip2 = "0.5.2"
 ruzstd = "0.8.1"
 cab = "0.6.0"
