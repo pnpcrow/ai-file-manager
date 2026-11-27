@@ -96,6 +96,8 @@ pub struct QuickLookPreview {
     pub wav: Option<crate::wav_play::Transport>,
     /// The device thread started by Play. Dropping it stops the sound.
     speaker: Option<crate::wav_play::Speaker>,
+    /// Video frames decoded off this thread. Empty until the worker finishes.
+    video_rx: Option<std::sync::mpsc::Receiver<Result<Vec<crate::video_play::VideoFrame>, String>>>,
 }
 
 /// "이미지 설명" in Quick Look: one image at a time, asked only when the user clicks.
@@ -275,6 +277,7 @@ impl Default for QuickLookPreview {
             refused_still: false,
             wav: None,
             speaker: None,
+            video_rx: None,
         }
     }
 }
@@ -346,6 +349,7 @@ impl QuickLookPreview {
         self.refused_still = false;
         self.wav = None;
         self.speaker = None;
+        self.video_rx = None;
 
         if entry.category == FileCategory::ParentDir || entry.is_dir {
             self.content = load_directory_preview(&entry.path);
@@ -364,32 +368,7 @@ impl QuickLookPreview {
                 self.content = content;
                 self.wav = wav;
                 if entry.category == FileCategory::Video {
-                    match crate::video_play::frames(&entry.path) {
-                        Ok(frames) if frames.len() >= 2 => {
-                            self.frames = frames
-                                .into_iter()
-                                .map(|frame| crate::picture_frames::Frame {
-                                    width: frame.width,
-                                    height: frame.height,
-                                    rgba: frame.rgba,
-                                    delay_ms: 100,
-                                })
-                                .collect();
-                            self.media_playing = true;
-                            if let Some(frame) = self.frames.first().cloned() {
-                                self.upload_rgba(
-                                    ctx,
-                                    &entry.path,
-                                    frame.width,
-                                    frame.height,
-                                    &frame.rgba,
-                                    0,
-                                );
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(err) => self.status_banner = Some(err),
-                    }
+                    self.spawn_video(ctx, entry.path.clone());
                 }
             }
             FileCategory::Text | FileCategory::Code | FileCategory::Document => {
@@ -441,10 +420,12 @@ impl QuickLookPreview {
             Ok(crate::picture_frames::Picture::Animation(frames)) => {
                 self.show_animation(ctx, path, frames);
             }
-            Ok(crate::picture_frames::Picture::Still) => match image::load_from_memory(&bytes) {
-                Ok(img) => self.show_still(ctx, path, &img),
-                Err(_) => self.content = load_hex_preview(path),
-            },
+            Ok(crate::picture_frames::Picture::Still) => {
+                match crate::picture_frames::load_still(&bytes) {
+                    Ok(img) => self.show_still(ctx, path, &img),
+                    Err(_) => self.content = load_hex_preview(path),
+                }
+            }
             Err(_) => self.content = load_hex_preview(path),
         }
     }
@@ -546,9 +527,51 @@ impl QuickLookPreview {
         ));
     }
 
+    fn spawn_video(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::video_play::frames(&path));
+        });
+        self.video_rx = Some(rx);
+        ctx.request_repaint();
+    }
+
+    fn poll_video(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.video_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(frames)) if frames.len() >= 2 => {
+                let path = self.current_path.clone();
+                self.frames = frames
+                    .into_iter()
+                    .map(|frame| crate::picture_frames::Frame {
+                        width: frame.width,
+                        height: frame.height,
+                        rgba: frame.rgba,
+                        delay_ms: 100,
+                    })
+                    .collect();
+                self.media_playing = true;
+                self.video_rx = None;
+                if let (Some(path), Some(frame)) = (path, self.frames.first().cloned()) {
+                    self.upload_rgba(ctx, &path, frame.width, frame.height, &frame.rgba, 0);
+                }
+            }
+            Ok(Ok(_)) => self.video_rx = None,
+            Ok(Err(err)) => {
+                self.status_banner = Some(err);
+                self.video_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.video_rx = None,
+        }
+    }
+
     /// Move an animation or a WAV by `dt_ms`. A pause adds nothing, so the
     /// frame and the playhead stay. Time alone does not invent samples.
     pub fn tick_motion(&mut self, ctx: &egui::Context, dt_ms: u32) {
+        self.poll_video(ctx);
         if !self.media_playing {
             return;
         }
@@ -1462,7 +1485,8 @@ fn load_media_preview(
         .to_uppercase();
 
     let mut head = Vec::new();
-    if ext.eq_ignore_ascii_case("WAV") {
+    let wav_within_cap = ext.eq_ignore_ascii_case("WAV") && file_size <= 32 * 1024 * 1024;
+    if wav_within_cap {
         if let Ok(bytes) = crate::nofollow::read(path) {
             head = bytes;
         }
@@ -1501,17 +1525,25 @@ fn load_media_preview(
             }
         }
     }
-    if let Some(pcm) = crate::wav_play::decode_wav(&head) {
-        sample_rate_hz = pcm.rate;
-        channels = pcm.channels;
-        estimated_duration_secs = pcm.duration().as_secs_f32();
-        let byte_rate = pcm.rate.saturating_mul(u32::from(pcm.channels.max(1))) * 2;
-        if byte_rate > 0 {
-            bitrate_kbps = byte_rate * 8 / 1000;
+    if wav_within_cap {
+        if let Some(pcm) = crate::wav_play::decode_wav(&head) {
+            sample_rate_hz = pcm.rate;
+            channels = pcm.channels;
+            estimated_duration_secs = pcm.duration().as_secs_f32();
+            let byte_rate = pcm.rate.saturating_mul(u32::from(pcm.channels.max(1))) * 2;
+            if byte_rate > 0 {
+                bitrate_kbps = byte_rate * 8 / 1000;
+            }
+            container_info = "RIFF WAVE PCM Audio".to_string();
+            waveform_bars = sample_bars(&pcm.samples);
+            transport = Some(crate::wav_play::Transport::new(pcm));
         }
+    } else if ext.eq_ignore_ascii_case("WAV")
+        && head.len() >= 12
+        && &head[..4] == b"RIFF"
+        && &head[8..12] == b"WAVE"
+    {
         container_info = "RIFF WAVE PCM Audio".to_string();
-        waveform_bars = sample_bars(&pcm.samples);
-        transport = Some(crate::wav_play::Transport::new(pcm));
     } else if head.len() >= 12 && &head[4..8] == b"ftyp" {
         let brand = String::from_utf8_lossy(&head[8..12]).trim().to_string();
         container_info = format!("ISO BMFF / MP4 Container (brand: {})", brand);
@@ -1832,6 +1864,8 @@ mod tests {
 
         let movie = tmp.path().join("clip.mp4");
         std::fs::write(&movie, b"....ftypisom....").unwrap();
+        let caller = std::thread::current().id();
+        let before = crate::video_play::last_decode_thread();
         preview.load_entry(&ctx, &entry(&movie), true);
         match &preview.content {
             PreviewContent::Media {
@@ -1841,6 +1875,18 @@ mod tests {
             other => panic!("video was not media: {other:?}"),
         }
         assert!(preview.wav.is_none());
+        let (_content, wav) =
+            super::load_media_preview(&wav_path, super::FileCategory::Audio, 32 * 1024 * 1024 + 1);
+        assert!(wav.is_none(), "a wav over 32MiB was decoded");
+
+        let until = Instant::now() + Duration::from_secs(2);
+        while crate::video_play::last_decode_thread() == before && Instant::now() < until {
+            preview.tick_motion(&ctx, 16);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let saw = crate::video_play::last_decode_thread();
+        assert_ne!(saw, before, "the video decoder did not start");
+        assert_ne!(saw, Some(caller), "ffmpeg ran on the ui thread");
     }
 
     #[cfg(unix)]
