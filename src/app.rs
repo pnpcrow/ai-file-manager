@@ -11686,12 +11686,10 @@ mod quick_look_cursor_tests {
         assert_eq!(app.preview.current_path, shown);
     }
 
-    /// A frame that installs no renderer, on the thread that just joined the
-    /// viewport close. Quick Look stays open. The harness starts every test
-    /// on a fresh thread, even with `--test-threads=1`, so this calls the
-    /// close itself and joins it before the frame. Removing `thread::spawn`
-    /// and calling the close directly on this thread leaves the renderer
-    /// here, and this frame then closes the preview.
+    /// The close test joins its viewport thread. This frame is the check
+    /// that the renderer did not stay on this thread. Removing
+    /// `thread::spawn` inside the close test installs the renderer here,
+    /// and this frame then closes the preview.
     #[test]
     fn the_next_frame_does_not_inherit_a_viewport_renderer() {
         a_quick_look_viewport_close_request_closes_it();

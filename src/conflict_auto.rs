@@ -34,10 +34,13 @@
 //! on any component of that delete is refused.
 
 use crate::conflict_resolve::{
-    decide, metadata_is_link, metadata_is_real_dir, move_into_conflicts, transfer_no_replace,
-    AutoOutcome, AutoWinner, CONFLICTS_DIR_NAME,
+    decide, decide_open, metadata_is_link, metadata_is_real_dir, move_into_conflicts,
+    transfer_no_replace, AutoOutcome, AutoWinner, CONFLICTS_DIR_NAME,
 };
-use crate::fs_engine::{destination_is_inside_source, CopyReport, EntryStamp, COPIED_INTO_ITSELF};
+use crate::fs_engine::{
+    destination_is_inside_source, lexical_destination_inside_source, CopyReport, EntryStamp,
+    COPIED_INTO_ITSELF,
+};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -99,6 +102,9 @@ enum PlacedKind {
     Tree {
         restore_to: Option<PathBuf>,
         nodes: Vec<(PathBuf, EntryStamp)>,
+        /// Child stamps taken from pin handles. Undo checks each one before
+        /// moving the tree. Empty when the tree was not placed through a pin.
+        pin_nodes: Vec<(Vec<crate::pinned_write::RelStep>, EntryStamp)>,
         file_count: usize,
     },
 }
@@ -132,7 +138,9 @@ pub(crate) struct UndoOutcome {
 
 impl AutoUndo {
     pub(crate) fn has_work(&self) -> bool {
-        !self.placed.is_empty() || !self.parked.is_empty()
+        !self.placed.is_empty()
+            || !self.parked.is_empty()
+            || !self.created_conflicts_dirs.is_empty()
     }
 }
 
@@ -453,6 +461,7 @@ fn remember_placed(book: &mut Book, path: &Path, restore_to: Option<PathBuf>) {
             kind: PlacedKind::Tree {
                 restore_to,
                 nodes,
+                pin_nodes: Vec::new(),
                 file_count,
             },
             pin: None,
@@ -499,6 +508,7 @@ fn undo_placed(placed: &Placed) -> Result<usize, ()> {
         PlacedKind::Tree {
             restore_to,
             nodes,
+            pin_nodes: _,
             file_count,
         } => {
             if !tree_intact(placed.stamp.as_ref(), &placed.path, nodes) {
@@ -546,6 +556,14 @@ fn undo_placed_pin(placed: &Placed) -> Result<usize, ()> {
         return Err(());
     }
     drop(file);
+    if let PlacedKind::Tree { pin_nodes, .. } = &placed.kind {
+        for (steps, stamp) in pin_nodes {
+            let child = session.open_leaf(steps).map_err(|_| ())?;
+            if !stamp.matches_handle(&child) {
+                return Err(());
+            }
+        }
+    }
     let moved_back = if let Some(back) = &placed.restore_pin {
         session.move_name(&pin.steps, &back.steps).map_err(|_| ())?;
         true
@@ -834,6 +852,10 @@ fn is_link_like(meta: &fs::Metadata) -> bool {
     metadata_is_link(meta)
 }
 
+/// `apply_pinned` reports this when a pin link was not followed.
+/// Auto-resolve counts that as a link refusal, not as a failed copy.
+pub(crate) const PIN_LINK_NOT_FOLLOWED: &str = "a link under the pin was not followed";
+
 /// Resolve one item while the pin directory handle stays open. Every name
 /// under the pin is written, renamed, or removed through that handle.
 pub(crate) fn apply_pinned(
@@ -846,7 +868,9 @@ pub(crate) fn apply_pinned(
     book: &mut Book,
 ) -> Result<(), CopyReport> {
     crate::pinned_write::take_pinned_gap();
-    if destination_is_inside_source(source, dest) {
+    // Fold `.` and `..` only. `destination_is_inside_source` canonicalizes
+    // and follows a link, which this pin path does not do.
+    if lexical_destination_inside_source(source, dest) {
         return Err(CopyReport::from(COPIED_INTO_ITSELF));
     }
     let (session, steps) = write.into_session();
@@ -865,12 +889,11 @@ pub(crate) fn apply_pinned(
 
 fn fail_report(err: crate::pinned_write::Fail) -> CopyReport {
     match err {
-        crate::pinned_write::Fail::Link => {
-            CopyReport::from("a link under the pin was not followed")
-        }
+        crate::pinned_write::Fail::Link => CopyReport::from(PIN_LINK_NOT_FOLLOWED),
         crate::pinned_write::Fail::Unreadable => {
             CopyReport::from("the pin folder could not be used")
         }
+        crate::pinned_write::Fail::NotEmpty => CopyReport::from("the directory was not empty"),
         crate::pinned_write::Fail::Copy(err) => err,
     }
 }
@@ -887,19 +910,34 @@ fn apply_with_session(
     book: &mut Book,
 ) -> Result<(), crate::pinned_write::Fail> {
     use crate::pinned_write::{Fail, Node};
-    let src_meta = fs::symlink_metadata(source).map_err(|err| Fail::Copy(io_report(err)))?;
-    if is_link_like(&src_meta) {
-        return Err(Fail::Link);
-    }
+    // A source that lives in the pin is classified through the pin handle.
+    // `symlink_metadata` follows a link that replaced an ancestor.
+    let source_is_dir = if let Some(steps) = source_steps {
+        match session.classify(steps)? {
+            Node::Link => return Err(Fail::Link),
+            Node::Missing => return Err(Fail::Unreadable),
+            Node::Dir => true,
+            Node::File => false,
+        }
+    } else {
+        if parent_has_link(source) {
+            return Err(Fail::Link);
+        }
+        let src_meta = fs::symlink_metadata(source).map_err(|err| Fail::Copy(io_report(err)))?;
+        if is_link_like(&src_meta) {
+            return Err(Fail::Link);
+        }
+        is_real_dir(&src_meta)
+    };
     let node = session.classify(dest_steps)?;
     if node == Node::Link {
         return Err(Fail::Link);
     }
     let source_name = source.file_name().unwrap_or_default();
-    if is_conflicts_dir_name(source_name) && is_real_dir(&src_meta) {
+    if is_conflicts_dir_name(source_name) && source_is_dir {
         return deliver_opaque(session, source, source_steps, dest_steps, is_move, book);
     }
-    if is_real_dir(&src_meta) && node == Node::Dir {
+    if source_is_dir && node == Node::Dir {
         merge_pinned(
             session,
             source,
@@ -912,7 +950,7 @@ fn apply_with_session(
         )?;
         return Ok(());
     }
-    if is_real_dir(&src_meta) || node == Node::Dir {
+    if source_is_dir || node == Node::Dir {
         return keep_both_pinned(session, source, source_steps, dest_steps, is_move, book);
     }
     match node {
@@ -955,8 +993,18 @@ fn resolve_pinned(
     book: &mut Book,
 ) -> Result<(), crate::pinned_write::Fail> {
     use crate::pinned_write::Fail;
-    let outcome = decide(source, dest, use_created)
-        .map_err(|err| Fail::Copy(CopyReport::from(err.to_string())))?;
+    let outcome = if let Some(steps) = source_steps {
+        let mut src = session.open_leaf(steps)?;
+        let mut dst = session.open_leaf(dest_steps)?;
+        decide_open(&mut src, &mut dst, use_created)
+            .map_err(|err| Fail::Copy(CopyReport::from(err.to_string())))?
+    } else {
+        if parent_has_link(source) {
+            return Err(Fail::Link);
+        }
+        decide(source, dest, use_created)
+            .map_err(|err| Fail::Copy(CopyReport::from(err.to_string())))?
+    };
     if fallback_of(outcome) {
         book.counts.created_fallback += 1;
     }
@@ -1093,12 +1141,25 @@ fn deliver_entry(
     is_move: bool,
     book: &mut Book,
 ) -> Result<(), crate::pinned_write::Fail> {
-    use crate::pinned_write::Fail;
-    let meta = fs::symlink_metadata(source).map_err(|err| Fail::Copy(io_report(err)))?;
-    if is_link_like(&meta) {
-        return Err(Fail::Link);
-    }
-    if is_real_dir(&meta) {
+    use crate::pinned_write::{Fail, Node};
+    let is_dir = if let Some(steps) = source_steps {
+        match session.classify(steps)? {
+            Node::Link => return Err(Fail::Link),
+            Node::Dir => true,
+            Node::File => false,
+            Node::Missing => return Err(Fail::Unreadable),
+        }
+    } else {
+        if parent_has_link(source) {
+            return Err(Fail::Link);
+        }
+        let meta = fs::symlink_metadata(source).map_err(|err| Fail::Copy(io_report(err)))?;
+        if is_link_like(&meta) {
+            return Err(Fail::Link);
+        }
+        is_real_dir(&meta)
+    };
+    if is_dir {
         deliver_tree(session, source, source_steps, dest_steps, is_move, book)
     } else {
         place_and_remember(
@@ -1132,7 +1193,7 @@ fn deliver_tree(
             return Ok(());
         }
     }
-    copy_tree(session, source, dest_steps, book)?;
+    copy_tree(session, source, source_steps, dest_steps, book)?;
     if is_move {
         remove_copied_source(session, source)?;
     }
@@ -1142,15 +1203,54 @@ fn deliver_tree(
 fn copy_tree(
     session: &crate::pinned_write::PinSession,
     source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
     dest_steps: &[crate::pinned_write::RelStep],
     book: &mut Book,
 ) -> Result<(), crate::pinned_write::Fail> {
-    use crate::pinned_write::Fail;
-    session.make_dir(dest_steps)?;
-    book.undo.created_conflicts_dirs.push(MadeDir {
-        path: joined(session, dest_steps),
-        pin: Some(anchor(session, dest_steps)),
-    });
+    use crate::pinned_write::{Fail, Node, RelStep};
+    if session.make_dir(dest_steps)? {
+        book.undo.created_conflicts_dirs.push(MadeDir {
+            path: joined(session, dest_steps),
+            pin: Some(anchor(session, dest_steps)),
+        });
+    }
+    if let Some(steps) = source_steps {
+        for (name, node) in session.list_children(steps)? {
+            let mut child_src = steps.to_vec();
+            child_src.push(RelStep::Name(name.clone()));
+            let mut child_dst = dest_steps.to_vec();
+            child_dst.push(RelStep::Name(name));
+            match node {
+                Node::Link => return Err(Fail::Link),
+                Node::Missing => {}
+                Node::Dir => {
+                    copy_tree(
+                        session,
+                        &joined(session, &child_src),
+                        Some(&child_src),
+                        &child_dst,
+                        book,
+                    )?;
+                }
+                Node::File => {
+                    let dest = joined(session, &child_dst);
+                    place_and_remember(
+                        session,
+                        &joined(session, &child_src),
+                        Some(&child_src),
+                        &dest,
+                        &child_dst,
+                        false,
+                        book,
+                    )?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    if parent_has_link(source) {
+        return Err(Fail::Link);
+    }
     for child in read_children(source).map_err(Fail::Copy)? {
         let name = child.file_name().unwrap_or_default().to_os_string();
         let meta = fs::symlink_metadata(&child).map_err(|err| Fail::Copy(io_report(err)))?;
@@ -1160,7 +1260,7 @@ fn copy_tree(
         let mut child_steps = dest_steps.to_vec();
         child_steps.push(crate::pinned_write::RelStep::Name(name));
         if is_real_dir(&meta) {
-            copy_tree(session, &child, &child_steps, book)?;
+            copy_tree(session, &child, None, &child_steps, book)?;
         } else {
             let dest = joined(session, &child_steps);
             place_and_remember(session, &child, None, &dest, &child_steps, false, book)?;
@@ -1181,12 +1281,36 @@ fn merge_pinned(
     book: &mut Book,
 ) -> Result<(), crate::pinned_write::Fail> {
     use crate::pinned_write::{Fail, Node, RelStep};
-    for child in read_children(source).map_err(Fail::Copy)? {
-        let name = child.file_name().unwrap_or_default().to_os_string();
-        let meta = fs::symlink_metadata(&child).map_err(|err| Fail::Copy(io_report(err)))?;
-        if is_link_like(&meta) {
+    let listed = if let Some(steps) = source_steps {
+        let mut listed = Vec::new();
+        for (name, node) in session.list_children(steps)? {
+            let is_dir = match node {
+                Node::Link => return Err(Fail::Link),
+                Node::Missing => continue,
+                Node::Dir => true,
+                Node::File => false,
+            };
+            let mut child_src = steps.to_vec();
+            child_src.push(RelStep::Name(name.clone()));
+            listed.push((name, is_dir, joined(session, &child_src), Some(child_src)));
+        }
+        listed
+    } else {
+        if parent_has_link(source) {
             return Err(Fail::Link);
         }
+        let mut listed = Vec::new();
+        for child in read_children(source).map_err(Fail::Copy)? {
+            let name = child.file_name().unwrap_or_default().to_os_string();
+            let meta = fs::symlink_metadata(&child).map_err(|err| Fail::Copy(io_report(err)))?;
+            if is_link_like(&meta) {
+                return Err(Fail::Link);
+            }
+            listed.push((name, is_real_dir(&meta), child, None));
+        }
+        listed
+    };
+    for (name, is_dir, child, child_source) in listed {
         let mut child_steps = dest_steps.to_vec();
         child_steps.push(RelStep::Name(name.clone()));
         let child_dest = joined(session, &child_steps);
@@ -1194,12 +1318,7 @@ fn merge_pinned(
         if node == Node::Link {
             return Err(Fail::Link);
         }
-        let child_source = source_steps.map(|steps| {
-            let mut next = steps.to_vec();
-            next.push(RelStep::Name(name.clone()));
-            next
-        });
-        if is_conflicts_dir_name(&name) && is_real_dir(&meta) {
+        if is_conflicts_dir_name(&name) && is_dir {
             deliver_opaque(
                 session,
                 &child,
@@ -1210,7 +1329,7 @@ fn merge_pinned(
             )?;
             continue;
         }
-        if is_real_dir(&meta) && node == Node::Dir {
+        if is_dir && node == Node::Dir {
             merge_pinned(
                 session,
                 &child,
@@ -1223,7 +1342,7 @@ fn merge_pinned(
             )?;
             continue;
         }
-        if is_real_dir(&meta) || node == Node::Dir {
+        if is_dir || node == Node::Dir {
             keep_both_pinned(
                 session,
                 &child,
@@ -1245,7 +1364,7 @@ fn merge_pinned(
                     is_move,
                     book,
                 )?;
-                if !is_real_dir(&meta) {
+                if !is_dir {
                     book.counts.moved += 1;
                 }
             }
@@ -1317,6 +1436,16 @@ fn deliver_one(
             return Ok(());
         }
     }
+    if let Some(steps) = source_steps {
+        session.copy_between(steps, dest_steps)?;
+        if is_move {
+            session.remove_file(steps)?;
+        }
+        return Ok(());
+    }
+    if parent_has_link(source) {
+        return Err(Fail::Link);
+    }
     session.place_file(source, dest_steps, false)?;
     if is_move && source_steps.is_none() {
         let meta = fs::symlink_metadata(source).map_err(|err| Fail::Copy(io_report(err)))?;
@@ -1341,11 +1470,12 @@ fn park_pinned(
     conflicts.push(RelStep::Name(std::ffi::OsString::from(CONFLICTS_DIR_NAME)));
     match session.classify(&conflicts)? {
         Node::Missing => {
-            session.make_dir(&conflicts)?;
-            book.undo.created_conflicts_dirs.push(MadeDir {
-                path: joined(session, &conflicts),
-                pin: Some(anchor(session, &conflicts)),
-            });
+            if session.make_dir(&conflicts)? {
+                book.undo.created_conflicts_dirs.push(MadeDir {
+                    path: joined(session, &conflicts),
+                    pin: Some(anchor(session, &conflicts)),
+                });
+            }
         }
         Node::Dir => {}
         Node::Link => return Err(Fail::Link),
@@ -1383,11 +1513,12 @@ fn park_outside_pinned(
     conflicts.push(RelStep::Name(std::ffi::OsString::from(CONFLICTS_DIR_NAME)));
     match session.classify(&conflicts)? {
         Node::Missing => {
-            session.make_dir(&conflicts)?;
-            book.undo.created_conflicts_dirs.push(MadeDir {
-                path: joined(session, &conflicts),
-                pin: Some(anchor(session, &conflicts)),
-            });
+            if session.make_dir(&conflicts)? {
+                book.undo.created_conflicts_dirs.push(MadeDir {
+                    path: joined(session, &conflicts),
+                    pin: Some(anchor(session, &conflicts)),
+                });
+            }
         }
         Node::Dir => {}
         Node::Link => return Err(Fail::Link),
@@ -1437,12 +1568,40 @@ fn remember_moved_tree(
         kind: PlacedKind::Tree {
             restore_to: restore_pin.is_none().then(|| source.to_path_buf()),
             nodes,
+            pin_nodes: snapshot_pin(session, dest_steps)?,
             file_count,
         },
         pin: Some(anchor(session, dest_steps)),
         restore_pin,
     });
     Ok(())
+}
+
+/// Stamps of every child, taken from the pin handle. A link is a failure.
+fn snapshot_pin(
+    session: &crate::pinned_write::PinSession,
+    steps: &[crate::pinned_write::RelStep],
+) -> Result<Vec<(Vec<crate::pinned_write::RelStep>, EntryStamp)>, crate::pinned_write::Fail> {
+    use crate::pinned_write::{Fail, Node, RelStep};
+    let mut out = Vec::new();
+    for (name, node) in session.list_children(steps)? {
+        let mut child_steps = steps.to_vec();
+        child_steps.push(RelStep::Name(name));
+        match node {
+            Node::Link => return Err(Fail::Link),
+            Node::Missing => {}
+            Node::File | Node::Dir => {
+                let file = session.open_leaf(&child_steps)?;
+                let stamp = EntryStamp::from_open_file(&file).ok_or(Fail::Unreadable)?;
+                drop(file);
+                out.push((child_steps.clone(), stamp));
+                if node == Node::Dir {
+                    out.extend(snapshot_pin(session, &child_steps)?);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// After a cut merge, drop `source` only when it is an empty directory.
@@ -1476,13 +1635,10 @@ fn remove_empty_through_pin(
         Node::File => Err(Fail::Unreadable),
         Node::Dir => match session.remove_empty_dir(steps) {
             Ok(()) => Ok(()),
-            Err(Fail::Link) => Err(Fail::Link),
-            Err(Fail::Copy(err)) => Err(Fail::Copy(err)),
-            Err(Fail::Unreadable) => match session.classify(steps)? {
-                Node::Dir | Node::Missing => Ok(()),
-                Node::Link => Err(Fail::Link),
-                Node::File => Err(Fail::Unreadable),
-            },
+            // A directory that still has children is left. Any other error,
+            // including one that is not "not empty", stays an error.
+            Err(Fail::NotEmpty) => Ok(()),
+            Err(other) => Err(other),
         },
     }
 }
@@ -1544,14 +1700,12 @@ fn free_child(
     let stem = Path::new(name).file_stem().unwrap_or(name);
     let ext = Path::new(name).extension();
     for n in 1..10_000 {
-        let candidate = match ext {
-            Some(ext) => std::ffi::OsString::from(format!(
-                "{}_{n}.{}",
-                stem.to_string_lossy(),
-                ext.to_string_lossy()
-            )),
-            None => std::ffi::OsString::from(format!("{}_{n}", stem.to_string_lossy())),
-        };
+        let mut candidate = stem.to_os_string();
+        candidate.push(format!("_{n}"));
+        if let Some(ext) = ext {
+            candidate.push(".");
+            candidate.push(ext);
+        }
         let mut steps = dir.to_vec();
         steps.push(RelStep::Name(candidate.clone()));
         if session.classify(&steps)? == Node::Missing {
@@ -2860,6 +3014,10 @@ mod tests {
     /// A cut that moves the only file removes the empty source directory
     /// through the pin handle.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "wine이 핀 디렉터리를 만들지 못하면 이 시험은 건너뛴다"
+    )]
     fn a_pinned_cut_merge_removes_an_empty_source_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let pin = tmp.path().join("pin");
@@ -2869,8 +3027,7 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
         let book = pinned_cut(&pin, &source, &dest, &["src", "box"], &["dst", "box"]);
         if fs::read(dest.join("note.txt")).ok().as_deref() != Some(&b"note"[..]) {
-            eprintln!("skipped: the pin handle could not move the file");
-            return;
+            panic!("the pin handle could not move the file");
         }
         book.unwrap();
         assert!(
@@ -2882,6 +3039,10 @@ mod tests {
     /// Swapping an ancestor of the source for a link must not delete the
     /// directory that link points at.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "wine이 조상 디렉터리 링크를 만든 뒤 상태를 읽지 못한다"
+    )]
     fn a_pinned_cut_merge_does_not_delete_through_an_ancestor_link() {
         thread_local! {
             static SLOT: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
@@ -2911,31 +3072,38 @@ mod tests {
         write_at(&secret, b"secret", 1_700_000_100);
         let probe = tmp.path().join("probe-link");
         if !symlink_dir(&outside, &probe) || !dir_link_visible(&probe) {
-            eprintln!("skipped: a directory symlink could not be created");
-            return;
+            panic!("a directory symlink could not be created");
         }
         let _ = fs::remove_file(&probe);
         SLOT.with(|slot| slot.replace(Some((hold.clone(), outside))));
         arm_before_pin_remove(plant);
-        let _applied = pinned_cut(&pin, &source, &dest, &["hold", "box"], &["dst", "box"]);
+        let applied = pinned_cut(&pin, &source, &dest, &["hold", "box"], &["dst", "box"]);
         clear_before_pin_remove();
         let linked = fs::symlink_metadata(&hold)
             .map(|meta| meta.file_type().is_symlink())
             .unwrap_or(false);
         if !linked {
-            eprintln!("skipped: the ancestor directory was not replaced with a link");
-            return;
+            panic!("the ancestor directory was not replaced with a link");
         }
+        assert!(
+            matches!(applied, Err(ref report) if report == super::PIN_LINK_NOT_FOLLOWED),
+            "the cut did not refuse the ancestor link: {applied:?}"
+        );
         assert_eq!(
             fs::read(&secret).unwrap(),
             b"secret",
             "the merge deleted through the ancestor link"
+        );
+        assert!(
+            fs::symlink_metadata(&secret).unwrap().is_file(),
+            "the link target was emptied"
         );
     }
 
     /// `remove_dir_all` follows an ancestor symlink and deletes the target.
     /// Opening each component without following it must refuse instead.
     #[test]
+    #[cfg_attr(windows, ignore = "wine이 디렉터리 링크를 만든 뒤 상태를 읽지 못한다")]
     fn removing_a_tree_does_not_follow_an_ancestor_link() {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().join("real");
@@ -2943,8 +3111,7 @@ mod tests {
         write_at(&secret, b"secret", 1_700_000_100);
         let link = tmp.path().join("link");
         if !symlink_dir(&real, &link) || !dir_link_visible(&link) {
-            eprintln!("skipped: a directory symlink could not be created");
-            return;
+            panic!("a directory symlink could not be created");
         }
         let err = crate::pinned_write::remove_tree_nofollow(&link.join("box"));
         assert!(
@@ -2964,11 +3131,681 @@ mod tests {
         let dir = tmp.path().join("box");
         write_at(&dir.join("a.txt"), b"a", 1_700_000_100);
         write_at(&dir.join("sub").join("b.txt"), b"b", 1_700_000_100);
+        let removed = crate::pinned_write::remove_tree_nofollow(&dir);
         assert!(
-            crate::pinned_write::remove_tree_nofollow(&dir).is_ok(),
-            "the real directory was not removed"
+            removed.is_ok(),
+            "the real directory was not removed: {removed:?}"
         );
         assert!(!dir.exists(), "the real directory was left behind");
         assert!(tmp.path().exists());
+    }
+
+    fn symlink_file(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    /// `..` is handed to the walk without folding. Opening that step writes
+    /// the file that now sits beside the directory the hook moved.
+    #[test]
+    fn a_parent_step_is_refused_without_being_folded() {
+        thread_local! {
+            static SLOT: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            SLOT.with(|slot| {
+                let (sub, outside) = slot.borrow().clone().expect("parent step paths");
+                fs::rename(&sub, outside.join("moved")).unwrap();
+            });
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let sub = pin.join("sub");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(pin.join("escaped.txt"), b"old").unwrap();
+        fs::write(outside.join("escaped.txt"), b"safe").unwrap();
+        let src = tmp.path().join("src.txt");
+        fs::write(&src, b"NEW").unwrap();
+        SLOT.with(|slot| slot.replace(Some((sub, outside.clone()))));
+        crate::pinned_write::arm_before_parent_open(plant);
+        let write = crate::pinned_write::PinnedWrite::open(
+            &pin,
+            &outside.join("escaped.txt"),
+            vec![
+                crate::pinned_write::RelStep::Name("sub".into()),
+                crate::pinned_write::RelStep::Up,
+                crate::pinned_write::RelStep::Name("escaped.txt".into()),
+            ],
+        )
+        .unwrap();
+        let err = write.commit(&src, false);
+        assert!(
+            matches!(err, Err(crate::pinned_write::Fail::Unreadable)),
+            "a parent step was opened"
+        );
+        assert_eq!(fs::read(outside.join("escaped.txt")).unwrap(), b"safe");
+        assert_eq!(fs::read(pin.join("escaped.txt")).unwrap(), b"old");
+    }
+
+    /// A destination that folds into the source with `..` is refused. The
+    /// fold does not follow the symlink, so the file outside the source is
+    /// not created.
+    #[test]
+    #[cfg_attr(windows, ignore = "wine이 디렉터리 링크를 만든 뒤 경로를 접지 못한다")]
+    fn a_pin_copy_refuses_a_path_that_folds_into_the_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = tmp.path().join("tree");
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(tree.join("file.txt"), b"inside").unwrap();
+        assert!(
+            symlink_dir(&elsewhere, &tree.join("sub").join("link")),
+            "a directory symlink is required"
+        );
+        let dest = tree.join("sub").join("link").join("..").join("nested.txt");
+        let write = crate::pinned_write::PinnedWrite::open(
+            &tree,
+            &dest,
+            vec![crate::pinned_write::RelStep::Name("nested.txt".into())],
+        )
+        .unwrap();
+        let mut book = Book::default();
+        let err = apply_pinned(write, &tree, None, &dest, false, false, &mut book).unwrap_err();
+        assert!(
+            err == crate::fs_engine::COPIED_INTO_ITSELF,
+            "the folded path was copied: {err}"
+        );
+        assert!(
+            !tmp.path().join("nested.txt").exists(),
+            "the copy followed the symlink out of the source"
+        );
+    }
+
+    /// The source is read through the pin handle. A symlink planted on the
+    /// source directory after the pin is open must not supply the bytes.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "wine이 원본 디렉터리 링크를 만든 뒤 상태를 읽지 못한다"
+    )]
+    fn a_pinned_source_is_read_through_the_open_handle() {
+        thread_local! {
+            static SLOT: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            SLOT.with(|slot| {
+                let (sub, outside) = slot.borrow().clone().expect("source paths");
+                let real = sub.parent().unwrap().join("sub-real");
+                fs::rename(&sub, &real).unwrap();
+                assert!(
+                    symlink_dir(&outside, &sub),
+                    "the source directory was not replaced"
+                );
+            });
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let sub = pin.join("sub");
+        let outside = tmp.path().join("outside");
+        write_at(&sub.join("a.txt"), b"original", 1_800_000_000);
+        write_at(&outside.join("a.txt"), b"other", 1_800_000_000);
+        write_at(&pin.join("b.txt"), b"old", 1_700_000_000);
+        let write = crate::pinned_write::PinnedWrite::open(
+            &pin,
+            &pin.join("b.txt"),
+            vec![crate::pinned_write::RelStep::Name("b.txt".into())],
+        )
+        .unwrap();
+        SLOT.with(|slot| slot.replace(Some((sub.clone(), outside))));
+        crate::pinned_write::arm_pinned_write_gap(plant);
+        let mut book = Book::default();
+        let _ = apply_pinned(
+            write,
+            &sub.join("a.txt"),
+            Some(vec![
+                crate::pinned_write::RelStep::Name("sub".into()),
+                crate::pinned_write::RelStep::Name("a.txt".into()),
+            ]),
+            &pin.join("b.txt"),
+            false,
+            false,
+            &mut book,
+        );
+        assert_ne!(
+            fs::read(pin.join("b.txt")).unwrap(),
+            b"other",
+            "the source was read through the planted link"
+        );
+    }
+
+    /// `renameat` without a no-replace flag overwrites a name that appears
+    /// after the missing check. The planted bytes must stay.
+    #[test]
+    fn a_pin_rename_does_not_replace_a_name_that_appears() {
+        thread_local! {
+            static SLOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            SLOT.with(|slot| {
+                let dest = slot.borrow().clone().expect("dest path");
+                fs::write(dest, b"planted").unwrap();
+            });
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        fs::write(pin.join("a.txt"), b"mine").unwrap();
+        let dest = pin.join("b.txt");
+        SLOT.with(|slot| slot.replace(Some(dest.clone())));
+        crate::pinned_write::arm_before_rename(plant);
+        let session = crate::pinned_write::PinSession::open(&pin).unwrap();
+        let err = session.move_name(
+            &[crate::pinned_write::RelStep::Name("a.txt".into())],
+            &[crate::pinned_write::RelStep::Name("b.txt".into())],
+        );
+        assert!(err.is_err(), "the name that appeared was replaced");
+        assert_eq!(fs::read(pin.join("a.txt")).unwrap(), b"mine");
+        assert_eq!(fs::read(&dest).unwrap(), b"planted");
+    }
+
+    /// The directory fd is already open. Swapping its path for a symlink
+    /// must not make the rename follow that link.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "wine이 이동 직전 디렉터리 링크를 만든 뒤 상태를 읽지 못한다"
+    )]
+    fn a_pin_move_uses_the_open_directory() {
+        thread_local! {
+            static SLOT: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            SLOT.with(|slot| {
+                let (sub, outside) = slot.borrow().clone().expect("move paths");
+                let real = sub.parent().unwrap().join("sub-real");
+                fs::rename(&sub, &real).unwrap();
+                assert!(symlink_dir(&outside, &sub), "the parent was not replaced");
+            });
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let sub = pin.join("sub");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(sub.join("secret"), b"mine").unwrap();
+        fs::write(outside.join("secret"), b"safe").unwrap();
+        SLOT.with(|slot| slot.replace(Some((sub.clone(), outside.clone()))));
+        crate::pinned_write::arm_before_rename(plant);
+        let session = crate::pinned_write::PinSession::open(&pin).unwrap();
+        session
+            .move_name(
+                &[
+                    crate::pinned_write::RelStep::Name("sub".into()),
+                    crate::pinned_write::RelStep::Name("secret".into()),
+                ],
+                &[
+                    crate::pinned_write::RelStep::Name("sub".into()),
+                    crate::pinned_write::RelStep::Name("other".into()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"safe");
+        assert_eq!(
+            fs::read(pin.join("sub-real").join("other")).unwrap(),
+            b"mine"
+        );
+    }
+
+    /// Changing a child, then putting the directory mtime back, must still
+    /// refuse the undo. The root stamp alone would allow it.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "wine이 디렉터리의 수정 시각을 되돌리면 접근이 거부된다"
+    )]
+    fn a_changed_child_blocks_undo_of_a_moved_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        fs::create_dir_all(pin.join("src")).unwrap();
+        fs::write(pin.join("src").join("child.txt"), b"old").unwrap();
+        let dest = pin.join("dst");
+        let write = crate::pinned_write::PinnedWrite::open(
+            &pin,
+            &dest,
+            vec![crate::pinned_write::RelStep::Name("dst".into())],
+        )
+        .unwrap();
+        let mut book = Book::default();
+        apply_pinned(
+            write,
+            &pin.join("src"),
+            Some(vec![crate::pinned_write::RelStep::Name("src".into())]),
+            &dest,
+            true,
+            false,
+            &mut book,
+        )
+        .unwrap();
+        let dir_time = fs::metadata(&dest).unwrap().modified().unwrap();
+        fs::write(dest.join("child.txt"), b"changed").unwrap();
+        let dir = fs::File::open(&dest).unwrap();
+        dir.set_modified(dir_time).unwrap();
+        let outcome = undo_pass(book.undo);
+        assert_eq!(outcome.restored, 0, "the changed tree was moved back");
+        assert!(!outcome.skipped_names.is_empty());
+        assert_eq!(fs::read(dest.join("child.txt")).unwrap(), b"changed");
+    }
+
+    /// A directory this pass created is undo work even when no file was
+    /// placed. A directory that was already there is not removed.
+    #[test]
+    #[cfg_attr(windows, ignore = "wine에서 파일 심볼릭 링크를 만들지 못한다")]
+    fn a_directory_created_for_a_failed_copy_is_removed_on_undo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let src = pin.join("src");
+        fs::create_dir_all(&src).unwrap();
+        assert!(symlink_file(Path::new("missing"), &src.join("link")));
+        let created = pin.join("created");
+        let write = crate::pinned_write::PinnedWrite::open(
+            &pin,
+            &created,
+            vec![crate::pinned_write::RelStep::Name("created".into())],
+        )
+        .unwrap();
+        let mut book = Book::default();
+        let err = apply_pinned(
+            write,
+            &src,
+            Some(vec![crate::pinned_write::RelStep::Name("src".into())]),
+            &created,
+            false,
+            false,
+            &mut book,
+        );
+        assert!(err.is_err(), "the link child was copied");
+        assert!(book.undo.has_work(), "the new directory was not undo work");
+        undo_pass(book.undo);
+        assert!(
+            !created.exists(),
+            "the directory created this pass was left"
+        );
+
+        let existing = pin.join("existing");
+        fs::create_dir(&existing).unwrap();
+        let write = crate::pinned_write::PinnedWrite::open(
+            &pin,
+            &existing,
+            vec![crate::pinned_write::RelStep::Name("existing".into())],
+        )
+        .unwrap();
+        let mut book = Book::default();
+        let _ = apply_pinned(
+            write,
+            &src,
+            Some(vec![crate::pinned_write::RelStep::Name("src".into())]),
+            &existing,
+            false,
+            false,
+            &mut book,
+        );
+        assert!(
+            !book.undo.has_work(),
+            "a directory that already existed was recorded"
+        );
+        assert!(existing.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_name_is_numbered_without_replacement_characters() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        let raw = std::ffi::OsString::from_vec(b"caf\xff.txt".to_vec());
+        fs::write(pin.join(&raw), b"x").unwrap();
+        let session = crate::pinned_write::PinSession::open(&pin).unwrap();
+        let numbered = free_child(&session, &[], &raw).unwrap();
+        let bytes = numbered.as_bytes();
+        assert!(
+            bytes.windows(4).any(|window| window == b"caf\xff"),
+            "the name lost a byte: {bytes:?}"
+        );
+    }
+
+    /// Moving a pin file out refuses a symlink on the way to the new parent.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "wine이 핀 밖 부모 링크를 만든 뒤 상태를 읽지 못한다"
+    )]
+    fn a_rename_out_refuses_a_link_on_the_way_to_the_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        fs::write(pin.join("a.txt"), b"a").unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let via = tmp.path().join("via");
+        assert!(symlink_dir(&outside, &via));
+        let session = crate::pinned_write::PinSession::open(&pin).unwrap();
+        let err = session.rename_out(
+            &[crate::pinned_write::RelStep::Name("a.txt".into())],
+            &via.join("a.txt"),
+        );
+        assert!(matches!(err, Err(crate::pinned_write::Fail::Link)));
+        assert_eq!(fs::read(pin.join("a.txt")).unwrap(), b"a");
+        assert!(!outside.join("a.txt").exists());
+    }
+
+    /// After `kind` says this is a directory, replacing it with a symlink
+    /// must not let the delete open the link target.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_replaced_after_kind_is_not_followed() {
+        thread_local! {
+            static SLOT: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn plant(name: &std::ffi::OsStr) {
+            if name != "mid" {
+                return;
+            }
+            crate::pinned_write::disarm_after_directory_kind();
+            SLOT.with(|slot| {
+                let (mid, outside) = slot.borrow().clone().expect("mid paths");
+                let real = mid.parent().unwrap().join("mid-real");
+                fs::rename(&mid, &real).unwrap();
+                std::os::unix::fs::symlink(&outside, &mid).unwrap();
+            });
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mid = tmp.path().join("hold").join("mid");
+        fs::create_dir_all(mid.join("box")).unwrap();
+        fs::write(mid.join("box").join("keep.txt"), b"keep").unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("box")).unwrap();
+        fs::write(outside.join("box").join("secret"), b"secret").unwrap();
+        SLOT.with(|slot| slot.replace(Some((mid.clone(), outside.clone()))));
+        crate::pinned_write::arm_after_directory_kind(plant);
+        let err = crate::pinned_write::remove_tree_nofollow(&mid.join("box"));
+        assert!(
+            matches!(err, Err(crate::pinned_write::Fail::Link)),
+            "opening the replaced directory did not refuse the link: {err:?}"
+        );
+        assert!(
+            fs::symlink_metadata(outside.join("box").join("secret"))
+                .unwrap()
+                .is_file(),
+            "without O_NOFOLLOW the open follows the link and removes the target"
+        );
+        assert_eq!(
+            fs::read(outside.join("box").join("secret")).unwrap(),
+            b"secret"
+        );
+        assert_eq!(
+            fs::read(
+                tmp.path()
+                    .join("hold")
+                    .join("mid-real")
+                    .join("box")
+                    .join("keep.txt")
+            )
+            .unwrap(),
+            b"keep"
+        );
+    }
+
+    /// A link anywhere in the tree refuses the delete before any sibling goes.
+    #[test]
+    #[cfg_attr(windows, ignore = "wine에서 파일 심볼릭 링크를 만들지 못한다")]
+    fn a_tree_with_a_link_is_not_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("box");
+        write_at(&dir.join("a.txt"), b"a", 1_700_000_100);
+        write_at(&dir.join("b.txt"), b"b", 1_700_000_100);
+        let outside = tmp.path().join("out");
+        write_at(&outside.join("secret"), b"secret", 1_700_000_100);
+        assert!(symlink_file(&outside.join("secret"), &dir.join("link")));
+        let err = crate::pinned_write::remove_tree_nofollow(&dir);
+        assert!(matches!(err, Err(crate::pinned_write::Fail::Link)));
+        assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"a");
+        assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"b");
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"secret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_access_error_is_not_a_full_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let empty = pin.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let session = crate::pinned_write::PinSession::open(&pin).unwrap();
+        let mut perms = fs::metadata(&pin).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&pin, perms.clone()).unwrap();
+        let err = session.remove_empty_dir(&[crate::pinned_write::RelStep::Name("empty".into())]);
+        perms.set_mode(0o755);
+        fs::set_permissions(&pin, perms).unwrap();
+        assert!(matches!(err, Err(crate::pinned_write::Fail::Unreadable)));
+        assert!(empty.exists());
+        fs::write(empty.join("x"), b"x").unwrap();
+        let err = session.remove_empty_dir(&[crate::pinned_write::RelStep::Name("empty".into())]);
+        assert!(matches!(err, Err(crate::pinned_write::Fail::NotEmpty)));
+        assert!(empty.join("x").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copying_a_symlink_onto_its_target_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        let target = pin.join("target.txt");
+        fs::write(&target, b"hello").unwrap();
+        let link = pin.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let before = fs::metadata(&target).unwrap().modified().unwrap();
+        let write = crate::pinned_write::PinnedWrite::open(
+            &pin,
+            &target,
+            vec![crate::pinned_write::RelStep::Name("target.txt".into())],
+        )
+        .unwrap();
+        let err = write.commit(&link, false).unwrap_err();
+        assert!(
+            matches!(err, crate::pinned_write::Fail::Copy(ref report) if report == crate::fs_engine::COPIED_INTO_ITSELF)
+        );
+        assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), before);
+        assert_eq!(fs::read(&target).unwrap(), b"hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn moving_a_symlink_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        let target = pin.join("target.txt");
+        fs::write(&target, b"hello").unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let write = crate::pinned_write::PinnedWrite::open(
+            &pin,
+            &target,
+            vec![crate::pinned_write::RelStep::Name("target.txt".into())],
+        )
+        .unwrap();
+        let err = write.commit(&link, true).unwrap_err();
+        assert!(matches!(err, crate::pinned_write::Fail::Link));
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_keeps_the_source_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        let src = tmp.path().join("src.txt");
+        fs::write(&src, b"body").unwrap();
+        let mut perms = fs::metadata(&src).unwrap().permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(&src, perms).unwrap();
+        let dest = pin.join("dst.txt");
+        let write = crate::pinned_write::PinnedWrite::open(
+            &pin,
+            &dest,
+            vec![crate::pinned_write::RelStep::Name("dst.txt".into())],
+        )
+        .unwrap();
+        write.commit(&src, false).unwrap();
+        let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// The wrapper must not turn an access error into success. `NotEmpty` is
+    /// the only error it treats as "leave the directory".
+    #[cfg(unix)]
+    #[test]
+    fn a_pin_wrapper_does_not_swallow_an_access_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let empty = pin.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let session = crate::pinned_write::PinSession::open(&pin).unwrap();
+        let mut perms = fs::metadata(&pin).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&pin, perms.clone()).unwrap();
+        let err = super::remove_empty_through_pin(
+            &session,
+            &[crate::pinned_write::RelStep::Name("empty".into())],
+        );
+        perms.set_mode(0o755);
+        fs::set_permissions(&pin, perms).unwrap();
+        assert!(
+            matches!(err, Err(crate::pinned_write::Fail::Unreadable)),
+            "an access error was treated as an empty directory: {err:?}"
+        );
+        assert!(empty.exists(), "the directory was removed");
+    }
+
+    /// Mode is applied before the existing bytes are discarded. Discarding
+    /// the mode error still fails this test, because the old bytes are gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_failure_leaves_the_existing_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        let src = tmp.path().join("src.txt");
+        fs::write(&src, b"new").unwrap();
+        let dest = pin.join("dst.txt");
+        fs::write(&dest, b"old").unwrap();
+        crate::pinned_write::arm_fail_next_mode();
+        let write = crate::pinned_write::PinnedWrite::open(
+            &pin,
+            &dest,
+            vec![crate::pinned_write::RelStep::Name("dst.txt".into())],
+        )
+        .unwrap();
+        let err = write.commit(&src, false);
+        assert!(err.is_err(), "the mode failure was ignored");
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"old",
+            "the destination was truncated before the mode failed"
+        );
+    }
+
+    /// A new file is created on the directory handle that is already open.
+    /// Swapping an ancestor for a link after that open must not create the
+    /// file in the link target.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "wine이 조상 디렉터리 링크를 만든 뒤 상태를 읽지 못한다"
+    )]
+    fn a_new_file_is_created_on_the_open_directory() {
+        thread_local! {
+            static SLOT: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            SLOT.with(|slot| {
+                let (hold, outside) = slot.borrow().clone().expect("create paths");
+                let real = hold.with_file_name("hold-real");
+                fs::rename(&hold, &real).unwrap();
+                if !symlink_dir(&outside, &hold) {
+                    let _ = fs::rename(&real, &hold);
+                }
+            });
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let hold = pin.join("hold");
+        fs::create_dir_all(hold.join("box")).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("box")).unwrap();
+        SLOT.with(|slot| slot.replace(Some((hold.clone(), outside.clone()))));
+        crate::pinned_write::arm_before_create(plant);
+        let session = crate::pinned_write::PinSession::open(&pin).unwrap();
+        let err = session.write_bytes(
+            &[
+                crate::pinned_write::RelStep::Name("hold".into()),
+                crate::pinned_write::RelStep::Name("box".into()),
+                crate::pinned_write::RelStep::Name("new.txt".into()),
+            ],
+            b"new",
+        );
+        let linked = dir_link_visible(&hold);
+        if !linked {
+            panic!("the ancestor directory was not replaced with a link");
+        }
+        assert!(
+            err.is_ok(),
+            "creating on the open directory failed: {err:?}"
+        );
+        assert!(
+            !outside.join("box").join("new.txt").exists(),
+            "the new file was created through the ancestor link"
+        );
+        assert_eq!(
+            fs::read(pin.join("hold-real").join("box").join("new.txt")).unwrap(),
+            b"new"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_record_name_past_the_buffer_is_unreadable() {
+        assert!(crate::pinned_write::directory_record_past_the_buffer_is_rejected());
     }
 }

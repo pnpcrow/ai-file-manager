@@ -389,12 +389,17 @@ impl PersistentShell {
             return;
         };
         self.stop_flag.store(true, Ordering::Relaxed);
+        // `taskkill /F /T` has to run while this pid is still our child.
+        // `try_wait` reaps the leader, and the pid can be reused before a
+        // later `taskkill` runs.
+        #[cfg(windows)]
+        self.taskkill_before_reap();
+        #[cfg(all(test, windows))]
+        note_reap("try_wait");
         match child.try_wait() {
             Ok(Some(_)) => {
                 #[cfg(unix)]
                 self.reap_group();
-                #[cfg(windows)]
-                self.taskkill_later();
             }
             _ => {
                 // waitid said it had exited, but the status is not collected
@@ -474,14 +479,15 @@ impl PersistentShell {
         }
     }
 
+    /// Kills the tree on this thread, before `try_wait` reaps the leader.
+    /// A background `taskkill` can run after the pid has been reused.
     #[cfg(windows)]
-    fn taskkill_later(&mut self) {
+    fn taskkill_before_reap(&mut self) {
         if !self.needs_taskkill {
             return;
         }
         self.needs_taskkill = false;
-        let pid = self.child_pid;
-        thread::spawn(move || winjob::taskkill(pid));
+        winjob::taskkill(self.child_pid);
     }
 
     /// Waits for `child` off the UI thread. The signal already happened.
@@ -1461,6 +1467,8 @@ mod winjob {
     }
 
     pub fn taskkill(pid: u32) {
+        #[cfg(test)]
+        super::note_reap("taskkill");
         let _ = Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .stdout(Stdio::null())
@@ -1479,6 +1487,53 @@ mod winjob {
             }
         }
     }
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    static REAP_STEPS: std::cell::RefCell<Vec<&'static str>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, windows))]
+fn note_reap(step: &'static str) {
+    REAP_STEPS.with(|steps| steps.borrow_mut().push(step));
+}
+
+/// Job creation failed, so the reap falls back to `taskkill`. That call is
+/// on this thread and is recorded before `try_wait`.
+#[cfg(all(test, windows))]
+fn missing_job_kills_before_try_wait() {
+    REAP_STEPS.with(|steps| steps.borrow_mut().clear());
+    let child = Command::new("cmd")
+        .args(["/C", "exit", "0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("cmd");
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    let state = unsafe { WaitForSingleObject(child.as_raw_handle() as _, 5_000) };
+    assert_eq!(state, 0, "the child had not exited");
+    let (stdin_tx, _rx) = mpsc::channel();
+    let mut shell = PersistentShell {
+        shell_kind: ShellKind::Cmd,
+        stdin_tx,
+        child_pid: child.id(),
+        child: Some(child),
+        stop_flag: Arc::new(AtomicBool::new(false)),
+        group_signalled: false,
+        needs_taskkill: false,
+        job: None,
+    };
+    shell.reap_if_exited();
+    let steps = REAP_STEPS.with(|steps| steps.borrow().clone());
+    let killed = steps.iter().position(|step| *step == "taskkill");
+    let waited = steps.iter().position(|step| *step == "try_wait");
+    assert!(
+        killed.is_some() && waited.is_some() && killed < waited,
+        "taskkill did not run before try_wait: {steps:?}"
+    );
 }
 
 #[cfg(test)]
@@ -1754,5 +1809,13 @@ mod process_tests {
             after_reap,
             "the empty group's pgid was signalled again"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod reap_tests {
+    #[test]
+    fn a_missing_job_kills_before_the_leader_is_reaped() {
+        super::missing_job_kills_before_try_wait();
     }
 }

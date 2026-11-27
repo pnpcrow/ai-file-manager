@@ -76,6 +76,51 @@ pub fn decide(source: &Path, dest: &Path, use_created: bool) -> io::Result<AutoO
     })
 }
 
+/// Same decision as [`decide`], read from handles that are already open.
+/// The paths are not looked up again.
+pub fn decide_open(
+    source: &mut File,
+    dest: &mut File,
+    use_created: bool,
+) -> io::Result<AutoOutcome> {
+    let source_meta = source.metadata()?;
+    let dest_meta = dest.metadata()?;
+    if !source_meta.is_file() || !dest_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let source_clock = clock(&source_meta, use_created, Side::Source)?;
+    let dest_clock = clock(&dest_meta, use_created, Side::Dest)?;
+    let same_len = source_meta.len() == dest_meta.len();
+    judge(source_clock, dest_clock, || {
+        use std::io::{Seek, SeekFrom};
+        source.seek(SeekFrom::Start(0))?;
+        dest.seek(SeekFrom::Start(0))?;
+        Ok(same_len && same_open_bytes(source, dest)?)
+    })
+}
+
+fn same_open_bytes(left: &mut File, right: &mut File) -> io::Result<bool> {
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    loop {
+        let n = read_chunk(left, &mut buf_a)?;
+        if n == 0 {
+            return Ok(read_chunk(right, &mut buf_b)? == 0);
+        }
+        match right.read_exact(&mut buf_b[..n]) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(err) => return Err(err),
+        }
+        if buf_a[..n] != buf_b[..n] {
+            return Ok(false);
+        }
+    }
+}
+
 /// A free path inside `conflicts_dir` for `original`.
 ///
 /// The name is `stem (YYYY-MM-DD HHmmss).ext` in the local time of `now`.
