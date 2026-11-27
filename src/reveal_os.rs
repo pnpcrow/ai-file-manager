@@ -209,7 +209,7 @@ mod tests {
             assert_eq!(file_plan.program, "explorer.exe");
             assert!(file_plan.args[0].starts_with("/select,"));
         }
-        #[cfg(not(windows))]
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             assert_eq!(file_plan.program, "dbus-send");
             assert!(file_args.contains("ShowItems"), "{file_args}");
@@ -219,6 +219,13 @@ mod tests {
                 !file_args.contains(','),
                 "a comma would split the dbus array: {file_args}"
             );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(file_plan.program, "open");
+            assert_eq!(file_plan.args[0], "-R");
+            assert_eq!(folder_plan.program, "open");
+            assert_eq!(folder_plan.args, vec![link.display().to_string()]);
         }
     }
 

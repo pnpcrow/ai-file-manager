@@ -72,6 +72,14 @@ The keyboard Menu (Apps) key does the same thing as Shift+F10: the highlighted r
 
 ## 빌드 및 실행 방법 (Build & Run)
 
+Linux에서 소리를 내는 빌드(`rodio` / `cpal` / ALSA)는 `libasound2-dev`가 필요합니다. 패키지가 없으면 링크 단계에서 `alsa`를 찾지 못합니다.
+
+```bash
+sudo apt-get install libasound2-dev
+```
+
+On Linux, a build that plays sound (`rodio` / `cpal` / ALSA) needs `libasound2-dev`. Without that package the link fails looking for `alsa`.
+
 ```powershell
 # 디버그 실행
 cargo run
