@@ -7,6 +7,16 @@
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
+/// Ctrl copies. On macOS, Command counts as Ctrl. Elsewhere Command does not,
+/// even where a toolkit aliases `command` to Ctrl.
+pub fn copy_key(ctrl: bool, command: bool) -> bool {
+    if cfg!(target_os = "macos") {
+        ctrl || command
+    } else {
+        ctrl
+    }
+}
+
 /// Shift, Ctrl, and Alt while the button is down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Mods {
@@ -196,6 +206,16 @@ pub fn spot_at(spots: &[Spot], pos: egui::Pos2) -> Option<&Spot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_key_is_ctrl_only_off_macos() {
+        if cfg!(target_os = "macos") {
+            assert!(copy_key(false, true));
+        } else {
+            assert!(!copy_key(false, true));
+            assert!(copy_key(true, false));
+        }
+    }
 
     #[test]
     fn modifiers_match_explorer() {

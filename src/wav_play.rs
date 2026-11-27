@@ -280,7 +280,7 @@ fn play_thread(pcm: Pcm, from_frame: usize, stop: Arc<AtomicBool>, frame: Arc<At
     #[cfg(windows)]
     {
         let _ = (samples, &stop, &frame, from_frame);
-        windows_play(&pcm, from_frame);
+        let _released = windows_play(&pcm, from_frame, &stop);
     }
     // macOS has no in-process device here. Tests use [`Transport`].
     #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
@@ -431,8 +431,14 @@ struct SampleSpec {
     channels: u8,
 }
 
+/// `PlaySound` and `FreeLibrary` both have to return non-zero. `stop` is the
+/// `SND_PURGE` result, checked the same way.
+pub fn release_succeeded(play_rc: i32, stop_rc: i32, free_rc: i32) -> bool {
+    play_rc != 0 && stop_rc != 0 && free_rc != 0
+}
+
 #[cfg(windows)]
-fn windows_play(pcm: &Pcm, from_frame: usize) {
+fn windows_play(pcm: &Pcm, from_frame: usize, stop: &AtomicBool) -> bool {
     let channels = usize::from(pcm.channels.max(1));
     let start = from_frame.min(pcm.frames()) * channels;
     let partial = Pcm {
@@ -450,24 +456,49 @@ fn windows_play(pcm: &Pcm, from_frame: usize) {
                 module: *mut std::ffi::c_void,
                 name: *const u8,
             ) -> *mut std::ffi::c_void;
+            fn FreeLibrary(module: *mut std::ffi::c_void) -> i32;
         }
         let module = LoadLibraryA(c"winmm.dll".as_ptr().cast());
         if module.is_null() {
-            return;
+            return false;
         }
         let symbol = GetProcAddress(module, c"PlaySoundA".as_ptr().cast());
         if symbol.is_null() {
-            return;
+            let freed = FreeLibrary(module);
+            return release_succeeded(0, 0, freed);
         }
         let play: PlaySound = std::mem::transmute(symbol);
-        // SND_MEMORY (4) | SND_NODEFAULT (2). SND_SYNC is 0, so the call waits.
-        let _ = play(wav.as_ptr(), std::ptr::null_mut(), 4 | 2);
+        // SND_ASYNC (1) | SND_MEMORY (4) | SND_NODEFAULT (2). The buffer stays
+        // alive until SND_PURGE (0x40).
+        let played = play(wav.as_ptr(), std::ptr::null_mut(), 1 | 4 | 2);
+        let frames = partial.frames();
+        let rate = u64::from(partial.rate.max(1));
+        let duration = std::time::Duration::from_millis(frames as u64 * 1000 / rate + 50);
+        let started = std::time::Instant::now();
+        while played != 0 && !stop.load(Ordering::Relaxed) && started.elapsed() < duration {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let stopped = if played != 0 {
+            play(std::ptr::null(), std::ptr::null_mut(), 0x40)
+        } else {
+            0
+        };
+        let freed = FreeLibrary(module);
+        release_succeeded(played, stopped, freed)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_windows_release_needs_play_stop_and_free() {
+        assert!(release_succeeded(1, 1, 1));
+        assert!(!release_succeeded(1, 0, 1));
+        assert!(!release_succeeded(1, 1, 0));
+        assert!(!release_succeeded(0, 1, 1));
+    }
 
     #[test]
     fn playback_returns_the_files_samples_and_not_silence() {

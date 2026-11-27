@@ -28,7 +28,11 @@ pub fn plan(path: &Path, target: Target) -> Plan {
     {
         windows_plan(path, target)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_plan(path, target)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         linux_plan(path, target)
     }
@@ -49,7 +53,22 @@ fn windows_plan(path: &Path, target: Target) -> Plan {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn macos_plan(path: &Path, target: Target) -> Plan {
+    let text = path.display().to_string();
+    match target {
+        Target::File => Plan {
+            program: "open".into(),
+            args: vec!["-R".into(), text],
+        },
+        Target::Folder => Plan {
+            program: "open".into(),
+            args: vec![text],
+        },
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn linux_plan(path: &Path, target: Target) -> Plan {
     let uri = file_uri(path);
     let method = match target {
@@ -82,7 +101,9 @@ pub fn file_uri(path: &Path) -> String {
         absolute.as_path()
     };
     if let Ok(url) = url::Url::from_file_path(path) {
-        return url.to_string();
+        // dbus-send splits `array:string:` on commas, so a comma in the path
+        // has to be percent-encoded even though the URL crate leaves it raw.
+        return url.to_string().replace(',', "%2C");
     }
     let mut out = String::from("file://");
     for byte in path_bytes(path) {
@@ -158,14 +179,17 @@ mod tests {
         let real = tmp.path().join("real");
         std::fs::create_dir(&real).unwrap();
         std::fs::write(real.join("inside.txt"), b"x").unwrap();
+        let link = tmp.path().join("link");
         #[cfg(unix)]
-        let link = {
-            let link = tmp.path().join("link");
+        {
             std::os::unix::fs::symlink(&real, &link).unwrap();
-            link
-        };
-        #[cfg(not(unix))]
-        let link = real.clone();
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&real, &link).is_err() {
+                return;
+            }
+        }
         let file = link.join("inside.txt");
         let file_plan = plan(&file, Target::File);
         let folder_plan = plan(&link, Target::Folder);
@@ -191,6 +215,23 @@ mod tests {
             assert!(file_args.contains("ShowItems"), "{file_args}");
             assert!(folder_args.contains("ShowFolders"), "{folder_args}");
             assert!(file_args.contains("file://"), "{file_args}");
+            assert!(
+                !file_args.contains(','),
+                "a comma would split the dbus array: {file_args}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_comma_in_the_path_is_percent_encoded_for_dbus() {
+        let uri = file_uri(Path::new("/tmp/a,b/c"));
+        assert!(uri.contains("%2C"), "{uri}");
+        assert!(!uri.contains(','), "{uri}");
+        #[cfg(target_os = "macos")]
+        {
+            let plan = plan(Path::new("/tmp/a"), Target::File);
+            assert_eq!(plan.program, "open");
+            assert_eq!(plan.args[0], "-R");
         }
     }
 

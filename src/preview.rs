@@ -94,6 +94,8 @@ pub struct QuickLookPreview {
     pub refused_still: bool,
     /// PCM from a WAV file. The playhead follows samples this transport pulls.
     pub wav: Option<crate::wav_play::Transport>,
+    /// The device thread started by Play. Dropping it stops the sound.
+    speaker: Option<crate::wav_play::Speaker>,
 }
 
 /// "이미지 설명" in Quick Look: one image at a time, asked only when the user clicks.
@@ -272,6 +274,7 @@ impl Default for QuickLookPreview {
             svg_source: None,
             refused_still: false,
             wav: None,
+            speaker: None,
         }
     }
 }
@@ -293,6 +296,7 @@ impl QuickLookPreview {
     pub fn dismiss(&mut self) {
         self.open = false;
         self.media_playing = false;
+        self.speaker = None;
         // The frame drops a move once `open` is false. Clear it here too so a
         // close that never reaches that handler does not keep one waiting.
         self.pending_cursor_delta = 0;
@@ -341,6 +345,7 @@ impl QuickLookPreview {
         self.svg_source = None;
         self.refused_still = false;
         self.wav = None;
+        self.speaker = None;
 
         if entry.category == FileCategory::ParentDir || entry.is_dir {
             self.content = load_directory_preview(&entry.path);
@@ -1056,8 +1061,16 @@ impl QuickLookPreview {
                             if let Some(wav) = self.wav.as_mut() {
                                 if self.media_playing {
                                     wav.play();
+                                    let from = (self.media_position_secs * wav.pcm().rate as f32)
+                                        .max(0.0)
+                                        as usize;
+                                    self.speaker = Some(crate::wav_play::Speaker::start(
+                                        wav.pcm().clone(),
+                                        from,
+                                    ));
                                 } else {
                                     wav.pause();
+                                    self.speaker = None;
                                 }
                             }
                         } else {
@@ -1071,6 +1084,7 @@ impl QuickLookPreview {
                     {
                         self.media_playing = false;
                         self.media_position_secs = 0.0;
+                        self.speaker = None;
                     }
                     ui.add(
                         egui::Slider::new(&mut self.media_position_secs, 0.0..=max_dur).suffix("s"),

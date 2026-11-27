@@ -37,6 +37,15 @@ pub fn drop_data(source: u32, time: u32) -> [u32; 5] {
 }
 
 static OFFERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The first XdndAware window from the leaf toward the root.
+pub fn pick_xdnd_target(leaf_to_root: &[(u32, bool)]) -> Option<u32> {
+    leaf_to_root
+        .iter()
+        .find(|(_, aware)| *aware)
+        .map(|(id, _)| *id)
+}
 
 /// Start one X11 drag for `paths`. A second call while that drag is running
 /// does nothing. [`finish`] lets the next gesture start.
@@ -49,10 +58,13 @@ pub fn offer(paths: Vec<PathBuf>, effect: Effect) {
         if OFFERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        STOP.store(false, std::sync::atomic::Ordering::SeqCst);
         std::thread::spawn(move || {
             if let Err(err) = session(&paths, effect) {
                 eprintln!("ai-file-manager: x11 drag: {err}");
             }
+            OFFERED.store(false, std::sync::atomic::Ordering::SeqCst);
+            STOP.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
     #[cfg(not(all(unix, not(target_os = "macos"))))]
@@ -62,7 +74,7 @@ pub fn offer(paths: Vec<PathBuf>, effect: Effect) {
 }
 
 pub fn finish() {
-    OFFERED.store(false, std::sync::atomic::Ordering::SeqCst);
+    STOP.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -115,6 +127,7 @@ fn session(paths: &[PathBuf], effect: Effect) -> Result<(), String> {
         } else {
             crate::file_clipboard::ClipboardOp::Copy
         },
+        rejected: 0,
     };
     conn.set_selection_owner(source, selection, x11rb::CURRENT_TIME)
         .map_err(|err| err.to_string())?;
@@ -128,6 +141,12 @@ fn session(paths: &[PathBuf], effect: Effect) -> Result<(), String> {
         let button_down = pointer
             .mask
             .contains(x11rb::protocol::xproto::KeyButMask::BUTTON1);
+        if STOP.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(target) = current.take() {
+                send_client(&conn, target, leave, [source, 0, 0, 0, 0])?;
+            }
+            break;
+        }
         if !button_down {
             if let Some(target) = current.take() {
                 send_client(&conn, target, drop, drop_data(source, 0))?;
@@ -192,6 +211,32 @@ fn window_at(
     if window == root {
         return Ok(None);
     }
+    let leaf = window;
+    let mut chain = Vec::new();
+    let mut cursor = leaf;
+    while cursor != 0 && cursor != root {
+        chain.push((cursor, property_present(conn, cursor, aware)?));
+        let parent = conn
+            .query_tree(cursor)
+            .map_err(|err| err.to_string())?
+            .reply()
+            .map_err(|err| err.to_string())?
+            .parent;
+        if parent == cursor {
+            break;
+        }
+        cursor = parent;
+    }
+    Ok(pick_xdnd_target(&chain))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn property_present(
+    conn: &x11rb::rust_connection::RustConnection,
+    window: u32,
+    aware: u32,
+) -> Result<bool, String> {
+    use x11rb::protocol::xproto::ConnectionExt;
     let reply = conn
         .get_property(
             false,
@@ -204,11 +249,7 @@ fn window_at(
         .map_err(|err| err.to_string())?
         .reply()
         .map_err(|err| err.to_string())?;
-    if reply.value_len == 0 {
-        Ok(None)
-    } else {
-        Ok(Some(window))
-    }
+    Ok(reply.value_len != 0)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -347,6 +388,16 @@ pub fn send_position_for_test(window: u32, effect: Effect) -> Result<u32, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unaware_leaf_uses_the_aware_ancestor() {
+        assert_eq!(
+            pick_xdnd_target(&[(9, false), (4, true), (1, true)]),
+            Some(4)
+        );
+        assert_eq!(pick_xdnd_target(&[(9, true), (4, true)]), Some(9));
+        assert_eq!(pick_xdnd_target(&[(9, false), (4, false)]), None);
+    }
 
     #[test]
     fn the_action_names_match_explorer() {

@@ -1198,10 +1198,12 @@ Two review questions are decided:
 
 ## 10. Preview and the system file manager
 
-Quick Look and the drag that leaves the window follow the desktop file
-manager as far as the crates already linked allow. A path is never
-canonicalised. A symlink, including one that replaced an ancestor, is not
-opened and is not overwritten. The refusal is printed to stderr.
+Quick Look, a drag that leaves the window, and “open in the file manager”
+do not canonicalise a path. A symlink, including one that replaced an
+ancestor, is not opened and is not overwritten. `TabState::navigate_to`
+and `destination_is_inside_source` still canonicalise, so `link/../secret`
+is the target’s sibling on those two older paths. The refusal from a
+preview or a drag is printed to stderr.
 
 | | Linux (X11) | Linux (Wayland) | Windows | macOS |
 |---|---|---|---|---|

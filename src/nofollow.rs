@@ -2,8 +2,9 @@
 //!
 //! `symlink_metadata` on a full path still walks through a link that replaced
 //! an ancestor. This module opens one component at a time and stops when that
-//! component is a link. `.` and `..` are folded in the text of the path first,
-//! so the walk never opens `..`.
+//! component is a link. `.` is skipped. `..` is opened in order, the way the
+//! kernel walks, so `link/../file` is not rewritten to the link's sibling
+//! before the link is seen.
 
 use std::fs::File;
 use std::io;
@@ -34,25 +35,30 @@ impl From<io::Error> for OpenError {
     }
 }
 
-/// Fold `.` and `..` without looking at the filesystem.
+/// Drop `.` and keep `..`. Folding `..` first would look at a different file
+/// than the kernel when an earlier component is a link.
 pub fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
             other => out.push(other.as_os_str()),
         }
     }
     out
 }
 
-/// True when any existing component of `path` is a link. A missing final name
-/// is not a link. An ancestor that is a link is.
+/// `IsReparseTagNameSurrogate`. A symlink and a mount-point (junction) set
+/// this bit. A cloud placeholder, which does not redirect the name, does not.
+pub fn reparse_tag_is_name_surrogate(tag: u32) -> bool {
+    tag & 0x2000_0000 != 0
+}
+
+/// True when any existing component of `path` is a link, or when the walk
+/// cannot be sure (permission denied on an ancestor). A missing final name
+/// is not a link.
 pub fn contains_link(path: &Path) -> bool {
-    matches!(probe(path), Probe::Link)
+    matches!(probe(path), Probe::Link | Probe::Io(_))
 }
 
 /// Refuse a write that would replace a file through a link, and say so on stderr.
@@ -196,7 +202,8 @@ fn unix_walk(path: &Path, end: WalkEnd) -> Result<Walked, OpenError> {
         match component {
             Component::RootDir => absolute = true,
             Component::Normal(name) => names.push(name.to_os_string()),
-            Component::Prefix(_) | Component::CurDir | Component::ParentDir => {}
+            Component::ParentDir => names.push(std::ffi::OsString::from("..")),
+            Component::Prefix(_) | Component::CurDir => {}
         }
     }
     let start = if absolute { "/" } else { "." };
@@ -258,31 +265,15 @@ fn unix_walk(path: &Path, end: WalkEnd) -> Result<Walked, OpenError> {
             continue;
         }
         match end {
-            WalkEnd::Stat => {
+            WalkEnd::Stat | WalkEnd::Read => {
                 let Some(info) = info else {
-                    return Ok(Walked {
-                        probe: Probe::Missing,
-                        file: None,
-                        device: None,
-                    });
-                };
-                if is_link_mode(info.st_mode) {
-                    return Err(OpenError::Link(lexical));
-                }
-                let len = info.st_size as u64;
-                let probe = if is_dir_mode(info.st_mode) {
-                    Probe::Dir { len }
-                } else {
-                    Probe::File { len }
-                };
-                return Ok(Walked {
-                    probe,
-                    file: None,
-                    device: Some(dev_id(info.st_dev)),
-                });
-            }
-            WalkEnd::Read => {
-                let Some(info) = info else {
+                    if matches!(end, WalkEnd::Stat) {
+                        return Ok(Walked {
+                            probe: Probe::Missing,
+                            file: None,
+                            device: None,
+                        });
+                    }
                     return Err(OpenError::Io(io::Error::new(
                         io::ErrorKind::NotFound,
                         "not found",
@@ -291,18 +282,27 @@ fn unix_walk(path: &Path, end: WalkEnd) -> Result<Walked, OpenError> {
                 if is_link_mode(info.st_mode) {
                     return Err(OpenError::Link(lexical));
                 }
-                let file = openat(
-                    dir.as_raw_fd(),
-                    &c_name,
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    0,
-                )?;
+                let flags = if is_dir_mode(info.st_mode) {
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+                } else {
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+                };
+                let file = openat(dir.as_raw_fd(), &c_name, flags, 0)?;
+                let stated = fstat_buf(file.as_raw_fd())?;
+                let len = stated.st_size.max(0) as u64;
+                let probe = if is_dir_mode(stated.st_mode) {
+                    Probe::Dir { len }
+                } else {
+                    Probe::File { len }
+                };
                 return Ok(Walked {
-                    probe: Probe::File {
-                        len: info.st_size as u64,
+                    probe,
+                    file: if matches!(end, WalkEnd::Read) {
+                        Some(file)
+                    } else {
+                        None
                     },
-                    file: Some(file),
-                    device: Some(dev_id(info.st_dev)),
+                    device: Some(dev_id(stated.st_dev)),
                 });
             }
             WalkEnd::Create => {
@@ -379,10 +379,21 @@ fn dev_id(dev: libc::dev_t) -> u64 {
 
 #[cfg(unix)]
 fn fstat_dev(fd: libc::c_int) -> Option<u64> {
+    fstat_buf(fd).ok().map(|info| dev_id(info.st_dev))
+}
+
+#[cfg(unix)]
+fn fstat_buf(fd: libc::c_int) -> Result<libc::stat, OpenError> {
     let mut info = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is an open directory. The stat buffer is writable.
+    // SAFETY: `fd` is open and was not followed from a symlink. The stat
+    // buffer is writable. The size and device come from this fd, not from a
+    // `fstatat` on the parent.
     let rc = unsafe { libc::fstat(fd, &mut info) };
-    (rc == 0).then_some(dev_id(info.st_dev))
+    if rc == 0 {
+        Ok(info)
+    } else {
+        Err(OpenError::Io(io::Error::last_os_error()))
+    }
 }
 
 #[cfg(unix)]
@@ -456,11 +467,7 @@ fn hash_key(text: &str) -> u64 {
 
 #[cfg(windows)]
 fn windows_probe(path: &Path) -> Result<Probe, OpenError> {
-    let lexical = lexical(path);
-    if windows_has_link(&lexical)? {
-        return Err(OpenError::Link(lexical));
-    }
-    match windows_open_handle(&lexical, OpenMode::Existing) {
+    match windows_walk(path, false) {
         Ok(file) => {
             let meta = file.metadata()?;
             let len = meta.len();
@@ -477,97 +484,79 @@ fn windows_probe(path: &Path) -> Result<Probe, OpenError> {
 
 #[cfg(windows)]
 fn windows_open(path: &Path, create: bool) -> Result<File, OpenError> {
-    let lexical = lexical(path);
-    if windows_has_link(&lexical)? {
-        return Err(OpenError::Link(lexical));
-    }
-    if create {
-        if let Some(parent) = lexical.parent() {
-            if parent.as_os_str().is_empty() {
-                return Err(OpenError::Io(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "the file has no parent",
-                )));
-            }
-            if windows_has_link(parent)? {
-                return Err(OpenError::Link(lexical));
-            }
-        }
-        windows_open_handle(&lexical, OpenMode::Create)
-    } else {
-        windows_open_handle(&lexical, OpenMode::Existing)
-    }
+    windows_walk(path, create)
 }
 
-/// Every existing component, opened on its own so an ancestor link is visible.
-/// `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT` still follows earlier
-/// components, so each ancestor is opened before the child.
+/// Open `path` one component at a time from the parent handle. The final name
+/// is not opened again by its absolute path, so a link swapped in after the
+/// ancestor check is not followed.
 #[cfg(windows)]
-fn windows_has_link(path: &Path) -> Result<bool, OpenError> {
-    let mut acc = PathBuf::new();
-    let parts: Vec<_> = path.components().collect();
-    for (index, component) in parts.iter().enumerate() {
-        acc.push(component);
-        if matches!(
-            component,
-            Component::Prefix(_) | Component::RootDir | Component::CurDir
-        ) {
-            continue;
-        }
-        let last = index + 1 == parts.len();
-        match windows_open_handle(&acc, OpenMode::Existing) {
-            Err(OpenError::Link(_)) => return Ok(true),
-            Err(OpenError::Io(err)) if err.kind() == io::ErrorKind::NotFound && last => {
-                return Ok(false);
-            }
-            Err(err) => return Err(err),
-            Ok(file) => {
-                if is_reparse(&file)? {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    Ok(false)
-}
-
-#[cfg(windows)]
-enum OpenMode {
-    Existing,
-    Create,
-}
-
-#[cfg(windows)]
-fn windows_open_handle(path: &Path, mode: OpenMode) -> Result<File, OpenError> {
-    use std::os::windows::ffi::OsStrExt;
+fn windows_walk(path: &Path, create: bool) -> Result<File, OpenError> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
 
-    let create = match mode {
-        OpenMode::Existing => OPEN_EXISTING,
-        OpenMode::Create => 1, // CREATE_NEW
-    };
-    let access = match mode {
-        OpenMode::Existing => GENERIC_READ,
-        OpenMode::Create => GENERIC_WRITE,
+    let path = lexical(path);
+    let (root, names) = windows_root(&path);
+    let mut current = open_root(&root)?;
+    if names.is_empty() {
+        return Ok(unsafe { File::from_raw_handle(current as _) });
+    }
+    for (index, name) in names.iter().enumerate() {
+        let last = index + 1 == names.len();
+        let child = match nt_open_child(current, name, last && create) {
+            Ok(child) => child,
+            Err(err) => {
+                unsafe {
+                    CloseHandle(current);
+                }
+                return Err(err);
+            }
+        };
+        unsafe {
+            CloseHandle(current);
+        }
+        current = child;
+    }
+    Ok(unsafe { File::from_raw_handle(current as _) })
+}
+
+#[cfg(windows)]
+fn windows_root(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
+    let mut root = PathBuf::new();
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => root.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => names.push(std::ffi::OsString::from("..")),
+            Component::Normal(name) => names.push(name.to_os_string()),
+        }
+    }
+    if root.as_os_str().is_empty() {
+        root.push(".");
+    }
+    (root, names)
+}
+
+#[cfg(windows)]
+fn open_root(path: &Path) -> Result<windows_sys::Win32::Foundation::HANDLE, OpenError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
-    // SAFETY: `wide` is NUL-terminated and outlives the call. The reparse flag
-    // returns a link handle instead of its target. The handle is owned below.
+    // SAFETY: `wide` is the drive or `.`, NUL-terminated. The reparse flag
+    // reports a link at this exact path. Children are opened from the handle.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            access,
+            GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
-            create,
+            OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             std::ptr::null_mut(),
         )
@@ -575,30 +564,155 @@ fn windows_open_handle(path: &Path, mode: OpenMode) -> Result<File, OpenError> {
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         return Err(OpenError::Io(io::Error::last_os_error()));
     }
-    let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
-    // SAFETY: `handle` is open and `info` is writable.
-    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
-    if ok == 0 {
-        unsafe {
-            CloseHandle(handle);
+    keep_or_refuse(handle, path)
+}
+
+/// NT `FILE_CREATE`. Win32 [`CREATE_NEW`](windows_sys::Win32::Storage::FileSystem::CREATE_NEW)
+/// is 1 and would reopen the absolute path; a child is created on the parent handle instead.
+#[cfg(windows)]
+const FILE_CREATE: u32 = 2;
+#[cfg(windows)]
+const FILE_OPEN: u32 = 1;
+#[cfg(windows)]
+const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+
+#[cfg(windows)]
+fn nt_open_child(
+    parent: windows_sys::Win32::Foundation::HANDLE,
+    name: &std::ffi::OsStr,
+    create: bool,
+) -> Result<windows_sys::Win32::Foundation::HANDLE, OpenError> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    let handle = nt_create(parent, name, create, true)?;
+    match reparse_kind(handle)? {
+        ReparseKind::Surrogate => {
+            unsafe {
+                CloseHandle(handle);
+            }
+            Err(OpenError::Link(PathBuf::from(name)))
         }
-        return Err(OpenError::Io(io::Error::last_os_error()));
-    }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        unsafe {
-            CloseHandle(handle);
+        ReparseKind::Other => {
+            // A cloud placeholder does not redirect the name. Open it again
+            // without the reparse flag so a read sees the file bytes.
+            unsafe {
+                CloseHandle(handle);
+            }
+            nt_create(parent, name, create, false)
         }
-        return Err(OpenError::Link(path.to_path_buf()));
+        ReparseKind::None => Ok(handle),
     }
-    Ok(unsafe { File::from_raw_handle(handle as _) })
 }
 
 #[cfg(windows)]
-fn is_reparse(file: &File) -> Result<bool, OpenError> {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    let meta = file.metadata()?;
-    Ok(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+enum ReparseKind {
+    None,
+    Surrogate,
+    Other,
+}
+
+#[cfg(windows)]
+fn reparse_kind(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<ReparseKind, OpenError> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO,
+    };
+    let mut info = FILE_ATTRIBUTE_TAG_INFO {
+        FileAttributes: 0,
+        ReparseTag: 0,
+    };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            &mut info as *mut FILE_ATTRIBUTE_TAG_INFO as *mut _,
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(OpenError::Io(io::Error::last_os_error()));
+    }
+    if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(ReparseKind::None);
+    }
+    if reparse_tag_is_name_surrogate(info.ReparseTag) {
+        Ok(ReparseKind::Surrogate)
+    } else {
+        Ok(ReparseKind::Other)
+    }
+}
+
+#[cfg(windows)]
+fn keep_or_refuse(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    name: &Path,
+) -> Result<windows_sys::Win32::Foundation::HANDLE, OpenError> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    match reparse_kind(handle) {
+        Ok(ReparseKind::Surrogate) => {
+            unsafe {
+                CloseHandle(handle);
+            }
+            Err(OpenError::Link(name.to_path_buf()))
+        }
+        Ok(_) => Ok(handle),
+        Err(err) => {
+            unsafe {
+                CloseHandle(handle);
+            }
+            Err(err)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn nt_create(
+    parent: windows_sys::Win32::Foundation::HANDLE,
+    name: &std::ffi::OsStr,
+    create: bool,
+    reparse: bool,
+) -> Result<windows_sys::Win32::Foundation::HANDLE, OpenError> {
+    use std::mem::ManuallyDrop;
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    // The parent handle stays open. `File` would close it on drop.
+    let parent_file = ManuallyDrop::new(unsafe { File::from_raw_handle(parent as _) });
+    let access = if create { GENERIC_WRITE } else { GENERIC_READ };
+    // NT `FILE_CREATE` is 2. Win32 `CREATE_NEW` is 1 and is not passed to
+    // `CreateFileW` on the absolute path.
+    let disposition = if create { FILE_CREATE } else { FILE_OPEN };
+    let mut options = FILE_SYNCHRONOUS_IO_NONALERT | 0x4000; // backup intent, so a directory opens
+    if reparse {
+        options |= FILE_OPEN_REPARSE_POINT_NT;
+    }
+    let file = crate::pinned_write::nt_open_relative(
+        &parent_file,
+        name,
+        access,
+        disposition,
+        0x80,
+        options,
+    )
+    .map_err(nt_io)?;
+    Ok(file.into_raw_handle() as _)
+}
+
+#[cfg(windows)]
+fn nt_io(err: io::Error) -> OpenError {
+    const NOT_FOUND: i32 = 0xC000_0034u32 as i32;
+    const PATH_NOT_FOUND: i32 = 0xC000_003Au32 as i32;
+    const COLLISION: i32 = 0xC000_0035u32 as i32;
+    match err.raw_os_error() {
+        Some(NOT_FOUND | PATH_NOT_FOUND) => {
+            OpenError::Io(io::Error::new(io::ErrorKind::NotFound, "not found"))
+        }
+        Some(COLLISION) => OpenError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the name exists",
+        )),
+        _ => OpenError::Io(err),
+    }
 }
 
 #[cfg(test)]
@@ -611,9 +725,17 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
-    fn lexical_folds_dot_and_dotdot_without_touching_the_disk() {
+    fn lexical_keeps_parent_dir_so_a_link_is_not_folded_away() {
         let path = lexical(Path::new("/tmp/a/../b/./c"));
-        assert_eq!(path, PathBuf::from("/tmp/b/c"));
+        assert_eq!(path, PathBuf::from("/tmp/a/../b/c"));
+    }
+
+    #[test]
+    fn a_name_surrogate_reparse_tag_is_a_link_and_a_cloud_tag_is_not() {
+        assert!(reparse_tag_is_name_surrogate(0xA000_000C)); // IO_REPARSE_TAG_SYMLINK
+        assert!(reparse_tag_is_name_surrogate(0xA000_0003)); // IO_REPARSE_TAG_MOUNT_POINT
+        assert!(!reparse_tag_is_name_surrogate(0x9000_001A)); // IO_REPARSE_TAG_CLOUD
+        assert!(!reparse_tag_is_name_surrogate(0));
     }
 
     #[cfg(unix)]
@@ -661,6 +783,60 @@ mod tests {
         assert!(!contains_link(&created));
         let again = create_new(&created);
         assert!(again.is_err());
+        assert_eq!(
+            device_id(&path),
+            device_id(&created),
+            "two files in one directory share a device id from the open fd"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_not_folded_out_by_dotdot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let public = tmp.path().join("public");
+        std::fs::create_dir(&public).unwrap();
+        std::fs::write(public.join("safe.txt"), b"public").unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("safe.txt"), b"elsewhere").unwrap();
+        symlink(&elsewhere, public.join("via")).unwrap();
+        let crossed = public.join("via").join("..").join("safe.txt");
+        assert!(
+            contains_link(&crossed),
+            "folding .. first would miss the link and read public/safe.txt"
+        );
+        assert!(matches!(read(&crossed), Err(OpenError::Link(_))));
+        assert_eq!(std::fs::read(public.join("safe.txt")).unwrap(), b"public");
+
+        let sub = public.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let plain = public.join("sub").join("..").join("safe.txt");
+        assert!(!contains_link(&plain));
+        assert_eq!(read(&plain).unwrap(), b"public");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_ancestor_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let file = locked.join("file.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_mode(0);
+        std::fs::set_permissions(&locked, perms).unwrap();
+        assert!(contains_link(&file));
+        assert!(refuse_link_overwrite(&file));
+        assert!(create_new(&locked.join("new.txt")).is_err());
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&locked, perms).unwrap();
     }
 
     #[cfg(unix)]

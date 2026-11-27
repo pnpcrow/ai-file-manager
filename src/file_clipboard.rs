@@ -190,6 +190,8 @@ pub fn cut_clipboard_after(is_cut: bool, counts: TransferCounts) -> CutClipboard
 pub struct ClipboardFiles {
     pub paths: Vec<PathBuf>,
     pub op: ClipboardOp,
+    /// File URIs dropped because percent-decoding produced `.` or `..`.
+    pub rejected: usize,
 }
 
 /// Why the clipboard could not be read or written.
@@ -233,6 +235,7 @@ impl ClipboardBackend for MemoryClipboard {
         self.files = Some(ClipboardFiles {
             paths: paths.to_vec(),
             op,
+            rejected: 0,
         });
         Ok(())
     }
@@ -583,7 +586,11 @@ impl ClipboardBackend for WindowsClipboard {
         } else {
             ClipboardOp::Copy
         };
-        Ok(Some(ClipboardFiles { paths, op }))
+        Ok(Some(ClipboardFiles {
+            paths,
+            op,
+            rejected: 0,
+        }))
     }
 
     fn clear(&mut self) -> Result<(), ClipboardError> {

@@ -1663,7 +1663,7 @@ impl AiCommanderApp {
             .windows
             .get(win_idx)
             .map(|win| win.window_id);
-        let _ = self.transfer_into(is_move, sources, dst_dir, opener);
+        let _ = self.transfer_into(is_move, sources, dst_dir, opener, false);
     }
 
     /// F5 / Ctrl+C, or F6 / Ctrl+X. An empty selection leaves the clipboard as it is.
@@ -1717,9 +1717,22 @@ impl AiCommanderApp {
                 return;
             }
         };
+        if files.paths.is_empty() {
+            if files.rejected > 0 {
+                self.status_text = i18n.status_clipboard_rejected().to_string();
+            } else {
+                self.status_text = i18n.status_clipboard_empty().to_string();
+            }
+            return;
+        }
+        let rejected = files.rejected;
         let is_cut = files.op == ClipboardOp::Cut;
         let paths = files.paths.clone();
-        let counts = self.transfer_into(is_cut, files.paths, dest, opener);
+        let counts = self.transfer_into(is_cut, files.paths, dest, opener, false);
+        if rejected > 0 {
+            let note = i18n.status_clipboard_rejected();
+            self.status_text = format!("{note} {}", self.status_text);
+        }
         match file_clipboard::cut_clipboard_after(is_cut, counts) {
             file_clipboard::CutClipboard::ClearNow => {
                 self.cut_clear_after_apply = None;
@@ -1781,7 +1794,7 @@ impl AiCommanderApp {
             sources,
             dest,
             crate::file_drag::Mods {
-                ctrl: mods.ctrl || mods.command,
+                ctrl: crate::file_drag::copy_key(mods.ctrl, mods.command),
                 shift: mods.shift,
                 alt: mods.alt,
             },
@@ -1808,7 +1821,7 @@ impl AiCommanderApp {
         }
         let effect = crate::file_drag::effect(
             crate::file_drag::Mods {
-                ctrl: mods.ctrl || mods.command,
+                ctrl: crate::file_drag::copy_key(mods.ctrl, mods.command),
                 shift: mods.shift,
                 alt: mods.alt,
             },
@@ -1839,11 +1852,7 @@ impl AiCommanderApp {
         if sources.is_empty() {
             return;
         }
-        let Some(dest) = self.window_mgr.windows.first().and_then(|win| {
-            win.panes
-                .get(win.active_pane.min(1))
-                .map(|pane| pane.active_tab().current_dir.clone())
-        }) else {
+        let Some(dest) = self.drop_target(ctx).map(|spot| spot.dest.clone()) else {
             return;
         };
         let mods = ctx.input(|input| input.modifiers);
@@ -1851,7 +1860,7 @@ impl AiCommanderApp {
             sources,
             dest,
             crate::file_drag::Mods {
-                ctrl: mods.ctrl || mods.command,
+                ctrl: crate::file_drag::copy_key(mods.ctrl, mods.command),
                 shift: mods.shift,
                 alt: mods.alt,
             },
@@ -1896,6 +1905,7 @@ impl AiCommanderApp {
                     sources,
                     dest,
                     opener,
+                    true,
                 );
             }
         }
@@ -1909,6 +1919,7 @@ impl AiCommanderApp {
         sources: Vec<PathBuf>,
         dst_dir: PathBuf,
         opener: Option<usize>,
+        force_conflict: bool,
     ) -> file_clipboard::TransferCounts {
         let is_ko = self.config.language == Language::Korean;
         let plan = file_clipboard::paste_plan(&sources, &dst_dir);
@@ -1925,7 +1936,8 @@ impl AiCommanderApp {
                 nested += 1;
                 continue;
             }
-            if job.dest.exists() && self.config.ai.local_ai_auto_conflict_check {
+            if job.dest.exists() && (force_conflict || self.config.ai.local_ai_auto_conflict_check)
+            {
                 conflicts.push(Needle3Engine::analyze_conflict(
                     &job.source,
                     &job.dest,
@@ -20607,7 +20619,7 @@ mod range_selection_tests {
         let mut app = panes_at(&left, &right);
         app.status_text.clear();
         app.config.language = crate::config::Language::Korean;
-        let counts = app.transfer_into(false, vec![src], blocked.clone(), None);
+        let counts = app.transfer_into(false, vec![src], blocked.clone(), None, false);
         assert_eq!(counts.completed, 0);
         assert_eq!(counts.failed, 1);
         let phrase = crate::i18n::I18n::new(crate::config::Language::Korean)
@@ -20623,6 +20635,33 @@ mod range_selection_tests {
             app.status_text
         );
         assert!(app.status_text.contains("blocked"), "{}", app.status_text);
+    }
+
+    /// A drag asks before replacing a file, even when the automatic conflict
+    /// check is off. A pane copy with the check off still writes the file.
+    #[test]
+    fn a_drag_does_not_overwrite_when_conflict_check_is_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let src = left.join("note.txt");
+        std::fs::write(&src, b"new").unwrap();
+        let dest = right.join("note.txt");
+        std::fs::write(&dest, b"old").unwrap();
+        let mut app = panes_at(&left, &right);
+        app.config.ai.local_ai_auto_conflict_check = false;
+        let counts = app.transfer_into(false, vec![src.clone()], right.clone(), None, true);
+        assert_eq!(counts.completed, 0);
+        assert!(app.needle3.open_modal);
+        assert!(!app.needle3.pending_conflicts.is_empty());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        app.needle3.pending_conflicts.clear();
+        app.needle3.open_modal = false;
+        let counts = app.transfer_into(false, vec![src], right, None, false);
+        assert_eq!(counts.completed, 1);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
     }
 
     /// Ctrl+C, Ctrl+X, and Ctrl+V do nothing while a text field or a dialog has the keys.

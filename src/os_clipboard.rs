@@ -68,26 +68,44 @@ pub fn decode_gnome(bytes: &[u8]) -> Option<ClipboardFiles> {
         "cut" => ClipboardOp::Cut,
         _ => return None,
     };
-    let paths = lines.filter_map(uri_to_path).collect::<Vec<_>>();
-    if paths.is_empty() {
+    let mut paths = Vec::new();
+    let mut rejected = 0usize;
+    for line in lines {
+        match classify_file_uri(line) {
+            UriClass::Path(path) => paths.push(path),
+            UriClass::Rejected => rejected += 1,
+            UriClass::Ignore => {}
+        }
+    }
+    if paths.is_empty() && rejected == 0 {
         None
     } else {
-        Some(ClipboardFiles { paths, op })
+        Some(ClipboardFiles {
+            paths,
+            op,
+            rejected,
+        })
     }
 }
 
-pub fn decode_uri_list(bytes: &[u8]) -> Option<Vec<PathBuf>> {
+pub fn decode_uri_list(bytes: &[u8]) -> Option<(Vec<PathBuf>, usize)> {
     let text = String::from_utf8(bytes.to_vec()).ok()?;
-    let paths = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter_map(uri_to_path)
-        .collect::<Vec<_>>();
+    let mut paths = Vec::new();
+    let mut rejected = 0usize;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match classify_file_uri(line) {
+            UriClass::Path(path) => paths.push(path),
+            UriClass::Rejected => rejected += 1,
+            UriClass::Ignore => {}
+        }
+    }
     if paths.is_empty() {
         None
     } else {
-        Some(paths)
+        Some((paths, rejected))
     }
 }
 
@@ -104,13 +122,85 @@ fn file_uri(path: &Path) -> String {
     crate::reveal_os::file_uri(path)
 }
 
-fn uri_to_path(text: &str) -> Option<PathBuf> {
+enum UriClass {
+    Path(PathBuf),
+    /// Percent-decoding produced a `.` or `..` component.
+    Rejected,
+    Ignore,
+}
+
+/// A `file://` URI. `.` and `..` after percent-decoding are rejected, including
+/// `file:///tmp/%2e%2e/%2e%2e/etc/passwd`.
+fn classify_file_uri(text: &str) -> UriClass {
     let text = text.trim();
     if text.is_empty() {
-        return None;
+        return UriClass::Ignore;
     }
-    let url = url::Url::parse(text).ok()?;
-    url.to_file_path().ok()
+    let Ok(url) = url::Url::parse(text) else {
+        return UriClass::Ignore;
+    };
+    if url.scheme() != "file" {
+        return UriClass::Ignore;
+    }
+    // `url` removes `.` and `..` while parsing, so the check uses the raw
+    // path after percent-decoding. `file:///tmp/%2e%2e/etc/passwd` is rejected.
+    if raw_file_uri_has_dot_segment(text) {
+        return UriClass::Rejected;
+    }
+    let Ok(path) = url.to_file_path() else {
+        return UriClass::Ignore;
+    };
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) {
+        UriClass::Rejected
+    } else {
+        UriClass::Path(path)
+    }
+}
+
+fn raw_file_uri_has_dot_segment(text: &str) -> bool {
+    let Some((_, after_scheme)) = text.split_once("://") else {
+        return false;
+    };
+    let path = after_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let path = if let Some(stripped) = path.strip_prefix("//") {
+        match stripped.find('/') {
+            Some(index) => &stripped[index..],
+            None => return false,
+        }
+    } else {
+        path
+    };
+    path.split('/').any(|segment| {
+        let decoded = percent_decode_segment(segment);
+        decoded == "." || decoded == ".."
+    })
+}
+
+fn percent_decode_segment(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+            if let Ok(value) = u8::from_str_radix(hex, 16) {
+                out.push(value);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn clip_err(message: impl Into<String>) -> ClipboardError {
@@ -125,6 +215,7 @@ impl ClipboardBackend for WaylandProduction {
             .call(WlCmd::Set(ClipboardFiles {
                 paths: paths.to_vec(),
                 op,
+                rejected: 0,
             }))
             .map(|_| ())
     }
@@ -146,6 +237,7 @@ impl ClipboardBackend for X11Production {
             .call(XCmd::Set(ClipboardFiles {
                 paths: paths.to_vec(),
                 op,
+                rejected: 0,
             }))
             .map(|_| ())
     }
@@ -206,20 +298,44 @@ fn x11_thread() -> &'static Worker<XCmd> {
     })
 }
 
+struct OfferState {
+    socket: Option<UnixStream>,
+    ready: bool,
+    next_id: u32,
+    source: u32,
+}
+
 fn wayland_loop(rx: Receiver<(WlCmd, ClipReply)>) {
     let mut held: Option<ClipboardFiles> = None;
-    let mut socket: Option<UnixStream> = None;
+    let mut offer = OfferState {
+        socket: None,
+        ready: false,
+        next_id: 7,
+        source: 0,
+    };
     while let Ok((cmd, reply)) = rx.recv() {
         let result = match cmd {
             WlCmd::Clear => {
                 held = None;
-                socket = None;
+                offer.socket = None;
+                offer.ready = false;
                 Ok(None)
             }
-            WlCmd::Get => Ok(held.clone()),
+            WlCmd::Get => {
+                if let Some(path) = wayland_socket() {
+                    if let Ok(Some(files)) = read_wayland_selection(&path) {
+                        held = Some(files.clone());
+                        Ok(Some(files))
+                    } else {
+                        Ok(held.clone())
+                    }
+                } else {
+                    Ok(held.clone())
+                }
+            }
             WlCmd::Set(files) => match wayland_socket() {
                 None => Err(clip_err("WAYLAND_DISPLAY is unset")),
-                Some(path) => match offer_on(&path, &files, &mut socket) {
+                Some(path) => match offer_on(&path, &files, &mut offer) {
                     Ok(()) => {
                         held = Some(files);
                         Ok(None)
@@ -229,7 +345,7 @@ fn wayland_loop(rx: Receiver<(WlCmd, ClipReply)>) {
             },
         };
         let _ = reply.send(result);
-        if let Some(stream) = socket.as_mut() {
+        if let Some(stream) = offer.socket.as_mut() {
             let _ = pump_wayland(stream, held.as_ref());
         }
     }
@@ -247,20 +363,172 @@ fn wayland_socket() -> Option<PathBuf> {
 
 /// Offer `files` and leave the socket open. A compositor asks for the bytes
 /// later, when something pastes; [`pump_wayland`] answers that.
-fn offer_on(
-    path: &Path,
-    files: &ClipboardFiles,
-    socket: &mut Option<UnixStream>,
-) -> Result<(), String> {
-    if socket.is_none() {
+fn offer_on(path: &Path, files: &ClipboardFiles, state: &mut OfferState) -> Result<(), String> {
+    if state.socket.is_none() {
         let stream = UnixStream::connect(path).map_err(|err| err.to_string())?;
         stream
             .set_nonblocking(false)
             .map_err(|err| err.to_string())?;
-        *socket = Some(stream);
+        state.socket = Some(stream);
+        state.ready = false;
     }
-    let stream = socket.as_mut().unwrap();
-    publish(stream, files).map(|_| ())
+    let stream = state.socket.as_mut().unwrap();
+    if !state.ready {
+        state.source = publish(stream, files)?;
+        state.next_id = 7;
+        state.ready = true;
+        return Ok(());
+    }
+    // Destroy the previous wl_data_source (request 1) and take a fresh id.
+    send_msg(stream, state.source, 1, &[], &[])?;
+    state.next_id = state.next_id.saturating_add(1);
+    let source = state.next_id;
+    send_msg(stream, 4, 0, &u32_bytes(source), &[])?;
+    for mime in ["text/uri-list", "x-special/gnome-copied-files"] {
+        send_msg(stream, source, 0, &string_bytes(mime), &[])?;
+    }
+    send_msg(
+        stream,
+        6,
+        1,
+        &[u32_bytes(source), u32_bytes(0)].concat(),
+        &[],
+    )?;
+    state.source = source;
+    Ok(())
+}
+
+/// Read another program's clipboard. A silent compositor returns before the
+/// two-second deadline instead of blocking the paste.
+pub fn read_wayland_selection(path: &Path) -> Result<Option<ClipboardFiles>, String> {
+    use std::io::Read;
+    let mut stream = UnixStream::connect(path).map_err(|err| err.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let registry = 2u32;
+    send_msg(&mut stream, 1, 1, &u32_bytes(registry), &[])?;
+    let mut seat_global = None;
+    let mut manager_global = None;
+    while seat_global.is_none() || manager_global.is_none() {
+        if Instant::now() >= deadline {
+            return Err("wayland registry timed out".into());
+        }
+        for message in recv_until(&mut stream, Some(deadline))? {
+            if message.object == registry && message.opcode == 0 {
+                let mut args = &message.args[..];
+                let name = take_u32(&mut args).ok_or("global name")?;
+                let interface = take_string(&mut args).unwrap_or_default();
+                if interface == "wl_seat" {
+                    seat_global = Some(name);
+                } else if interface == "wl_data_device_manager" {
+                    manager_global = Some(name);
+                }
+            }
+        }
+    }
+    let seat_id = 3u32;
+    let manager_id = 4u32;
+    let device_id = 6u32;
+    bind(
+        &mut stream,
+        registry,
+        seat_global.unwrap(),
+        "wl_seat",
+        7,
+        seat_id,
+    )?;
+    bind(
+        &mut stream,
+        registry,
+        manager_global.unwrap(),
+        "wl_data_device_manager",
+        3,
+        manager_id,
+    )?;
+    send_msg(
+        &mut stream,
+        manager_id,
+        1,
+        &[u32_bytes(device_id), u32_bytes(seat_id)].concat(),
+        &[],
+    )?;
+    let mut mimes = Vec::new();
+    let mut selected = None;
+    while Instant::now() < deadline && selected.is_none() {
+        for message in recv_until(&mut stream, Some(deadline))? {
+            if message.object == device_id && message.opcode == 5 {
+                let mut args = &message.args[..];
+                selected = take_u32(&mut args);
+            }
+            let mut args = &message.args[..];
+            if let Some(text) = take_string(&mut args) {
+                if text.contains('/') {
+                    mimes.push(text);
+                }
+            }
+        }
+    }
+    let Some(offer) = selected.filter(|id| *id != 0) else {
+        return Ok(None);
+    };
+    let mime = if mimes
+        .iter()
+        .any(|mime| mime == "x-special/gnome-copied-files")
+    {
+        "x-special/gnome-copied-files"
+    } else if mimes.iter().any(|mime| mime == "text/uri-list") {
+        "text/uri-list"
+    } else {
+        return Ok(None);
+    };
+    let mut pipes = [0; 2];
+    if unsafe { libc::pipe(pipes.as_mut_ptr()) } != 0 {
+        return Err("pipe".into());
+    }
+    send_msg(&mut stream, offer, 1, &string_bytes(mime), &[pipes[1]])?;
+    unsafe {
+        libc::close(pipes[1]);
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(pipes[0]) };
+    let _ = file.set_nonblocking_read();
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    while Instant::now() < deadline {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    if let Some(files) = decode_gnome(&bytes) {
+        return Ok(Some(files));
+    }
+    if let Some((paths, rejected)) = decode_uri_list(&bytes) {
+        return Ok(Some(ClipboardFiles {
+            paths,
+            op: ClipboardOp::Copy,
+            rejected,
+        }));
+    }
+    Ok(None)
+}
+
+trait SetNonblockingRead {
+    fn set_nonblocking_read(&self);
+}
+
+impl SetNonblockingRead for std::fs::File {
+    fn set_nonblocking_read(&self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let flags = libc::fcntl(self.as_raw_fd(), libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(self.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
 }
 
 /// Connect, offer both types, and answer the compositor's `send`.
@@ -272,7 +540,7 @@ pub fn offer_once(path: &Path, files: &ClipboardFiles) -> Result<(), String> {
     let source = publish(&mut stream, files)?;
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        for message in recv_msgs(&mut stream)? {
+        for message in recv_until(&mut stream, Some(deadline))? {
             if message.object == source && message.opcode == 1 && !message.fds.is_empty() {
                 answer_send(&mut stream, &message, Some(files))?;
                 return Ok(());
@@ -303,6 +571,7 @@ fn answer_send(
 ) -> Result<(), String> {
     // wl_data_source.send is opcode 1: mime string, fd.
     if message.opcode != 1 || message.fds.is_empty() {
+        close_fds(&message.fds);
         return Ok(());
     }
     let Some(files) = files else {
@@ -314,8 +583,17 @@ fn answer_send(
         return Ok(());
     };
     let mut file = unsafe { std::fs::File::from_raw_fd(message.fds[0]) };
+    close_fds(&message.fds[1..]);
     file.write_all(&bytes).map_err(|err| err.to_string())?;
     Ok(())
+}
+
+fn close_fds(fds: &[RawFd]) {
+    for fd in fds {
+        unsafe {
+            libc::close(*fd);
+        }
+    }
 }
 
 /// Bind the seat and the data device, offer both mime types, and claim the
@@ -330,7 +608,7 @@ fn publish(stream: &mut UnixStream, _files: &ClipboardFiles) -> Result<u32, Stri
         if Instant::now() > deadline {
             return Err("wayland registry timed out".into());
         }
-        for message in recv_msgs(stream)? {
+        for message in recv_until(stream, Some(deadline))? {
             if message.object == registry && message.opcode == 0 {
                 let mut args = &message.args[..];
                 let name = take_u32(&mut args).ok_or("global name")?;
@@ -474,8 +752,32 @@ fn send_with_fds(stream: &mut UnixStream, bytes: &[u8], fds: &[RawFd]) -> Result
 }
 
 fn recv_msgs(stream: &mut UnixStream) -> Result<Vec<WlMsg>, String> {
+    recv_until(stream, None)
+}
+
+/// Read one datagram. `deadline` makes a silent peer return an empty list
+/// instead of blocking past the caller's two-second limit.
+fn recv_until(stream: &mut UnixStream, deadline: Option<Instant>) -> Result<Vec<WlMsg>, String> {
     use std::os::unix::io::AsRawFd;
-    let (bytes, fds) = recvmsg(stream.as_raw_fd()).map_err(|err| err.to_string())?;
+    if let Some(deadline) = deadline {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return Ok(Vec::new());
+        }
+        stream
+            .set_read_timeout(Some(remain))
+            .map_err(|err| err.to_string())?;
+    }
+    let (bytes, fds) = match recvmsg(stream.as_raw_fd()) {
+        Ok(got) => got,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::TimedOut
+                || err.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err.to_string()),
+    };
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
@@ -505,6 +807,11 @@ fn recv_msgs(stream: &mut UnixStream) -> Result<Vec<WlMsg>, String> {
             args,
             fds: msg_fds,
         });
+    }
+    for fd in fds.iter().skip(fd_at) {
+        unsafe {
+            libc::close(*fd);
+        }
     }
     Ok(messages)
 }
@@ -622,6 +929,7 @@ struct X11Session {
     utf8: u32,
     plain: u32,
     files: Option<ClipboardFiles>,
+    paste_prop: u32,
     closed: bool,
 }
 
@@ -664,6 +972,7 @@ impl X11Session {
             targets: atom(b"TARGETS")?,
             utf8: atom(b"UTF8_STRING")?,
             plain: atom(b"text/plain")?,
+            paste_prop: atom(b"AIFM_PASTE")?,
             conn,
             window,
             files: None,
@@ -683,7 +992,7 @@ impl X11Session {
                 self.conn.flush().map_err(|err| clip_err(err.to_string()))?;
                 Ok(None)
             }
-            XCmd::Get => Ok(self.files.clone()),
+            XCmd::Get => self.read_selection(),
             XCmd::Set(files) => {
                 self.files = Some(files);
                 self.conn
@@ -693,6 +1002,92 @@ impl X11Session {
                 Ok(None)
             }
         }
+    }
+
+    /// Read the CLIPBOARD selection. Our own offer is returned as stored.
+    /// Another program's offer is read with `x11_read_target`'s convert, on
+    /// this connection, so a paste sees `text/uri-list` and gnome copied files.
+    fn read_selection(&mut self) -> Result<Option<ClipboardFiles>, ClipboardError> {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let owner = self
+            .conn
+            .get_selection_owner(self.clipboard)
+            .map_err(|err| clip_err(err.to_string()))?
+            .reply()
+            .map_err(|err| clip_err(err.to_string()))?
+            .owner;
+        if owner == 0 {
+            return Ok(None);
+        }
+        if owner == self.window {
+            return Ok(self.files.clone());
+        }
+        if let Some(bytes) = self.convert_target(self.gnome)? {
+            if let Some(files) = decode_gnome(&bytes) {
+                return Ok(Some(files));
+            }
+        }
+        if let Some(bytes) = self.convert_target(self.uri_list)? {
+            if let Some((paths, rejected)) = decode_uri_list(&bytes) {
+                return Ok(Some(ClipboardFiles {
+                    paths,
+                    op: ClipboardOp::Copy,
+                    rejected,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn convert_target(&mut self, target: u32) -> Result<Option<Vec<u8>>, ClipboardError> {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::ConnectionExt;
+        use x11rb::protocol::Event;
+        self.conn
+            .convert_selection(
+                self.window,
+                self.clipboard,
+                target,
+                self.paste_prop,
+                x11rb::CURRENT_TIME,
+            )
+            .map_err(|err| clip_err(err.to_string()))?;
+        self.conn.flush().map_err(|err| clip_err(err.to_string()))?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let event = self
+                .conn
+                .poll_for_event()
+                .map_err(|err| clip_err(err.to_string()))?;
+            let Some(event) = event else {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            match event {
+                Event::SelectionRequest(request) => {
+                    self.answer(request).map_err(clip_err)?;
+                }
+                Event::SelectionNotify(notify) if notify.property == 0 => return Ok(None),
+                Event::SelectionNotify(_) => {
+                    let reply = self
+                        .conn
+                        .get_property(
+                            true,
+                            self.window,
+                            self.paste_prop,
+                            x11rb::protocol::xproto::AtomEnum::ANY,
+                            0,
+                            1_000_000,
+                        )
+                        .map_err(|err| clip_err(err.to_string()))?
+                        .reply()
+                        .map_err(|err| clip_err(err.to_string()))?;
+                    return Ok(Some(reply.value));
+                }
+                _ => {}
+            }
+        }
+        Err(clip_err("x11 selection was not delivered"))
     }
 
     fn poll(&mut self) -> Result<(), String> {
@@ -867,6 +1262,7 @@ pub fn x11_read_target(target_name: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::os::unix::net::UnixListener;
 
     #[test]
     fn gnome_and_uri_list_round_trip_a_cut() {
@@ -874,6 +1270,7 @@ mod tests {
         let files = ClipboardFiles {
             paths: vec![path.clone()],
             op: ClipboardOp::Cut,
+            rejected: 0,
         };
         let gnome = encode_gnome(&files);
         let back = decode_gnome(&gnome).unwrap();
@@ -881,7 +1278,16 @@ mod tests {
         assert_eq!(back.paths, vec![path.clone()]);
         let uris = encode_uri_list(&files.paths);
         assert!(uris.windows(2).any(|pair| pair == b"\r\n"));
-        assert_eq!(decode_uri_list(&uris).unwrap(), vec![path.clone()]);
+        assert_eq!(decode_uri_list(&uris).unwrap().0, vec![path.clone()]);
+        let hostile = b"file:///tmp/%2e%2e/%2e%2e/etc/passwd\r\nfile:///tmp/ok.txt\r\n";
+        let (paths, rejected) = decode_uri_list(hostile).unwrap();
+        assert_eq!(rejected, 1);
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].ends_with("ok.txt"));
+        let gnome = b"copy\nfile:///tmp/%2e%2e/etc/passwd\n";
+        let parsed = decode_gnome(gnome).unwrap();
+        assert!(parsed.paths.is_empty());
+        assert_eq!(parsed.rejected, 1);
         let offered = answer_target("x-special/gnome-copied-files", &files).unwrap();
         assert!(offered.starts_with(b"cut\n"));
         assert!(answer_target("text/uri-list", &files)
@@ -900,6 +1306,7 @@ mod tests {
         let files = ClipboardFiles {
             paths: vec![path.clone()],
             op: ClipboardOp::Cut,
+            rejected: 0,
         };
         let server = std::thread::spawn(move || fake_compositor(listener));
         offer_once(&sock_path, &files).expect("offer");
@@ -939,6 +1346,90 @@ mod tests {
         let uris = x11_read_target("text/uri-list").unwrap();
         assert!(uris.starts_with(b"file://"), "{uris:?}");
         backend.clear().unwrap();
+    }
+
+    #[test]
+    fn the_x11_clipboard_reads_another_programs_uri_list() {
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let _session = session_lock();
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            ConnectionExt, CreateWindowAux, EventMask, PropMode, SelectionNotifyEvent, WindowClass,
+        };
+        use x11rb::protocol::Event;
+        use x11rb::wrapper::ConnectionExt as _;
+        let (conn, screen) = x11rb::rust_connection::RustConnection::connect(None).unwrap();
+        let window = conn.generate_id().unwrap();
+        let root = conn.setup().roots[screen].root;
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        let atom = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let clipboard = atom(b"CLIPBOARD");
+        let uri = atom(b"text/uri-list");
+        conn.set_selection_owner(window, clipboard, x11rb::CURRENT_TIME)
+            .unwrap();
+        conn.flush().unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::clone(&stop);
+        let owner = std::thread::spawn(move || {
+            let payload = b"file:///tmp/foreign.txt\r\n";
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !stop_flag.load(Ordering::Relaxed) && Instant::now() < deadline {
+                let Ok(Some(event)) = conn.poll_for_event() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let Event::SelectionRequest(request) = event else {
+                    continue;
+                };
+                let property = if request.property == 0 {
+                    request.target
+                } else {
+                    request.property
+                };
+                conn.change_property8(PropMode::REPLACE, request.requestor, property, uri, payload)
+                    .unwrap();
+                let notify = SelectionNotifyEvent {
+                    response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: request.time,
+                    requestor: request.requestor,
+                    selection: request.selection,
+                    target: request.target,
+                    property,
+                };
+                conn.send_event(false, request.requestor, EventMask::NO_EVENT, notify)
+                    .unwrap();
+                conn.flush().unwrap();
+            }
+        });
+        let mut backend = X11Production;
+        let files = backend.files().unwrap().expect("foreign clipboard");
+        stop.store(true, Ordering::Relaxed);
+        owner.join().unwrap();
+        assert!(
+            files.paths.iter().any(|path| path.ends_with("foreign.txt")),
+            "{:?}",
+            files.paths
+        );
+        assert_eq!(files.op, ClipboardOp::Copy);
     }
 
     struct Got {
@@ -1038,5 +1529,78 @@ mod tests {
         unsafe {
             libc::close(fd);
         }
+    }
+
+    #[test]
+    fn a_silent_wayland_socket_returns_inside_the_deadline() {
+        let dir = std::env::temp_dir().join(format!("aifm-wl-quiet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = recv_msgs(&mut stream);
+                std::thread::sleep(Duration::from_secs(6));
+            }
+        });
+        let start = Instant::now();
+        let result = read_wayland_selection(&sock);
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wayland_client_reads_another_programs_list() {
+        let dir = std::env::temp_dir().join(format!("aifm-wl-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || fake_selection(listener));
+        let files = read_wayland_selection(&sock).expect("read").expect("offer");
+        server.join().unwrap().unwrap();
+        assert_eq!(files.op, ClipboardOp::Copy);
+        assert!(files.paths.iter().any(|path| path.ends_with("note.txt")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fake_selection(listener: UnixListener) -> Result<(), String> {
+        use std::io::Write;
+        let mut stream = listener.accept().map_err(|err| err.to_string())?.0;
+        let _ = recv_until(&mut stream, Some(Instant::now() + Duration::from_secs(2)))?;
+        send_global(&mut stream, 2, 1, "wl_seat", 7)?;
+        send_global(&mut stream, 2, 2, "wl_data_device_manager", 3)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if Instant::now() > deadline {
+                return Err("client did not create a data device".into());
+            }
+            let messages = recv_until(&mut stream, Some(deadline))?;
+            if messages
+                .iter()
+                .any(|message| message.opcode == 1 && message.object == 4)
+            {
+                break;
+            }
+        }
+        let offer = 20u32;
+        send_msg(&mut stream, 6, 0, &u32_bytes(offer), &[])?;
+        send_msg(&mut stream, offer, 0, &string_bytes("text/uri-list"), &[])?;
+        send_msg(&mut stream, 6, 5, &u32_bytes(offer), &[])?;
+        let messages = recv_until(&mut stream, Some(deadline))?;
+        let send = messages
+            .iter()
+            .find(|message| message.object == offer && !message.fds.is_empty())
+            .ok_or("client did not receive")?;
+        let mut file = unsafe { std::fs::File::from_raw_fd(send.fds[0]) };
+        file.write_all(b"file:///tmp/note.txt\r\n")
+            .map_err(|err| err.to_string())?;
+        Ok(())
     }
 }

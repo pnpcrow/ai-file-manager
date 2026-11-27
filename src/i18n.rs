@@ -275,6 +275,17 @@ impl I18n {
         }
     }
 
+    pub fn status_clipboard_rejected(&self) -> &'static str {
+        self.pick([
+            "경로에 . 또는 .. 가 있는 주소는 붙이지 않았습니다",
+            "A file address containing . or .. was not pasted",
+            ". または .. を含むアドレスは貼り付けませんでした",
+            "未粘贴包含 . 或 .. 的文件地址",
+            "No se pegó una dirección que contiene . o ..",
+            "Eine Adresse mit . oder .. wurde nicht eingefügt",
+        ])
+    }
+
     pub fn status_clipboard_empty(&self) -> &'static str {
         self.pick([
             "클립보드에 붙여넣을 파일이 없습니다",
