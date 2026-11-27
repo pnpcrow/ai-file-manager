@@ -17,7 +17,9 @@ pub struct Raster {
 /// at every time. One that animates does not.
 pub fn raster_at(svg: &str, time_ms: u32) -> Result<Raster, String> {
     let scene = parse(svg)?;
-    let mut rgba = vec![0u8; scene.width as usize * scene.height as usize * 4];
+    let bytes = crate::picture_frames::rgba_bytes(scene.width, scene.height)
+        .ok_or_else(|| "svg is too large".to_string())?;
+    let mut rgba = vec![0u8; bytes];
     for shape in &scene.shapes {
         let shape = shape.at(time_ms);
         paint(&mut rgba, scene.width, scene.height, &shape);
@@ -179,10 +181,10 @@ fn parse(svg: &str) -> Result<Scene, String> {
         match tag.name.as_str() {
             "svg" => {
                 if let Some(w) = tag.attr("width").and_then(length) {
-                    width = w.max(1.0) as u32;
+                    width = edge(w)?;
                 }
                 if let Some(h) = tag.attr("height").and_then(length) {
-                    height = h.max(1.0) as u32;
+                    height = edge(h)?;
                 }
                 if let Some(view) = tag.attr("viewBox") {
                     let nums: Vec<f32> = view
@@ -361,6 +363,13 @@ fn duration_ms(text: &str) -> u32 {
         return (seconds.trim().parse::<f32>().unwrap_or(0.0).max(0.0) * 1000.0) as u32;
     }
     (text.parse::<f32>().unwrap_or(0.0).max(0.0) * 1000.0) as u32
+}
+
+fn edge(value: f32) -> Result<u32, String> {
+    if !value.is_finite() || value < 1.0 || value > crate::picture_frames::MAX_EDGE as f32 {
+        return Err("svg is too large".into());
+    }
+    Ok(value as u32)
 }
 
 fn num(value: Option<&str>) -> f32 {
@@ -579,6 +588,14 @@ mod tests {
         let raster = raster_at(svg, 0).unwrap();
         assert_eq!(pixel(&raster, 8, 8), [0, 0, 255, 255]);
         assert_eq!(raster_at(svg, 500).unwrap().rgba, raster.rgba);
+    }
+
+    #[test]
+    fn a_huge_width_is_rejected_before_the_bitmap() {
+        let err = raster_at(r#"<svg width="1e20" height="10"></svg>"#, 0).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        let err = raster_at(r#"<svg width="4000" height="4000"></svg>"#, 0).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
     }
 
     fn pixel(raster: &Raster, x: u32, y: u32) -> [u8; 4] {

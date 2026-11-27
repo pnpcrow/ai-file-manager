@@ -9,6 +9,37 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// A preview will not decode more channels than a 7.1 file.
+pub const MAX_CHANNELS: u16 = 8;
+
+/// 192 kHz is the highest rate a tick will plan for.
+pub const MAX_RATE: u32 = 192_000;
+
+/// One UI tick asks for at most this much audio, even if the frame was late.
+pub const MAX_TICK_MS: u32 = 50;
+
+/// `MAX_RATE` for [`MAX_TICK_MS`].
+pub const MAX_TICK_FRAMES: usize = (MAX_RATE as usize) * (MAX_TICK_MS as usize) / 1000;
+
+/// Frames to pull for one tick. The rate and the elapsed time are both capped,
+/// so `u32::MAX` cannot ask for hundreds of megabytes.
+pub fn tick_frames(rate: u32, dt_ms: u32) -> usize {
+    let rate = u64::from(rate.min(MAX_RATE).max(1));
+    let dt = u64::from(dt_ms.min(MAX_TICK_MS));
+    let frames = (rate * dt / 1000).max(1);
+    (frames as usize).min(MAX_TICK_FRAMES)
+}
+
+/// `frames * channels` when both are inside the tick cap.
+pub fn sample_count(frames: usize, channels: u16) -> Option<usize> {
+    if channels == 0 || channels > MAX_CHANNELS {
+        return None;
+    }
+    frames
+        .min(MAX_TICK_FRAMES)
+        .checked_mul(usize::from(channels))
+}
+
 /// Interleaved little-endian PCM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pcm {
@@ -60,7 +91,13 @@ pub fn decode_wav(bytes: &[u8]) -> Option<Pcm> {
         }
         offset = body + size + (size % 2);
     }
-    if format != 1 || channels == 0 || rate == 0 || data.is_empty() {
+    if format != 1
+        || channels == 0
+        || channels > MAX_CHANNELS
+        || rate == 0
+        || rate > MAX_RATE
+        || data.is_empty()
+    {
         return None;
     }
     let samples = match bits {
@@ -138,8 +175,12 @@ impl Transport {
 
     /// The next `frames` of audio, interleaved. Playing past the end stops.
     pub fn pull(&mut self, frames: usize) -> Vec<i16> {
-        let channels = usize::from(self.pcm.channels.max(1));
-        let mut out = vec![0i16; frames * channels];
+        let Some(n) = sample_count(frames, self.pcm.channels) else {
+            return Vec::new();
+        };
+        let channels = usize::from(self.pcm.channels);
+        let frames = n / channels;
+        let mut out = vec![0i16; n];
         if !self.playing {
             return out;
         }
@@ -466,5 +507,35 @@ mod tests {
         let decoded = decode_wav(&bytes).unwrap();
         assert_eq!(decoded.duration(), Duration::from_millis(500));
         assert_eq!(decoded.samples.len(), 4000);
+    }
+
+    #[test]
+    fn a_huge_rate_or_channel_count_does_not_allocate_the_tick() {
+        let mut header = wrap_wav(&Pcm {
+            rate: 8000,
+            channels: 1,
+            samples: vec![1],
+        });
+        header[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_wav(&header).is_none());
+        header[24..28].copy_from_slice(&8000u32.to_le_bytes());
+        header[22..24].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(decode_wav(&header).is_none());
+
+        let pcm = Pcm {
+            rate: u32::MAX,
+            channels: u16::MAX,
+            samples: vec![1],
+        };
+        let mut transport = Transport::new(pcm);
+        transport.play();
+        let frames = (u64::from(u32::MAX) * u64::from(50u32) / 1000) as usize;
+        let out = transport.pull(frames);
+        assert!(out.len() <= MAX_TICK_FRAMES * usize::from(MAX_CHANNELS));
+        assert!(tick_frames(u32::MAX, 1_000) <= MAX_TICK_FRAMES);
+        assert_eq!(
+            tick_frames(u32::MAX, 1_000),
+            MAX_TICK_FRAMES.min(MAX_RATE as usize * 50 / 1000)
+        );
     }
 }

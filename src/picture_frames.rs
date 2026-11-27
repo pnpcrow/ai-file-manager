@@ -60,6 +60,26 @@ fn animation_or_still(frames: Vec<Frame>) -> Picture {
     }
 }
 
+/// One side of a preview picture. 4000×4000 is 64MB and is redrawn on the UI thread.
+pub const MAX_EDGE: u32 = 2048;
+
+/// RGBA bytes a preview will allocate for one frame.
+pub const MAX_RGBA: usize = 8 * 1024 * 1024;
+
+/// `width * height * 4`, or `None` when that overflows or passes the preview cap.
+pub fn rgba_bytes(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > MAX_EDGE || height > MAX_EDGE {
+        return None;
+    }
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    let bytes = pixels.checked_mul(4)?;
+    if bytes > MAX_RGBA {
+        None
+    } else {
+        Some(bytes)
+    }
+}
+
 /// Explorer shows a 0-delay GIF frame for a tenth of a second.
 pub fn explorer_delay_ms(delay_ms: u32) -> u32 {
     if delay_ms == 0 {
@@ -75,12 +95,16 @@ pub fn frame_at(delays_ms: &[u32], elapsed_ms: u32) -> usize {
     if delays_ms.len() <= 1 {
         return 0;
     }
-    let total: u32 = delays_ms.iter().copied().map(explorer_delay_ms).sum();
+    let mut total = 0u64;
+    for delay in delays_ms {
+        total = total.saturating_add(u64::from(explorer_delay_ms(*delay)));
+    }
     if total == 0 {
         return 0;
     }
-    let mut left = elapsed_ms % total;
+    let mut left = u64::from(elapsed_ms) % total;
     for (index, delay) in delays_ms.iter().copied().map(explorer_delay_ms).enumerate() {
+        let delay = u64::from(delay);
         if left < delay {
             return index;
         }
@@ -178,7 +202,10 @@ fn decode_apng(bytes: &[u8]) -> Result<Vec<Frame>, String> {
         let len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
         let kind = &bytes[offset + 4..offset + 8];
         let data_at = offset + 8;
-        if data_at + len + 4 > bytes.len() {
+        let Some(end) = data_at.checked_add(len).and_then(|end| end.checked_add(4)) else {
+            return Err("truncated png".into());
+        };
+        if end > bytes.len() {
             return Err("truncated png".into());
         }
         let data = &bytes[data_at..data_at + len];
@@ -195,7 +222,10 @@ fn decode_apng(bytes: &[u8]) -> Result<Vec<Frame>, String> {
                 if depth != 8 {
                     return Err("only 8-bit apng frames are decoded".into());
                 }
-                canvas = vec![0u8; width as usize * height as usize * 4];
+                let Some(bytes) = rgba_bytes(width, height) else {
+                    return Err("image is too large".into());
+                };
+                canvas = vec![0u8; bytes];
             }
             b"PLTE" => palette = data.to_vec(),
             b"tRNS" => transparency = data.to_vec(),
@@ -289,7 +319,12 @@ fn push_apng_frame(
     palette: &[u8],
     transparency: &[u8],
 ) -> Result<(), String> {
-    let raw = inflate(compressed)?;
+    let channels = png_channels(color)?;
+    let limit = raw_byte_limit(frame_w, frame_h, channels)?;
+    let raw = inflate(compressed, limit)?;
+    if raw.len() > limit {
+        return Err("inflated past the frame".into());
+    }
     let pixels = unfilter(&raw, frame_w, frame_h, color, palette, transparency)?;
     if dispose == 2 {
         previous.clone_from(&canvas.to_vec());
@@ -312,13 +347,50 @@ fn push_apng_frame(
     Ok(())
 }
 
-fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+fn inflate(data: &[u8], max: usize) -> Result<Vec<u8>, String> {
     let mut decoder = flate2::read::ZlibDecoder::new(data);
     let mut out = Vec::new();
-    decoder
-        .read_to_end(&mut out)
-        .map_err(|err| err.to_string())?;
-    Ok(out)
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = decoder.read(&mut buf).map_err(|err| err.to_string())?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(n) > max {
+            return Err("inflated past the frame".into());
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn png_channels(color: u8) -> Result<usize, String> {
+    match color {
+        0 | 3 => Ok(1),
+        2 => Ok(3),
+        4 => Ok(2),
+        6 => Ok(4),
+        other => Err(format!("png color type {other}")),
+    }
+}
+
+/// PNG raw size: one filter byte per row, then `width * channels`.
+/// The pixel payload `width * height * channels` has to fit the preview cap.
+fn raw_byte_limit(width: u32, height: u32, channels: usize) -> Result<usize, String> {
+    if width == 0 || height == 0 || width > MAX_EDGE || height > MAX_EDGE || channels == 0 {
+        return Err("image is too large".into());
+    }
+    let row = (width as usize)
+        .checked_mul(channels)
+        .ok_or("image is too large")?;
+    let pixels = (height as usize)
+        .checked_mul(row)
+        .ok_or("image is too large")?;
+    if pixels > MAX_RGBA {
+        return Err("image is too large".into());
+    }
+    (height as usize)
+        .checked_mul(row + 1)
+        .ok_or("image is too large".into())
 }
 
 fn unfilter(
@@ -329,20 +401,21 @@ fn unfilter(
     palette: &[u8],
     transparency: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let channels = match color {
-        0 => 1,
-        2 => 3,
-        3 => 1,
-        4 => 2,
-        6 => 4,
-        other => return Err(format!("png color type {other}")),
-    };
-    let row_len = width as usize * channels;
-    let stride = row_len + 1;
-    if height as usize * stride > raw.len() {
+    let channels = png_channels(color)?;
+    let row_len = (width as usize)
+        .checked_mul(channels)
+        .ok_or("image is too large")?;
+    let stride = row_len.checked_add(1).ok_or("image is too large")?;
+    let rows = height as usize;
+    let need = rows.checked_mul(stride).ok_or("image is too large")?;
+    if need > raw.len() {
         return Err("short png frame".into());
     }
-    let mut decoded = vec![0u8; height as usize * row_len];
+    let decoded_len = rows.checked_mul(row_len).ok_or("image is too large")?;
+    if decoded_len > MAX_RGBA {
+        return Err("image is too large".into());
+    }
+    let mut decoded = vec![0u8; decoded_len];
     for row in 0..height as usize {
         let filter = raw[row * stride];
         let src = &raw[row * stride + 1..row * stride + 1 + row_len];
@@ -374,7 +447,8 @@ fn unfilter(
             decoded[dest_at + col] = value;
         }
     }
-    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    let rgba_len = rgba_bytes(width, height).ok_or("image is too large")?;
+    let mut rgba = vec![0u8; rgba_len];
     for (index, pixel) in decoded.chunks(channels).enumerate() {
         let (r, g, b, a) = match color {
             0 => (pixel[0], pixel[0], pixel[0], 255),
@@ -549,6 +623,116 @@ mod tests {
         };
         assert!(!is_animated_webp(&still));
         assert_eq!(classify(&still, "webp").unwrap(), Picture::Still);
+    }
+
+    #[test]
+    fn a_huge_ihdr_is_rejected_before_it_allocates() {
+        let err = classify(&png_ihdr(0x8000_0000, 0x8000_0000), "png").unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        let err = classify(&png_ihdr(4000, 4000), "png").unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert!(rgba_bytes(0x8000_0000, 0x8000_0000).is_none());
+        assert!(rgba_bytes(4000, 4000).is_none());
+        assert_eq!(rgba_bytes(2, 2), Some(16));
+    }
+
+    #[test]
+    fn a_truncated_chunk_is_an_error_and_a_zlib_bomb_is_not_kept() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(chunk(b"IHDR", &ihdr_bytes(1, 1)));
+        png.extend(chunk(b"acTL", &{
+            let mut data = Vec::new();
+            data.extend_from_slice(&1u32.to_be_bytes());
+            data.extend_from_slice(&0u32.to_be_bytes());
+            data
+        }));
+        png.extend_from_slice(&1000u32.to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.extend_from_slice(&[1, 2, 3, 4]);
+        let err = classify(&png, "png").unwrap_err();
+        assert!(err.contains("truncated"), "{err}");
+
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bomb.extend(chunk(b"IHDR", &ihdr_bytes(1, 1)));
+        let mut actl = Vec::new();
+        actl.extend_from_slice(&1u32.to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        bomb.extend(chunk(b"acTL", &actl));
+        let mut fctl = Vec::new();
+        fctl.extend_from_slice(&0u32.to_be_bytes());
+        fctl.extend_from_slice(&1u32.to_be_bytes());
+        fctl.extend_from_slice(&1u32.to_be_bytes());
+        fctl.extend_from_slice(&0u32.to_be_bytes());
+        fctl.extend_from_slice(&0u32.to_be_bytes());
+        fctl.extend_from_slice(&1u16.to_be_bytes());
+        fctl.extend_from_slice(&100u16.to_be_bytes());
+        fctl.push(0);
+        fctl.push(0);
+        bomb.extend(chunk(b"fcTL", &fctl));
+        bomb.extend(chunk(b"IDAT", &zlib_zeros(64 * 1024)));
+        bomb.extend(chunk(b"IEND", &[]));
+        let err = classify(&bomb, "png").unwrap_err();
+        assert!(
+            err.contains("inflated") || err.contains("too large"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn frame_delays_do_not_wrap_the_sum() {
+        let delay = 0x8000_0000;
+        assert_eq!(frame_at(&[delay, delay, delay], delay), 1);
+        assert_eq!(frame_at(&[u32::MAX, u32::MAX], 0), 0);
+    }
+
+    fn ihdr_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&width.to_be_bytes());
+        data.extend_from_slice(&height.to_be_bytes());
+        data.extend_from_slice(&[8, 2, 0, 0, 0]);
+        data
+    }
+
+    fn png_ihdr(width: u32, height: u32) -> Vec<u8> {
+        let mut actl = Vec::new();
+        actl.extend_from_slice(&2u32.to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend(chunk(b"IHDR", &ihdr_bytes(width, height)));
+        png.extend(chunk(b"acTL", &actl));
+        png
+    }
+
+    fn zlib_zeros(len: usize) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&vec![0u8; len]).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn crc(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for byte in data {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut hashed = kind.to_vec();
+        hashed.extend_from_slice(data);
+        out.extend_from_slice(&crc(&hashed).to_be_bytes());
+        out
     }
 
     fn sample_apng(first: [u8; 3], second: [u8; 3]) -> Vec<u8> {

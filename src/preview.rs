@@ -557,8 +557,7 @@ impl QuickLookPreview {
             if !wav.is_playing() {
                 wav.play();
             }
-            let rate = wav.pcm().rate.max(1);
-            let frames = (u64::from(rate) * u64::from(dt_ms) / 1000).max(1) as usize;
+            let frames = crate::wav_play::tick_frames(wav.pcm().rate, dt_ms);
             let _samples = wav.pull(frames);
             self.media_position_secs = wav.position().as_secs_f32();
             if !wav.is_playing() {
