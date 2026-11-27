@@ -13,6 +13,23 @@ eframe = { version = "0.29", default-features = false, features = ["default_font
 egui = "0.29"
 egui_extras = { version = "0.29", features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+# Animated WebP. 0.2.4 is already in the lock through the image crate.
+image-webp = "0.2.4"
+# CSS in an SVG, plus one raster of the SMIL state at a given time.
+resvg = { version = "0.50.0", default-features = false, features = ["text"] }
+# MP3 and FLAC. Playback is rodio; this crate only decodes.
+symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "flac"] }
+# Sound output. Replaces the Pulse and winmm openers.
+rodio = { version = "0.22.2", default-features = false, features = ["playback"] }
+# Spawns the FFmpeg binary placed next to this executable. The download
+# feature is off, so this does not link xz2 or fetch a binary.
+ffmpeg-sidecar = { version = "=2.5.2", default-features = false }
+# Archive listing. xz and rar are not linked.
+sevenz-rust = { version = "0.6.1", default-features = false, features = ["compress", "bzip2"] }
+bzip2 = "0.5.2"
+ruzstd = "0.8.1"
+cab = "0.6.0"
+hadris-iso = "2.5.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
@@ -61,6 +78,8 @@ libc = "0.2"
 # already enable. The listener opens its own connection: a second client's
 # event mask is OR'd with winit's, so KeyPress is not taken off winit's socket.
 x11rb = { version = "0.13.2", default-features = false }
+# Wayland clipboard. Replaces the hand-rolled serial-0 client.
+wl-clipboard-rs = "=0.9.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Finder's "open documents" Apple Event (see src/open_documents.rs) and
@@ -76,7 +95,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # Shell clipboard (CF_HDROP and Preferred DropEffect). 0.58 is already in the
 # lock via accesskit; only these features are compiled.
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"] }
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices"] }
 
 [build-dependencies]
 winresource = "0.1"

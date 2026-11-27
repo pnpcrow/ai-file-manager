@@ -116,7 +116,8 @@ def fallback_texts(pkg):
     """Standard texts (scripts/license-texts) for a crate that ships no licence file."""
     ids = re.findall(r"[A-Za-z0-9.\-]+", pkg.get("license") or "")
     holders = ", ".join(pkg.get("authors") or []) or f"the {pkg['name']} authors"
-    return [(i, (TEXTS / f"{i}.txt").read_text(encoding="utf-8").replace("{copyright}", holders))
+    return [(i, (TEXTS / f"{i}.txt").read_text(encoding="utf-8")
+             .replace("{copyright}", holders).replace("{crate}", f"{pkg['name']} {pkg['version']}"))
             for i in ids if (TEXTS / f"{i}.txt").is_file()]
 
 

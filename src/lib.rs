@@ -7,6 +7,7 @@ pub mod ai_settings;
 pub mod ai_window;
 pub mod app;
 pub mod archive_list;
+mod archive_more;
 pub mod classify;
 pub mod config;
 pub mod conflict_auto;

@@ -1,9 +1,8 @@
 //! List the files inside an archive for the preview.
 //!
-//! Zip was already listed. tar, tar.gz, tgz, and a single gzip member are
-//! listed with the crates already linked. 7z, rar, xz, bz2, zst, cab, and iso
-//! need a decoder this binary does not link, so the preview says so instead of
-//! pretending the archive is empty.
+//! Zip was already listed. tar, tar.gz, tgz, gzip, 7z, bzip2, zstd, cabinet,
+//! and ISO 9660 are listed. rar and xz stay unsupported: rar was not approved,
+//! and the xz decoder that was declined is LGPL.
 
 use std::io::Read;
 use std::path::Path;
@@ -75,7 +74,7 @@ pub fn list_named(name: &str, bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
         return list_zip(bytes);
     }
     if name.ends_with(".7z") {
-        return Err(ListError::Unsupported("7z"));
+        return crate::archive_more::list_7z(bytes);
     }
     if name.ends_with(".rar") {
         return Err(ListError::Unsupported("rar"));
@@ -83,17 +82,17 @@ pub fn list_named(name: &str, bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
     if name.ends_with(".xz") || name.ends_with(".txz") {
         return Err(ListError::Unsupported("xz"));
     }
-    if name.ends_with(".bz2") || name.ends_with(".tbz2") {
-        return Err(ListError::Unsupported("bz2"));
+    if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") || name.ends_with(".bz2") {
+        return crate::archive_more::list_bzip2(&name, bytes);
     }
-    if name.ends_with(".zst") || name.ends_with(".tzst") {
-        return Err(ListError::Unsupported("zst"));
+    if name.ends_with(".tar.zst") || name.ends_with(".tzst") || name.ends_with(".zst") {
+        return crate::archive_more::list_zstd(&name, bytes);
     }
     if name.ends_with(".cab") {
-        return Err(ListError::Unsupported("cab"));
+        return crate::archive_more::list_cab(bytes);
     }
     if name.ends_with(".iso") {
-        return Err(ListError::Unsupported("iso"));
+        return crate::archive_more::list_iso(bytes);
     }
     Err(ListError::Unsupported("archive"))
 }
@@ -115,6 +114,10 @@ fn list_zip(bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
         });
     }
     Ok(listed)
+}
+
+pub(crate) fn list_tar_bytes(bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
+    list_tar(bytes)
 }
 
 fn list_tar(bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
@@ -278,15 +281,7 @@ mod tests {
 
     #[test]
     fn other_archive_formats_are_not_pretended_to_be_empty() {
-        for (name, kind) in [
-            ("a.7z", "7z"),
-            ("a.rar", "rar"),
-            ("a.xz", "xz"),
-            ("a.bz2", "bz2"),
-            ("a.zst", "zst"),
-            ("a.cab", "cab"),
-            ("a.iso", "iso"),
-        ] {
+        for (name, kind) in [("a.rar", "rar"), ("a.xz", "xz"), ("a.txz", "xz")] {
             let err = list_named(name, b"not really").unwrap_err();
             assert_eq!(err, ListError::Unsupported(kind), "{name}");
         }
