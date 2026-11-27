@@ -69,7 +69,10 @@ pub fn decode(bytes: &[u8], ext: &str) -> Result<Clip, String> {
             continue;
         }
         let decoded = decoder.decode(&packet).map_err(|err| err.to_string())?;
-        let mut buffer = SampleBuffer::<i16>::new(decoded.capacity() as u64, *decoded.spec());
+        let duration = decoded.capacity() as u64;
+        let channels = decoded.spec().channels.count();
+        admit_sample_buffer(duration, channels)?;
+        let mut buffer = SampleBuffer::<i16>::new(duration, *decoded.spec());
         buffer.copy_interleaved_ref(decoded);
         let next = samples
             .len()
@@ -90,6 +93,22 @@ pub fn decode(bytes: &[u8], ext: &str) -> Result<Clip, String> {
     })
 }
 
+/// `SampleBuffer::new` asserts when `duration * channels` does not fit, and
+/// allocates that many `i16`s. Refuse before that allocation.
+fn admit_sample_buffer(duration: u64, channels: usize) -> Result<(), String> {
+    if channels == 0 {
+        return Err("the audio rate or channel count is over the preview limit".into());
+    }
+    let channel_count = channels as u64;
+    let samples = duration
+        .checked_mul(channel_count)
+        .filter(|samples| *samples <= MAX_SAMPLES as u64)
+        .filter(|samples| *samples <= (usize::MAX / std::mem::size_of::<i16>()) as u64)
+        .ok_or_else(|| "audio is over the preview limit".to_string())?;
+    let _ = samples;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +118,13 @@ mod tests {
         assert!(decode(b"not mp3", "mp3").is_err());
         assert!(decode(b"fLaC", "flac").is_err());
         assert!(decode(&[], "flac").is_err());
+    }
+
+    #[test]
+    fn a_sample_buffer_past_the_cap_is_refused_before_it_allocates() {
+        assert!(admit_sample_buffer(10, 2).is_ok());
+        assert!(admit_sample_buffer(u64::MAX, 2).is_err());
+        assert!(admit_sample_buffer(MAX_SAMPLES as u64, 2).is_err());
+        assert!(admit_sample_buffer((usize::MAX / 2) as u64, 2).is_err());
     }
 }
