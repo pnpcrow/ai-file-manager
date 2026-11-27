@@ -89,7 +89,7 @@ pub fn frames(path: &Path) -> Result<Vec<VideoFrame>, String> {
         let next = bytes
             .len()
             .checked_add(n)
-            .ok_or_else(|| "video is too large")?;
+            .ok_or("video is too large")?;
         if next > MAX_BYTES {
             let _ = child.kill();
             return Err("video is over the preview limit".into());
@@ -159,6 +159,7 @@ mod tests {
         assert!(does_not_search_path());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_linked_decoder_path_is_refused() {
         let tmp = tempfile::tempdir().unwrap();

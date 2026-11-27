@@ -57,7 +57,7 @@ pub fn install_from_frame(frame: &eframe::Frame) {
     let RawWindowHandle::Win32(window) = handle.as_raw() else {
         return;
     };
-    install(window.hwnd.get() as isize);
+    install(window.hwnd.get());
 }
 
 fn install(hwnd: isize) {

@@ -24,7 +24,7 @@ pub const MAX_TICK_FRAMES: usize = (MAX_RATE as usize) * (MAX_TICK_MS as usize) 
 /// Frames to pull for one tick. The rate and the elapsed time are both capped,
 /// so `u32::MAX` cannot ask for hundreds of megabytes.
 pub fn tick_frames(rate: u32, dt_ms: u32) -> usize {
-    let rate = u64::from(rate.min(MAX_RATE).max(1));
+    let rate = u64::from(rate.clamp(1, MAX_RATE));
     let dt = u64::from(dt_ms.min(MAX_TICK_MS));
     let frames = (rate * dt / 1000).max(1);
     (frames as usize).min(MAX_TICK_FRAMES)

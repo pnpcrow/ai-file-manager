@@ -493,7 +493,7 @@ pub fn read_wayland_selection(path: &Path) -> Result<Option<ClipboardFiles>, Str
         libc::close(pipes[1]);
     }
     let mut file = unsafe { std::fs::File::from_raw_fd(pipes[0]) };
-    let _ = file.set_nonblocking_read();
+    file.set_nonblocking_read();
     let mut bytes = Vec::new();
     let mut buf = [0u8; 4096];
     while Instant::now() < deadline {

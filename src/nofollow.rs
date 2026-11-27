@@ -829,7 +829,7 @@ mod tests {
         let file = locked.join("file.txt");
         std::fs::write(&file, b"x").unwrap();
         let mut perms = std::fs::metadata(&locked).unwrap().permissions();
-        perms.set_mode(0);
+        perms.set_mode(0o0);
         std::fs::set_permissions(&locked, perms).unwrap();
         assert!(contains_link(&file));
         assert!(refuse_link_overwrite(&file));

@@ -157,7 +157,7 @@ fn read_capped(reader: &mut impl Read) -> Result<Vec<u8>, ListError> {
 /// A zstd frame whose window or declared size is over the preview cap is
 /// refused before the decoder allocates that window.
 fn reject_huge_zstd_window(bytes: &[u8]) -> Result<(), ListError> {
-    if bytes.len() < 6 || &bytes[0..4] != [0x28, 0xb5, 0x2f, 0xfd] {
+    if bytes.len() < 6 || bytes[0..4] != [0x28, 0xb5, 0x2f, 0xfd] {
         return Ok(());
     }
     let descriptor = bytes[4];

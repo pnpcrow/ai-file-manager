@@ -7,8 +7,10 @@ use crate::svg_draw::Raster;
 
 pub fn raster_at(svg: &str, time_ms: u32) -> Result<Raster, String> {
     let rewritten = apply_smil(svg, time_ms);
-    let mut options = resvg::usvg::Options::default();
-    options.resources_dir = None;
+    let options = resvg::usvg::Options {
+        resources_dir: None,
+        ..resvg::usvg::Options::default()
+    };
     let tree = resvg::usvg::Tree::from_data(rewritten.as_bytes(), &options)
         .map_err(|err| err.to_string())?;
     let size = tree.size().to_int_size();
@@ -121,7 +123,7 @@ fn set_attr_before(svg: &str, attr: &str, value: f32) -> Option<String> {
         return Some(out);
     }
     let insert = tag
-        .find(|ch: char| ch == '>' || ch == '/')
+        .find(['>', '/'])
         .map(|at| open + at)?;
     let mut out = String::new();
     out.push_str(&svg[..insert]);
