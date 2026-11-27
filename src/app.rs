@@ -417,6 +417,11 @@ enum DeferredPaneAction {
     StatusMessage(String),
     /// Go to a file's folder and select it.
     Reveal(usize, usize, PathBuf),
+    /// Show `path` in the desktop file manager. A folder is opened. A file is selected.
+    RevealInOs {
+        path: PathBuf,
+        is_dir: bool,
+    },
     OpenAiSettings,
 }
 
@@ -499,8 +504,11 @@ pub struct AiCommanderApp {
     /// if the clipboard still holds these paths and nothing failed.
     cut_clear_after_apply: Option<CutClear>,
     /// Primary-button drag on a file list. `None` when the button is up.
-    /// A name drag selects and moves nothing. A rubber band selects rows.
+    /// A name drag carries the selection. Releasing it on a folder or a tab
+    /// copies, moves, or writes a shortcut. A rubber band selects rows.
     list_drag: Option<ListDrag>,
+    /// Folder rows and tabs that can receive `list_drag` this frame.
+    drop_spots: Vec<crate::file_drag::Spot>,
     /// The press that may become `list_drag`, or a touch scroll.
     /// Held until the button comes up so a long still press stays a click.
     list_press: Option<ListPress>,
@@ -768,7 +776,11 @@ struct ListGesture<'a> {
 enum ListDrag {
     /// Started on a file name. [`crate::tabs_windows::TabState::begin_row_drag`]
     /// already chose the selection. Further movement does not scroll or move files.
-    Row { window_id: usize, pane_idx: usize },
+    Row {
+        window_id: usize,
+        pane_idx: usize,
+        sources: Vec<PathBuf>,
+    },
     /// Started on empty space or on a row outside the name.
     RubberBand {
         window_id: usize,
@@ -909,6 +921,7 @@ impl AiCommanderApp {
             pane_list_view: HashMap::new(),
             cut_clear_after_apply: None,
             list_drag: None,
+            drop_spots: Vec::new(),
             list_press: None,
             primary_press_at: HashMap::new(),
             secondary_press_at: HashMap::new(),
@@ -1752,6 +1765,142 @@ impl AiCommanderApp {
         }
     }
 
+    /// A name drag released over a folder or a tab. The modifier keys are
+    /// Explorer's: none moves on the same volume, Ctrl copies, Shift moves,
+    /// Alt or Ctrl+Shift writes a shortcut.
+    fn finish_name_drag(&mut self, ctx: &egui::Context) {
+        let Some(crate::file_drag::Spot { dest, .. }) = self.drop_target(ctx).cloned() else {
+            return;
+        };
+        let sources = match &self.list_drag {
+            Some(ListDrag::Row { sources, .. }) => sources.clone(),
+            _ => return,
+        };
+        let mods = ctx.input(|input| input.modifiers);
+        self.apply_explorer_drop(
+            sources,
+            dest,
+            crate::file_drag::Mods {
+                ctrl: mods.ctrl || mods.command,
+                shift: mods.shift,
+                alt: mods.alt,
+            },
+        );
+    }
+
+    fn note_external_drag(&self, ctx: &egui::Context) {
+        let Some(ListDrag::Row { sources, .. }) = &self.list_drag else {
+            return;
+        };
+        if sources.is_empty() {
+            return;
+        }
+        let (outside, mods) = ctx.input(|input| {
+            let rect = input.screen_rect();
+            let outside = input
+                .pointer
+                .hover_pos()
+                .is_some_and(|pos| !rect.contains(pos));
+            (outside, input.modifiers)
+        });
+        if !outside {
+            return;
+        }
+        let effect = crate::file_drag::effect(
+            crate::file_drag::Mods {
+                ctrl: mods.ctrl || mods.command,
+                shift: mods.shift,
+                alt: mods.alt,
+            },
+            sources
+                .first()
+                .is_some_and(|path| crate::file_drag::same_volume(path, path)),
+        );
+        crate::os_drag::offer(sources.clone(), effect);
+    }
+
+    fn drop_target(&self, ctx: &egui::Context) -> Option<&crate::file_drag::Spot> {
+        let pos = ctx.input(|input| {
+            input
+                .pointer
+                .interact_pos()
+                .or_else(|| input.pointer.latest_pos())
+        })?;
+        crate::file_drag::spot_at(&self.drop_spots, pos)
+    }
+
+    /// Files the operating system dropped on this window, into the active folder.
+    fn take_os_file_drop(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|input| input.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        let sources: Vec<PathBuf> = dropped.into_iter().filter_map(|file| file.path).collect();
+        if sources.is_empty() {
+            return;
+        }
+        let Some(dest) = self.window_mgr.windows.first().and_then(|win| {
+            win.panes
+                .get(win.active_pane.min(1))
+                .map(|pane| pane.active_tab().current_dir.clone())
+        }) else {
+            return;
+        };
+        let mods = ctx.input(|input| input.modifiers);
+        self.apply_explorer_drop(
+            sources,
+            dest,
+            crate::file_drag::Mods {
+                ctrl: mods.ctrl || mods.command,
+                shift: mods.shift,
+                alt: mods.alt,
+            },
+        );
+    }
+
+    fn apply_explorer_drop(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        mods: crate::file_drag::Mods,
+    ) {
+        let jobs = match crate::file_drag::plan(&sources, &dest, mods) {
+            Ok(jobs) => jobs,
+            Err(crate::file_drag::Refuse::Link(path)) => {
+                self.status_text = format!("refused a link: {}", path.display());
+                return;
+            }
+            Err(crate::file_drag::Refuse::Empty) => return,
+        };
+        let effect = jobs[0].effect;
+        match effect {
+            crate::file_drag::Effect::Link => {
+                for job in jobs {
+                    match crate::nofollow::create_new(&job.dest) {
+                        Ok(mut file) => {
+                            let bytes = crate::file_drag::shell_link(&job.source);
+                            if let Err(err) = std::io::Write::write_all(&mut file, &bytes) {
+                                self.status_text = err.to_string();
+                            }
+                        }
+                        Err(err) => self.status_text = err.to_string(),
+                    }
+                }
+                self.window_mgr
+                    .refresh_all_windows(self.config.layout.show_hidden_files);
+            }
+            crate::file_drag::Effect::Copy | crate::file_drag::Effect::Move => {
+                let opener = self.window_mgr.windows.first().map(|win| win.window_id);
+                self.transfer_into(
+                    effect == crate::file_drag::Effect::Move,
+                    sources,
+                    dest,
+                    opener,
+                );
+            }
+        }
+    }
+
     /// Copy or move `sources` into `dst_dir`. A name that is already there
     /// goes through the same conflict list as a direct pane transfer.
     fn transfer_into(
@@ -2004,6 +2153,13 @@ impl AiCommanderApp {
             }
             if ui.button(i18n.tty_new_in_current_dir()).clicked() {
                 deferred.push(DeferredPaneAction::OpenTtyInDir(dir.clone()));
+                ui.close_menu();
+            }
+            if ui.button(i18n.menu_reveal_in_explorer()).clicked() {
+                deferred.push(DeferredPaneAction::RevealInOs {
+                    path: dir.clone(),
+                    is_dir: true,
+                });
                 ui.close_menu();
             }
         });
@@ -4855,6 +5011,10 @@ impl AiCommanderApp {
                     let resp = ui
                         .selectable_label(is_cur_tab, tab_text)
                         .on_hover_text(tab.current_dir.display().to_string());
+                    self.drop_spots.push(crate::file_drag::Spot {
+                        rect: resp.rect,
+                        dest: tab.current_dir.clone(),
+                    });
                     if is_cur_tab {
                         // Material 3 Active Tab Bottom Indicator Pill
                         let r = resp.rect;
@@ -5266,8 +5426,15 @@ impl AiCommanderApp {
                             let row_out =
                                 crate::explorer_ui::file_row(ui, columns, row_h, &row, &i18n);
                             let resp = row_out.response;
+                            if entry.is_dir {
+                                self.drop_spots.push(crate::file_drag::Spot {
+                                    rect: resp.rect,
+                                    dest: entry.path.clone(),
+                                });
+                            }
 
-                            // The name is reserved for a later OS file drag. This
+                            // The name starts a file drag. Releasing it on a folder or a tab
+                            // copies, moves, or writes a shortcut. The rest of the row starts a band.
                             // drag only selects. The rest of the row starts a band.
                             // Movement, not egui's 0.8s drag timeout, decides that.
                             if !modal_open {
@@ -5435,6 +5602,14 @@ impl AiCommanderApp {
                                         entry.name
                                     ));
                                     ui.separator();
+
+                                    if ui.button(i18n.menu_reveal_in_explorer()).clicked() {
+                                        deferred_actions.push(DeferredPaneAction::RevealInOs {
+                                            path: entry.path.clone(),
+                                            is_dir: entry.is_dir,
+                                        });
+                                        ui.close_menu();
+                                    }
 
                                     if ui.button(i18n.fn_preview()).clicked() {
                                         deferred_actions
@@ -5781,6 +5956,7 @@ impl AiCommanderApp {
                 Some(ListDrag::Row {
                     window_id: drag_window,
                     pane_idx: drag_pane,
+                    ..
                 })
                 | Some(ListDrag::RubberBand {
                     window_id: drag_window,
@@ -5952,6 +6128,16 @@ impl AiCommanderApp {
                 }
                 DeferredPaneAction::StatusMessage(msg) => {
                     self.status_text = msg;
+                }
+                DeferredPaneAction::RevealInOs { path, is_dir } => {
+                    let target = if is_dir {
+                        crate::reveal_os::Target::Folder
+                    } else {
+                        crate::reveal_os::Target::File
+                    };
+                    if let Err(err) = crate::reveal_os::open(&path, target) {
+                        self.status_text = err;
+                    }
                 }
             }
         }
@@ -7327,6 +7513,7 @@ fn list_drag_is(drag: &Option<ListDrag>, window_id: usize, pane_idx: usize) -> b
         Some(ListDrag::Row {
             window_id: drag_window,
             pane_idx: drag_pane,
+            ..
         })
         | Some(ListDrag::RubberBand {
             window_id: drag_window,
@@ -7554,6 +7741,7 @@ fn advance_list_gesture(
                 *gesture.drag = Some(ListDrag::Row {
                     window_id: place.window_id,
                     pane_idx: place.pane_idx,
+                    sources: tab.actionable_paths(),
                 });
                 GestureEffect::Row { click: false }
             }
@@ -8419,6 +8607,7 @@ impl AiCommanderApp {
     }
 
     fn frame(&mut self, ctx: &egui::Context) {
+        self.drop_spots.clear();
         self.note_pointer_press_times(ctx);
         self.note_lost_primary(ctx);
         self.sync_touch_menu_delay(ctx);
@@ -8624,11 +8813,20 @@ impl AiCommanderApp {
             ThemeEngine::to_color32(self.config.theme.border),
         );
         // The panes saw the drag, including on the frame the button comes up,
-        // so a background click does not wipe the band. Drop it after that.
+        // so a background click does not wipe the band. A name drag that lands
+        // on a folder or a tab is applied first. A drag that has left the
+        // window is offered to the desktop. Then the drag is dropped.
+        self.note_external_drag(ctx);
         if !ctx.input(|i| i.pointer.primary_down()) {
+            let released = ctx.input(|i| i.pointer.primary_released());
+            if released {
+                self.finish_name_drag(ctx);
+                self.take_os_file_drop(ctx);
+            }
             self.list_drag = None;
             self.list_press = None;
             self.list_drag_cancelled = false;
+            crate::os_drag::finish();
         }
         // A Menu key whose window was not drawn does not open on a later frame.
         self.menu_key_window = None;
@@ -16067,6 +16265,30 @@ mod range_selection_tests {
         assert!(marked(&app, 0, 0).is_empty(), "new folder selected a row");
         app.modal = ModalDialog::None;
         close_row_menu(&mut app, &ctx);
+        crate::reveal_os::capture(true);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::F10),
+            egui::Modifiers::SHIFT,
+            false,
+        );
+        click_named(
+            &mut app,
+            &ctx,
+            i18n.menu_reveal_in_explorer(),
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let got = crate::reveal_os::captured();
+        crate::reveal_os::capture(false);
+        assert_eq!(got.len(), 1, "the explorer menu did not run");
+        assert_eq!(got[0].2, crate::reveal_os::Target::Folder);
+        let args = got[0].0.args.join(" ");
+        assert!(
+            args.contains("files"),
+            "the command did not name the folder: {args}"
+        );
         open_background_and_paste(&mut app, &ctx, &files);
         open_background_and_terminal(&mut app, &ctx, &files);
     }
@@ -20898,6 +21120,101 @@ mod drag_selection_tests {
             before.offset,
             after.offset
         );
+    }
+
+    fn two_files() -> (tempfile::TempDir, std::path::PathBuf, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), b"hello").unwrap();
+        std::fs::create_dir(dir.join("inbox")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.theme.row_height = 30.0;
+        cfg.layout.pane_orientation = crate::config::PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        let app = AiCommanderApp::with_config(dir.clone(), cfg);
+        (tmp, dir, app)
+    }
+
+    #[test]
+    fn dropping_a_file_on_a_folder_moves_it_and_ctrl_copies_it() {
+        let (_tmp, dir, mut app) = two_files();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let from = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        let to = name_point(row_rect(&mut app, &ctx, "inbox"));
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert!(
+            !dir.join("note.txt").exists(),
+            "a same-volume drop left the file in place"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("inbox").join("note.txt")).unwrap(),
+            b"hello"
+        );
+
+        std::fs::write(dir.join("note.txt"), b"hello").unwrap();
+        app.window_mgr
+            .refresh_all_windows(app.config.layout.show_hidden_files);
+        warm(&mut app, &ctx);
+        let from = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        let to = name_point(row_rect(&mut app, &ctx, "inbox"));
+        drag(&mut app, &ctx, from, to, primary());
+        assert_eq!(std::fs::read(dir.join("note.txt")).unwrap(), b"hello");
+        assert_eq!(
+            std::fs::read(dir.join("inbox").join("note.txt")).unwrap(),
+            b"hello"
+        );
+    }
+
+    #[test]
+    fn dropping_on_another_tab_uses_that_tabs_folder() {
+        let (_tmp, dir, mut app) = two_files();
+        let later = dir.parent().unwrap().join("later");
+        std::fs::create_dir(&later).unwrap();
+        app.window_mgr.windows[0].panes[0].add_tab(crate::tabs_windows::TabState::new(
+            99,
+            later.clone(),
+            false,
+        ));
+        app.window_mgr.windows[0].panes[0].active_tab = 0;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let from = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        let to = row_rect(&mut app, &ctx, "later").center();
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert!(
+            !dir.join("note.txt").exists(),
+            "the tab drop did not take the file"
+        );
+        assert_eq!(std::fs::read(later.join("note.txt")).unwrap(), b"hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_on_a_symlinked_folder_does_not_write_through_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), b"hello").unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("inbox")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.theme.row_height = 30.0;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        let mut app = AiCommanderApp::with_config(dir.clone(), cfg);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let from = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        let to = name_point(row_rect(&mut app, &ctx, "inbox"));
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert_eq!(std::fs::read(dir.join("note.txt")).unwrap(), b"hello");
+        assert!(std::fs::read_dir(&real).unwrap().next().is_none());
     }
 
     /// Holding the pointer on the bottom edge scrolls while it is not moving.

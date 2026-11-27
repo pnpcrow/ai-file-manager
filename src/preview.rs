@@ -1,7 +1,7 @@
 use crate::ai_connection::ConnectionHealth;
 use crate::ai_runtime::ModelInstallerHub;
 use crate::config::AiConfig;
-use crate::fs_engine::{format_bytes, inspect_zip_archive, FileCategory, FileEntry, ZipEntryInfo};
+use crate::fs_engine::{format_bytes, FileCategory, FileEntry, ZipEntryInfo};
 use crate::i18n::I18n;
 use crate::image_editor::{render_preview_image_overlay, ImageQuickEditState};
 use crate::llm::manifest::Feature;
@@ -81,6 +81,19 @@ pub struct QuickLookPreview {
     /// Arrow keys move that window's cursor.
     pub opener: Option<usize>,
     pub describe: ImageDescription,
+    /// GIF or APNG frames. Empty for a still picture. The first frame alone is
+    /// not what an animation shows after time passes.
+    pub frames: Vec<crate::picture_frames::Frame>,
+    pub frame_clock_ms: u32,
+    pub shown_frame: usize,
+    /// Rendered markdown. The source stays in [`PreviewContent::TextOrCode`].
+    pub markdown: Option<crate::markdown_view::Document>,
+    /// SVG source, redrawn as `frame_clock_ms` moves. `None` for other files.
+    pub svg_source: Option<String>,
+    /// Animated WebP was recognised and not drawn as its first frame.
+    pub refused_still: bool,
+    /// PCM from a WAV file. The playhead follows samples this transport pulls.
+    pub wav: Option<crate::wav_play::Transport>,
 }
 
 /// "이미지 설명" in Quick Look: one image at a time, asked only when the user clicks.
@@ -252,6 +265,13 @@ impl Default for QuickLookPreview {
             pending_cursor_delta: 0,
             opener: None,
             describe: ImageDescription::default(),
+            frames: Vec::new(),
+            frame_clock_ms: 0,
+            shown_frame: 0,
+            markdown: None,
+            svg_source: None,
+            refused_still: false,
+            wav: None,
         }
     }
 }
@@ -314,6 +334,13 @@ impl QuickLookPreview {
         self.media_playing = false;
         self.media_position_secs = 0.0;
         self.status_banner = None;
+        self.frames.clear();
+        self.frame_clock_ms = 0;
+        self.shown_frame = 0;
+        self.markdown = None;
+        self.svg_source = None;
+        self.refused_still = false;
+        self.wav = None;
 
         if entry.category == FileCategory::ParentDir || entry.is_dir {
             self.content = load_directory_preview(&entry.path);
@@ -328,25 +355,15 @@ impl QuickLookPreview {
                 self.content = load_pdf_preview(&entry.path);
             }
             FileCategory::Video | FileCategory::Audio => {
-                self.content = load_media_preview(&entry.path, entry.category, entry.size);
+                let (content, wav) = load_media_preview(&entry.path, entry.category, entry.size);
+                self.content = content;
+                self.wav = wav;
             }
             FileCategory::Text | FileCategory::Code | FileCategory::Document => {
-                self.content = load_text_or_doc_preview(&entry.path);
+                self.load_text_preview(&entry.path, &entry.extension);
             }
             FileCategory::Archive => {
-                if entry.extension.eq_ignore_ascii_case("zip") {
-                    if let Ok(entries) = inspect_zip_archive(&entry.path) {
-                        let total_uncompressed = entries.iter().map(|e| e.uncompressed_size).sum();
-                        let total_compressed = entries.iter().map(|e| e.compressed_size).sum();
-                        self.content = PreviewContent::Archive {
-                            entries,
-                            total_uncompressed,
-                            total_compressed,
-                        };
-                        return;
-                    }
-                }
-                self.content = load_hex_preview(&entry.path);
+                self.load_archive_preview(&entry.path);
             }
             FileCategory::Executable | FileCategory::Binary => {
                 self.content = load_hex_preview(&entry.path);
@@ -358,54 +375,240 @@ impl QuickLookPreview {
     }
 
     fn load_image_preview(&mut self, ctx: &egui::Context, path: &Path) {
-        match image::open(path) {
-            Ok(img) => {
-                let (w, h) = img.dimensions();
-                let color_type = format!("{:?}", img.color());
-                let rgba = img.to_rgba8();
-                let raw = rgba.as_flat_samples();
+        if crate::nofollow::contains_link(path) {
+            self.status_banner = Some(format!("refused a link: {}", path.display()));
+            self.content = PreviewContent::None;
+            return;
+        }
+        let ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "svg" {
+            self.load_svg_preview(ctx, path);
+            return;
+        }
+        let bytes = match crate::nofollow::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.status_banner = Some(err.to_string());
+                self.content = PreviewContent::None;
+                return;
+            }
+        };
+        match crate::picture_frames::classify(&bytes, &ext) {
+            Ok(crate::picture_frames::Picture::AnimatedWebp) => {
+                self.refused_still = true;
+                self.status_banner = Some(
+                    "Animated WebP plays only with a WebP decoder this build does not link.".into(),
+                );
+                self.content = PreviewContent::None;
+            }
+            Ok(crate::picture_frames::Picture::Animation(frames)) => {
+                self.show_animation(ctx, path, frames);
+            }
+            Ok(crate::picture_frames::Picture::Still) => match image::load_from_memory(&bytes) {
+                Ok(img) => self.show_still(ctx, path, &img),
+                Err(_) => self.content = load_hex_preview(path),
+            },
+            Err(_) => self.content = load_hex_preview(path),
+        }
+    }
 
-                let mut hist = [0u32; 24];
-                let bytes = raw.as_slice();
-                let step = (bytes.len() / 4 / 4000).max(1) * 4;
-                let mut idx = 0;
-                while idx + 2 < bytes.len() {
-                    let r_bin = (bytes[idx] as usize * 8) / 256;
-                    let g_bin = (bytes[idx + 1] as usize * 8) / 256;
-                    let b_bin = (bytes[idx + 2] as usize * 8) / 256;
-                    hist[r_bin.min(7)] += 1;
-                    hist[8 + g_bin.min(7)] += 1;
-                    hist[16 + b_bin.min(7)] += 1;
-                    idx += step;
+    fn load_svg_preview(&mut self, ctx: &egui::Context, path: &Path) {
+        let bytes = match crate::nofollow::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.status_banner = Some(err.to_string());
+                self.content = PreviewContent::None;
+                return;
+            }
+        };
+        let source = String::from_utf8_lossy(&bytes).into_owned();
+        let Ok(raster) = crate::svg_draw::raster_at(&source, 0) else {
+            self.content = load_hex_preview(path);
+            return;
+        };
+        self.svg_source = Some(source.clone());
+        self.media_playing = crate::svg_draw::is_animated(&source);
+        self.upload_rgba(ctx, path, raster.width, raster.height, &raster.rgba, 0);
+        self.content = PreviewContent::Image {
+            width: raster.width,
+            height: raster.height,
+            color_type: "svg".into(),
+            rgb_histogram: histogram(&raster.rgba),
+        };
+    }
+
+    fn show_animation(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        frames: Vec<crate::picture_frames::Frame>,
+    ) {
+        let Some(first) = frames.first() else {
+            self.content = load_hex_preview(path);
+            return;
+        };
+        let width = first.width;
+        let height = first.height;
+        let hist = histogram(&first.rgba);
+        self.upload_rgba(ctx, path, width, height, &first.rgba, 0);
+        self.image_edit_state.sync_dimensions(path, width, height);
+        self.media_playing = frames.len() > 1;
+        self.frames = frames;
+        self.content = PreviewContent::Image {
+            width,
+            height,
+            color_type: "animation".into(),
+            rgb_histogram: hist,
+        };
+    }
+
+    fn show_still(&mut self, ctx: &egui::Context, path: &Path, img: &image::DynamicImage) {
+        let (w, h) = img.dimensions();
+        let color_type = format!("{:?}", img.color());
+        let rgba = img.to_rgba8();
+        let display = if w > 2048 || h > 2048 {
+            img.thumbnail(2048, 2048).to_rgba8()
+        } else {
+            rgba.clone()
+        };
+        self.upload_rgba(
+            ctx,
+            path,
+            display.width(),
+            display.height(),
+            display.as_raw(),
+            0,
+        );
+        self.image_edit_state.sync_dimensions(path, w, h);
+        self.content = PreviewContent::Image {
+            width: w,
+            height: h,
+            color_type,
+            rgb_histogram: histogram(rgba.as_raw()),
+        };
+    }
+
+    fn upload_rgba(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        frame: usize,
+    ) {
+        if width == 0 || height == 0 || rgba.len() < (width as usize * height as usize * 4) {
+            return;
+        }
+        let color =
+            egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba);
+        self.image_texture = Some(ctx.load_texture(
+            format!("preview_img_{}_{frame}", path.display()),
+            color,
+            egui::TextureOptions::LINEAR,
+        ));
+    }
+
+    /// Move an animation or a WAV by `dt_ms`. A pause adds nothing, so the
+    /// frame and the playhead stay. Time alone does not invent samples.
+    pub fn tick_motion(&mut self, ctx: &egui::Context, dt_ms: u32) {
+        if !self.media_playing {
+            return;
+        }
+        if self.frames.len() >= 2 {
+            self.frame_clock_ms = self.frame_clock_ms.saturating_add(dt_ms);
+            let delays: Vec<u32> = self.frames.iter().map(|frame| frame.delay_ms).collect();
+            let index = crate::picture_frames::frame_at(&delays, self.frame_clock_ms);
+            if index != self.shown_frame {
+                self.shown_frame = index;
+                if let (Some(path), Some(frame)) =
+                    (self.current_path.clone(), self.frames.get(index).cloned())
+                {
+                    self.upload_rgba(ctx, &path, frame.width, frame.height, &frame.rgba, index);
                 }
+            }
+            ctx.request_repaint();
+        } else if self.svg_source.is_some() {
+            self.frame_clock_ms = self.frame_clock_ms.saturating_add(dt_ms);
+            if let (Some(path), Some(source)) = (self.current_path.clone(), self.svg_source.clone())
+            {
+                if let Ok(raster) = crate::svg_draw::raster_at(&source, self.frame_clock_ms) {
+                    self.upload_rgba(
+                        ctx,
+                        &path,
+                        raster.width,
+                        raster.height,
+                        &raster.rgba,
+                        self.frame_clock_ms as usize,
+                    );
+                    if let PreviewContent::Image { width, height, .. } = &mut self.content {
+                        *width = raster.width;
+                        *height = raster.height;
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+        if let Some(wav) = self.wav.as_mut() {
+            if !wav.is_playing() {
+                wav.play();
+            }
+            let rate = wav.pcm().rate.max(1);
+            let frames = (u64::from(rate) * u64::from(dt_ms) / 1000).max(1) as usize;
+            let _samples = wav.pull(frames);
+            self.media_position_secs = wav.position().as_secs_f32();
+            if !wav.is_playing() {
+                self.media_playing = false;
+            }
+            ctx.request_repaint();
+        }
+    }
 
-                // Downscale texture if > 2048px for smooth GPU memory
-                let display_img = if w > 2048 || h > 2048 {
-                    img.thumbnail(2048, 2048).to_rgba8()
-                } else {
-                    rgba
-                };
-                let (dw, dh) = display_img.dimensions();
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                    [dw as usize, dh as usize],
-                    display_img.as_flat_samples().as_slice(),
-                );
-                let tex = ctx.load_texture(
-                    format!("preview_img_{}", path.display()),
-                    color_image,
-                    egui::TextureOptions::LINEAR,
-                );
-                self.image_texture = Some(tex);
-                self.image_edit_state.sync_dimensions(path, w, h);
-                self.content = PreviewContent::Image {
-                    width: w,
-                    height: h,
-                    color_type,
-                    rgb_histogram: hist,
+    fn load_text_preview(&mut self, path: &Path, extension: &str) {
+        let ext = extension.to_ascii_lowercase();
+        if ext == "md" || ext == "markdown" {
+            match crate::nofollow::read(path) {
+                Ok(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    self.markdown = Some(crate::markdown_view::parse(&text));
+                    self.content = text_content(text);
+                }
+                Err(err) => {
+                    self.status_banner = Some(err.to_string());
+                    self.content = PreviewContent::None;
+                }
+            }
+            return;
+        }
+        self.content = load_text_or_doc_preview(path);
+    }
+
+    fn load_archive_preview(&mut self, path: &Path) {
+        match crate::archive_list::list_path(path) {
+            Ok(listed) => {
+                let total_uncompressed = listed.iter().map(|item| item.size).sum();
+                let entries = listed
+                    .into_iter()
+                    .map(|item| ZipEntryInfo {
+                        name: item.name,
+                        is_dir: item.is_dir,
+                        uncompressed_size: item.size,
+                        compressed_size: 0,
+                    })
+                    .collect();
+                self.content = PreviewContent::Archive {
+                    entries,
+                    total_uncompressed,
+                    total_compressed: 0,
                 };
             }
-            Err(_) => {
-                self.content = load_hex_preview(path);
+            Err(err) => {
+                self.status_banner = Some(err.to_string());
+                self.content = PreviewContent::None;
             }
         }
     }
@@ -610,6 +813,9 @@ impl QuickLookPreview {
         });
 
         ui.separator();
+
+        let dt_ms = (ctx.input(|i| i.stable_dt) * 1000.0) as u32;
+        self.tick_motion(ctx, dt_ms);
 
         let mut reload_requested = false;
         let mut new_status: Option<String> = None;
@@ -825,15 +1031,8 @@ impl QuickLookPreview {
                     }
                 }
 
-                if self.media_playing {
-                    let dt = ctx.input(|i| i.stable_dt).min(0.1);
-                    self.media_position_secs += dt;
-                    if self.media_position_secs >= *estimated_duration_secs {
-                        self.media_position_secs = 0.0;
-                        self.media_playing = false;
-                    }
-                    ctx.request_repaint();
-                }
+                // WAV moves in [`QuickLookPreview::tick_motion`] by pulling samples.
+                // Every other container opens the system player. A timer is not a duration.
 
                 let max_dur = (*estimated_duration_secs).max(1.0);
                 ui.horizontal(|ui| {
@@ -853,7 +1052,18 @@ impl QuickLookPreview {
                     if crate::ui_kit::named(play, egui::WidgetType::Button, play_name, None)
                         .clicked()
                     {
-                        self.media_playing = !self.media_playing;
+                        if self.wav.is_some() {
+                            self.media_playing = !self.media_playing;
+                            if let Some(wav) = self.wav.as_mut() {
+                                if self.media_playing {
+                                    wav.play();
+                                } else {
+                                    wav.pause();
+                                }
+                            }
+                        } else {
+                            let _ = open_with_system_default(&entry.path);
+                        }
                     }
                     let stop_name = if is_ko { "정지" } else { "Stop" };
                     let stop = ui.button("⏹");
@@ -932,6 +1142,8 @@ impl QuickLookPreview {
                                     .desired_rows(22)
                                     .desired_width(f32::INFINITY),
                             );
+                        } else if let Some(doc) = &self.markdown {
+                            crate::markdown_view::render(ui, doc);
                         } else {
                             let query = self.text_search_query.trim().to_lowercase();
                             for (idx, line) in text.lines().take(1200).enumerate() {
@@ -1162,7 +1374,41 @@ fn extract_fallback_pdf_strings(path: &Path) -> String {
     }
 }
 
-fn load_media_preview(path: &Path, cat: FileCategory, file_size: u64) -> PreviewContent {
+fn histogram(bytes: &[u8]) -> [u32; 24] {
+    let mut hist = [0u32; 24];
+    let step = (bytes.len() / 4 / 4000).max(1) * 4;
+    let mut idx = 0;
+    while idx + 2 < bytes.len() {
+        let r_bin = (bytes[idx] as usize * 8) / 256;
+        let g_bin = (bytes[idx + 1] as usize * 8) / 256;
+        let b_bin = (bytes[idx + 2] as usize * 8) / 256;
+        hist[r_bin.min(7)] += 1;
+        hist[8 + g_bin.min(7)] += 1;
+        hist[16 + b_bin.min(7)] += 1;
+        idx += step;
+    }
+    hist
+}
+
+fn text_content(text: String) -> PreviewContent {
+    let line_count = text.lines().count();
+    let word_count = text.split_whitespace().count();
+    let char_count = text.chars().count();
+    PreviewContent::TextOrCode {
+        editable_buffer: text.clone(),
+        text,
+        line_count,
+        word_count,
+        char_count,
+        is_editing: false,
+    }
+}
+
+fn load_media_preview(
+    path: &Path,
+    cat: FileCategory,
+    file_size: u64,
+) -> (PreviewContent, Option<crate::wav_play::Transport>) {
     let media_kind = if cat == FileCategory::Video {
         "Video".to_string()
     } else {
@@ -1174,31 +1420,36 @@ fn load_media_preview(path: &Path, cat: FileCategory, file_size: u64) -> Preview
         .unwrap_or("")
         .to_uppercase();
 
-    let mut head = vec![0u8; 65536];
-    let mut n = 0usize;
-    if let Ok(mut f) = fs::File::open(path) {
-        n = f.read(&mut head).unwrap_or(0);
+    let mut head = Vec::new();
+    if ext.eq_ignore_ascii_case("WAV") {
+        if let Ok(bytes) = crate::nofollow::read(path) {
+            head = bytes;
+        }
+    } else if let Ok(file) = crate::nofollow::open_read(path) {
+        let _ = file.take(65536).read_to_end(&mut head);
     }
-    head.truncate(n);
 
-    let mut sample_rate_hz = 44100u32;
-    let mut channels = 2u16;
-    let mut bitrate_kbps = if cat == FileCategory::Video {
-        2500
-    } else {
-        192
-    };
+    let mut sample_rate_hz = 0u32;
+    let mut channels = 0u16;
+    let mut bitrate_kbps = 0u32;
     let mut container_info = format!("{} Media Stream", ext);
+    let mut transport = None;
+    let mut waveform_bars = vec![0.0; 64];
+    // A bitrate guess is not a duration. Only a decoded WAV knows how long it is.
+    let mut estimated_duration_secs = 0.0f32;
+    let _ = file_size;
 
-    // Inspect WAV RIFF header if applicable
-    if head.len() >= 44 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
-        channels = u16::from_le_bytes([head[22], head[23]]);
-        sample_rate_hz = u32::from_le_bytes([head[24], head[25], head[26], head[27]]);
-        let byte_rate = u32::from_le_bytes([head[28], head[29], head[30], head[31]]);
+    if let Some(pcm) = crate::wav_play::decode_wav(&head) {
+        sample_rate_hz = pcm.rate;
+        channels = pcm.channels;
+        estimated_duration_secs = pcm.duration().as_secs_f32();
+        let byte_rate = pcm.rate.saturating_mul(u32::from(pcm.channels.max(1))) * 2;
         if byte_rate > 0 {
-            bitrate_kbps = (byte_rate * 8) / 1000;
+            bitrate_kbps = byte_rate * 8 / 1000;
         }
         container_info = "RIFF WAVE PCM Audio".to_string();
+        waveform_bars = sample_bars(&pcm.samples);
+        transport = Some(crate::wav_play::Transport::new(pcm));
     } else if head.len() >= 12 && &head[4..8] == b"ftyp" {
         let brand = String::from_utf8_lossy(&head[8..12]).trim().to_string();
         container_info = format!("ISO BMFF / MP4 Container (brand: {})", brand);
@@ -1206,41 +1457,41 @@ fn load_media_preview(path: &Path, cat: FileCategory, file_size: u64) -> Preview
         container_info = format!("MPEG Audio Layer III (ID3v2.{})", head.get(3).unwrap_or(&3));
     }
 
-    let estimated_duration_secs = if bitrate_kbps > 0 {
-        ((file_size as f32 * 8.0) / (bitrate_kbps as f32 * 1000.0)).clamp(1.0, 36000.0)
-    } else {
-        60.0
-    };
+    (
+        PreviewContent::Media {
+            media_kind,
+            container_info,
+            estimated_duration_secs,
+            bitrate_kbps,
+            sample_rate_hz,
+            channels,
+            waveform_bars,
+        },
+        transport,
+    )
+}
 
-    // Compute 64-bar waveform envelope from sampled file bytes
-    let mut waveform_bars = Vec::with_capacity(64);
-    if head.is_empty() {
-        waveform_bars.resize(64, 0.25);
-    } else {
-        let chunk_len = (head.len() / 64).max(1);
-        for i in 0..64 {
-            let start = (i * chunk_len).min(head.len().saturating_sub(1));
-            let end = ((i + 1) * chunk_len).min(head.len());
-            let slice = &head[start..end];
-            let avg_dev: f32 = if slice.is_empty() {
-                0.2
+fn sample_bars(samples: &[i16]) -> Vec<f32> {
+    if samples.is_empty() {
+        return vec![0.0; 64];
+    }
+    let chunk = (samples.len() / 64).max(1);
+    (0..64)
+        .map(|index| {
+            let start = (index * chunk).min(samples.len().saturating_sub(1));
+            let end = ((index + 1) * chunk).min(samples.len());
+            let slice = &samples[start..end];
+            if slice.is_empty() {
+                0.0
             } else {
-                let sum: u32 = slice.iter().map(|&b| (b as i32 - 128).unsigned_abs()).sum();
-                (sum as f32 / (slice.len() as f32 * 128.0)).clamp(0.1, 0.98)
-            };
-            waveform_bars.push(avg_dev);
-        }
-    }
-
-    PreviewContent::Media {
-        media_kind,
-        container_info,
-        estimated_duration_secs,
-        bitrate_kbps,
-        sample_rate_hz,
-        channels,
-        waveform_bars,
-    }
+                let sum: u64 = slice
+                    .iter()
+                    .map(|sample| sample.unsigned_abs() as u64)
+                    .sum();
+                (sum as f32 / (slice.len() as f32 * f32::from(i16::MAX))).clamp(0.0, 1.0)
+            }
+        })
+        .collect()
 }
 
 fn load_hex_preview(path: &Path) -> PreviewContent {
@@ -1351,5 +1602,205 @@ mod tests {
         let (path, answer) = d.answer.clone().unwrap();
         assert_eq!(path, PathBuf::from("/missing/a.png"));
         assert!(answer.unwrap_err().starts_with("이미지를 열 수 없습니다"));
+    }
+
+    fn entry(path: &Path) -> FileEntry {
+        FileEntry::from_path(path.to_path_buf())
+            .unwrap_or_else(|| panic!("no entry for {}", path.display()))
+    }
+
+    #[test]
+    fn a_gif_preview_plays_the_second_frame_and_a_pause_holds_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anim.gif");
+        let bytes = crate::picture_frames::sample_gif(
+            [255, 0, 0, 255],
+            [0, 0, 255, 255],
+            Duration::from_millis(0),
+        );
+        std::fs::write(&path, bytes).unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &entry(&path), true);
+        assert_eq!(preview.frames.len(), 2, "the gif was shown as one still");
+        assert_ne!(preview.frames[0].rgba, preview.frames[1].rgba);
+        assert_eq!(preview.shown_frame, 0);
+        preview.tick_motion(&ctx, 100);
+        assert_eq!(preview.shown_frame, 1, "time did not change the frame");
+        preview.media_playing = false;
+        preview.tick_motion(&ctx, 500);
+        assert_eq!(preview.shown_frame, 1, "a pause moved the frame");
+    }
+
+    #[test]
+    fn an_animated_svg_is_not_stuck_on_the_first_picture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("move.svg");
+        std::fs::write(
+            &path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+              <rect x="0" y="0" width="4" height="4" fill="#ff0000">
+                <animate attributeName="x" from="0" to="10" dur="1s" fill="freeze"/>
+              </rect>
+            </svg>"##,
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &entry(&path), true);
+        assert!(preview.svg_source.is_some(), "the svg was not drawn");
+        let start = crate::svg_draw::raster_at(preview.svg_source.as_ref().unwrap(), 0).unwrap();
+        preview.tick_motion(&ctx, 1000);
+        let end = crate::svg_draw::raster_at(preview.svg_source.as_ref().unwrap(), 1000).unwrap();
+        assert_ne!(start.rgba, end.rgba, "the svg did not move");
+        preview.media_playing = false;
+        let held = preview.frame_clock_ms;
+        preview.tick_motion(&ctx, 500);
+        assert_eq!(preview.frame_clock_ms, held);
+    }
+
+    #[test]
+    fn an_animated_webp_is_not_drawn_as_a_still() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anim.webp");
+        std::fs::write(&path, crate::picture_frames::animated_webp_header()).unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &entry(&path), true);
+        assert!(preview.refused_still);
+        assert!(preview.image_texture.is_none());
+        assert!(preview.frames.is_empty());
+        assert!(matches!(preview.content, PreviewContent::None));
+    }
+
+    #[test]
+    fn markdown_is_shown_without_its_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("note.md");
+        std::fs::write(&path, b"# Title\n\nHello **there**.\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &entry(&path), true);
+        let lines = crate::markdown_view::visible_lines(preview.markdown.as_ref().unwrap());
+        assert!(lines.iter().any(|line| line == "Title"), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains('#') && !line.contains("**")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_tar_lists_its_members_and_a_seven_zip_does_not_pretend() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tar_path = tmp.path().join("pack.tar");
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_path("notes.txt").unwrap();
+        header.set_size(4);
+        header.set_cksum();
+        builder.append(&header, &b"note"[..]).unwrap();
+        let bytes = builder.into_inner().unwrap();
+        std::fs::write(&tar_path, bytes).unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &entry(&tar_path), true);
+        match &preview.content {
+            PreviewContent::Archive { entries, .. } => {
+                assert!(
+                    entries.iter().any(|item| item.name == "notes.txt"),
+                    "{entries:?}"
+                );
+            }
+            other => panic!("tar was not listed: {other:?}"),
+        }
+        let seven = tmp.path().join("pack.7z");
+        std::fs::write(&seven, b"7z not really").unwrap();
+        preview.load_entry(&ctx, &entry(&seven), true);
+        assert!(
+            matches!(preview.content, PreviewContent::None),
+            "7z was listed or dumped as hex"
+        );
+        assert!(preview.status_banner.as_ref().unwrap().contains("7z"));
+    }
+
+    #[test]
+    fn a_wav_duration_is_its_samples_and_a_video_has_no_invented_length() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pcm = crate::wav_play::Pcm {
+            rate: 8000,
+            channels: 1,
+            samples: vec![1000; 4000],
+        };
+        let mut wav = crate::wav_play::wrap_wav(&pcm);
+        wav.extend(std::iter::repeat_n(0, 80_000));
+        let wav_path = tmp.path().join("tone.wav");
+        std::fs::write(&wav_path, wav).unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &entry(&wav_path), true);
+        match &preview.content {
+            PreviewContent::Media {
+                estimated_duration_secs,
+                ..
+            } => {
+                assert!(
+                    (*estimated_duration_secs - 0.5).abs() < 0.05,
+                    "duration {estimated_duration_secs} came from the file size"
+                );
+            }
+            other => panic!("wav was not audio: {other:?}"),
+        }
+        preview.media_playing = true;
+        preview.tick_motion(&ctx, 250);
+        let position = preview.wav.as_ref().unwrap().position();
+        assert!(position >= Duration::from_millis(200), "{position:?}");
+        let heard = {
+            let wav = preview.wav.as_mut().unwrap();
+            wav.pause();
+            wav.play();
+            wav.pull(1)
+        };
+        assert_eq!(heard, vec![1000]);
+
+        let movie = tmp.path().join("clip.mp4");
+        std::fs::write(&movie, b"....ftypisom....").unwrap();
+        preview.load_entry(&ctx, &entry(&movie), true);
+        match &preview.content {
+            PreviewContent::Media {
+                estimated_duration_secs,
+                ..
+            } => assert_eq!(*estimated_duration_secs, 0.0),
+            other => panic!("video was not media: {other:?}"),
+        }
+        assert!(preview.wav.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_gif_is_not_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.gif");
+        std::fs::write(
+            &real,
+            crate::picture_frames::sample_gif(
+                [255, 0, 0, 255],
+                [0, 0, 255, 255],
+                Duration::from_millis(100),
+            ),
+        )
+        .unwrap();
+        let link = tmp.path().join("link.gif");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &entry(&link), true);
+        assert!(preview.frames.is_empty(), "the link was followed");
+        assert!(preview.image_texture.is_none());
+        assert!(preview
+            .status_banner
+            .as_ref()
+            .is_some_and(|text| text.contains("link")));
     }
 }

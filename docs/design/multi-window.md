@@ -1195,3 +1195,25 @@ Two review questions are decided:
   Copy and move conflicts are tagged and keep the paths they were given.
   The theme editor uses the selection of the window that opened it.
   Section 2 and PR 4.
+
+## 10. Preview and the system file manager
+
+Quick Look and the drag that leaves the window follow the desktop file
+manager as far as the crates already linked allow. A path is never
+canonicalised. A symlink, including one that replaced an ancestor, is not
+opened and is not overwritten. The refusal is printed to stderr.
+
+| | Linux (X11) | Linux (Wayland) | Windows | macOS |
+|---|---|---|---|---|
+| GIF, APNG | Played frame by frame. A delay of 0 is 100 ms. Pause holds the frame. | Same. | Same. | Same. |
+| Animated WebP | Recognised. A still frame is not shown. | Same. | Same. | Same. |
+| SVG | Filled rect, circle, ellipse, and SMIL `animate` / `animateTransform`. CSS animation is not run. | Same. | Same. | Same. |
+| Markdown | Rendered subset (headings, lists, code, quotes, rules). The source is what an edit saves. | Same. | Same. | Same. |
+| Archives | zip, tar, tar.gz, tgz, and a single gzip member are listed. 7z, rar, xz, bz2, zst, cab, and iso say the decoder is not linked. | Same. | Same. | Same. |
+| Audio | WAV PCM is decoded and its duration is the sample count. On Linux the samples are written to PulseAudio when `libpulse-simple.so.0` is present. | Same, if Pulse is installed. | `PlaySound` from `winmm`, loaded at run time. | Not played in-process. |
+| Video, MP3, FLAC, and other compressed audio | No in-process picture or timeline. Play asks the system player. | Same. | Same. | Same. |
+| Clipboard | `text/uri-list` and `x-special/gnome-copied-files` on the CLIPBOARD selection. | Same two types on a client this process opens itself. The serial is 0, so a compositor that requires a real keyboard serial can ignore the offer. | `CF_HDROP` and Preferred DropEffect, already in the tree. | In-process list. |
+| Drop inside the window | Onto a folder row or a tab. No modifier moves on the same volume and copies across volumes. Ctrl copies. Shift moves. Alt, or Ctrl+Shift, writes a Shell Link (`.lnk`). | Same. | Same. The volume is the drive or UNC share written in the path. | Same, when a device id is available. |
+| Drop from another program | `egui` dropped paths, with the same modifiers. | Same. | Same. | Same. |
+| Drag out of the window | Xdnd. The offer is Move when the source has a device id and no modifier, because the destination path is not known until the other program answers. The `XdndSelection` serves the same two mime types. | Not offered. A second Wayland client cannot use this window's `wl_surface`. | Not offered. `DoDragDrop` needs COM interfaces this binary does not link. | Not offered. |
+| Open in the file manager | `dbus-send` to `org.freedesktop.FileManager1`. A file uses `ShowItems`. A folder uses `ShowFolders`. The path is the one that was clicked. | Same. | `explorer.exe /select,<path>` for a file, and the folder path for a folder. | Not wired. |

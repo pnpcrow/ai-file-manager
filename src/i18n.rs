@@ -205,6 +205,18 @@ impl I18n {
         ])
     }
 
+    /// Show the selection in the desktop file manager.
+    pub fn menu_reveal_in_explorer(&self) -> &'static str {
+        self.pick([
+            "기본 탐색기에서 열기",
+            "Open in File Explorer",
+            "エクスプローラーで表示",
+            "在文件资源管理器中显示",
+            "Abrir en el Explorador de archivos",
+            "Im Explorer anzeigen",
+        ])
+    }
+
     /// Ctrl+V pastes into the folder of the active pane.
     pub fn menu_paste(&self) -> &'static str {
         self.pick([

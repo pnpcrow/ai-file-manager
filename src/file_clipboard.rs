@@ -205,8 +205,7 @@ impl std::fmt::Display for ClipboardError {
 impl std::error::Error for ClipboardError {}
 
 impl ClipboardError {
-    #[cfg(windows)]
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 }
@@ -479,14 +478,19 @@ pub fn current_cut_paths() -> Vec<PathBuf> {
     }
 }
 
-/// `"windows"` on Windows, `"memory"` elsewhere. Tests check this so a
-/// Windows build does not silently keep the in-process list.
+/// `"windows"` on Windows. On Linux, `"wayland"` when `WAYLAND_DISPLAY` is
+/// set, `"x11"` when `DISPLAY` is set, and `"memory"` when neither is.
+/// macOS stays `"memory"`.
 pub fn production_backend_name() -> &'static str {
     #[cfg(windows)]
     {
         "windows"
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        crate::os_clipboard::backend_name()
+    }
+    #[cfg(target_os = "macos")]
     {
         "memory"
     }
@@ -513,7 +517,22 @@ fn with_production_backend<R>(f: impl FnOnce(&mut dyn ClipboardBackend) -> R) ->
         let mut backend = WindowsClipboard;
         f(&mut backend)
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        match crate::os_clipboard::backend_name() {
+            "memory" => {
+                static SLOT: std::sync::Mutex<MemoryClipboard> =
+                    std::sync::Mutex::new(MemoryClipboard { files: None });
+                let mut guard = SLOT.lock().unwrap_or_else(|err| err.into_inner());
+                f(&mut *guard)
+            }
+            _ => {
+                let _session = crate::os_clipboard::session_lock();
+                crate::os_clipboard::with_backend(f)
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
     {
         static SLOT: std::sync::Mutex<MemoryClipboard> =
             std::sync::Mutex::new(MemoryClipboard { files: None });
@@ -1037,10 +1056,18 @@ mod tests {
 
     #[test]
     fn production_uses_the_shell_clipboard_only_on_windows() {
-        assert_eq!(
-            production_backend_name(),
-            if cfg!(windows) { "windows" } else { "memory" }
-        );
+        let expected = if cfg!(windows) {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "memory"
+        } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            "wayland"
+        } else if std::env::var_os("DISPLAY").is_some() {
+            "x11"
+        } else {
+            "memory"
+        };
+        assert_eq!(production_backend_name(), expected);
     }
 
     #[test]
