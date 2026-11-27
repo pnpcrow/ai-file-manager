@@ -1437,8 +1437,7 @@ fn deliver_one(
         }
     }
     if let Some(steps) = source_steps {
-        let bytes = session.read_bytes(steps)?;
-        session.write_bytes(dest_steps, &bytes)?;
+        session.copy_between(steps, dest_steps)?;
         if is_move {
             session.remove_file(steps)?;
         }
@@ -3028,8 +3027,7 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
         let book = pinned_cut(&pin, &source, &dest, &["src", "box"], &["dst", "box"]);
         if fs::read(dest.join("note.txt")).ok().as_deref() != Some(&b"note"[..]) {
-            eprintln!("skipped: the pin handle could not move the file");
-            return;
+            panic!("the pin handle could not move the file");
         }
         book.unwrap();
         assert!(
@@ -3074,25 +3072,31 @@ mod tests {
         write_at(&secret, b"secret", 1_700_000_100);
         let probe = tmp.path().join("probe-link");
         if !symlink_dir(&outside, &probe) || !dir_link_visible(&probe) {
-            eprintln!("skipped: a directory symlink could not be created");
-            return;
+            panic!("a directory symlink could not be created");
         }
         let _ = fs::remove_file(&probe);
         SLOT.with(|slot| slot.replace(Some((hold.clone(), outside))));
         arm_before_pin_remove(plant);
-        let _applied = pinned_cut(&pin, &source, &dest, &["hold", "box"], &["dst", "box"]);
+        let applied = pinned_cut(&pin, &source, &dest, &["hold", "box"], &["dst", "box"]);
         clear_before_pin_remove();
         let linked = fs::symlink_metadata(&hold)
             .map(|meta| meta.file_type().is_symlink())
             .unwrap_or(false);
         if !linked {
-            eprintln!("skipped: the ancestor directory was not replaced with a link");
-            return;
+            panic!("the ancestor directory was not replaced with a link");
         }
+        assert!(
+            matches!(applied, Err(ref report) if report == super::PIN_LINK_NOT_FOLLOWED),
+            "the cut did not refuse the ancestor link: {applied:?}"
+        );
         assert_eq!(
             fs::read(&secret).unwrap(),
             b"secret",
             "the merge deleted through the ancestor link"
+        );
+        assert!(
+            fs::symlink_metadata(&secret).unwrap().is_file(),
+            "the link target was emptied"
         );
     }
 
@@ -3107,8 +3111,7 @@ mod tests {
         write_at(&secret, b"secret", 1_700_000_100);
         let link = tmp.path().join("link");
         if !symlink_dir(&real, &link) || !dir_link_visible(&link) {
-            eprintln!("skipped: a directory symlink could not be created");
-            return;
+            panic!("a directory symlink could not be created");
         }
         let err = crate::pinned_write::remove_tree_nofollow(&link.join("box"));
         assert!(
@@ -3374,6 +3377,10 @@ mod tests {
     /// Changing a child, then putting the directory mtime back, must still
     /// refuse the undo. The root stamp alone would allow it.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "wine이 디렉터리의 수정 시각을 되돌리면 접근이 거부된다"
+    )]
     fn a_changed_child_blocks_undo_of_a_moved_tree() {
         let tmp = tempfile::tempdir().unwrap();
         let pin = tmp.path().join("pin");
@@ -3545,6 +3552,12 @@ mod tests {
             matches!(err, Err(crate::pinned_write::Fail::Link)),
             "opening the replaced directory did not refuse the link: {err:?}"
         );
+        assert!(
+            fs::symlink_metadata(outside.join("box").join("secret"))
+                .unwrap()
+                .is_file(),
+            "without O_NOFOLLOW the open follows the link and removes the target"
+        );
         assert_eq!(
             fs::read(outside.join("box").join("secret")).unwrap(),
             b"secret"
@@ -3675,5 +3688,124 @@ mod tests {
         write.commit(&src, false).unwrap();
         let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    /// The wrapper must not turn an access error into success. `NotEmpty` is
+    /// the only error it treats as "leave the directory".
+    #[cfg(unix)]
+    #[test]
+    fn a_pin_wrapper_does_not_swallow_an_access_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let empty = pin.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let session = crate::pinned_write::PinSession::open(&pin).unwrap();
+        let mut perms = fs::metadata(&pin).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&pin, perms.clone()).unwrap();
+        let err = super::remove_empty_through_pin(
+            &session,
+            &[crate::pinned_write::RelStep::Name("empty".into())],
+        );
+        perms.set_mode(0o755);
+        fs::set_permissions(&pin, perms).unwrap();
+        assert!(
+            matches!(err, Err(crate::pinned_write::Fail::Unreadable)),
+            "an access error was treated as an empty directory: {err:?}"
+        );
+        assert!(empty.exists(), "the directory was removed");
+    }
+
+    /// Mode is applied before the existing bytes are discarded. Discarding
+    /// the mode error still fails this test, because the old bytes are gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_failure_leaves_the_existing_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        let src = tmp.path().join("src.txt");
+        fs::write(&src, b"new").unwrap();
+        let dest = pin.join("dst.txt");
+        fs::write(&dest, b"old").unwrap();
+        crate::pinned_write::arm_fail_next_mode();
+        let write = crate::pinned_write::PinnedWrite::open(
+            &pin,
+            &dest,
+            vec![crate::pinned_write::RelStep::Name("dst.txt".into())],
+        )
+        .unwrap();
+        let err = write.commit(&src, false);
+        assert!(err.is_err(), "the mode failure was ignored");
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"old",
+            "the destination was truncated before the mode failed"
+        );
+    }
+
+    /// A new file is created on the directory handle that is already open.
+    /// Swapping an ancestor for a link after that open must not create the
+    /// file in the link target.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "wine이 조상 디렉터리 링크를 만든 뒤 상태를 읽지 못한다"
+    )]
+    fn a_new_file_is_created_on_the_open_directory() {
+        thread_local! {
+            static SLOT: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            SLOT.with(|slot| {
+                let (hold, outside) = slot.borrow().clone().expect("create paths");
+                let real = hold.with_file_name("hold-real");
+                fs::rename(&hold, &real).unwrap();
+                if !symlink_dir(&outside, &hold) {
+                    let _ = fs::rename(&real, &hold);
+                }
+            });
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        let hold = pin.join("hold");
+        fs::create_dir_all(hold.join("box")).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("box")).unwrap();
+        SLOT.with(|slot| slot.replace(Some((hold.clone(), outside.clone()))));
+        crate::pinned_write::arm_before_create(plant);
+        let session = crate::pinned_write::PinSession::open(&pin).unwrap();
+        let err = session.write_bytes(
+            &[
+                crate::pinned_write::RelStep::Name("hold".into()),
+                crate::pinned_write::RelStep::Name("box".into()),
+                crate::pinned_write::RelStep::Name("new.txt".into()),
+            ],
+            b"new",
+        );
+        let linked = dir_link_visible(&hold);
+        if !linked {
+            panic!("the ancestor directory was not replaced with a link");
+        }
+        assert!(
+            err.is_ok(),
+            "creating on the open directory failed: {err:?}"
+        );
+        assert!(
+            !outside.join("box").join("new.txt").exists(),
+            "the new file was created through the ancestor link"
+        );
+        assert_eq!(
+            fs::read(pin.join("hold-real").join("box").join("new.txt")).unwrap(),
+            b"new"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_record_name_past_the_buffer_is_unreadable() {
+        assert!(crate::pinned_write::directory_record_past_the_buffer_is_rejected());
     }
 }
