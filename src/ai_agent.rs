@@ -9,19 +9,27 @@ use crate::fs_engine::FileEntry;
 use crate::i18n::I18n;
 
 /// `format!` requires a string literal. A literal still uses the standard macro.
-/// A runtime template (from [`I18n::pick`]) has each `{}` filled in order.
+/// A runtime template (from [`I18n::pick`]) is filled like
+/// [`crate::config::fill_in`]: each `{}` is cut from the template that is left,
+/// never from text an earlier argument already wrote. An argument that itself
+/// contains `{}` must not swallow the next argument.
 macro_rules! format {
     ($tpl:literal $(, $arg:expr)* $(,)?) => {
         ::std::format!($tpl $(, $arg)*)
     };
     ($tpl:expr $(, $arg:expr)* $(,)?) => {{
-        let mut text = ::std::string::ToString::to_string(&($tpl));
+        let template = ::std::string::ToString::to_string(&($tpl));
+        let mut rest = template.as_str();
+        let mut out = ::std::string::String::new();
         $(
-            if let Some(at) = text.find("{}") {
-                text.replace_range(at..at + 2, &::std::format!("{}", $arg));
+            if let Some((head, tail)) = rest.split_once("{}") {
+                out.push_str(head);
+                out.push_str(&::std::format!("{}", $arg));
+                rest = tail;
             }
         )*
-        text
+        out.push_str(rest);
+        out
     }};
 }
 use crate::llm::launch::Role;
@@ -4311,6 +4319,15 @@ fn escaped_json_string_end(b: &[u8], start: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// The two-slot status line at the plan-stop match fills a runtime template.
+    /// A `{}` inside the first argument used to become the next placeholder.
+    #[test]
+    fn a_brace_inside_an_argument_is_not_the_next_placeholder() {
+        let template = "left {} right {}".to_string();
+        let filled = format!(template, "a {} b", "second");
+        assert_eq!(filled, "left a {} b right second");
+    }
+
     fn job(rx: mpsc::Receiver<Result<String, ScriptError>>, local: bool) -> ScriptJob {
         ScriptJob {
             rx,
@@ -5857,8 +5874,13 @@ mod tests {
         // Stopped before its first step.
         let stop = CancelOnDrop::default();
         stop.0.cancel.store(true, Ordering::SeqCst);
-        let out =
-            action_plan::execute(&review.checked, &tmp.join("runs"), &stop.0.cancel, crate::config::Language::Korean).unwrap();
+        let out = action_plan::execute(
+            &review.checked,
+            &tmp.join("runs"),
+            &stop.0.cancel,
+            crate::config::Language::Korean,
+        )
+        .unwrap();
         let (tx, rx) = mpsc::channel();
         tx.send(Ok(out)).unwrap();
         agent.plan_execution = Some(PlanJob {

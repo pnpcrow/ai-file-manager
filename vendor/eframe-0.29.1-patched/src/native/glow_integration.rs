@@ -1608,7 +1608,7 @@ fn save_screenshot_and_exit(
 /// `Some(visible)`: create the window hidden, call `init_accesskit` once,
 /// then `set_visible(true)` only when the builder asked for a visible window.
 #[cfg(feature = "accesskit")]
-fn child_viewport_show_after_accesskit(
+pub fn child_viewport_show_after_accesskit(
     viewport_id: ViewportId,
     intended_visible: bool,
     proxy_ready: bool,
@@ -1617,36 +1617,5 @@ fn child_viewport_show_after_accesskit(
         None
     } else {
         Some(intended_visible)
-    }
-}
-
-#[cfg(all(test, feature = "accesskit"))]
-mod child_accesskit_tests {
-    use super::child_viewport_show_after_accesskit;
-    use egui::ViewportId;
-
-    #[test]
-    fn a_child_window_is_hidden_until_accesskit_and_the_root_is_left_alone() {
-        let child = ViewportId::from_hash_of("child");
-        assert_eq!(
-            child_viewport_show_after_accesskit(child, true, true),
-            Some(true),
-            "a visible child is shown only after init_accesskit"
-        );
-        assert_eq!(
-            child_viewport_show_after_accesskit(child, false, true),
-            Some(false),
-            "a child the builder hid stays hidden after the adapter is attached"
-        );
-        assert_eq!(
-            child_viewport_show_after_accesskit(child, true, false),
-            None,
-            "without the event-loop proxy there is nothing to attach"
-        );
-        assert_eq!(
-            child_viewport_show_after_accesskit(ViewportId::ROOT, true, true),
-            None,
-            "the root keeps the original hidden-then-init path"
-        );
     }
 }

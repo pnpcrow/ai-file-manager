@@ -3371,17 +3371,7 @@ impl AiCommanderApp {
                                 ui.close_menu();
                             }
                             ui.separator();
-                            if ui
-                                .button(i18n.pick([
-                                    "새로고침 (F2)",
-                                    "Refresh All (F2)",
-                                    "すべて更新 (F2)",
-                                    "全部刷新 (F2)",
-                                    "Actualizar todo (F2)",
-                                    "Alles aktualisieren (F2)",
-                                ]))
-                                .clicked()
-                            {
+                            if ui.button(i18n.menu_refresh_all()).clicked() {
                                 self.window_mgr.refresh_all_windows(show_hidden);
                                 ui.close_menu();
                             }
@@ -4784,6 +4774,10 @@ impl AiCommanderApp {
         self.show_link_copy_note(win_idx, pane_idx, &i18n);
 
         let mut deferred_actions: Vec<DeferredPaneAction> = Vec::new();
+        // The refresh button shows F2. F2 and the File menu re-read every
+        // window, so the click has to do that too. `tab` is borrowed for the
+        // whole frame, so the call waits until the frame returns.
+        let mut refresh_every_window = false;
         let total_windows = self.window_mgr.windows.len();
         let window_titles: Vec<(usize, String)> = self
             .window_mgr
@@ -5153,7 +5147,7 @@ impl AiCommanderApp {
                 )
                 .clicked()
                 {
-                    tab.refresh(show_hidden);
+                    refresh_every_window = true;
                 }
                 // The path shows as clickable folders; clicking beside them (or
                 // turning breadcrumbs off) gives a field to type a path.
@@ -5911,6 +5905,10 @@ impl AiCommanderApp {
                 self.window_mgr.windows[win_idx].active_pane = pane_idx;
             }
         });
+
+        if refresh_every_window {
+            self.window_mgr.refresh_all_windows(show_hidden);
+        }
 
         // Process Deferred Actions
         for act in deferred_actions {
@@ -13993,6 +13991,50 @@ mod range_selection_tests {
             .iter()
             .map(|entry| entry.name.clone())
             .collect()
+    }
+
+    /// The toolbar button shows F2, so it re-reads every window, and the Korean
+    /// File menu says so too.
+    #[test]
+    fn the_refresh_button_rereads_every_open_window() {
+        let menu = crate::i18n::I18n::new(crate::config::Language::Korean).menu_refresh_all();
+        assert!(
+            menu.contains("모두") && menu.contains("F2"),
+            "{menu} does not name every window"
+        );
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("kept.txt"), b"k").unwrap();
+        app.window_mgr
+            .spawn_window(other.clone(), other.clone(), false);
+        std::fs::write(other.join("later.txt"), b"n").unwrap();
+        let first = tab(&app, 0, 0).current_dir.clone();
+        std::fs::write(first.join("later.txt"), b"n").unwrap();
+        assert!(!names(&app, 0, 0).iter().any(|name| name == "later.txt"));
+        assert!(!names(&app, 1, 0).iter().any(|name| name == "later.txt"));
+        let ctx = egui::Context::default();
+        // A bare context embeds the second window into the root pass, so the
+        // two toolbars share widget ids and neither click lands. The second
+        // window stays in the model; only its pixels are left undrawn.
+        ctx.set_embed_viewports(false);
+        warm(&mut app, &ctx);
+        click_named(
+            &mut app,
+            &ctx,
+            "새로고침",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            names(&app, 0, 0).iter().any(|name| name == "later.txt"),
+            "the active window was not reread"
+        );
+        assert!(
+            names(&app, 1, 0).iter().any(|name| name == "later.txt"),
+            "the other window stayed stale: {:?}",
+            names(&app, 1, 0)
+        );
     }
 
     fn marked(app: &AiCommanderApp, win: usize, pane: usize) -> Vec<String> {
@@ -26046,7 +26088,14 @@ mod single_pane_copy_tests {
         let mut agent = crate::ai_agent::LargeAiAgent::default();
         agent.prompt_input = "hello there".to_string();
         let target = app.target_dir(0);
-        agent.request_script_generation(&app.config.ai, active, target.as_deref(), &[], &[], crate::config::Language::Korean);
+        agent.request_script_generation(
+            &app.config.ai,
+            active,
+            target.as_deref(),
+            &[],
+            &[],
+            crate::config::Language::Korean,
+        );
         agent.pending_review.unwrap().script_code
     }
 
@@ -27848,7 +27897,8 @@ mod organize_window_pin_tests {
             "organize did not record an undo path"
         );
         let (_id, _dir, entries) = app.organize_window_view();
-        app.needle3.scan_folder_for_conflicts(&entries, crate::config::Language::Korean);
+        app.needle3
+            .scan_folder_for_conflicts(&entries, crate::config::Language::Korean);
         assert_eq!(
             app.needle3.organize_undo_stack, before,
             "the scan cleared the organize undo paths"
@@ -27871,7 +27921,8 @@ mod organize_window_pin_tests {
         run(&mut app, &ctx, &[]);
         let (id, dir, entries) = app.organize_window_view();
         assert_eq!(id, root_id);
-        app.needle3.scan_folder_for_conflicts(&entries, crate::config::Language::Korean);
+        app.needle3
+            .scan_folder_for_conflicts(&entries, crate::config::Language::Korean);
 
         let root = pane_dir(&app, 0, 0);
         assert_eq!(dir, root);

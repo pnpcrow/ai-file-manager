@@ -1177,7 +1177,14 @@ pub(crate) fn directory_without_a_file_id_is_not_opened_by_path() -> bool {
     let name = std::ffi::OsStr::new("box");
     let wide: Vec<u16> = name.encode_wide().collect();
     let name_field = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
-    let mut buf = vec![0u8; name_field + wide.len() * 2];
+    // `size_of` includes the trailing padding after `FileName: [u16; 1]`.
+    // On x86_64-pc-windows-gnu that padding makes the struct 112 bytes while
+    // a three-character name ends at 110, so a buffer of exactly the name
+    // never enters `parse_id_both`. A real query buffer is the full capacity
+    // and is zero past the name. The synthetic record has to be at least as
+    // long as the struct the parser reads.
+    let mut buf =
+        vec![0u8; (name_field + wide.len() * 2).max(std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>())];
     let attr_at = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileAttributes);
     buf[attr_at..attr_at + 4].copy_from_slice(&FILE_ATTRIBUTE_DIRECTORY.to_ne_bytes());
     let len_at = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength);

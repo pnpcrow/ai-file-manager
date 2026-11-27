@@ -25,15 +25,15 @@ eframe 0.29.1 glow는 루트만 그렇게 한다. `init_run_state`가
 
 ## 무엇을 바꿨나
 
-파일은 `src/native/glow_integration.rs` 하나다.
-
-| 함수 | 차이 |
+| 위치 | 차이 |
 |---|---|
-| `GlutinWindowContext` | `accesskit_proxy` 필드를 더했다. `initialize_window`는 `GlowWinitApp::repaint_proxy`를 볼 수 없다. |
+| `src/native/glow_integration.rs` `GlutinWindowContext` | `accesskit_proxy` 필드를 더했다. `initialize_window`는 `GlowWinitApp::repaint_proxy`를 볼 수 없다. |
 | `GlutinWindowContext::new` | 그 필드를 `None`으로 둔다. |
 | `GlowWinitApp::init_run_state` | 루트 `init_accesskit` 직전에 프록시를 필드에 넣는다. 루트 호출 자체는 원본과 같다. |
-| `GlutinWindowContext::initialize_window` | 창을 새로 만드는 갈래에서만, 자식이고 프록시가 있으면 `with_visible(false)`로 만든 뒤 `State`가 생긴 다음 `init_accesskit`을 한 번 부르고, 빌더가 보이기를 원했을 때만 `set_visible(true)` 한다. |
-| `child_viewport_show_after_accesskit` | 그 판단. 루트이거나 프록시가 없으면 `None`. 아니면 빌더의 visible. |
+| `GlutinWindowContext::initialize_window` | 창을 새로 만드는 갈래에서만, 자식이고 프록시가 있으면 `with_visible(false)`로 만든 뒤 `State`가 생긴 다음 `init_accesskit`을 한 번 부르고, 빌더가 보이기를 원했을 때만 `if show { set_visible(true) }` 한다. |
+| `child_viewport_show_after_accesskit` | 그 판단. `pub`로 앱 시험이 부른다. 루트이거나 프록시가 없으면 `None`. 아니면 빌더의 visible. |
+| `src/native/mod.rs`, `src/lib.rs` | 그 함수를 `#[doc(hidden)] pub use`로 앱 시험이 부른다. 벤더 크레이트는 워크스페이스 멤버가 아니라서 크레이트 안 시험은 컴파일되지 않는다. |
+| `Cargo.toml` `include` | 원본은 크레이트 부모의 `../LICENSE-APACHE`, `../LICENSE-MIT`다. 벤더 폴더에는 부모가 없으므로 크레이트 안의 `LICENSE-APACHE`, `LICENSE-MIT`를 가리킨다. |
 
 루트는 `GlutinWindowContext::new`가 창을 미리 만들기 때문에 `initialize_window(ROOT)`는
 창이 이미 있는 갈래로 들어간다. 그래서 이 패치의 show는 루트에 적용되지 않고,
@@ -60,11 +60,13 @@ eframe 0.29.1 glow는 루트만 그렇게 한다. `init_run_state`가
 워크스페이스 멤버가 아니라 `cargo test -p eframe`도 거절한다
 ("requires dev-dependencies and is not a member of the workspace").
 
-돌아가는 시험은 앱의 `glow_child_windows_init_accesskit_while_hidden`이다.
-`initialize_window` 안에서 `with_visible(false)`, `init_accesskit`,
-`set_visible` 순서를 잠그고, 루트는 기존 호출이 남는지도 본다.
-같은 파일의 `child_accesskit_tests`는 판단 함수의 네 경우를 잠그지만,
-위의 이유로 `cargo test`가 컴파일하지 않는다.
+돌아가는 시험은 앱의 `glow_child_windows_init_accesskit_while_hidden`과
+`child_accesskit_follows_the_builder_and_leaves_the_root_alone`이다.
+앞의 시험은 `initialize_window` 안에서 `with_visible(false)`, `init_accesskit`,
+그다음 `if show {` 안의 `set_visible` 순서를 잠근다. `if show`를 지우면
+실패한다. 뒤의 시험은 내보낸 판단 함수의 네 경우(보이는 자식, 숨긴 자식,
+프록시 없음, 루트)를 직접 호출한다. 크레이트 안에 두었던
+`child_accesskit_tests`는 컴파일되지 않아 지웠다.
 
 로컬에서 예시 바이너리로 자식 뷰포트를 세 프레임 열고 닫아 보았다.
 `init_accesskit`이 자식 id에 한 번 찍힌 뒤 프로세스가 정상 종료했다.
@@ -82,9 +84,10 @@ eframe 0.29.1 glow는 루트만 그렇게 한다. `init_run_state`가
 ## 라이선스
 
 MIT OR Apache-2.0. 파일은 업스트림 커밋 `fe368bac`의 `LICENSE-MIT`,
-`LICENSE-APACHE`다. crates.io에 풀린 디렉터리에는 없다. `Cargo.toml`의
+`LICENSE-APACHE`다. crates.io에 풀린 디렉터리에는 없다. 원본 `Cargo.toml`의
 `include`가 크레이트 부모의 `../LICENSE-MIT`, `../LICENSE-APACHE`를 가리키기
-때문이다. 벤더 폴더 안에 그 두 파일을 두었다.
+때문이다. 벤더 폴더 안에 그 두 파일을 두었고, `include`는 그 파일 이름을
+가리킨다.
 
 ## Cargo.lock
 
@@ -201,7 +204,7 @@ tempfile, uds_windows, winapi-util). 그 줄은 되돌렸다. 남은 diff는 아
          if viewport.gl_surface.is_none() {
              log::debug!("Creating a gl_surface for viewport {viewport_id:?}");
  
-@@ -1552,3 +1599,54 @@
+@@ -1552,3 +1599,23 @@
      #[allow(clippy::exit)]
      std::process::exit(0);
  }
@@ -214,7 +217,7 @@ tempfile, uds_windows, winapi-util). 그 줄은 되돌렸다. 남은 diff는 아
 +/// `Some(visible)`: create the window hidden, call `init_accesskit` once,
 +/// then `set_visible(true)` only when the builder asked for a visible window.
 +#[cfg(feature = "accesskit")]
-+fn child_viewport_show_after_accesskit(
++pub fn child_viewport_show_after_accesskit(
 +    viewport_id: ViewportId,
 +    intended_visible: bool,
 +    proxy_ready: bool,
@@ -223,37 +226,6 @@ tempfile, uds_windows, winapi-util). 그 줄은 되돌렸다. 남은 diff는 아
 +        None
 +    } else {
 +        Some(intended_visible)
-+    }
-+}
-+
-+#[cfg(all(test, feature = "accesskit"))]
-+mod child_accesskit_tests {
-+    use super::child_viewport_show_after_accesskit;
-+    use egui::ViewportId;
-+
-+    #[test]
-+    fn a_child_window_is_hidden_until_accesskit_and_the_root_is_left_alone() {
-+        let child = ViewportId::from_hash_of("child");
-+        assert_eq!(
-+            child_viewport_show_after_accesskit(child, true, true),
-+            Some(true),
-+            "a visible child is shown only after init_accesskit"
-+        );
-+        assert_eq!(
-+            child_viewport_show_after_accesskit(child, false, true),
-+            Some(false),
-+            "a child the builder hid stays hidden after the adapter is attached"
-+        );
-+        assert_eq!(
-+            child_viewport_show_after_accesskit(child, true, false),
-+            None,
-+            "without the event-loop proxy there is nothing to attach"
-+        );
-+        assert_eq!(
-+            child_viewport_show_after_accesskit(ViewportId::ROOT, true, true),
-+            None,
-+            "the root keeps the original hidden-then-init path"
-+        );
 +    }
 +}
 ```

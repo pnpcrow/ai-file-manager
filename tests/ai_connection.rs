@@ -627,7 +627,10 @@ fn a_connection_test_sets_the_flags_the_server_supports() {
         "/v1/embeddings" => ok(r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#),
         _ => Some(("501 Not Implemented", Vec::new(), String::new())),
     });
-    let report = test_connection(&OpenAiCompatClient::new(target(&base, "")), ai_file_manager::config::Language::English);
+    let report = test_connection(
+        &OpenAiCompatClient::new(target(&base, "")),
+        ai_file_manager::config::Language::English,
+    );
     assert!(report.caps.tested);
     assert!(report.caps.chat && report.caps.vision && report.caps.embeddings);
     assert!(!report.caps.systemone);
@@ -657,7 +660,10 @@ fn a_connection_test_turns_off_what_fails_and_stops_on_a_bad_key() {
     let mut t = target(&base, "");
     t.caps.vision = true;
     t.caps.embeddings = true;
-    let report = test_connection(&OpenAiCompatClient::new(t), ai_file_manager::config::Language::English);
+    let report = test_connection(
+        &OpenAiCompatClient::new(t),
+        ai_file_manager::config::Language::English,
+    );
     // The chat step answers for the image too here (a server ignoring images).
     assert!(report.caps.chat && report.caps.systemone);
     assert!(!report.caps.embeddings, "404 turns embeddings off");
@@ -665,7 +671,10 @@ fn a_connection_test_turns_off_what_fails_and_stops_on_a_bad_key() {
     assert!(report.models.is_empty());
 
     let (base, seen) = fake_server(|_, _| Some(("401 Unauthorized", Vec::new(), String::new())));
-    let report = test_connection(&OpenAiCompatClient::new(target(&base, KEY)), ai_file_manager::config::Language::English);
+    let report = test_connection(
+        &OpenAiCompatClient::new(target(&base, KEY)),
+        ai_file_manager::config::Language::English,
+    );
     assert!(report.auth_failed);
     assert_eq!(seen.lock().unwrap().len(), 1, "stops after the first step");
     assert!(report.steps[1..]
@@ -714,14 +723,26 @@ fn real_calls_turn_off_unsupported_features_only() {
 #[test]
 fn features_need_the_matching_capability() {
     let mut caps = Capabilities::default();
-    assert!(AiFeature::Script.supported_by(&caps, ai_file_manager::config::Language::Korean).is_ok());
-    assert!(AiFeature::Vision.supported_by(&caps, ai_file_manager::config::Language::Korean).is_err());
-    assert!(AiFeature::Embed.supported_by(&caps, ai_file_manager::config::Language::English).is_err());
+    assert!(AiFeature::Script
+        .supported_by(&caps, ai_file_manager::config::Language::Korean)
+        .is_ok());
+    assert!(AiFeature::Vision
+        .supported_by(&caps, ai_file_manager::config::Language::Korean)
+        .is_err());
+    assert!(AiFeature::Embed
+        .supported_by(&caps, ai_file_manager::config::Language::English)
+        .is_err());
     caps.chat = false;
-    assert!(AiFeature::Classify.supported_by(&caps, ai_file_manager::config::Language::Korean).is_err());
+    assert!(AiFeature::Classify
+        .supported_by(&caps, ai_file_manager::config::Language::Korean)
+        .is_err());
     caps.systemone = true;
-    assert!(AiFeature::Classify.supported_by(&caps, ai_file_manager::config::Language::Korean).is_ok());
-    assert!(AiFeature::Script.supported_by(&caps, ai_file_manager::config::Language::Korean).is_err());
+    assert!(AiFeature::Classify
+        .supported_by(&caps, ai_file_manager::config::Language::Korean)
+        .is_ok());
+    assert!(AiFeature::Script
+        .supported_by(&caps, ai_file_manager::config::Language::Korean)
+        .is_err());
 }
 
 #[test]
@@ -756,7 +777,10 @@ fn a_connection_test_without_a_model_uses_the_first_listed_one() {
     });
     let mut t = target(&base, "");
     t.model = String::new();
-    let report = test_connection(&OpenAiCompatClient::new(t), ai_file_manager::config::Language::Korean);
+    let report = test_connection(
+        &OpenAiCompatClient::new(t),
+        ai_file_manager::config::Language::Korean,
+    );
     assert_eq!(report.model_used, "first-model");
     assert!(report.caps.chat && report.caps.embeddings);
     let seen = seen.lock().unwrap();
@@ -794,7 +818,10 @@ fn a_refused_chat_in_the_test_is_shown_as_refused_and_keeps_the_chat_flag() {
     });
     let mut t = target(&base, "");
     t.model = String::new();
-    let report = test_connection(&OpenAiCompatClient::new(t), ai_file_manager::config::Language::English);
+    let report = test_connection(
+        &OpenAiCompatClient::new(t),
+        ai_file_manager::config::Language::English,
+    );
     let chat = &report.steps[1];
     assert_eq!(chat.0, TestStep::Chat);
     match &chat.1 {
@@ -810,7 +837,10 @@ fn a_refused_chat_in_the_test_is_shown_as_refused_and_keeps_the_chat_flag() {
     // In Korean, for the chat step and the steps after it.
     let mut t = target(&base, "");
     t.model = String::new();
-    let report = test_connection(&OpenAiCompatClient::new(t), ai_file_manager::config::Language::Korean);
+    let report = test_connection(
+        &OpenAiCompatClient::new(t),
+        ai_file_manager::config::Language::Korean,
+    );
     for (step, want) in [
         (1, "서버가 요청을 거부했습니다 (HTTP 400)"),
         (2, "서버가 요청을 거부했습니다 (HTTP 400)"),
@@ -857,7 +887,12 @@ fn an_address_must_start_with_http_or_https() {
         "  http://127.0.0.1:1234/v1  ",
         "http://[::1]:8080/v1",
     ] {
-        assert_eq!(base_url_problem(ok, ai_file_manager::config::Language::Korean), None, "{}", ok);
+        assert_eq!(
+            base_url_problem(ok, ai_file_manager::config::Language::Korean),
+            None,
+            "{}",
+            ok
+        );
     }
     for bad in [
         "localhost:8080/v1",
@@ -883,7 +918,8 @@ fn an_address_must_start_with_http_or_https() {
         );
     }
     // A scheme but no host.
-    let msg = base_url_problem("http://", ai_file_manager::config::Language::English).expect("no host");
+    let msg =
+        base_url_problem("http://", ai_file_manager::config::Language::English).expect("no host");
     assert!(!msg.contains("must start"), "{}", msg);
 }
 

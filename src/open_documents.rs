@@ -632,7 +632,10 @@ mod tests {
                 file.display()
             )
         );
-        assert_eq!(Batch::default().notice(crate::config::Language::Korean), None);
+        assert_eq!(
+            Batch::default().notice(crate::config::Language::Korean),
+            None
+        );
     }
 
     /// The commands are the ones a second launch on these folders sends.

@@ -16,8 +16,8 @@ name = "eframe"
 version = "0.29.1"
 authors = ["Emil Ernerfeldt <emil.ernerfeldt@gmail.com>"]
 include = [
-    "../LICENSE-APACHE",
-    "../LICENSE-MIT",
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
     "**/*.rs",
     "Cargo.toml",
     "data/icon.png",
