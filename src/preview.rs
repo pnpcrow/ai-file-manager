@@ -1,6 +1,6 @@
 use crate::ai_connection::ConnectionHealth;
 use crate::ai_runtime::ModelInstallerHub;
-use crate::config::AiConfig;
+use crate::config::{fill_in, AiConfig, Language};
 use crate::fs_engine::{format_bytes, FileCategory, FileEntry, ZipEntryInfo};
 use crate::i18n::I18n;
 use crate::image_editor::{render_preview_image_overlay, ImageQuickEditState};
@@ -365,10 +365,11 @@ impl QuickLookPreview {
                 self.load_image_preview(ctx, &entry.path);
             }
             FileCategory::Pdf => {
-                self.content = load_pdf_preview(&entry.path);
+                self.content = load_pdf_preview(&entry.path, self.lang);
             }
             FileCategory::Video | FileCategory::Audio => {
-                let (content, wav) = load_media_preview(&entry.path, entry.category, entry.size);
+                let (content, wav) =
+                    load_media_preview(&entry.path, entry.category, entry.size, self.lang);
                 self.content = content;
                 self.wav = wav;
                 if entry.category == FileCategory::Video {
@@ -961,7 +962,7 @@ impl QuickLookPreview {
                             let fname = saved_path
                                 .file_name()
                                 .and_then(|n| n.to_str())
-                                .unwrap_or("saved");
+                                .unwrap_or(i18n.preview_saved_name());
                             new_status = Some(format!("✓ {}", fname));
                             disk_modified = true;
                             reload_requested = true;
@@ -980,7 +981,7 @@ impl QuickLookPreview {
                 current_page,
             } => {
                 ui.horizontal(|ui| {
-                    ui.small(format!("📕 PDF v{}", version));
+                    ui.small(fill_in(i18n.preview_pdf_version(), &[version]));
                     ui.separator();
                     let prev_page = i18n.preview_prev_page();
                     let prev = ui.small_button("◀");
@@ -1036,7 +1037,10 @@ impl QuickLookPreview {
                         media_kind, container_info, *estimated_duration_secs, bitrate_kbps
                     ));
                     if *sample_rate_hz > 0 {
-                        ui.small(format!("· {} Hz ({} ch)", sample_rate_hz, channels));
+                        ui.small(fill_in(
+                            i18n.preview_media_rate(),
+                            &[sample_rate_hz, channels],
+                        ));
                     }
                 });
 
@@ -1138,7 +1142,7 @@ impl QuickLookPreview {
                 is_editing,
             } => {
                 ui.horizontal(|ui| {
-                    ui.small(format!("{} lines", line_count));
+                    ui.small(fill_in(i18n.preview_line_count(), &[line_count]));
                     ui.separator();
                     ui.label("🔍");
                     ui.add(
@@ -1199,10 +1203,9 @@ impl QuickLookPreview {
                 total_uncompressed,
                 total_compressed: _,
             } => {
-                ui.small(format!(
-                    "📦 {} items · {}",
-                    entries.len(),
-                    format_bytes(*total_uncompressed)
+                ui.small(fill_in(
+                    i18n.preview_archive_items(),
+                    &[&entries.len(), &format_bytes(*total_uncompressed)],
                 ));
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -1223,7 +1226,7 @@ impl QuickLookPreview {
                 hex_dump,
                 head_bytes,
             } => {
-                ui.small(format!("🗎 Hex ({} B)", head_bytes));
+                ui.small(fill_in(i18n.preview_hex_head(), &[head_bytes]));
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1330,7 +1333,7 @@ fn load_text_or_doc_preview(path: &Path) -> PreviewContent {
     }
 }
 
-fn load_pdf_preview(path: &Path) -> PreviewContent {
+fn load_pdf_preview(path: &Path, lang: Language) -> PreviewContent {
     let mut version = "1.x".to_string();
     let mut pages_text = Vec::new();
     let mut metadata = Vec::new();
@@ -1347,21 +1350,22 @@ fn load_pdf_preview(path: &Path) -> PreviewContent {
                 .unwrap_or_default()
                 .trim()
                 .to_string();
+            let text = I18n::new(lang);
             if extracted.is_empty() {
-                pages_text.push(format!(
-                    "[Page {} / {}]\n(Page contains vector graphics/streams or embedded fonts)",
-                    page_num, total_pages
+                pages_text.push(fill_in(
+                    text.preview_pdf_page_empty(),
+                    &[&page_num, &total_pages],
                 ));
             } else {
-                pages_text.push(format!(
-                    "[Page {} / {}]\n\n{}",
-                    page_num, total_pages, extracted
+                pages_text.push(fill_in(
+                    text.preview_pdf_page(),
+                    &[&page_num, &total_pages, &extracted],
                 ));
             }
         }
 
         if pages_text.is_empty() {
-            pages_text.push(extract_fallback_pdf_strings(path));
+            pages_text.push(extract_fallback_pdf_strings(path, lang));
         }
 
         return PreviewContent::PdfDocument {
@@ -1374,7 +1378,7 @@ fn load_pdf_preview(path: &Path) -> PreviewContent {
     }
 
     // Fallback raw PDF parser if lopdf encounters non-standard xref
-    let raw_text = extract_fallback_pdf_strings(path);
+    let raw_text = extract_fallback_pdf_strings(path, lang);
     metadata.push(("Parser".to_string(), "Raw Stream Extractor".to_string()));
     pages_text.push(raw_text);
     PreviewContent::PdfDocument {
@@ -1386,9 +1390,10 @@ fn load_pdf_preview(path: &Path) -> PreviewContent {
     }
 }
 
-fn extract_fallback_pdf_strings(path: &Path) -> String {
+fn extract_fallback_pdf_strings(path: &Path, lang: Language) -> String {
+    let text = I18n::new(lang);
     let Ok(bytes) = fs::read(path) else {
-        return "Unable to read PDF file.".to_string();
+        return text.preview_pdf_unreadable().to_string();
     };
     let lossy = String::from_utf8_lossy(&bytes);
     let mut lines = Vec::new();
@@ -1401,7 +1406,7 @@ fn extract_fallback_pdf_strings(path: &Path) -> String {
         }
     }
     if lines.is_empty() {
-        format!("PDF Document ({} bytes)", bytes.len())
+        fill_in(text.preview_pdf_document(), &[&bytes.len()])
     } else {
         lines.join("\n")
     }
@@ -1441,11 +1446,13 @@ fn load_media_preview(
     path: &Path,
     cat: FileCategory,
     file_size: u64,
+    lang: Language,
 ) -> (PreviewContent, Option<crate::wav_play::Transport>) {
+    let text = I18n::new(lang);
     let media_kind = if cat == FileCategory::Video {
-        "Video".to_string()
+        text.preview_media_video().to_string()
     } else {
-        "Audio".to_string()
+        text.preview_media_audio().to_string()
     };
     let ext = path
         .extension()
@@ -1466,7 +1473,7 @@ fn load_media_preview(
     let mut sample_rate_hz = 0u32;
     let mut channels = 0u16;
     let mut bitrate_kbps = 0u32;
-    let mut container_info = format!("{} Media Stream", ext);
+    let mut container_info = fill_in(text.preview_media_stream(), &[&ext]);
     let mut transport = None;
     let mut waveform_bars = vec![0.0; 64];
     // A bitrate guess is not a duration. Only a decoded WAV knows how long it is.
@@ -1485,9 +1492,9 @@ fn load_media_preview(
                 channels = pcm.channels;
                 estimated_duration_secs = pcm.duration().as_secs_f32();
                 container_info = if ext.eq_ignore_ascii_case("FLAC") {
-                    "FLAC".to_string()
+                    text.preview_media_flac().to_string()
                 } else {
-                    "MPEG Audio Layer III".to_string()
+                    text.preview_media_mpeg().to_string()
                 };
                 waveform_bars = sample_bars(&pcm.samples);
                 transport = Some(crate::wav_play::Transport::new(pcm));
@@ -1503,7 +1510,7 @@ fn load_media_preview(
             if byte_rate > 0 {
                 bitrate_kbps = byte_rate * 8 / 1000;
             }
-            container_info = "RIFF WAVE PCM Audio".to_string();
+            container_info = text.preview_media_wave().to_string();
             waveform_bars = sample_bars(&pcm.samples);
             transport = Some(crate::wav_play::Transport::new(pcm));
         }
@@ -1512,12 +1519,15 @@ fn load_media_preview(
         && &head[..4] == b"RIFF"
         && &head[8..12] == b"WAVE"
     {
-        container_info = "RIFF WAVE PCM Audio".to_string();
+        container_info = text.preview_media_wave().to_string();
     } else if head.len() >= 12 && &head[4..8] == b"ftyp" {
         let brand = String::from_utf8_lossy(&head[8..12]).trim().to_string();
-        container_info = format!("ISO BMFF / MP4 Container (brand: {})", brand);
+        container_info = fill_in(text.preview_media_mp4(), &[&brand]);
     } else if head.len() >= 3 && &head[0..3] == b"ID3" {
-        container_info = format!("MPEG Audio Layer III (ID3v2.{})", head.get(3).unwrap_or(&3));
+        container_info = fill_in(
+            text.preview_media_id3(),
+            &[&head.get(3).copied().unwrap_or(3)],
+        );
     }
 
     (
@@ -1850,8 +1860,12 @@ mod tests {
             other => panic!("video was not media: {other:?}"),
         }
         assert!(preview.wav.is_none());
-        let (_content, wav) =
-            super::load_media_preview(&wav_path, super::FileCategory::Audio, 32 * 1024 * 1024 + 1);
+        let (_content, wav) = super::load_media_preview(
+            &wav_path,
+            super::FileCategory::Audio,
+            32 * 1024 * 1024 + 1,
+            super::Language::Korean,
+        );
         assert!(wav.is_none(), "a wav over 32MiB was decoded");
 
         let until = Instant::now() + Duration::from_secs(2);

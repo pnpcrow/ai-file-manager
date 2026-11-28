@@ -3097,6 +3097,190 @@ impl I18n {
         ])
     }
 
+    pub fn preview_pdf_version(&self) -> &'static str {
+        self.pick([
+            "📕 PDF 버전 {}",
+            "📕 PDF v{}",
+            "📕 PDF バージョン {}",
+            "📕 PDF 版本 {}",
+            "📕 PDF versión {}",
+            "📕 PDF Version {}",
+        ])
+    }
+
+    pub fn preview_archive_items(&self) -> &'static str {
+        self.pick([
+            "📦 {}개 · {}",
+            "📦 {} items · {}",
+            "📦 {} 項目 · {}",
+            "📦 {} 项 · {}",
+            "📦 {} elementos · {}",
+            "📦 {} Einträge · {}",
+        ])
+    }
+
+    pub fn preview_hex_head(&self) -> &'static str {
+        self.pick([
+            "🗎 16진수 ({} B)",
+            "🗎 Hex ({} B)",
+            "🗎 16進数 ({} B)",
+            "🗎 十六进制 ({} B)",
+            "🗎 Hexadecimal ({} B)",
+            "🗎 Hexadezimal ({} B)",
+        ])
+    }
+
+    pub fn preview_line_count(&self) -> &'static str {
+        self.pick([
+            "{}줄",
+            "{} lines",
+            "{} 行",
+            "{}行",
+            "{} líneas",
+            "{} Zeilen",
+        ])
+    }
+
+    pub fn preview_media_rate(&self) -> &'static str {
+        self.pick([
+            "· {} Hz ({}채널)",
+            "· {} Hz ({} ch)",
+            "· {} Hz ({} チャンネル)",
+            "· {} Hz ({} 声道)",
+            "· {} Hz ({} canales)",
+            "· {} Hz ({} Kanäle)",
+        ])
+    }
+
+    pub fn preview_saved_name(&self) -> &'static str {
+        self.pick([
+            "저장됨",
+            "saved",
+            "保存済み",
+            "已保存",
+            "guardado",
+            "gespeichert",
+        ])
+    }
+
+    pub fn preview_media_video(&self) -> &'static str {
+        self.pick(["동영상", "Video", "動画", "视频", "Vídeo", "Video"])
+    }
+
+    pub fn preview_media_audio(&self) -> &'static str {
+        self.pick(["오디오", "Audio", "オーディオ", "音频", "Audio", "Audio"])
+    }
+
+    pub fn preview_media_stream(&self) -> &'static str {
+        self.pick([
+            "{} 미디어 스트림",
+            "{} Media Stream",
+            "{} メディアストリーム",
+            "{} 媒体流",
+            "{} flujo multimedia",
+            "{} Medienstream",
+        ])
+    }
+
+    pub fn preview_media_flac(&self) -> &'static str {
+        self.pick([
+            "FLAC 오디오",
+            "FLAC",
+            "FLAC オーディオ",
+            "FLAC 音频",
+            "Audio FLAC",
+            "FLAC-Audio",
+        ])
+    }
+
+    pub fn preview_media_mpeg(&self) -> &'static str {
+        self.pick([
+            "MPEG 오디오 레이어 III",
+            "MPEG Audio Layer III",
+            "MPEG オーディオレイヤー III",
+            "MPEG 音频层 III",
+            "Capa III de audio MPEG",
+            "MPEG-Audio-Layer III",
+        ])
+    }
+
+    pub fn preview_media_wave(&self) -> &'static str {
+        self.pick([
+            "RIFF WAVE PCM 오디오",
+            "RIFF WAVE PCM Audio",
+            "RIFF WAVE PCM オーディオ",
+            "RIFF WAVE PCM 音频",
+            "Audio PCM RIFF WAVE",
+            "RIFF-WAVE-PCM-Audio",
+        ])
+    }
+
+    pub fn preview_media_mp4(&self) -> &'static str {
+        self.pick([
+            "ISO BMFF / MP4 컨테이너 (브랜드: {})",
+            "ISO BMFF / MP4 Container (brand: {})",
+            "ISO BMFF / MP4 コンテナ (ブランド: {})",
+            "ISO BMFF / MP4 容器 (品牌: {})",
+            "Contenedor ISO BMFF / MP4 (marca: {})",
+            "ISO-BMFF-/MP4-Container (Marke: {})",
+        ])
+    }
+
+    pub fn preview_media_id3(&self) -> &'static str {
+        self.pick([
+            "MPEG 오디오 레이어 III (ID3v2.{})",
+            "MPEG Audio Layer III (ID3v2.{})",
+            "MPEG オーディオレイヤー III (ID3v2.{})",
+            "MPEG 音频层 III (ID3v2.{})",
+            "Capa III de audio MPEG (ID3v2.{})",
+            "MPEG-Audio-Layer III (ID3v2.{})",
+        ])
+    }
+
+    pub fn preview_pdf_page_empty(&self) -> &'static str {
+        self.pick([
+            "[페이지 {} / {}]\n(벡터 그래픽·스트림이거나 글꼴이 포함되어 있습니다)",
+            "[Page {} / {}]\n(Page contains vector graphics/streams or embedded fonts)",
+            "[ページ {} / {}]\n(ベクターグラフィック、ストリーム、または埋め込みフォントです)",
+            "[第 {} / {} 页]\n(此页是矢量图形、流或嵌入字体)",
+            "[Página {} / {}]\n(La página contiene gráficos vectoriales, flujos o fuentes incrustadas)",
+            "[Seite {} / {}]\n(Die Seite enthält Vektorgrafiken, Streams oder eingebettete Schriften)",
+        ])
+    }
+
+    pub fn preview_pdf_page(&self) -> &'static str {
+        self.pick([
+            "[페이지 {} / {}]\n\n{}",
+            "[Page {} / {}]\n\n{}",
+            "[ページ {} / {}]\n\n{}",
+            "[第 {} / {} 页]\n\n{}",
+            "[Página {} / {}]\n\n{}",
+            "[Seite {} / {}]\n\n{}",
+        ])
+    }
+
+    pub fn preview_pdf_unreadable(&self) -> &'static str {
+        self.pick([
+            "PDF 파일을 읽을 수 없습니다.",
+            "Unable to read PDF file.",
+            "PDF ファイルを読めません。",
+            "无法读取 PDF 文件。",
+            "No se puede leer el archivo PDF.",
+            "Die PDF-Datei kann nicht gelesen werden.",
+        ])
+    }
+
+    pub fn preview_pdf_document(&self) -> &'static str {
+        self.pick([
+            "PDF 문서 ({}바이트)",
+            "PDF Document ({} bytes)",
+            "PDF 文書 ({} バイト)",
+            "PDF 文档 ({} 字节)",
+            "Documento PDF ({} bytes)",
+            "PDF-Dokument ({} Bytes)",
+        ])
+    }
+
     pub fn zoom_in(&self) -> &'static str {
         self.pick([
             "줌 확대",
@@ -4249,6 +4433,24 @@ mod u2_tests {
             I18n::preview_no_page_text,
             I18n::preview_refused_link,
             I18n::preview_animated_webp,
+            I18n::preview_pdf_version,
+            I18n::preview_archive_items,
+            I18n::preview_hex_head,
+            I18n::preview_line_count,
+            I18n::preview_media_rate,
+            I18n::preview_saved_name,
+            I18n::preview_media_video,
+            I18n::preview_media_audio,
+            I18n::preview_media_stream,
+            I18n::preview_media_flac,
+            I18n::preview_media_mpeg,
+            I18n::preview_media_wave,
+            I18n::preview_media_mp4,
+            I18n::preview_media_id3,
+            I18n::preview_pdf_page_empty,
+            I18n::preview_pdf_page,
+            I18n::preview_pdf_unreadable,
+            I18n::preview_pdf_document,
             I18n::search_in_folder,
             I18n::status_items,
             I18n::status_selected,
