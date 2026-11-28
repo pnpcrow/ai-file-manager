@@ -631,11 +631,15 @@ pub const THUMB_SIDE: u32 = 640;
 
 /// Decodes `path` into a picture no larger than [`THUMB_SIDE`] on its longest side.
 pub fn decode_thumbnail(path: &Path) -> Result<egui::ColorImage, String> {
-    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if crate::nofollow::contains_link(path) {
+        return Err(format!("refused a link: {}", path.display()));
+    }
+    let len = crate::nofollow::file_len(path).map_err(|err| err.to_string())?;
     if len > THUMB_MAX_BYTES {
         return Err(format!("{len} bytes"));
     }
-    let image = image::open(path).map_err(|e| e.to_string())?;
+    let bytes = crate::nofollow::read(path).map_err(|err| err.to_string())?;
+    let image = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
     // `thumbnail` also enlarges small pictures; those stay as they are.
     let small = if image.width().max(image.height()) > THUMB_SIDE {
         image.thumbnail(THUMB_SIDE, THUMB_SIDE).to_rgba8()
@@ -650,9 +654,27 @@ pub fn decode_thumbnail(path: &Path) -> Result<egui::ColorImage, String> {
 }
 
 enum ThumbState {
-    Loading(std::sync::mpsc::Receiver<Result<egui::ColorImage, String>>),
-    Ready(egui::TextureHandle),
+    Loading(std::sync::mpsc::Receiver<Result<ThumbDecoded, String>>),
+    Ready {
+        texture: egui::TextureHandle,
+        frames: Vec<crate::picture_frames::Frame>,
+        shown: usize,
+        clock_ms: u32,
+    },
     Failed,
+}
+
+struct ThumbDecoded {
+    image: egui::ColorImage,
+    frames: Vec<crate::picture_frames::Frame>,
+}
+
+fn animation_frames(path: &Path, bytes: &[u8]) -> Vec<crate::picture_frames::Frame> {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    match crate::picture_frames::classify(bytes, ext) {
+        Ok(crate::picture_frames::Picture::Animation(frames)) => frames,
+        _ => Vec::new(),
+    }
 }
 
 /// The preview pane's picture of the selected file, decoded off the UI thread.
@@ -677,7 +699,14 @@ impl Thumbnails {
             let job = path.to_path_buf();
             let repaint = ctx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(decode_thumbnail(&job));
+                let decoded = decode_thumbnail(&job).map(|image| {
+                    let frames = crate::nofollow::read(&job)
+                        .ok()
+                        .map(|bytes| animation_frames(&job, &bytes))
+                        .unwrap_or_default();
+                    ThumbDecoded { image, frames }
+                });
+                let _ = tx.send(decoded);
                 repaint.request_repaint();
             });
             self.current = Some((path.to_path_buf(), ThumbState::Loading(rx)));
@@ -685,10 +714,18 @@ impl Thumbnails {
         let (_, state) = self.current.as_mut().expect("set above");
         if let ThumbState::Loading(rx) = state {
             match rx.try_recv() {
-                Ok(Ok(image)) => {
-                    let texture =
-                        ctx.load_texture("aifm-preview-thumb", image, egui::TextureOptions::LINEAR);
-                    *state = ThumbState::Ready(texture);
+                Ok(Ok(decoded)) => {
+                    let texture = ctx.load_texture(
+                        "aifm-preview-thumb",
+                        decoded.image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    *state = ThumbState::Ready {
+                        texture,
+                        frames: decoded.frames,
+                        shown: 0,
+                        clock_ms: 0,
+                    };
                 }
                 Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     *state = ThumbState::Failed
@@ -696,10 +733,46 @@ impl Thumbnails {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let ThumbState::Ready {
+            frames,
+            shown,
+            clock_ms,
+            texture,
+        } = state
+        {
+            if frames.len() >= 2 {
+                let dt = (ctx.input(|i| i.stable_dt) * 1000.0) as u32;
+                *clock_ms = clock_ms.saturating_add(dt.max(1));
+                let delays: Vec<u32> = frames.iter().map(|frame| frame.delay_ms).collect();
+                let index = crate::picture_frames::frame_at(&delays, *clock_ms);
+                if index != *shown {
+                    *shown = index;
+                    let frame = &frames[index];
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [frame.width as usize, frame.height as usize],
+                        &frame.rgba,
+                    );
+                    *texture = ctx.load_texture(
+                        format!("aifm-preview-thumb-{index}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                }
+                ctx.request_repaint();
+            }
+        }
         match state {
             ThumbState::Loading(_) => Thumb::Loading,
-            ThumbState::Ready(texture) => Thumb::Ready(texture),
+            ThumbState::Ready { texture, .. } => Thumb::Ready(texture),
             ThumbState::Failed => Thumb::Failed,
+        }
+    }
+
+    /// The animation frame on screen, once the picture has been decoded.
+    pub fn shown_frame(&self) -> Option<usize> {
+        match self.current.as_ref().map(|(_, state)| state) {
+            Some(ThumbState::Ready { shown, frames, .. }) if frames.len() >= 2 => Some(*shown),
+            _ => None,
         }
     }
 }
@@ -1043,6 +1116,48 @@ mod tests {
             .set_len(THUMB_MAX_BYTES + 1)
             .unwrap();
         assert!(decode_thumbnail(&huge).unwrap_err().contains("bytes"));
+    }
+
+    #[test]
+    fn a_gif_thumbnail_reaches_its_second_frame() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anim.gif");
+        std::fs::write(
+            &path,
+            crate::picture_frames::sample_gif(
+                [255, 0, 0, 255],
+                [0, 0, 255, 255],
+                std::time::Duration::from_millis(0),
+            ),
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut thumbs = Thumbnails::default();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while thumbs.shown_frame().is_none() {
+            assert!(until > std::time::Instant::now(), "the gif never decoded");
+            let _ = thumbs.get(&ctx, &path);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(thumbs.shown_frame(), Some(0));
+        for _ in 0..120 {
+            let _ = thumbs.get(&ctx, &path);
+        }
+        assert_eq!(thumbs.shown_frame(), Some(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_picture_is_not_decoded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([9, 9, 9, 255]))
+            .save(&real)
+            .unwrap();
+        let link = tmp.path().join("link.png");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = decode_thumbnail(&link).unwrap_err();
+        assert!(err.contains("link"), "{err}");
     }
 
     #[test]

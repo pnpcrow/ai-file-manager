@@ -12,6 +12,34 @@ use std::path::{Path, PathBuf};
 /// `CF_HDROP`. The shell clipboard format that carries a [`DROPFILES`](https://learn.microsoft.com/windows/win32/api/shlobj_core/ns-shlobj_core-dropfiles) list.
 pub const CF_HDROP: u32 = 15;
 
+/// One format `EnumFormatEtc` offers for a drag out. `DATADIR_GET` is 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DragOutFormat {
+    pub id: u16,
+    pub name: &'static str,
+}
+
+const DRAG_OUT_FORMATS: [DragOutFormat; 2] = [
+    DragOutFormat {
+        id: CF_HDROP as u16,
+        name: "CF_HDROP",
+    },
+    DragOutFormat {
+        id: 0,
+        name: PREFERRED_DROP_EFFECT,
+    },
+];
+
+/// Formats a drag offers when the direction is `DATADIR_GET` (1).
+/// `DATADIR_SET` (2) is not implemented.
+pub fn enumerate_drag_formats(direction: u32) -> Option<&'static [DragOutFormat]> {
+    if direction == 1 {
+        Some(&DRAG_OUT_FORMATS)
+    } else {
+        None
+    }
+}
+
 /// Clipboard format name the shell reads to tell a copy from a cut.
 pub const PREFERRED_DROP_EFFECT: &str = "Preferred DropEffect";
 
@@ -190,6 +218,8 @@ pub fn cut_clipboard_after(is_cut: bool, counts: TransferCounts) -> CutClipboard
 pub struct ClipboardFiles {
     pub paths: Vec<PathBuf>,
     pub op: ClipboardOp,
+    /// File URIs dropped because percent-decoding produced `.` or `..`.
+    pub rejected: usize,
 }
 
 /// Why the clipboard could not be read or written.
@@ -205,8 +235,7 @@ impl std::fmt::Display for ClipboardError {
 impl std::error::Error for ClipboardError {}
 
 impl ClipboardError {
-    #[cfg(windows)]
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 }
@@ -234,6 +263,7 @@ impl ClipboardBackend for MemoryClipboard {
         self.files = Some(ClipboardFiles {
             paths: paths.to_vec(),
             op,
+            rejected: 0,
         });
         Ok(())
     }
@@ -479,14 +509,19 @@ pub fn current_cut_paths() -> Vec<PathBuf> {
     }
 }
 
-/// `"windows"` on Windows, `"memory"` elsewhere. Tests check this so a
-/// Windows build does not silently keep the in-process list.
+/// `"windows"` on Windows. On Linux, `"wayland"` when `WAYLAND_DISPLAY` is
+/// set, `"x11"` when `DISPLAY` is set, and `"memory"` when neither is.
+/// macOS stays `"memory"`.
 pub fn production_backend_name() -> &'static str {
     #[cfg(windows)]
     {
         "windows"
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        crate::os_clipboard::backend_name()
+    }
+    #[cfg(target_os = "macos")]
     {
         "memory"
     }
@@ -513,7 +548,22 @@ fn with_production_backend<R>(f: impl FnOnce(&mut dyn ClipboardBackend) -> R) ->
         let mut backend = WindowsClipboard;
         f(&mut backend)
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        match crate::os_clipboard::backend_name() {
+            "memory" => {
+                static SLOT: std::sync::Mutex<MemoryClipboard> =
+                    std::sync::Mutex::new(MemoryClipboard { files: None });
+                let mut guard = SLOT.lock().unwrap_or_else(|err| err.into_inner());
+                f(&mut *guard)
+            }
+            _ => {
+                let _session = crate::os_clipboard::session_lock();
+                crate::os_clipboard::with_backend(f)
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
     {
         static SLOT: std::sync::Mutex<MemoryClipboard> =
             std::sync::Mutex::new(MemoryClipboard { files: None });
@@ -564,7 +614,11 @@ impl ClipboardBackend for WindowsClipboard {
         } else {
             ClipboardOp::Copy
         };
-        Ok(Some(ClipboardFiles { paths, op }))
+        Ok(Some(ClipboardFiles {
+            paths,
+            op,
+            rejected: 0,
+        }))
     }
 
     fn clear(&mut self) -> Result<(), ClipboardError> {
@@ -803,6 +857,12 @@ mod tests {
         assert_eq!(DROP_EFFECT_EXPLORER_COPY, 5);
         assert_eq!(CF_HDROP, 15);
         assert_eq!(PREFERRED_DROP_EFFECT, "Preferred DropEffect");
+        let offered = enumerate_drag_formats(1).unwrap();
+        assert_eq!(offered.len(), 2);
+        assert_eq!(offered[0].id, 15);
+        assert_eq!(offered[0].name, "CF_HDROP");
+        assert_eq!(offered[1].name, "Preferred DropEffect");
+        assert!(enumerate_drag_formats(2).is_none());
         assert_eq!(op_from_effect_bytes(&[1, 0, 0, 0]), Some(ClipboardOp::Copy));
         assert_eq!(op_from_effect_bytes(&[2, 0, 0, 0]), Some(ClipboardOp::Cut));
         // Explorer's copy is copy|link. The copy bit still means copy.
@@ -1037,10 +1097,18 @@ mod tests {
 
     #[test]
     fn production_uses_the_shell_clipboard_only_on_windows() {
-        assert_eq!(
-            production_backend_name(),
-            if cfg!(windows) { "windows" } else { "memory" }
-        );
+        let expected = if cfg!(windows) {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "memory"
+        } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            "wayland"
+        } else if std::env::var_os("DISPLAY").is_some() {
+            "x11"
+        } else {
+            "memory"
+        };
+        assert_eq!(production_backend_name(), expected);
     }
 
     #[test]

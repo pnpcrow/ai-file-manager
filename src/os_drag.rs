@@ -1,0 +1,522 @@
+//! Drag files out of the window.
+//!
+//! X11 uses the Xdnd messages a file manager already understands. Windows
+//! calls `DoDragDrop` and offers Copy, Move, and Link together, so Explorer
+//! picks from the keys. Wayland cannot see this process's `wl_surface` from
+//! a second client, so a drag that leaves the window stays inside the app.
+
+use crate::file_drag::Effect;
+use std::path::PathBuf;
+
+/// The Xdnd action atom for `effect`.
+pub fn action_name(effect: Effect) -> &'static str {
+    match effect {
+        Effect::Copy => "XdndActionCopy",
+        Effect::Move => "XdndActionMove",
+        Effect::Link => "XdndActionLink",
+    }
+}
+
+/// `XdndEnter` data. `types` are the first three target atoms, or 0.
+pub fn enter_data(source: u32, types: [u32; 3]) -> [u32; 5] {
+    let version = 5u32 << 24;
+    [source, version, types[0], types[1], types[2]]
+}
+
+/// `XdndPosition` data. Coordinates are root-window pixels.
+pub fn position_data(source: u32, x: i16, y: i16, time: u32, action: u32) -> [u32; 5] {
+    let point = ((x as u32) << 16) | (y as u16 as u32);
+    [source, 0, point, time, action]
+}
+
+/// `XdndDrop` data.
+pub fn drop_data(source: u32, time: u32) -> [u32; 5] {
+    [source, 0, time, 0, 0]
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+static OFFERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(all(unix, not(target_os = "macos")))]
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The first XdndAware window from the leaf toward the root.
+pub fn pick_xdnd_target(leaf_to_root: &[(u32, bool)]) -> Option<u32> {
+    leaf_to_root
+        .iter()
+        .find(|(_, aware)| *aware)
+        .map(|(id, _)| *id)
+}
+
+/// Start one X11 drag for `paths`. A second call while that drag is running
+/// does nothing. [`finish`] lets the next gesture start.
+pub fn offer(paths: Vec<PathBuf>, effect: Effect) {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if std::env::var_os("DISPLAY").is_none() || paths.is_empty() {
+            return;
+        }
+        if OFFERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+        std::thread::spawn(move || {
+            if let Err(err) = session(&paths, effect) {
+                eprintln!("ai-file-manager: x11 drag: {err}");
+            }
+            OFFERED.store(false, std::sync::atomic::Ordering::SeqCst);
+            STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+    #[cfg(windows)]
+    {
+        let _ = effect;
+        crate::ole_drag::start(&paths);
+    }
+    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+    {
+        let _ = (paths, effect);
+    }
+}
+
+pub fn finish() {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn session(paths: &[PathBuf], effect: Effect) -> Result<(), String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass};
+    let (conn, screen) =
+        x11rb::rust_connection::RustConnection::connect(None).map_err(|err| err.to_string())?;
+    let source = conn.generate_id().map_err(|err| err.to_string())?;
+    let root = conn.setup().roots[screen].root;
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        source,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        x11rb::COPY_FROM_PARENT,
+        &CreateWindowAux::new(),
+    )
+    .map_err(|err| err.to_string())?
+    .check()
+    .map_err(|err| err.to_string())?;
+    let atom = |name: &str| -> Result<u32, String> {
+        Ok(conn
+            .intern_atom(false, name.as_bytes())
+            .map_err(|err| err.to_string())?
+            .reply()
+            .map_err(|err| err.to_string())?
+            .atom)
+    };
+    let enter = atom("XdndEnter")?;
+    let position = atom("XdndPosition")?;
+    let drop = atom("XdndDrop")?;
+    let leave = atom("XdndLeave")?;
+    let aware = atom("XdndAware")?;
+    let selection = atom("XdndSelection")?;
+    let action = atom(action_name(effect))?;
+    let uri = atom("text/uri-list")?;
+    let gnome = atom("x-special/gnome-copied-files")?;
+    let targets = atom("TARGETS")?;
+    let types = [uri, gnome, 0];
+    let files = crate::file_clipboard::ClipboardFiles {
+        paths: paths.to_vec(),
+        op: if effect == Effect::Move {
+            crate::file_clipboard::ClipboardOp::Cut
+        } else {
+            crate::file_clipboard::ClipboardOp::Copy
+        },
+        rejected: 0,
+    };
+    conn.set_selection_owner(source, selection, x11rb::CURRENT_TIME)
+        .map_err(|err| err.to_string())?;
+    let mut current: Option<u32> = None;
+    for _ in 0..200 {
+        let pointer = conn
+            .query_pointer(root)
+            .map_err(|err| err.to_string())?
+            .reply()
+            .map_err(|err| err.to_string())?;
+        let button_down = pointer
+            .mask
+            .contains(x11rb::protocol::xproto::KeyButMask::BUTTON1);
+        if STOP.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(target) = current.take() {
+                send_client(&conn, target, leave, [source, 0, 0, 0, 0])?;
+            }
+            break;
+        }
+        if !button_down {
+            if let Some(target) = current.take() {
+                send_client(&conn, target, drop, drop_data(source, 0))?;
+            }
+            break;
+        }
+        let target = window_at(&conn, root, pointer.root_x, pointer.root_y, aware)?;
+        if target != current {
+            if let Some(old) = current.take() {
+                send_client(&conn, old, leave, [source, 0, 0, 0, 0])?;
+            }
+            if let Some(target) = target {
+                if target != source {
+                    send_client(&conn, target, enter, enter_data(source, types))?;
+                    current = Some(target);
+                }
+            }
+        }
+        if let Some(target) = current {
+            send_client(
+                &conn,
+                target,
+                position,
+                position_data(source, pointer.root_x, pointer.root_y, 0, action),
+            )?;
+        }
+        answer_selection(&conn, &files, targets, gnome, uri)?;
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let _ = conn;
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn window_at(
+    conn: &x11rb::rust_connection::RustConnection,
+    root: u32,
+    x: i16,
+    y: i16,
+    aware: u32,
+) -> Result<Option<u32>, String> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    let mut window = root;
+    let mut child = conn
+        .translate_coordinates(root, root, x, y)
+        .map_err(|err| err.to_string())?
+        .reply()
+        .map_err(|err| err.to_string())?
+        .child;
+    while child != 0 {
+        window = child;
+        let next = conn
+            .translate_coordinates(root, window, x, y)
+            .map_err(|err| err.to_string())?
+            .reply()
+            .map_err(|err| err.to_string())?;
+        if next.child == 0 || next.child == window {
+            break;
+        }
+        child = next.child;
+    }
+    if window == root {
+        return Ok(None);
+    }
+    let leaf = window;
+    let mut chain = Vec::new();
+    let mut cursor = leaf;
+    while cursor != 0 && cursor != root {
+        chain.push((cursor, property_present(conn, cursor, aware)?));
+        let parent = conn
+            .query_tree(cursor)
+            .map_err(|err| err.to_string())?
+            .reply()
+            .map_err(|err| err.to_string())?
+            .parent;
+        if parent == cursor {
+            break;
+        }
+        cursor = parent;
+    }
+    Ok(pick_xdnd_target(&chain))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn property_present(
+    conn: &x11rb::rust_connection::RustConnection,
+    window: u32,
+    aware: u32,
+) -> Result<bool, String> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    let reply = conn
+        .get_property(
+            false,
+            window,
+            aware,
+            x11rb::protocol::xproto::AtomEnum::ANY,
+            0,
+            4,
+        )
+        .map_err(|err| err.to_string())?
+        .reply()
+        .map_err(|err| err.to_string())?;
+    Ok(reply.value_len != 0)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn answer_selection(
+    conn: &x11rb::rust_connection::RustConnection,
+    files: &crate::file_clipboard::ClipboardFiles,
+    targets: u32,
+    gnome: u32,
+    uri: u32,
+) -> Result<(), String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, PropMode, SelectionNotifyEvent};
+    use x11rb::protocol::Event;
+    use x11rb::wrapper::ConnectionExt as _;
+    while let Some(event) = conn.poll_for_event().map_err(|err| err.to_string())? {
+        let Event::SelectionRequest(request) = event else {
+            continue;
+        };
+        let property = if request.property == 0 {
+            request.target
+        } else {
+            request.property
+        };
+        let mut offered = false;
+        if request.target == targets {
+            let atoms = [targets, gnome, uri];
+            let mut bytes = Vec::new();
+            for atom in atoms {
+                bytes.extend_from_slice(&atom.to_ne_bytes());
+            }
+            conn.change_property(
+                PropMode::REPLACE,
+                request.requestor,
+                property,
+                x11rb::protocol::xproto::AtomEnum::ATOM,
+                32,
+                3,
+                &bytes,
+            )
+            .map_err(|err| err.to_string())?;
+            offered = true;
+        } else if let Some(name) = selection_name(request.target, gnome, uri) {
+            if let Some(payload) = crate::os_clipboard::answer_target(name, files) {
+                conn.change_property8(
+                    PropMode::REPLACE,
+                    request.requestor,
+                    property,
+                    request.target,
+                    &payload,
+                )
+                .map_err(|err| err.to_string())?;
+                offered = true;
+            }
+        }
+        let notify = SelectionNotifyEvent {
+            response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: request.time,
+            requestor: request.requestor,
+            selection: request.selection,
+            target: request.target,
+            property: if offered { property } else { 0 },
+        };
+        conn.send_event(
+            false,
+            request.requestor,
+            x11rb::protocol::xproto::EventMask::NO_EVENT,
+            notify,
+        )
+        .map_err(|err| err.to_string())?;
+        conn.flush().map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn selection_name(atom: u32, gnome: u32, uri: u32) -> Option<&'static str> {
+    if atom == gnome {
+        Some("x-special/gnome-copied-files")
+    } else if atom == uri {
+        Some("text/uri-list")
+    } else {
+        None
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn send_client(
+    conn: &x11rb::rust_connection::RustConnection,
+    window: u32,
+    kind: u32,
+    data: [u32; 5],
+) -> Result<(), String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt};
+    let event = ClientMessageEvent::new(32, window, kind, data);
+    conn.send_event(
+        false,
+        window,
+        x11rb::protocol::xproto::EventMask::NO_EVENT,
+        event,
+    )
+    .map_err(|err| err.to_string())?;
+    conn.flush().map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+/// Send `XdndPosition` to `window` and return the action atom it carries.
+/// The test builds its own window and reads the message back.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn send_position_for_test(window: u32, effect: Effect) -> Result<u32, String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+    let (conn, _) =
+        x11rb::rust_connection::RustConnection::connect(None).map_err(|err| err.to_string())?;
+    let source = conn.generate_id().map_err(|err| err.to_string())?;
+    let atom = |name: &str| -> Result<u32, String> {
+        Ok(conn
+            .intern_atom(false, name.as_bytes())
+            .map_err(|err| err.to_string())?
+            .reply()
+            .map_err(|err| err.to_string())?
+            .atom)
+    };
+    let position = atom("XdndPosition")?;
+    let action = atom(action_name(effect))?;
+    let event = x11rb::protocol::xproto::ClientMessageEvent::new(
+        32,
+        window,
+        position,
+        position_data(source, 1, 2, 0, action),
+    );
+    // Closing this connection right after a flush drops the send on Xvfb:
+    // the position never arrives, and waiting on the receiver cannot
+    // bring it back. The round trip returns only after the server has
+    // delivered the event.
+    conn.send_event(
+        false,
+        window,
+        x11rb::protocol::xproto::EventMask::NO_EVENT,
+        event,
+    )
+    .map_err(|err| err.to_string())?
+    .check()
+    .map_err(|err| err.to_string())?;
+    Ok(action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unaware_leaf_uses_the_aware_ancestor() {
+        assert_eq!(
+            pick_xdnd_target(&[(9, false), (4, true), (1, true)]),
+            Some(4)
+        );
+        assert_eq!(pick_xdnd_target(&[(9, true), (4, true)]), Some(9));
+        assert_eq!(pick_xdnd_target(&[(9, false), (4, false)]), None);
+    }
+
+    #[test]
+    fn the_action_names_match_explorer() {
+        assert_eq!(action_name(Effect::Copy), "XdndActionCopy");
+        assert_eq!(action_name(Effect::Move), "XdndActionMove");
+        assert_eq!(action_name(Effect::Link), "XdndActionLink");
+        let data = position_data(7, 3, 4, 9, 11);
+        assert_eq!(data[0], 7);
+        assert_eq!(data[2], (3u32 << 16) | 4);
+        assert_eq!(data[4], 11);
+        assert_eq!(drop_data(7, 9)[2], 9);
+        assert_eq!(enter_data(7, [1, 2, 3])[0], 7);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn an_xdnd_enter_reaches_another_window() {
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        use std::os::unix::io::AsRawFd;
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            AtomEnum, ConnectionExt, CreateWindowAux, EventMask, PropMode, WindowClass,
+        };
+        use x11rb::protocol::Event;
+        use x11rb::wrapper::ConnectionExt as _;
+        let Ok((conn, screen)) = x11rb::rust_connection::RustConnection::connect(None) else {
+            return;
+        };
+        let window = conn.generate_id().unwrap();
+        let root = conn.setup().roots[screen].root;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open("/tmp/aifm-xdnd-test.lock")
+            .unwrap();
+        let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+        assert_eq!(rc, 0, "the xdnd test lock failed");
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.map_window(window).unwrap().check().unwrap();
+        let aware = conn
+            .intern_atom(false, b"XdndAware")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        conn.change_property32(PropMode::REPLACE, window, aware, AtomEnum::ATOM, &[5])
+            .unwrap()
+            .check()
+            .unwrap();
+        let stored = conn
+            .get_property(false, window, aware, AtomEnum::ANY, 0, 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert!(stored.value_len > 0, "XdndAware was not stored");
+        // MapNotify is the server's proof that the event mask from
+        // create_window is in effect. Send only after it arrives.
+        let ready = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if std::time::Instant::now() >= ready {
+                panic!("the window was not mapped");
+            }
+            match conn.poll_for_event().unwrap() {
+                Some(Event::MapNotify(ev)) if ev.window == window => break,
+                Some(_) => continue,
+                None => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+        let action = send_position_for_test(window, Effect::Copy).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Some(Event::ClientMessage(message)) = conn.poll_for_event().unwrap() {
+                if message.format != 32 {
+                    continue;
+                }
+                let data = message.data.as_data32();
+                if data[4] != action {
+                    continue;
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("XdndPosition was not delivered");
+    }
+}

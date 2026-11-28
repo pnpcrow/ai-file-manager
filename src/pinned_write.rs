@@ -800,7 +800,7 @@ fn open_child_dir(parent: &File, name: &std::ffi::OsStr) -> Result<File, Fail> {
 }
 
 #[cfg(windows)]
-fn nt_open_relative(
+pub(crate) fn nt_open_relative(
     parent: &File,
     name: &std::ffi::OsStr,
     access: u32,

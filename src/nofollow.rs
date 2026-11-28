@@ -1,0 +1,861 @@
+//! Open and create files without following a symlink or a reparse point.
+//!
+//! `symlink_metadata` on a full path still walks through a link that replaced
+//! an ancestor. This module opens one component at a time and stops when that
+//! component is a link. `.` is skipped. `..` is opened in order, the way the
+//! kernel walks, so `link/../file` is not rewritten to the link's sibling
+//! before the link is seen.
+
+use std::fs::File;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+/// A path could not be opened without following a link.
+#[derive(Debug)]
+pub enum OpenError {
+    /// Some component is a symlink or another reparse point.
+    Link(PathBuf),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Link(path) => write!(f, "refused a link: {}", path.display()),
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+impl From<io::Error> for OpenError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Drop `.` and keep `..`. Folding `..` first would look at a different file
+/// than the kernel when an earlier component is a link.
+pub fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `IsReparseTagNameSurrogate`. A symlink and a mount-point (junction) set
+/// this bit. A cloud placeholder, which does not redirect the name, does not.
+pub fn reparse_tag_is_name_surrogate(tag: u32) -> bool {
+    tag & 0x2000_0000 != 0
+}
+
+/// True when any existing component of `path` is a link, or when the walk
+/// cannot be sure (permission denied on an ancestor). A missing final name
+/// is not a link.
+pub fn contains_link(path: &Path) -> bool {
+    matches!(probe(path), Probe::Link | Probe::Io(_))
+}
+
+/// Refuse a write that would replace a file through a link, and say so on stderr.
+pub fn refuse_link_overwrite(path: &Path) -> bool {
+    if contains_link(path) {
+        eprintln!(
+            "ai-file-manager: refused overwrite through a link: {}",
+            path.display()
+        );
+        true
+    } else {
+        false
+    }
+}
+
+/// Byte length of the final component, without following a link to get it.
+pub fn file_len(path: &Path) -> Result<u64, OpenError> {
+    match probe(path) {
+        Probe::File { len } | Probe::Dir { len } => Ok(len),
+        Probe::Link => Err(OpenError::Link(lexical(path))),
+        Probe::Missing => Err(OpenError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "not found",
+        ))),
+        Probe::Io(err) => Err(OpenError::Io(err)),
+    }
+}
+
+/// Read the whole file. A symlink, including one used as an ancestor, is an error.
+pub fn read(path: &Path) -> Result<Vec<u8>, OpenError> {
+    let mut file = open_read(path)?;
+    let mut buf = Vec::new();
+    io::Read::read_to_end(&mut file, &mut buf)?;
+    Ok(buf)
+}
+
+/// Open the final component for reading. Does not follow a link.
+pub fn open_read(path: &Path) -> Result<File, OpenError> {
+    open_kind(path, OpenKind::Read)
+}
+
+/// Create a new file. Fails if the name exists or any component is a link.
+pub fn create_new(path: &Path) -> Result<File, OpenError> {
+    open_kind(path, OpenKind::Create)
+}
+
+/// Device id of the final component (Unix `st_dev`), or the Windows volume key
+/// as a number when the path names a drive. `None` when the path is a link or
+/// cannot be stated without following one.
+pub fn device_id(path: &Path) -> Option<u64> {
+    device_of(path)
+}
+
+enum OpenKind {
+    Read,
+    Create,
+}
+
+enum Probe {
+    Missing,
+    Link,
+    File { len: u64 },
+    Dir { len: u64 },
+    Io(io::Error),
+}
+
+fn probe(path: &Path) -> Probe {
+    match describe(path) {
+        Ok(probe) => probe,
+        Err(OpenError::Link(_)) => Probe::Link,
+        Err(OpenError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Probe::Missing,
+        Err(OpenError::Io(err)) => Probe::Io(err),
+    }
+}
+
+#[cfg(unix)]
+fn describe(path: &Path) -> Result<Probe, OpenError> {
+    unix_describe(path)
+}
+
+#[cfg(unix)]
+fn open_kind(path: &Path, kind: OpenKind) -> Result<File, OpenError> {
+    unix_open(path, kind)
+}
+
+#[cfg(unix)]
+fn device_of(path: &Path) -> Option<u64> {
+    unix_device(path)
+}
+
+#[cfg(unix)]
+fn unix_describe(path: &Path) -> Result<Probe, OpenError> {
+    let walked = unix_walk(path, WalkEnd::Stat)?;
+    Ok(walked.probe)
+}
+
+#[cfg(unix)]
+fn unix_open(path: &Path, kind: OpenKind) -> Result<File, OpenError> {
+    let end = match kind {
+        OpenKind::Read => WalkEnd::Read,
+        OpenKind::Create => WalkEnd::Create,
+    };
+    let walked = unix_walk(path, end)?;
+    walked.file.ok_or_else(|| {
+        OpenError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the path has no file",
+        ))
+    })
+}
+
+#[cfg(unix)]
+fn unix_device(path: &Path) -> Option<u64> {
+    unix_walk(path, WalkEnd::Stat).ok()?.device
+}
+
+#[cfg(unix)]
+enum WalkEnd {
+    Stat,
+    Read,
+    Create,
+}
+
+#[cfg(unix)]
+struct Walked {
+    probe: Probe,
+    file: Option<File>,
+    device: Option<u64>,
+}
+
+#[cfg(unix)]
+fn unix_walk(path: &Path, end: WalkEnd) -> Result<Walked, OpenError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let lexical = lexical(path);
+    let mut names = Vec::new();
+    let mut absolute = false;
+    for component in lexical.components() {
+        match component {
+            Component::RootDir => absolute = true,
+            Component::Normal(name) => names.push(name.to_os_string()),
+            Component::ParentDir => names.push(std::ffi::OsString::from("..")),
+            Component::Prefix(_) | Component::CurDir => {}
+        }
+    }
+    let start = if absolute { "/" } else { "." };
+    let start_name = CString::new(start).map_err(|_| {
+        OpenError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains a NUL",
+        ))
+    })?;
+    // SAFETY: `start_name` is NUL-terminated. `/` and `.` are directories.
+    // The fd is owned by `File`.
+    let root_fd = unsafe {
+        libc::open(
+            start_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(OpenError::Io(io::Error::last_os_error()));
+    }
+    let mut dir = unsafe { File::from_raw_fd(root_fd) };
+    if names.is_empty() {
+        return Ok(Walked {
+            probe: Probe::Dir { len: 0 },
+            file: None,
+            device: fstat_dev(dir.as_raw_fd()),
+        });
+    }
+    let last = names.len() - 1;
+    for (index, name) in names.iter().enumerate() {
+        let c_name = CString::new(name.as_bytes()).map_err(|_| {
+            OpenError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains a NUL",
+            ))
+        })?;
+        let info = fstatat(dir.as_raw_fd(), &c_name)?;
+        let is_last = index == last;
+        if !is_last {
+            if info.is_none() {
+                return Err(OpenError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "not found",
+                )));
+            }
+            let info = info.unwrap();
+            if is_link_mode(info.st_mode) {
+                return Err(OpenError::Link(lexical.clone()));
+            }
+            if !is_dir_mode(info.st_mode) {
+                return Err(OpenError::Io(io::Error::other("not a directory")));
+            }
+            dir = openat(
+                dir.as_raw_fd(),
+                &c_name,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0,
+            )?;
+            continue;
+        }
+        match end {
+            WalkEnd::Stat | WalkEnd::Read => {
+                let Some(info) = info else {
+                    if matches!(end, WalkEnd::Stat) {
+                        return Ok(Walked {
+                            probe: Probe::Missing,
+                            file: None,
+                            device: None,
+                        });
+                    }
+                    return Err(OpenError::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "not found",
+                    )));
+                };
+                if is_link_mode(info.st_mode) {
+                    return Err(OpenError::Link(lexical));
+                }
+                let flags = if is_dir_mode(info.st_mode) {
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+                } else {
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+                };
+                let file = openat(dir.as_raw_fd(), &c_name, flags, 0)?;
+                let stated = fstat_buf(file.as_raw_fd())?;
+                let len = stated.st_size.max(0) as u64;
+                let probe = if is_dir_mode(stated.st_mode) {
+                    Probe::Dir { len }
+                } else {
+                    Probe::File { len }
+                };
+                return Ok(Walked {
+                    probe,
+                    file: if matches!(end, WalkEnd::Read) {
+                        Some(file)
+                    } else {
+                        None
+                    },
+                    device: Some(dev_id(stated.st_dev)),
+                });
+            }
+            WalkEnd::Create => {
+                if info.is_some_and(|info| is_link_mode(info.st_mode)) {
+                    return Err(OpenError::Link(lexical));
+                }
+                if info.is_some() {
+                    return Err(OpenError::Io(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "the name exists",
+                    )));
+                }
+                let file = openat(
+                    dir.as_raw_fd(),
+                    &c_name,
+                    libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_WRONLY
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o644,
+                )?;
+                return Ok(Walked {
+                    probe: Probe::File { len: 0 },
+                    file: Some(file),
+                    device: None,
+                });
+            }
+        }
+    }
+    Err(OpenError::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        "empty path",
+    )))
+}
+
+#[cfg(unix)]
+fn is_link_mode(mode: libc::mode_t) -> bool {
+    mode & libc::S_IFMT == libc::S_IFLNK
+}
+
+#[cfg(unix)]
+fn is_dir_mode(mode: libc::mode_t) -> bool {
+    mode & libc::S_IFMT == libc::S_IFDIR
+}
+
+#[cfg(unix)]
+fn fstatat(dir: libc::c_int, name: &std::ffi::CStr) -> Result<Option<libc::stat>, OpenError> {
+    let mut info = unsafe { std::mem::zeroed() };
+    // SAFETY: `name` is one component of `dir`. `AT_SYMLINK_NOFOLLOW` stats the
+    // name itself. A link is `S_IFLNK`, not an error.
+    let rc = unsafe { libc::fstatat(dir, name.as_ptr(), &mut info, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc == 0 {
+        return Ok(Some(info));
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::NotFound {
+        return Ok(None);
+    }
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return Err(OpenError::Link(PathBuf::new()));
+    }
+    Err(OpenError::Io(err))
+}
+
+#[cfg(unix)]
+fn dev_id(dev: libc::dev_t) -> u64 {
+    // `dev_t` is `u64` on this host and a narrower integer on others.
+    #[allow(clippy::unnecessary_cast)]
+    {
+        dev as u64
+    }
+}
+
+#[cfg(unix)]
+fn fstat_dev(fd: libc::c_int) -> Option<u64> {
+    fstat_buf(fd).ok().map(|info| dev_id(info.st_dev))
+}
+
+#[cfg(unix)]
+fn fstat_buf(fd: libc::c_int) -> Result<libc::stat, OpenError> {
+    let mut info = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is open and was not followed from a symlink. The stat
+    // buffer is writable. The size and device come from this fd, not from a
+    // `fstatat` on the parent.
+    let rc = unsafe { libc::fstat(fd, &mut info) };
+    if rc == 0 {
+        Ok(info)
+    } else {
+        Err(OpenError::Io(io::Error::last_os_error()))
+    }
+}
+
+#[cfg(unix)]
+fn openat(
+    dir: libc::c_int,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    mode: libc::c_int,
+) -> Result<File, OpenError> {
+    use std::os::unix::io::FromRawFd;
+    // SAFETY: `dir` is open and `name` is one component. `O_NOFOLLOW` refuses a
+    // symlink at this name. The new fd is owned by `File`.
+    let fd = unsafe { libc::openat(dir, name.as_ptr(), flags, mode) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
+            return Err(OpenError::Link(PathBuf::new()));
+        }
+        return Err(OpenError::Io(err));
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(windows)]
+fn describe(path: &Path) -> Result<Probe, OpenError> {
+    windows_probe(path)
+}
+
+#[cfg(windows)]
+fn open_kind(path: &Path, kind: OpenKind) -> Result<File, OpenError> {
+    match kind {
+        OpenKind::Read => windows_open(path, false),
+        OpenKind::Create => windows_open(path, true),
+    }
+}
+
+#[cfg(windows)]
+fn device_of(path: &Path) -> Option<u64> {
+    windows_volume_key(path)
+}
+
+#[cfg(windows)]
+fn windows_volume_key(path: &Path) -> Option<u64> {
+    let text = path.to_string_lossy();
+    let text = text
+        .strip_prefix(r"\\?\")
+        .unwrap_or(text.as_ref())
+        .to_string();
+    if let Some(rest) = text.strip_prefix(r"\\") {
+        let mut parts = rest.split('\\').filter(|part| !part.is_empty());
+        let server = parts.next()?;
+        let share = parts.next()?;
+        return Some(hash_key(&format!(r"\\{server}\{share}")));
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        return Some(hash_key(&text[..2].to_ascii_uppercase()));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn hash_key(text: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[cfg(windows)]
+fn windows_probe(path: &Path) -> Result<Probe, OpenError> {
+    match windows_walk(path, false) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            let len = meta.len();
+            if meta.is_dir() {
+                Ok(Probe::Dir { len })
+            } else {
+                Ok(Probe::File { len })
+            }
+        }
+        Err(OpenError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(Probe::Missing),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(windows)]
+fn windows_open(path: &Path, create: bool) -> Result<File, OpenError> {
+    windows_walk(path, create)
+}
+
+/// Open `path` one component at a time from the parent handle. The final name
+/// is not opened again by its absolute path, so a link swapped in after the
+/// ancestor check is not followed.
+#[cfg(windows)]
+fn windows_walk(path: &Path, create: bool) -> Result<File, OpenError> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+
+    let path = lexical(path);
+    let (root, names) = windows_root(&path);
+    let mut current = open_root(&root)?;
+    if names.is_empty() {
+        return Ok(unsafe { File::from_raw_handle(current as _) });
+    }
+    for (index, name) in names.iter().enumerate() {
+        let last = index + 1 == names.len();
+        let child = match nt_open_child(current, name, last && create) {
+            Ok(child) => child,
+            Err(err) => {
+                unsafe {
+                    CloseHandle(current);
+                }
+                return Err(err);
+            }
+        };
+        unsafe {
+            CloseHandle(current);
+        }
+        current = child;
+    }
+    Ok(unsafe { File::from_raw_handle(current as _) })
+}
+
+#[cfg(windows)]
+fn windows_root(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
+    let mut root = PathBuf::new();
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => root.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => names.push(std::ffi::OsString::from("..")),
+            Component::Normal(name) => names.push(name.to_os_string()),
+        }
+    }
+    if root.as_os_str().is_empty() {
+        root.push(".");
+    }
+    (root, names)
+}
+
+#[cfg(windows)]
+fn open_root(path: &Path) -> Result<windows_sys::Win32::Foundation::HANDLE, OpenError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    // SAFETY: `wide` is the drive or `.`, NUL-terminated. The reparse flag
+    // reports a link at this exact path. Children are opened from the handle.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(OpenError::Io(io::Error::last_os_error()));
+    }
+    keep_or_refuse(handle, path)
+}
+
+/// NT `FILE_CREATE`. Win32 [`CREATE_NEW`](windows_sys::Win32::Storage::FileSystem::CREATE_NEW)
+/// is 1 and would reopen the absolute path; a child is created on the parent handle instead.
+#[cfg(windows)]
+const FILE_CREATE: u32 = 2;
+#[cfg(windows)]
+const FILE_OPEN: u32 = 1;
+#[cfg(windows)]
+const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+
+#[cfg(windows)]
+fn nt_open_child(
+    parent: windows_sys::Win32::Foundation::HANDLE,
+    name: &std::ffi::OsStr,
+    create: bool,
+) -> Result<windows_sys::Win32::Foundation::HANDLE, OpenError> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    let handle = nt_create(parent, name, create, true)?;
+    match reparse_kind(handle)? {
+        ReparseKind::Surrogate => {
+            unsafe {
+                CloseHandle(handle);
+            }
+            Err(OpenError::Link(PathBuf::from(name)))
+        }
+        ReparseKind::Other => {
+            // A cloud placeholder does not redirect the name. Open it again
+            // without the reparse flag so a read sees the file bytes.
+            unsafe {
+                CloseHandle(handle);
+            }
+            nt_create(parent, name, create, false)
+        }
+        ReparseKind::None => Ok(handle),
+    }
+}
+
+#[cfg(windows)]
+enum ReparseKind {
+    None,
+    Surrogate,
+    Other,
+}
+
+#[cfg(windows)]
+fn reparse_kind(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<ReparseKind, OpenError> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO,
+    };
+    let mut info = FILE_ATTRIBUTE_TAG_INFO {
+        FileAttributes: 0,
+        ReparseTag: 0,
+    };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            &mut info as *mut FILE_ATTRIBUTE_TAG_INFO as *mut _,
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(OpenError::Io(io::Error::last_os_error()));
+    }
+    if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(ReparseKind::None);
+    }
+    if reparse_tag_is_name_surrogate(info.ReparseTag) {
+        Ok(ReparseKind::Surrogate)
+    } else {
+        Ok(ReparseKind::Other)
+    }
+}
+
+#[cfg(windows)]
+fn keep_or_refuse(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    name: &Path,
+) -> Result<windows_sys::Win32::Foundation::HANDLE, OpenError> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    match reparse_kind(handle) {
+        Ok(ReparseKind::Surrogate) => {
+            unsafe {
+                CloseHandle(handle);
+            }
+            Err(OpenError::Link(name.to_path_buf()))
+        }
+        Ok(_) => Ok(handle),
+        Err(err) => {
+            unsafe {
+                CloseHandle(handle);
+            }
+            Err(err)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn nt_create(
+    parent: windows_sys::Win32::Foundation::HANDLE,
+    name: &std::ffi::OsStr,
+    create: bool,
+    reparse: bool,
+) -> Result<windows_sys::Win32::Foundation::HANDLE, OpenError> {
+    use std::mem::ManuallyDrop;
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    // The parent handle stays open. `File` would close it on drop.
+    let parent_file = ManuallyDrop::new(unsafe { File::from_raw_handle(parent as _) });
+    let access = if create { GENERIC_WRITE } else { GENERIC_READ };
+    // NT `FILE_CREATE` is 2. Win32 `CREATE_NEW` is 1 and is not passed to
+    // `CreateFileW` on the absolute path.
+    let disposition = if create { FILE_CREATE } else { FILE_OPEN };
+    let mut options = FILE_SYNCHRONOUS_IO_NONALERT | 0x4000; // backup intent, so a directory opens
+    if reparse {
+        options |= FILE_OPEN_REPARSE_POINT_NT;
+    }
+    let file = crate::pinned_write::nt_open_relative(
+        &parent_file,
+        name,
+        access,
+        disposition,
+        0x80,
+        options,
+    )
+    .map_err(nt_io)?;
+    Ok(file.into_raw_handle() as _)
+}
+
+#[cfg(windows)]
+fn nt_io(err: io::Error) -> OpenError {
+    const NOT_FOUND: i32 = 0xC000_0034u32 as i32;
+    const PATH_NOT_FOUND: i32 = 0xC000_003Au32 as i32;
+    const COLLISION: i32 = 0xC000_0035u32 as i32;
+    match err.raw_os_error() {
+        Some(NOT_FOUND | PATH_NOT_FOUND) => {
+            OpenError::Io(io::Error::new(io::ErrorKind::NotFound, "not found"))
+        }
+        Some(COLLISION) => OpenError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the name exists",
+        )),
+        _ => OpenError::Io(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::io::Write;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn lexical_keeps_parent_dir_so_a_link_is_not_folded_away() {
+        let path = lexical(Path::new("/tmp/a/../b/./c"));
+        assert_eq!(path, PathBuf::from("/tmp/a/../b/c"));
+    }
+
+    #[test]
+    fn a_name_surrogate_reparse_tag_is_a_link_and_a_cloud_tag_is_not() {
+        assert!(reparse_tag_is_name_surrogate(0xA000_000C)); // IO_REPARSE_TAG_SYMLINK
+        assert!(reparse_tag_is_name_surrogate(0xA000_0003)); // IO_REPARSE_TAG_MOUNT_POINT
+        assert!(!reparse_tag_is_name_surrogate(0x9000_001A)); // IO_REPARSE_TAG_CLOUD
+        assert!(!reparse_tag_is_name_surrogate(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_not_read_and_not_written_through() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let secret = real.join("secret.txt");
+        std::fs::write(&secret, b"secret").unwrap();
+        let link = tmp.path().join("link");
+        symlink(&real, &link).unwrap();
+        let file_link = tmp.path().join("file-link");
+        symlink(&secret, &file_link).unwrap();
+
+        assert!(contains_link(&link));
+        assert!(contains_link(&file_link));
+        assert!(contains_link(&link.join("secret.txt")));
+        assert!(matches!(read(&file_link), Err(OpenError::Link(_))));
+        assert!(matches!(
+            read(&link.join("secret.txt")),
+            Err(OpenError::Link(_))
+        ));
+        let dest = link.join("out.txt");
+        assert!(refuse_link_overwrite(&dest));
+        assert!(matches!(create_new(&dest), Err(OpenError::Link(_))));
+        assert!(!secret_was_replaced(&real));
+        assert!(!real.join("out.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_file_is_read_and_a_new_file_is_created_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("note.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        assert_eq!(read(&path).unwrap(), b"hello");
+        assert_eq!(file_len(&path).unwrap(), 5);
+        let created = tmp.path().join("fresh.txt");
+        {
+            let mut file = create_new(&created).unwrap();
+            file.write_all(b"new").unwrap();
+        }
+        assert_eq!(std::fs::read(&created).unwrap(), b"new");
+        assert!(!contains_link(&created));
+        let again = create_new(&created);
+        assert!(again.is_err());
+        assert_eq!(
+            device_id(&path),
+            device_id(&created),
+            "two files in one directory share a device id from the open fd"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_not_folded_out_by_dotdot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let public = tmp.path().join("public");
+        std::fs::create_dir(&public).unwrap();
+        std::fs::write(public.join("safe.txt"), b"public").unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("safe.txt"), b"elsewhere").unwrap();
+        symlink(&elsewhere, public.join("via")).unwrap();
+        let crossed = public.join("via").join("..").join("safe.txt");
+        assert!(
+            contains_link(&crossed),
+            "folding .. first would miss the link and read public/safe.txt"
+        );
+        assert!(matches!(read(&crossed), Err(OpenError::Link(_))));
+        assert_eq!(std::fs::read(public.join("safe.txt")).unwrap(), b"public");
+
+        let sub = public.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let plain = public.join("sub").join("..").join("safe.txt");
+        assert!(!contains_link(&plain));
+        assert_eq!(read(&plain).unwrap(), b"public");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_ancestor_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let file = locked.join("file.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_mode(0o0);
+        std::fs::set_permissions(&locked, perms).unwrap();
+        assert!(contains_link(&file));
+        assert!(refuse_link_overwrite(&file));
+        assert!(create_new(&locked.join("new.txt")).is_err());
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&locked, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn secret_was_replaced(real: &Path) -> bool {
+        std::fs::read(real.join("secret.txt")).unwrap() != b"secret"
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn volume_keys_match_explorer_drives_without_resolving_the_path() {
+        assert_eq!(device_of(Path::new(r"C:\a")), device_of(Path::new(r"c:\b")));
+        assert_ne!(device_of(Path::new(r"C:\a")), device_of(Path::new(r"D:\a")));
+        assert_eq!(
+            device_of(Path::new(r"\\server\share\a")),
+            device_of(Path::new(r"\\server\share\b"))
+        );
+        assert_ne!(
+            device_of(Path::new(r"\\server\share\a")),
+            device_of(Path::new(r"\\server\other\a"))
+        );
+    }
+}

@@ -1,0 +1,427 @@
+//! List the files inside an archive for the preview.
+//!
+//! Zip was already listed. tar, tar.gz, tgz, gzip, 7z, bzip2, zstd, cabinet,
+//! and ISO 9660 are listed. rar and xz stay unsupported: rar was not approved,
+//! and the xz decoder that was declined is LGPL.
+
+use std::io::Read;
+use std::path::Path;
+
+/// Preview listings stop after this many members. A larger archive is not
+/// walked to the end on the UI thread.
+pub const MAX_MEMBERS: usize = 500;
+
+/// Decompressed bytes a preview will hold. A gzip or zlib bomb past this is
+/// [`ListError::Broken`], not a multi-megabyte allocation.
+pub const MAX_UNCOMPRESSED: usize = 8 * 1024 * 1024;
+
+/// One item in an archive preview. Directories end with `/` only when the
+/// archive itself stored them that way; `is_dir` is what the preview shows.
+/// `name` is the text stored in the archive, including a hostile `..`.
+/// `store_name` is the relative name a later extract may write, or `None`
+/// when that text is absolute or climbs out with `..`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub store_name: Option<String>,
+}
+
+/// Why a format is not listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListError {
+    /// The bytes are not an archive this preview can read.
+    Unsupported(&'static str),
+    /// The archive is a link, or it could not be read without following one.
+    Read(String),
+    Broken(String),
+}
+
+impl std::fmt::Display for ListError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(kind) => write!(f, "{kind} needs a decoder that is not linked"),
+            Self::Read(err) | Self::Broken(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+/// List `path` for the preview. The extension may be `gz` for both `.gz` and
+/// `.tar.gz`; the file name decides.
+pub fn list_path(path: &Path) -> Result<Vec<Listed>, ListError> {
+    let bytes = crate::nofollow::read(path).map_err(|err| ListError::Read(err.to_string()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    list_named(&name, &bytes)
+}
+
+pub fn list_named(name: &str, bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
+    let name = name.to_ascii_lowercase();
+    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        return list_tar_gz(bytes);
+    }
+    if name.ends_with(".tar") {
+        return list_tar(bytes);
+    }
+    if name.ends_with(".gz") {
+        return list_gzip(bytes);
+    }
+    if name.ends_with(".zip") {
+        return list_zip(bytes);
+    }
+    if name.ends_with(".7z") {
+        return crate::archive_more::list_7z(bytes);
+    }
+    if name.ends_with(".rar") {
+        return Err(ListError::Unsupported("rar"));
+    }
+    if name.ends_with(".xz") || name.ends_with(".txz") {
+        return Err(ListError::Unsupported("xz"));
+    }
+    if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") || name.ends_with(".bz2") {
+        return crate::archive_more::list_bzip2(&name, bytes);
+    }
+    if name.ends_with(".tar.zst") || name.ends_with(".tzst") || name.ends_with(".zst") {
+        return crate::archive_more::list_zstd(&name, bytes);
+    }
+    if name.ends_with(".cab") {
+        return crate::archive_more::list_cab(bytes);
+    }
+    if name.ends_with(".iso") {
+        return crate::archive_more::list_iso(bytes);
+    }
+    Err(ListError::Unsupported("archive"))
+}
+
+fn list_zip(bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|err| ListError::Broken(err.to_string()))?;
+    let mut listed = Vec::new();
+    for index in 0..archive.len().min(MAX_MEMBERS) {
+        let entry = archive
+            .by_index(index)
+            .map_err(|err| ListError::Broken(err.to_string()))?;
+        let name = entry.name().to_string();
+        listed.push(Listed {
+            store_name: safe_store_name(&name),
+            name,
+            is_dir: entry.is_dir(),
+            size: entry.size(),
+        });
+    }
+    Ok(listed)
+}
+
+pub(crate) fn list_tar_bytes(bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
+    list_tar(bytes)
+}
+
+fn list_tar(bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
+    let mut archive = tar::Archive::new(std::io::Cursor::new(bytes));
+    let mut listed = Vec::new();
+    let entries = archive
+        .entries()
+        .map_err(|err| ListError::Broken(err.to_string()))?;
+    for entry in entries.take(MAX_MEMBERS) {
+        let entry = entry.map_err(|err| ListError::Broken(err.to_string()))?;
+        let name = entry
+            .path()
+            .map_err(|err| ListError::Broken(err.to_string()))?
+            .to_string_lossy()
+            .into_owned();
+        let kind = entry.header().entry_type();
+        listed.push(Listed {
+            is_dir: kind.is_dir() || name.ends_with('/'),
+            size: entry.size(),
+            store_name: safe_store_name(&name),
+            name,
+        });
+    }
+    Ok(listed)
+}
+
+fn list_tar_gz(bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
+    let mut decoder = flate2::read::GzDecoder::new(bytes);
+    let plain = read_limited(&mut decoder, MAX_UNCOMPRESSED)?;
+    list_tar(&plain)
+}
+
+fn list_gzip(bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
+    let name = gzip_name(bytes).unwrap_or_else(|| "content".to_string());
+    let mut decoder = flate2::read::GzDecoder::new(bytes);
+    let plain = read_limited(&mut decoder, MAX_UNCOMPRESSED)?;
+    Ok(vec![Listed {
+        store_name: safe_store_name(&name),
+        name,
+        is_dir: false,
+        size: plain.len() as u64,
+    }])
+}
+
+/// Read at most `max` bytes. One more byte is [`ListError::Broken`].
+fn read_limited(reader: &mut impl Read, max: usize) -> Result<Vec<u8>, ListError> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| ListError::Broken(err.to_string()))?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(n) > max {
+            return Err(ListError::Broken(
+                "uncompressed archive is over the preview limit".into(),
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+/// A relative archive member with no empty, `.`, or `..` component.
+pub fn safe_store_name(name: &str) -> Option<String> {
+    let name = name.trim_end_matches(['/', '\\']);
+    if name.is_empty() || name.starts_with('/') || name.starts_with('\\') {
+        return None;
+    }
+    if name.as_bytes().get(1) == Some(&b':') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for component in name.split(['/', '\\']) {
+        if component == ".." || component.is_empty() {
+            return None;
+        }
+        if component == "." {
+            continue;
+        }
+        parts.push(component);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Original file name from a gzip header, when the header stored one.
+/// A short FEXTRA, FNAME, FCOMMENT, or FHCRC is `None`, not a panic.
+fn gzip_name(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 10 || bytes[0] != 0x1f || bytes[1] != 0x8b {
+        return None;
+    }
+    let flags = bytes[3];
+    let mut offset = 10usize;
+    if flags & 0x04 != 0 {
+        if offset + 2 > bytes.len() {
+            return None;
+        }
+        let extra = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as usize;
+        offset = offset.checked_add(2)?.checked_add(extra)?;
+        if offset > bytes.len() {
+            return None;
+        }
+    }
+    let name = if flags & 0x08 != 0 {
+        let (text, next) = c_string_field(bytes, offset)?;
+        offset = next;
+        Some(text)
+    } else {
+        None
+    };
+    if flags & 0x10 != 0 {
+        let (_, next) = c_string_field(bytes, offset)?;
+        offset = next;
+    }
+    if flags & 0x02 != 0 && offset + 2 > bytes.len() {
+        return None;
+    }
+    name
+}
+
+/// A NUL-terminated field. `None` when the NUL is not inside `bytes`.
+fn c_string_field(bytes: &[u8], offset: usize) -> Option<(String, usize)> {
+    if offset >= bytes.len() {
+        return None;
+    }
+    let end = bytes[offset..].iter().position(|byte| *byte == 0)?;
+    let text = std::str::from_utf8(&bytes[offset..offset + end]).ok()?;
+    Some((text.to_string(), offset + end + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn a_tar_and_a_gzip_list_their_members() {
+        let tar_bytes = sample_tar();
+        let listed = list_named("notes.tar", &tar_bytes).unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].name, "hello.txt");
+        assert_eq!(listed[0].size, 5);
+        assert!(!listed[0].is_dir);
+
+        let gz = sample_tar_gz(&tar_bytes);
+        let listed = list_named("notes.tar.gz", &gz).unwrap();
+        assert_eq!(listed[0].name, "hello.txt");
+        let listed = list_named("notes.tgz", &gz).unwrap();
+        assert_eq!(listed[0].name, "hello.txt");
+
+        let single = sample_gzip();
+        let listed = list_named("notes.txt.gz", &single).unwrap();
+        assert_eq!(listed[0].name, "notes.txt");
+        assert_eq!(listed[0].size, 3);
+    }
+
+    #[test]
+    fn other_archive_formats_are_not_pretended_to_be_empty() {
+        for (name, kind) in [("a.rar", "rar"), ("a.xz", "xz"), ("a.txz", "xz")] {
+            let err = list_named(name, b"not really").unwrap_err();
+            assert_eq!(err, ListError::Unsupported(kind), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_symlink_archive_is_not_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.tar");
+        std::fs::write(&real, sample_tar()).unwrap();
+        let link = tmp.path().join("link.tar");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let err = list_path(&link).unwrap_err();
+            assert!(matches!(err, ListError::Read(_)), "{err}");
+        }
+        let _ = link;
+    }
+
+    fn sample_tar() -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_path("hello.txt").unwrap();
+        header.set_size(5);
+        header.set_cksum();
+        builder.append(&header, &b"hello"[..]).unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    fn sample_tar_gz(tar_bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn a_short_gzip_extra_field_does_not_panic() {
+        let mut bytes = vec![0x1f, 0x8b, 8, 0x04 | 0x08, 0, 0, 0, 0, 0, 255];
+        bytes.extend_from_slice(&1012u16.to_le_bytes());
+        bytes.push(b'x');
+        assert_eq!(bytes.len(), 13);
+        assert!(gzip_name(&bytes).is_none());
+        let err = list_named("notes.txt.gz", &bytes).unwrap_err();
+        assert!(matches!(err, ListError::Broken(_)), "{err}");
+    }
+
+    #[test]
+    fn a_truncated_name_comment_or_crc_is_not_a_name() {
+        let mut name_only = vec![0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 0];
+        assert!(gzip_name(&name_only).is_none(), "FNAME without a NUL");
+        name_only.extend_from_slice(b"notes.txt\0");
+        assert_eq!(gzip_name(&name_only).as_deref(), Some("notes.txt"));
+
+        let mut comment = name_only.clone();
+        comment[3] |= 0x10;
+        assert!(gzip_name(&comment).is_none(), "FCOMMENT without a NUL");
+        comment.extend_from_slice(b"hi\0");
+        assert_eq!(gzip_name(&comment).as_deref(), Some("notes.txt"));
+
+        let mut crc = name_only.clone();
+        crc[3] |= 0x02;
+        assert!(gzip_name(&crc).is_none(), "FHCRC shorter than two bytes");
+        crc.extend_from_slice(&[0, 0]);
+        assert_eq!(gzip_name(&crc).as_deref(), Some("notes.txt"));
+    }
+
+    #[test]
+    fn a_gzip_bomb_is_refused_instead_of_expanded() {
+        let bomb = gzip_zeros(MAX_UNCOMPRESSED + 1);
+        assert!(
+            bomb.len() < MAX_UNCOMPRESSED / 8,
+            "the bomb was not compressed"
+        );
+        let err = list_named("bomb.gz", &bomb).unwrap_err();
+        assert!(matches!(err, ListError::Broken(_)), "{err}");
+        let err = list_named("bomb.tar.gz", &bomb).unwrap_err();
+        assert!(matches!(err, ListError::Broken(_)), "{err}");
+    }
+
+    #[test]
+    fn listing_stops_at_five_hundred_members() {
+        let mut builder = tar::Builder::new(Vec::new());
+        for index in 0..MAX_MEMBERS + 1 {
+            let mut header = tar::Header::new_gnu();
+            header.set_path(format!("f{index}")).unwrap();
+            header.set_size(0);
+            header.set_cksum();
+            builder.append(&header, std::io::empty()).unwrap();
+        }
+        let bytes = builder.into_inner().unwrap();
+        let listed = list_named("many.tar", &bytes).unwrap();
+        assert_eq!(listed.len(), MAX_MEMBERS);
+    }
+
+    #[test]
+    fn a_hostile_member_name_is_shown_and_not_stored() {
+        let mut bytes = Vec::new();
+        for path in ["../etc/passwd", "/tmp/x", "ok.txt"] {
+            bytes.extend_from_slice(&tar_header(path));
+        }
+        bytes.extend_from_slice(&[0u8; 1024]);
+        let listed = list_named("names.tar", &bytes).unwrap();
+        assert_eq!(listed[0].name, "../etc/passwd");
+        assert_eq!(listed[0].store_name, None);
+        assert_eq!(listed[1].name, "/tmp/x");
+        assert_eq!(listed[1].store_name, None);
+        assert_eq!(listed[2].store_name.as_deref(), Some("ok.txt"));
+        assert_eq!(safe_store_name("a/../../b"), None);
+        assert_eq!(safe_store_name("a/./b").as_deref(), Some("a/b"));
+    }
+
+    fn tar_header(name: &str) -> [u8; 512] {
+        let mut block = [0u8; 512];
+        let bytes = name.as_bytes();
+        block[..bytes.len()].copy_from_slice(bytes);
+        block[100..107].copy_from_slice(b"0000644");
+        block[108..115].copy_from_slice(b"0000000");
+        block[116..123].copy_from_slice(b"0000000");
+        block[124..135].copy_from_slice(b"00000000000");
+        block[136..147].copy_from_slice(b"00000000000");
+        block[148..156].fill(b' ');
+        block[156] = b'0';
+        let sum: u32 = block.iter().map(|byte| u32::from(*byte)).sum();
+        let text = format!("{sum:06o}\0 ");
+        block[148..156].copy_from_slice(text.as_bytes());
+        block
+    }
+
+    fn gzip_zeros(len: usize) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&vec![0u8; len]).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn sample_gzip() -> Vec<u8> {
+        let mut encoder = flate2::GzBuilder::new()
+            .filename("notes.txt")
+            .write(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(b"abc").unwrap();
+        encoder.finish().unwrap()
+    }
+}
