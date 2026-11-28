@@ -382,12 +382,25 @@ pub fn send_position_for_test(window: u32, effect: Effect) -> Result<u32, String
     };
     let position = atom("XdndPosition")?;
     let action = atom(action_name(effect))?;
-    send_client(
-        &conn,
+    let event = x11rb::protocol::xproto::ClientMessageEvent::new(
+        32,
         window,
         position,
         position_data(source, 1, 2, 0, action),
-    )?;
+    );
+    // Closing this connection right after a flush drops the send on Xvfb:
+    // the position never arrives, and waiting on the receiver cannot
+    // bring it back. The round trip returns only after the server has
+    // delivered the event.
+    conn.send_event(
+        false,
+        window,
+        x11rb::protocol::xproto::EventMask::NO_EVENT,
+        event,
+    )
+    .map_err(|err| err.to_string())?
+    .check()
+    .map_err(|err| err.to_string())?;
     Ok(action)
 }
 
@@ -426,8 +439,11 @@ mod tests {
         }
         use std::os::unix::io::AsRawFd;
         use x11rb::connection::Connection;
-        use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, EventMask, WindowClass};
+        use x11rb::protocol::xproto::{
+            AtomEnum, ConnectionExt, CreateWindowAux, EventMask, PropMode, WindowClass,
+        };
         use x11rb::protocol::Event;
+        use x11rb::wrapper::ConnectionExt as _;
         let Ok((conn, screen)) = x11rb::rust_connection::RustConnection::connect(None) else {
             return;
         };
@@ -457,9 +473,37 @@ mod tests {
         .check()
         .unwrap();
         conn.map_window(window).unwrap().check().unwrap();
-        conn.flush().unwrap();
+        let aware = conn
+            .intern_atom(false, b"XdndAware")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        conn.change_property32(PropMode::REPLACE, window, aware, AtomEnum::ATOM, &[5])
+            .unwrap()
+            .check()
+            .unwrap();
+        let stored = conn
+            .get_property(false, window, aware, AtomEnum::ANY, 0, 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert!(stored.value_len > 0, "XdndAware was not stored");
+        // MapNotify is the server's proof that the event mask from
+        // create_window is in effect. Send only after it arrives.
+        let ready = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if std::time::Instant::now() >= ready {
+                panic!("the window was not mapped");
+            }
+            match conn.poll_for_event().unwrap() {
+                Some(Event::MapNotify(ev)) if ev.window == window => break,
+                Some(_) => continue,
+                None => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
         let action = send_position_for_test(window, Effect::Copy).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
             if let Some(Event::ClientMessage(message)) = conn.poll_for_event().unwrap() {
                 if message.format != 32 {
@@ -471,7 +515,7 @@ mod tests {
                 }
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("XdndPosition was not delivered");
     }
