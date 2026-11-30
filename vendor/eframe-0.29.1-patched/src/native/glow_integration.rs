@@ -40,6 +40,8 @@ use super::{
     epi_integration, event_loop_context,
     winit_integration::{create_egui_context, EventResult, UserEvent, WinitApp},
 };
+#[cfg(feature = "accesskit")]
+use super::child_accesskit::child_viewport_show_after_accesskit;
 
 // ----------------------------------------------------------------------------
 // Types:
@@ -1598,24 +1600,4 @@ fn save_screenshot_and_exit(
 
     #[allow(clippy::exit)]
     std::process::exit(0);
-}
-
-/// Whether a viewport that this call is about to create should get an
-/// AccessKit adapter before it is shown.
-///
-/// `None`: the root (its adapter is attached in `init_run_state`, while the
-/// window is still hidden), or the event-loop proxy is not ready yet.
-/// `Some(visible)`: create the window hidden, call `init_accesskit` once,
-/// then `set_visible(true)` only when the builder asked for a visible window.
-#[cfg(feature = "accesskit")]
-pub fn child_viewport_show_after_accesskit(
-    viewport_id: ViewportId,
-    intended_visible: bool,
-    proxy_ready: bool,
-) -> Option<bool> {
-    if viewport_id == ViewportId::ROOT || !proxy_ready {
-        None
-    } else {
-        Some(intended_visible)
-    }
 }

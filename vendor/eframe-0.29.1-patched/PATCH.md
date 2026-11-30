@@ -31,8 +31,8 @@ eframe 0.29.1 glow는 루트만 그렇게 한다. `init_run_state`가
 | `GlutinWindowContext::new` | 그 필드를 `None`으로 둔다. |
 | `GlowWinitApp::init_run_state` | 루트 `init_accesskit` 직전에 프록시를 필드에 넣는다. 루트 호출 자체는 원본과 같다. |
 | `GlutinWindowContext::initialize_window` | 창을 새로 만드는 갈래에서만, 자식이고 프록시가 있으면 `with_visible(false)`로 만든 뒤 `State`가 생긴 다음 `init_accesskit`을 한 번 부르고, 빌더가 보이기를 원했을 때만 `if show { set_visible(true) }` 한다. |
-| `child_viewport_show_after_accesskit` | 그 판단. `pub`로 앱 시험이 부른다. 루트이거나 프록시가 없으면 `None`. 아니면 빌더의 visible. |
-| `src/native/mod.rs`, `src/lib.rs` | 그 함수를 `#[doc(hidden)] pub use`로 앱 시험이 부른다. 벤더 크레이트는 워크스페이스 멤버가 아니라서 크레이트 안 시험은 컴파일되지 않는다. |
+| `src/native/child_accesskit.rs` `child_viewport_show_after_accesskit` | 그 판단. `pub(crate)`. 루트이거나 프록시가 없으면 `None`. 아니면 빌더의 visible. 앱 시험이 이 파일을 직접 컴파일한다. |
+| `src/native/mod.rs` | 그 파일을 `mod child_accesskit`로만 둔다. 크레이트 밖으로 공개하지 않는다. |
 | `Cargo.toml` `include` | 원본은 크레이트 부모의 `../LICENSE-APACHE`, `../LICENSE-MIT`다. 벤더 폴더에는 부모가 없으므로 크레이트 안의 `LICENSE-APACHE`, `LICENSE-MIT`를 가리킨다. |
 
 루트는 `GlutinWindowContext::new`가 창을 미리 만들기 때문에 `initialize_window(ROOT)`는
@@ -217,7 +217,7 @@ tempfile, uds_windows, winapi-util). 그 줄은 되돌렸다. 남은 diff는 아
 +/// `Some(visible)`: create the window hidden, call `init_accesskit` once,
 +/// then `set_visible(true)` only when the builder asked for a visible window.
 +#[cfg(feature = "accesskit")]
-+pub fn child_viewport_show_after_accesskit(
++pub(crate) fn child_viewport_show_after_accesskit(
 +    viewport_id: ViewportId,
 +    intended_visible: bool,
 +    proxy_ready: bool,

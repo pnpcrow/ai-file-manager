@@ -171,15 +171,6 @@ pub use web::{WebLogger, WebRunner};
 #[cfg(any(feature = "glow", feature = "wgpu"))]
 mod native;
 
-/// Whether a child viewport should be created hidden, get one AccessKit
-/// adapter, then be shown. `None` leaves the caller on the original path
-/// (the root, or no event-loop proxy yet). The app's test calls this because
-/// the vendored crate is not a workspace member and its own tests never run.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(all(feature = "glow", feature = "accesskit"))]
-#[doc(hidden)]
-pub use native::child_viewport_show_after_accesskit;
-
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(any(feature = "glow", feature = "wgpu"))]
 #[cfg(feature = "persistence")]

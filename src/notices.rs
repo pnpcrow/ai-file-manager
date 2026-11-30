@@ -62,6 +62,17 @@ pub const NOTICES: &[Notice] = &[
         url: "https://github.com/emilk/egui",
         text: EGUI_FONT_TEXTS,
     },
+    Notice {
+        name: "FFmpeg n8.1.3-27-g8dca1586f4",
+        copyright: "FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project",
+        license: "GNU Lesser General Public License, version 2.1 or later",
+        url: "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-10-31-12-59",
+        text: concat!(
+            include_str!("../assets/licenses/ffmpeg/NOTICE"),
+            "\n\n",
+            include_str!("../assets/licenses/ffmpeg/LICENSE.txt"),
+        ),
+    },
 ];
 
 #[cfg(test)]
@@ -80,6 +91,10 @@ mod tests {
             ),
             ("Lucide", ["ISC License", "Cole Bemis"]),
             ("egui", ["BITSTREAM VERA LICENSE", "UBUNTU FONT LICENCE"]),
+            (
+                "FFmpeg",
+                ["GNU LESSER GENERAL PUBLIC LICENSE", "Version 3"],
+            ),
         ];
         assert_eq!(NOTICES.len(), wants.len());
         for (notice, (name, phrases)) in NOTICES.iter().zip(wants) {
@@ -188,6 +203,8 @@ mod tests {
             "assets/icons/lucide/LICENSE",
             "Feather",
             "assets/licenses/egui_default_fonts/",
+            "assets/licenses/ffmpeg/LICENSE.txt",
+            "assets/licenses/ffmpeg/NOTICE",
             "original artwork",
             &format!("{} SVG icons", crate::lucide::ICONS.len()),
         ] {

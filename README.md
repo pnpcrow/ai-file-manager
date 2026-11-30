@@ -10,7 +10,7 @@
 - **단일/듀얼 패널 지원**: 일반 탐색기 같은 1패널 모드와 Commander 스타일 2패널 모드를 전환할 수 있습니다. 폴더를 더 나란히 보려면 창을 더 엽니다.
 - **멀티 탭 & 멀티 윈도우**: 각 패널마다 다중 탭을 열 수 있으며, 탭 우클릭 메뉴를 통해 **패널 간 탭 이동**, **다른 윈도우로 탭 이동**, **탭을 새 네이티브 윈도우로 분리(Detach)**할 수 있습니다.
 - **Commander 핵심 도구 내장**:
-  - 복사(`F5`), 이동/이름 변경(`F6`), 새 폴더(`F7`), 새 파일(`Shift+F4`), 삭제(`F8`/`Del`)
+  - 복사(`F5`), 잘라내기(`F6`, 탐색기의 잘라내기와 같음. 옆 탭으로 옮기기는 `Ctrl+F6`), 새 폴더(`F7`), 새 파일(`Shift+F4`), 삭제(`F8`/`Del`)
   - 디렉토리 비교 및 동기화(Directory Sync), 두 파일 바이트/해시 비교(File Compare)
   - SHA-256 / MD5 체크섬 계산기, ZIP 아카이브 압축/해제/내부 탐색, 대용량 파일 분할 및 병합(Split/Combine)
   - 파일 이름 및 본문 재귀 검색(`Alt+F7`)
@@ -70,6 +70,17 @@
 
 The keyboard Menu (Apps) key does the same thing as Shift+F10: the highlighted row's menu when something is selected, otherwise the current folder's background menu. Windows reads `VK_APPS` by subclassing the window. On Linux X11 the app reads the Menu keysym with `x11rb`, which it already uses, on a separate X connection that does not read winit's socket. Wayland does not deliver this key. The app keeps running, and Shift+F10 still works.
 
+## 동영상 미리보기와 FFmpeg
+
+동영상 미리보기는 FFmpeg 실행 파일이 필요합니다. 앱은 PATH에서 찾지 않습니다. 찾는 순서는 다음입니다.
+
+1. 이 프로그램 실행 파일 옆의 `ffmpeg`(Windows에서는 `ffmpeg.exe`)
+2. 앱 데이터 폴더(모델을 저장하는 곳과 같은 기준)의 같은 이름
+
+없는 상태에서 동영상을 미리 보면, 받기 전에 받을 크기와 대상 디스크의 남은 공간을 보여 주고 물어볼 수 있습니다. 공간이 부족하면 받기를 시작하지 않습니다. 받는 파일은 고정된 LGPL 정적 빌드이며, SHA-256이 맞지 않으면 설치하지 않고 지웁니다. 고지와 출처는 받기 창과 `assets/licenses/ffmpeg/LICENSE.txt`, `assets/licenses/ffmpeg/NOTICE`에 있습니다.
+
+직접 두려면 그 실행 파일만 프로그램 옆에 두면 됩니다. 링크는 따르지 않습니다.
+
 ## 빌드 및 실행 방법 (Build & Run)
 
 Linux에서 소리를 내는 빌드(`rodio` / `cpal` / ALSA)는 `libasound2-dev`가 필요합니다. 패키지가 없으면 링크 단계에서 `alsa`를 찾지 못합니다.
@@ -112,4 +123,4 @@ Andere Programme derselben Desktop-Sitzung können Text lesen, den dieses Progra
 프로그램에 포함된 글꼴(Pretendard, egui 기본 글꼴)과 아이콘(Lucide)의 라이선스는 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)에, 링크된 Rust 라이브러리 전체 목록과 라이선스 전문은 [`THIRD_PARTY_LICENSES_RUST.txt`](THIRD_PARTY_LICENSES_RUST.txt)에 있습니다. 둘 다 실행 파일에 들어 있어 앱의 **설정 → 오픈소스 고지** 메뉴에서도 볼 수 있습니다. 앱 아이콘은 이 프로젝트의 자체 디자인입니다(`assets/icon/`).
 
 - `Cargo.lock`이 바뀌면 `python3 scripts/gen-rust-licenses.py`로 Rust 라이선스 파일을 다시 만드세요(`--check`는 최신인지 확인만 합니다). 파일이 낡으면 테스트가 실패합니다.
-- zip이나 설치 파일로 배포할 때는 실행 파일과 함께 `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES_RUST.txt`, `assets/fonts/OFL.txt`, `assets/icons/lucide/LICENSE`, `assets/licenses/`를 넣으세요.
+- zip이나 설치 파일로 배포할 때는 실행 파일과 함께 `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES_RUST.txt`, `assets/fonts/OFL.txt`, `assets/icons/lucide/LICENSE`, `assets/licenses/`를 넣으세요. FFmpeg 고지인 `assets/licenses/ffmpeg/LICENSE.txt`와 `assets/licenses/ffmpeg/NOTICE`도 `assets/licenses/` 안에 있으므로 함께 들어갑니다.

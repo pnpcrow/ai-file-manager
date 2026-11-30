@@ -1,5 +1,8 @@
 #[cfg(test)]
 mod eframe_child_accesskit;
+#[cfg(test)]
+#[path = "../vendor/eframe-0.29.1-patched/src/native/child_accesskit.rs"]
+mod eframe_child_decision;
 
 pub mod action_plan;
 pub mod ai_agent;
@@ -18,6 +21,7 @@ pub mod conflict_auto;
 pub mod conflict_resolve;
 pub mod explorer_ui;
 pub mod file_clipboard;
+pub mod ffmpeg_fetch;
 pub mod file_drag;
 pub mod fonts;
 pub mod fs_engine;

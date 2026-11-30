@@ -239,20 +239,30 @@ pub fn wrap_wav(pcm: &Pcm) -> Vec<u8> {
 pub struct Speaker {
     stop: Arc<AtomicBool>,
     frame: Arc<AtomicU64>,
+    failed: Arc<AtomicBool>,
 }
 
 impl Speaker {
     pub fn start(pcm: Pcm, from_frame: usize) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let frame = Arc::new(AtomicU64::new(from_frame as u64));
+        let failed = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let frame_flag = Arc::clone(&frame);
-        std::thread::spawn(move || play_thread(pcm, from_frame, stop_flag, frame_flag));
-        Self { stop, frame }
+        let failed_flag = Arc::clone(&failed);
+        std::thread::spawn(move || {
+            play_thread(pcm, from_frame, stop_flag, frame_flag, failed_flag)
+        });
+        Self { stop, frame, failed }
     }
 
     pub fn frame(&self) -> u64 {
         self.frame.load(Ordering::Relaxed)
+    }
+
+    /// `true` after the Windows playback call reported failure.
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
     }
 
     pub fn stop(&self) {
@@ -297,7 +307,13 @@ fn rodio_play(
     true
 }
 
-fn play_thread(pcm: Pcm, from_frame: usize, stop: Arc<AtomicBool>, frame: Arc<AtomicU64>) {
+fn play_thread(
+    pcm: Pcm,
+    from_frame: usize,
+    stop: Arc<AtomicBool>,
+    frame: Arc<AtomicU64>,
+    failed: Arc<AtomicBool>,
+) {
     let channels = usize::from(pcm.channels.max(1));
     let start = from_frame.min(pcm.frames()) * channels;
     let samples = pcm.samples[start..].to_vec();
@@ -313,14 +329,25 @@ fn play_thread(pcm: Pcm, from_frame: usize, stop: Arc<AtomicBool>, frame: Arc<At
     }
     #[cfg(windows)]
     {
-        let _ = (samples, &stop, &frame, from_frame);
-        let _released = windows_play(&pcm, from_frame, &stop);
+        let channels = usize::from(pcm.channels.max(1));
+        let played = samples.len() / channels;
+        let ok = windows_play(&pcm, from_frame, &stop);
+        record_windows_play(
+            ok,
+            stop.load(Ordering::Relaxed),
+            &failed,
+            &frame,
+            from_frame as u64,
+            from_frame as u64 + played as u64,
+        );
     }
     // macOS has no in-process device here. Tests use [`Transport`].
     #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
     {
         let _ = (samples, pcm.rate, stop, frame, from_frame);
     }
+    #[cfg(not(windows))]
+    let _ = failed;
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -465,6 +492,26 @@ struct SampleSpec {
     channels: u8,
 }
 
+/// Remember whether `windows_play` actually played. A failure sets `failed`
+/// and leaves the frame cursor where playback was asked to start, so the
+/// preview does not treat the samples as heard.
+#[cfg(any(windows, test))]
+pub fn record_windows_play(
+    ok: bool,
+    stopped: bool,
+    failed: &AtomicBool,
+    frame: &AtomicU64,
+    from_frame: u64,
+    end_frame: u64,
+) {
+    if ok && !stopped {
+        frame.store(end_frame, Ordering::Relaxed);
+    } else if !ok {
+        failed.store(true, Ordering::Relaxed);
+        frame.store(from_frame, Ordering::Relaxed);
+    }
+}
+
 /// `PlaySound` and `FreeLibrary` both have to return non-zero. `stop` is the
 /// `SND_PURGE` result, checked the same way.
 pub fn release_succeeded(play_rc: i32, stop_rc: i32, free_rc: i32) -> bool {
@@ -525,6 +572,25 @@ fn windows_play(pcm: &Pcm, from_frame: usize, stop: &AtomicBool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_windows_play_is_not_treated_as_heard() {
+        let failed = AtomicBool::new(false);
+        let frame = AtomicU64::new(4);
+        record_windows_play(false, false, &failed, &frame, 4, 20);
+        assert!(failed.load(Ordering::Relaxed));
+        assert_eq!(frame.load(Ordering::Relaxed), 4);
+        let failed = AtomicBool::new(false);
+        let frame = AtomicU64::new(4);
+        record_windows_play(true, false, &failed, &frame, 4, 20);
+        assert!(!failed.load(Ordering::Relaxed));
+        assert_eq!(frame.load(Ordering::Relaxed), 20);
+        let failed = AtomicBool::new(false);
+        let frame = AtomicU64::new(4);
+        record_windows_play(true, true, &failed, &frame, 4, 20);
+        assert!(!failed.load(Ordering::Relaxed));
+        assert_eq!(frame.load(Ordering::Relaxed), 4);
+    }
 
     #[test]
     fn a_windows_release_needs_play_stop_and_free() {

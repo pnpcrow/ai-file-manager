@@ -2615,13 +2615,21 @@ impl I18n {
                 "Iconos de la interfaz",
                 "Oberflächensymbole",
             ]),
-            _ => self.pick([
+            2 => self.pick([
                 "고정폭 글자, 기호, 이모지",
                 "Monospace text, symbols and emoji",
                 "等幅文字・記号・絵文字",
                 "等宽文字、符号和表情",
                 "Texto monoespaciado, símbolos y emoji",
                 "Festbreitenschrift, Symbole und Emoji",
+            ]),
+            _ => self.pick([
+                "동영상 미리보기 (받을 때만 설치, 링크하지 않음)",
+                "Video preview (installed only when downloaded, not linked)",
+                "動画プレビュー (ダウンロード時のみ導入、リンクしない)",
+                "视频预览（仅在下载时安装，不链接）",
+                "Vista previa de vídeo (se instala solo al descargar, sin enlazar)",
+                "Videovorschau (nur bei Download installiert, nicht verlinkt)",
             ]),
         }
     }
@@ -3849,6 +3857,193 @@ impl I18n {
             self.remove_no_model(),
         ]);
         v
+    }
+
+    pub fn ffmpeg_missing(&self) -> &'static str {
+        self.pick([
+            "동영상을 미리 보려면 FFmpeg가 필요합니다.",
+            "FFmpeg is needed to preview this video.",
+            "この動画をプレビューするには FFmpeg が必要です。",
+            "预览此视频需要 FFmpeg。",
+            "Hace falta FFmpeg para previsualizar este vídeo.",
+            "Für die Videovorschau wird FFmpeg benötigt.",
+        ])
+    }
+
+    pub fn ffmpeg_offer(&self) -> &'static str {
+        self.pick([
+            "FFmpeg를 받아 설치할까요? 받지 않으면 이 동영상은 재생되지 않습니다.",
+            "Download and install FFmpeg? This video will not play without it.",
+            "FFmpeg をダウンロードしてインストールしますか? なければこの動画は再生できません。",
+            "要下载并安装 FFmpeg 吗？没有它就无法播放此视频。",
+            "¿Descargar e instalar FFmpeg? Sin él este vídeo no se reproduce.",
+            "FFmpeg herunterladen und installieren? Ohne es wird dieses Video nicht abgespielt.",
+        ])
+    }
+
+    pub fn ffmpeg_size_free(&self) -> &'static str {
+        self.pick([
+            "받을 크기 {} · 남은 공간 {}",
+            "Download size {} · Free space {}",
+            "ダウンロードサイズ {} · 空き容量 {}",
+            "下载大小 {} · 剩余空间 {}",
+            "Tamaño de la descarga {} · Espacio libre {}",
+            "Downloadgröße {} · Freier Speicher {}",
+        ])
+    }
+
+    pub fn ffmpeg_no_space(&self) -> &'static str {
+        self.pick([
+            "디스크 공간이 부족해서 받기를 시작하지 않습니다.",
+            "There is not enough free space, so the download will not start.",
+            "空き容量が足りないため、ダウンロードを開始しません。",
+            "剩余空间不足，因此不会开始下载。",
+            "No hay espacio libre suficiente, así que la descarga no empieza.",
+            "Es ist nicht genug Speicher frei, daher startet der Download nicht.",
+        ])
+    }
+
+    pub fn ffmpeg_disk(&self) -> &'static str {
+        self.pick([
+            "받는 도중 디스크가 가득 찼습니다. 받은 일부는 남겨 두었습니다.",
+            "The disk filled up during the download. The partial file was kept.",
+            "ダウンロード中にディスクがいっぱいになりました。受信済みの一部は残してあります。",
+            "下载过程中磁盘已满。已保留部分文件。",
+            "El disco se llenó durante la descarga. Se conservó el archivo parcial.",
+            "Der Datenträger wurde während des Downloads voll. Die Teildatei blieb erhalten.",
+        ])
+    }
+
+    pub fn ffmpeg_download(&self) -> &'static str {
+        self.pick([
+            "받기",
+            "Download",
+            "ダウンロード",
+            "下载",
+            "Descargar",
+            "Herunterladen",
+        ])
+    }
+
+    pub fn ffmpeg_later(&self) -> &'static str {
+        self.pick([
+            "나중에",
+            "Not now",
+            "今はしない",
+            "以后再说",
+            "Ahora no",
+            "Nicht jetzt",
+        ])
+    }
+
+    pub fn ffmpeg_cancel(&self) -> &'static str {
+        self.pick([
+            "취소",
+            "Cancel",
+            "キャンセル",
+            "取消",
+            "Cancelar",
+            "Abbrechen",
+        ])
+    }
+
+    pub fn ffmpeg_pause(&self) -> &'static str {
+        self.pick([
+            "일시 중지",
+            "Pause",
+            "一時停止",
+            "暂停",
+            "Pausar",
+            "Pause",
+        ])
+    }
+
+    pub fn ffmpeg_downloading(&self) -> &'static str {
+        self.pick([
+            "FFmpeg를 받는 중",
+            "Downloading FFmpeg",
+            "FFmpeg をダウンロード中",
+            "正在下载 FFmpeg",
+            "Descargando FFmpeg",
+            "FFmpeg wird heruntergeladen",
+        ])
+    }
+
+    pub fn ffmpeg_notice(&self) -> &'static str {
+        self.pick([
+            "FFmpeg {} 은(는) LGPL-2.1 이후 버전입니다. 이 앱은 FFmpeg를 링크하지 않고 별도 프로그램으로 실행합니다. 출처: {}",
+            "FFmpeg {} is LGPL-2.1-or-later. This app runs it as a separate program and does not link it. Source: {}",
+            "FFmpeg {} は LGPL-2.1 以降です。このアプリは FFmpeg をリンクせず、別プロセスとして実行します。入手元: {}",
+            "FFmpeg {} 采用 LGPL-2.1 或更高版本。本应用不链接 FFmpeg，而是将其作为独立程序运行。来源：{}",
+            "FFmpeg {} es LGPL-2.1 o posterior. Esta aplicación lo ejecuta como un programa aparte y no lo enlaza. Origen: {}",
+            "FFmpeg {} steht unter der LGPL-2.1 oder später. Diese App startet es als eigenes Programm und verlinkt es nicht. Quelle: {}",
+        ])
+    }
+
+    pub fn ffmpeg_network(&self) -> &'static str {
+        self.pick([
+            "FFmpeg를 받지 못했습니다. 네트워크 연결을 확인해 주세요.",
+            "FFmpeg could not be downloaded. Check the network connection.",
+            "FFmpeg をダウンロードできませんでした。ネットワーク接続を確認してください。",
+            "未能下载 FFmpeg。请检查网络连接。",
+            "No se pudo descargar FFmpeg. Comprueba la conexión de red.",
+            "FFmpeg konnte nicht heruntergeladen werden. Prüfen Sie die Netzwerkverbindung.",
+        ])
+    }
+
+    pub fn ffmpeg_hash(&self) -> &'static str {
+        self.pick([
+            "받은 파일의 SHA-256이 맞지 않아 설치하지 않고 지웠습니다.",
+            "The SHA-256 of the download did not match, so the file was not installed and was deleted.",
+            "ダウンロードの SHA-256 が一致しないため、インストールせず削除しました。",
+            "下载文件的 SHA-256 不一致，因此未安装并已删除。",
+            "El SHA-256 de la descarga no coincide, así que el archivo no se instaló y se eliminó.",
+            "Die SHA-256-Prüfsumme stimmte nicht, daher wurde die Datei nicht installiert und gelöscht.",
+        ])
+    }
+
+    pub fn ffmpeg_archive(&self) -> &'static str {
+        self.pick([
+            "받은 압축 파일에서 FFmpeg를 안전하게 꺼내지 못했습니다.",
+            "FFmpeg could not be extracted safely from the archive.",
+            "アーカイブから FFmpeg を安全に取り出せませんでした。",
+            "无法从压缩包中安全取出 FFmpeg。",
+            "No se pudo extraer FFmpeg del archivo de forma segura.",
+            "FFmpeg konnte nicht sicher aus dem Archiv entpackt werden.",
+        ])
+    }
+
+    pub fn ffmpeg_link(&self) -> &'static str {
+        self.pick([
+            "FFmpeg 경로가 링크라서 사용하지 않습니다.",
+            "The FFmpeg path is a link, so it will not be used.",
+            "FFmpeg のパスがリンクのため使用しません。",
+            "FFmpeg 路径是链接，因此不会使用。",
+            "La ruta de FFmpeg es un enlace, así que no se usará.",
+            "Der FFmpeg-Pfad ist ein Link und wird nicht verwendet.",
+        ])
+    }
+
+    pub fn ffmpeg_no_build(&self) -> &'static str {
+        self.pick([
+            "이 플랫폼용으로 고정된 FFmpeg 빌드가 없습니다. 실행 파일 옆에 직접 둘 수 있습니다.",
+            "There is no pinned FFmpeg build for this platform. You can place the executable next to this app.",
+            "このプラットフォーム向けに固定された FFmpeg ビルドはありません。実行ファイルの横に置けます。",
+            "没有适用于此平台的固定 FFmpeg 构建。可以将可执行文件放在本应用旁边。",
+            "No hay una compilación fijada de FFmpeg para esta plataforma. Puedes colocar el ejecutable junto a esta aplicación.",
+            "Für diese Plattform gibt es keinen festgelegten FFmpeg-Build. Die Programmdatei kann neben dieser App liegen.",
+        ])
+    }
+
+    pub fn speaker_failed(&self) -> &'static str {
+        self.pick([
+            "소리를 재생하지 못했습니다.",
+            "The sound could not be played.",
+            "音声を再生できませんでした。",
+            "无法播放声音。",
+            "No se pudo reproducir el sonido.",
+            "Der Ton konnte nicht wiedergegeben werden.",
+        ])
     }
 
     pub fn font_failed(&self) -> &'static str {

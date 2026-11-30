@@ -404,6 +404,125 @@ pub fn send_position_for_test(window: u32, effect: Effect) -> Result<u32, String
     Ok(action)
 }
 
+/// Read a selection, including an INCR transfer.
+///
+/// ICCCM INCR: the owner first stores a property of type `INCR` (format 32,
+/// the byte length). The requestor deletes that property. The owner then
+/// writes chunks, and an empty property ends the transfer. Each chunk is
+/// deleted by the requestor, which is the signal for the next chunk.
+///
+/// This reads on a connection this process opened. The app window belongs to
+/// winit, and a second X client does not receive that window's `ClientMessage`
+/// events, so a drop onto the live window still arrives through winit.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn read_selection_bytes(
+    conn: &x11rb::rust_connection::RustConnection,
+    window: u32,
+    selection: u32,
+    target: u32,
+    property: u32,
+) -> Result<Vec<u8>, String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, Property};
+    conn.convert_selection(window, selection, target, property, x11rb::CURRENT_TIME)
+        .map_err(|err| err.to_string())?;
+    conn.flush().map_err(|err| err.to_string())?;
+    let incr = intern(conn, b"INCR")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let notify = wait_selection(conn, window, deadline)?;
+    if notify.property == 0 {
+        return Ok(Vec::new());
+    }
+    let first = get_prop(conn, window, property)?;
+    if first.0 != incr {
+        return Ok(first.1);
+    }
+    let mut out = Vec::new();
+    for _ in 0..10_000 {
+        let state = wait_property(conn, window, property, deadline)?;
+        if state != Property::NEW_VALUE {
+            continue;
+        }
+        let (_ty, chunk) = get_prop(conn, window, property)?;
+        if chunk.is_empty() {
+            return Ok(out);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Err("INCR selection did not end".into())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn intern(conn: &x11rb::rust_connection::RustConnection, name: &[u8]) -> Result<u32, String> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    conn.intern_atom(false, name)
+        .map_err(|err| err.to_string())?
+        .reply()
+        .map(|reply| reply.atom)
+        .map_err(|err| err.to_string())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn wait_selection(
+    conn: &x11rb::rust_connection::RustConnection,
+    window: u32,
+    deadline: std::time::Instant,
+) -> Result<x11rb::protocol::xproto::SelectionNotifyEvent, String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    while std::time::Instant::now() < deadline {
+        match conn.poll_for_event().map_err(|err| err.to_string())? {
+            Some(Event::SelectionNotify(notify)) if notify.requestor == window => return Ok(notify),
+            Some(_) => {}
+            None => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
+    Err("selection was not delivered".into())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn wait_property(
+    conn: &x11rb::rust_connection::RustConnection,
+    window: u32,
+    property: u32,
+    deadline: std::time::Instant,
+) -> Result<x11rb::protocol::xproto::Property, String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    while std::time::Instant::now() < deadline {
+        match conn.poll_for_event().map_err(|err| err.to_string())? {
+            Some(Event::PropertyNotify(ev)) if ev.window == window && ev.atom == property => {
+                return Ok(ev.state);
+            }
+            Some(_) => {}
+            None => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
+    Err("INCR chunk was not delivered".into())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn get_prop(
+    conn: &x11rb::rust_connection::RustConnection,
+    window: u32,
+    property: u32,
+) -> Result<(u32, Vec<u8>), String> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    let reply = conn
+        .get_property(
+            true,
+            window,
+            property,
+            x11rb::protocol::xproto::AtomEnum::ANY,
+            0,
+            1_000_000,
+        )
+        .map_err(|err| err.to_string())?
+        .reply()
+        .map_err(|err| err.to_string())?;
+    Ok((reply.type_, reply.value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,6 +571,7 @@ mod tests {
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
+            .truncate(true)
             .open("/tmp/aifm-xdnd-test.lock")
             .unwrap();
         let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
@@ -518,5 +638,171 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("XdndPosition was not delivered");
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn an_xdnd_selection_arrives_in_incr_chunks() {
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        use std::os::unix::io::AsRawFd;
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            ChangeWindowAttributesAux, ConnectionExt, CreateWindowAux, EventMask, PropMode,
+            Property, SelectionNotifyEvent, WindowClass,
+        };
+        use x11rb::protocol::Event;
+        use x11rb::wrapper::ConnectionExt as _;
+        let payload = b"file:///tmp/clip-one\nfile:///tmp/clip-two\nfile:///tmp/clip-three\n".to_vec();
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open("/tmp/aifm-xdnd-test.lock")
+            .unwrap();
+        let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+        assert_eq!(rc, 0, "the xdnd test lock failed");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let owner_payload = payload.clone();
+        let owner = std::thread::spawn(move || {
+            let Ok((conn, screen)) = x11rb::rust_connection::RustConnection::connect(None) else {
+                let _ = ready_tx.send(false);
+                return;
+            };
+            let window = conn.generate_id().unwrap();
+            let root = conn.setup().roots[screen].root;
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            let selection = intern_test(&conn, b"XdndSelection");
+            let target = intern_test(&conn, b"text/uri-list");
+            let incr = intern_test(&conn, b"INCR");
+            conn.set_selection_owner(window, selection, x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+            conn.flush().unwrap();
+            let _ = ready_tx.send(true);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut requestor = 0u32;
+            let mut property = 0u32;
+            let mut offset = 0usize;
+            while std::time::Instant::now() < deadline {
+                let Some(event) = conn.poll_for_event().unwrap() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                match event {
+                    Event::SelectionRequest(request) if request.target == target => {
+                        requestor = request.requestor;
+                        property = if request.property == 0 {
+                            request.target
+                        } else {
+                            request.property
+                        };
+                        conn.change_window_attributes(
+                            requestor,
+                            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+                        )
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                        conn.change_property32(
+                            PropMode::REPLACE,
+                            requestor,
+                            property,
+                            incr,
+                            &[owner_payload.len() as u32],
+                        )
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                        let notify = SelectionNotifyEvent {
+                            response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                            sequence: 0,
+                            time: request.time,
+                            requestor,
+                            selection: request.selection,
+                            target: request.target,
+                            property,
+                        };
+                        conn.send_event(false, requestor, EventMask::NO_EVENT, notify)
+                            .unwrap();
+                        conn.flush().unwrap();
+                    }
+                    Event::PropertyNotify(ev)
+                        if ev.window == requestor
+                            && ev.atom == property
+                            && ev.state == Property::DELETE =>
+                    {
+                        let end = (offset + 8).min(owner_payload.len());
+                        let chunk: &[u8] = if offset >= owner_payload.len() {
+                            &[]
+                        } else {
+                            &owner_payload[offset..end]
+                        };
+                        conn.change_property8(PropMode::REPLACE, requestor, property, target, chunk)
+                            .unwrap()
+                            .check()
+                            .unwrap();
+                        conn.flush().unwrap();
+                        if chunk.is_empty() {
+                            return;
+                        }
+                        offset = end;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        assert!(ready_rx.recv().unwrap(), "the INCR owner did not connect");
+        let (conn, screen) = x11rb::rust_connection::RustConnection::connect(None).unwrap();
+        let window = conn.generate_id().unwrap();
+        let root = conn.setup().roots[screen].root;
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        let selection = intern_test(&conn, b"XdndSelection");
+        let target = intern_test(&conn, b"text/uri-list");
+        let property = intern_test(&conn, b"AIFM_XDND");
+        let bytes = read_selection_bytes(&conn, window, selection, target, property).unwrap();
+        assert_eq!(bytes, payload);
+        let (paths, rejected) = crate::os_clipboard::decode_uri_list(&bytes).unwrap();
+        assert_eq!(paths.len(), 3, "{paths:?}");
+        assert_eq!(rejected, 0);
+        owner.join().unwrap();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn intern_test(conn: &x11rb::rust_connection::RustConnection, name: &[u8]) -> u32 {
+        use x11rb::protocol::xproto::ConnectionExt;
+        conn.intern_atom(false, name).unwrap().reply().unwrap().atom
     }
 }

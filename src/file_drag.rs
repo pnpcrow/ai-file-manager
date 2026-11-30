@@ -96,6 +96,8 @@ pub fn remember_drop_hwnd(hwnd: isize, installed: &mut std::collections::BTreeSe
 
 /// Run an OLE callback. A panic becomes `Err` so the caller can return
 /// `E_UNEXPECTED` (`0x8000FFFF`) instead of aborting the process.
+/// The error carries no payload: the HRESULT is the whole report.
+#[allow(clippy::result_unit_err)]
 pub fn catch_com<T>(body: impl FnOnce() -> T + std::panic::UnwindSafe) -> Result<T, ()> {
     std::panic::catch_unwind(body).map_err(|_| ())
 }
@@ -246,6 +248,37 @@ pub fn spot_at(spots: &[Spot], pos: egui::Pos2) -> Option<&Spot> {
     spots.iter().rev().find(|spot| spot.rect.contains(pos))
 }
 
+/// One queued operating-system drop, after it has been taken off the queue.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OsDrop<T> {
+    /// Nothing was queued.
+    Idle,
+    /// No folder yet. The caller must put `item` back, or the drop is gone.
+    Keep(T),
+    /// Land `item` in `dest`.
+    Apply { item: T, dest: PathBuf },
+}
+
+/// Pairs a drop that [`crate::ole_drag::take_incoming`] already removed with the
+/// folder under the pointer.
+///
+/// A missing folder is [`OsDrop::Keep`]. The caller puts the paths back on the
+/// queue. Returning without the paths is how a drop used to disappear: the
+/// queue had already been popped, and the early return dropped the values.
+pub fn claim_os_drop<T>(queued: Option<T>, dest: Option<PathBuf>) -> OsDrop<T> {
+    match (queued, dest) {
+        (None, _) => OsDrop::Idle,
+        (Some(item), None) => OsDrop::Keep(item),
+        (Some(item), Some(dest)) => OsDrop::Apply { item, dest },
+    }
+}
+
+/// The folder a drop uses. A row or a tab wins. Otherwise the active folder,
+/// so a drop on the rest of the window is not thrown away.
+pub fn destination_for_os_drop(spot: Option<PathBuf>, active: Option<PathBuf>) -> Option<PathBuf> {
+    spot.or(active)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +391,28 @@ mod tests {
             assert!(matches!(err, Refuse::Link(_)));
             assert!(std::fs::read_dir(&real).unwrap().next().is_none());
         }
+    }
+
+    #[test]
+    fn a_drop_with_no_folder_is_not_thrown_away() {
+        let clip = PathBuf::from("/clip.mp4");
+        match claim_os_drop(Some(clip.clone()), None) {
+            OsDrop::Keep(path) => assert_eq!(path, clip),
+            other => panic!("the drop was lost: {other:?}"),
+        }
+        let dest = PathBuf::from("/inbox");
+        match claim_os_drop(Some(clip.clone()), Some(dest.clone())) {
+            OsDrop::Apply { item, dest: got } => {
+                assert_eq!(item, clip);
+                assert_eq!(got, dest);
+            }
+            other => panic!("a folder did not receive the drop: {other:?}"),
+        }
+        assert!(matches!(claim_os_drop::<PathBuf>(None, None), OsDrop::Idle));
+        assert_eq!(
+            destination_for_os_drop(None, Some(PathBuf::from("/active"))),
+            Some(PathBuf::from("/active"))
+        );
     }
 
     #[test]

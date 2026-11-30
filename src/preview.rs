@@ -11,6 +11,19 @@ use image::GenericImageView;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+/// Whether Quick Look is asking to download FFmpeg.
+enum FfmpegOffer {
+    Idle,
+    Ask,
+    Running {
+        control: Arc<crate::llm::fetch::Control>,
+        rx: std::sync::mpsc::Receiver<Result<(), crate::ffmpeg_fetch::Fail>>,
+    },
+    Failed(crate::ffmpeg_fetch::Fail),
+}
 
 #[derive(Debug, Clone)]
 pub enum PreviewContent {
@@ -101,6 +114,8 @@ pub struct QuickLookPreview {
     /// Language of banners built while loading. The window copies it from the
     /// app before a file is read.
     pub(crate) lang: crate::config::Language,
+    /// Offer to download FFmpeg when a video has no decoder.
+    ffmpeg: FfmpegOffer,
 }
 
 /// "이미지 설명" in Quick Look: one image at a time, asked only when the user clicks.
@@ -282,6 +297,7 @@ impl Default for QuickLookPreview {
             speaker: None,
             video_rx: None,
             lang: crate::config::Language::Korean,
+            ffmpeg: FfmpegOffer::Idle,
         }
     }
 }
@@ -354,6 +370,9 @@ impl QuickLookPreview {
         self.wav = None;
         self.speaker = None;
         self.video_rx = None;
+        if !matches!(self.ffmpeg, FfmpegOffer::Running { .. }) {
+            self.ffmpeg = FfmpegOffer::Idle;
+        }
 
         if entry.category == FileCategory::ParentDir || entry.is_dir {
             self.content = load_directory_preview(&entry.path);
@@ -374,6 +393,7 @@ impl QuickLookPreview {
                 self.wav = wav;
                 if entry.category == FileCategory::Video {
                     self.spawn_video(ctx, entry.path.clone());
+                    self.note_ffmpeg();
                 }
             }
             FileCategory::Text | FileCategory::Code | FileCategory::Document => {
@@ -566,7 +586,7 @@ impl QuickLookPreview {
             }
             Ok(Ok(_)) => self.video_rx = None,
             Ok(Err(err)) => {
-                self.status_banner = Some(err);
+                self.status_banner = Some(self.ffmpeg_error_text(&err));
                 self.video_rx = None;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
@@ -574,10 +594,228 @@ impl QuickLookPreview {
         }
     }
 
+    fn note_ffmpeg(&mut self) {
+        if matches!(self.ffmpeg, FfmpegOffer::Running { .. }) {
+            return;
+        }
+        match crate::ffmpeg_fetch::locate() {
+            Ok(_) => self.ffmpeg = FfmpegOffer::Idle,
+            Err(crate::ffmpeg_fetch::LocateError::Missing) => self.ffmpeg = FfmpegOffer::Ask,
+            Err(crate::ffmpeg_fetch::LocateError::Link(_)) => {
+                self.ffmpeg = FfmpegOffer::Idle;
+                self.status_banner = Some(I18n::new(self.lang).ffmpeg_link().to_string());
+            }
+        }
+    }
+
+    fn ffmpeg_error_text(&self, err: &str) -> String {
+        let i18n = I18n::new(self.lang);
+        if err.contains("not installed") {
+            i18n.ffmpeg_missing().to_string()
+        } else if err.contains("is a link") {
+            i18n.ffmpeg_link().to_string()
+        } else {
+            err.to_string()
+        }
+    }
+
+    fn ffmpeg_fail_text(&self, err: &crate::ffmpeg_fetch::Fail) -> String {
+        let i18n = I18n::new(self.lang);
+        match err {
+            crate::ffmpeg_fetch::Fail::Space => i18n.ffmpeg_disk().to_string(),
+            crate::ffmpeg_fetch::Fail::Network(_) => i18n.ffmpeg_network().to_string(),
+            crate::ffmpeg_fetch::Fail::Hash => i18n.ffmpeg_hash().to_string(),
+            crate::ffmpeg_fetch::Fail::Archive(_) => i18n.ffmpeg_archive().to_string(),
+            crate::ffmpeg_fetch::Fail::Stopped => String::new(),
+            crate::ffmpeg_fetch::Fail::NoBuild => i18n.ffmpeg_no_build().to_string(),
+        }
+    }
+
+    fn decline_ffmpeg(&mut self) {
+        if let FfmpegOffer::Running { control, .. } = &self.ffmpeg {
+            control
+                .stop
+                .store(crate::llm::fetch::CANCEL, Ordering::Relaxed);
+        }
+        self.ffmpeg = FfmpegOffer::Idle;
+    }
+
+    fn start_ffmpeg(&mut self, ctx: &egui::Context) {
+        let Some(spec) = crate::ffmpeg_fetch::pinned_spec() else {
+            self.ffmpeg = FfmpegOffer::Failed(crate::ffmpeg_fetch::Fail::NoBuild);
+            return;
+        };
+        let Some(root) = crate::ffmpeg_fetch::data_root() else {
+            self.ffmpeg = FfmpegOffer::Failed(crate::ffmpeg_fetch::Fail::Archive(
+                "no data folder".into(),
+            ));
+            return;
+        };
+        let available = crate::llm::disk::available_space(&root).unwrap_or(0);
+        let have = crate::ffmpeg_fetch::bytes_on_disk(&root, &spec);
+        let need = crate::ffmpeg_fetch::bytes_needed(spec.size, spec.exe_bytes, have);
+        if !crate::ffmpeg_fetch::may_start(available, need) {
+            self.status_banner = Some(I18n::new(self.lang).ffmpeg_no_space().to_string());
+            return;
+        }
+        let control = Arc::new(crate::llm::fetch::Control::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let control_thread = Arc::clone(&control);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let fetcher = crate::llm::fetch::Fetcher::new();
+            let result =
+                crate::ffmpeg_fetch::download_pinned(&root, &spec, &fetcher, &control_thread, available);
+            let _ = tx.send(result.map(|_| ()));
+            ctx.request_repaint();
+        });
+        self.ffmpeg = FfmpegOffer::Running { control, rx };
+    }
+
+    fn poll_ffmpeg(&mut self, ctx: &egui::Context) {
+        let offer = std::mem::replace(&mut self.ffmpeg, FfmpegOffer::Idle);
+        let FfmpegOffer::Running { control, rx } = offer else {
+            self.ffmpeg = offer;
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(())) => {
+                self.status_banner = None;
+                if let Some(path) = self.current_path.clone() {
+                    if self
+                        .current_entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.category == FileCategory::Video)
+                    {
+                        self.spawn_video(ctx, path);
+                    }
+                }
+            }
+            Ok(Err(crate::ffmpeg_fetch::Fail::Stopped)) => {}
+            Ok(Err(err)) => {
+                self.status_banner = Some(self.ffmpeg_fail_text(&err));
+                self.ffmpeg = FfmpegOffer::Failed(err);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.ffmpeg = FfmpegOffer::Running { control, rx };
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let err = crate::ffmpeg_fetch::Fail::Network("stopped".into());
+                self.status_banner = Some(self.ffmpeg_fail_text(&err));
+                self.ffmpeg = FfmpegOffer::Failed(err);
+            }
+        }
+    }
+
+    fn render_ffmpeg_dialog(&mut self, ctx: &egui::Context, i18n: &I18n) {
+        if matches!(self.ffmpeg, FfmpegOffer::Idle) {
+            return;
+        }
+        let spec = crate::ffmpeg_fetch::pinned_spec();
+        let root = crate::ffmpeg_fetch::data_root();
+        let (size_text, free_text, enough) = match (&spec, &root) {
+            (Some(spec), Some(root)) => {
+                let free = crate::llm::disk::available_space(root).unwrap_or(0);
+                let have = crate::ffmpeg_fetch::bytes_on_disk(root, spec);
+                let need = crate::ffmpeg_fetch::bytes_needed(spec.size, spec.exe_bytes, have);
+                (
+                    format_bytes(spec.size),
+                    format_bytes(free),
+                    crate::ffmpeg_fetch::may_start(free, need),
+                )
+            }
+            _ => (String::new(), String::new(), false),
+        };
+        let mut start = false;
+        let mut decline = false;
+        let mut stop = None;
+        crate::ui_kit::modal(ctx, "ffmpeg-download", 460.0, |ui| {
+            ui.label(i18n.ffmpeg_missing());
+            ui.add_space(6.0);
+            match &self.ffmpeg {
+                FfmpegOffer::Running { control, .. } => {
+                    let done = control.downloaded.load(Ordering::Relaxed);
+                    let total = control.total.load(Ordering::Relaxed);
+                    let frac = if total > 0 {
+                        (done as f32 / total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.label(i18n.ffmpeg_downloading());
+                    ui.label(format!("{} / {}", format_bytes(done), format_bytes(total)));
+                    ui.add(egui::ProgressBar::new(frac).show_percentage());
+                    ui.horizontal(|ui| {
+                        if ui.button(i18n.ffmpeg_pause()).clicked() {
+                            stop = Some(crate::llm::fetch::PAUSE);
+                        }
+                        if ui.button(i18n.ffmpeg_cancel()).clicked() {
+                            stop = Some(crate::llm::fetch::CANCEL);
+                        }
+                    });
+                }
+                FfmpegOffer::Failed(err) => {
+                    ui.label(self.ffmpeg_fail_text(err));
+                    if ui.button(i18n.ffmpeg_later()).clicked() {
+                        decline = true;
+                    }
+                }
+                FfmpegOffer::Ask | FfmpegOffer::Idle => {
+                    ui.label(i18n.ffmpeg_offer());
+                    if spec.is_some() && root.is_some() {
+                        ui.label(fill_in(
+                            i18n.ffmpeg_size_free(),
+                            &[&size_text, &free_text],
+                        ));
+                    }
+                    if !enough {
+                        ui.label(if spec.is_none() {
+                            i18n.ffmpeg_no_build()
+                        } else {
+                            i18n.ffmpeg_no_space()
+                        });
+                    }
+                    if let Some(spec) = &spec {
+                        ui.add_space(6.0);
+                        ui.label(fill_in(i18n.ffmpeg_notice(), &[&spec.version, &spec.url]));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(enough, egui::Button::new(i18n.ffmpeg_download()))
+                            .clicked()
+                        {
+                            start = true;
+                        }
+                        if ui.button(i18n.ffmpeg_later()).clicked() {
+                            decline = true;
+                        }
+                    });
+                }
+            }
+        });
+        if let (Some(code), FfmpegOffer::Running { control, .. }) = (stop, &self.ffmpeg) {
+            control.stop.store(code, Ordering::Relaxed);
+        }
+        if decline {
+            self.decline_ffmpeg();
+        } else if start {
+            self.start_ffmpeg(ctx);
+        }
+    }
+
     /// Move an animation or a WAV by `dt_ms`. A pause adds nothing, so the
     /// frame and the playhead stay. Time alone does not invent samples.
     pub fn tick_motion(&mut self, ctx: &egui::Context, dt_ms: u32) {
         self.poll_video(ctx);
+        self.poll_ffmpeg(ctx);
+        if self.speaker.as_ref().is_some_and(|speaker| speaker.failed()) {
+            if let Some(wav) = self.wav.as_mut() {
+                wav.pause();
+            }
+            self.media_playing = false;
+            self.status_banner = Some(I18n::new(self.lang).speaker_failed().to_string());
+            return;
+        }
         if !self.media_playing {
             return;
         }
@@ -725,6 +963,8 @@ impl QuickLookPreview {
             {
                 win_open = false;
             }
+            let ffmpeg_dialog = !matches!(self.ffmpeg, FfmpegOffer::Idle);
+            let mut decline_ffmpeg = false;
             if !vp_ctx.wants_keyboard_input() {
                 vp_ctx.input_mut(|i| {
                     // The root shortcut spends Space first. A dialog makes the
@@ -732,7 +972,10 @@ impl QuickLookPreview {
                     // window spends Space, so a child cannot open Quick Look
                     // again. This viewport still has to see Space and close.
                     let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
-                    if space || i.key_pressed(egui::Key::Escape) {
+                    let escape = i.key_pressed(egui::Key::Escape);
+                    if ffmpeg_dialog && escape {
+                        decline_ffmpeg = true;
+                    } else if space || escape {
                         win_open = false;
                     } else if i.key_pressed(egui::Key::ArrowDown) {
                         self.pending_cursor_delta = 1;
@@ -740,6 +983,9 @@ impl QuickLookPreview {
                         self.pending_cursor_delta = -1;
                     }
                 });
+            }
+            if decline_ffmpeg {
+                self.decline_ffmpeg();
             }
 
             if class == egui::ViewportClass::Embedded {
@@ -768,6 +1014,8 @@ impl QuickLookPreview {
                     crate::ui_kit::Palette::of_ctx(vp_ctx).border_strong,
                 );
             }
+            self.poll_ffmpeg(vp_ctx);
+            self.render_ffmpeg_dialog(vp_ctx, i18n);
         });
 
         match std::mem::take(&mut self.describe.ask) {
@@ -963,12 +1211,12 @@ impl QuickLookPreview {
                                 .file_name()
                                 .and_then(|n| n.to_str())
                                 .unwrap_or(i18n.preview_saved_name());
-                            new_status = Some(format!("✓ {}", fname));
+                            new_status = Some(format!("✓ {fname}"));
                             disk_modified = true;
                             reload_requested = true;
                         }
                         Err(err) => {
-                            new_status = Some(format!("❌ {}", err));
+                            new_status = Some(format!("❌ {err}"));
                         }
                     }
                 }
@@ -1163,7 +1411,7 @@ impl QuickLookPreview {
                                 disk_modified = true;
                             }
                             Err(e) => {
-                                new_status = Some(format!("❌ {}", e));
+                                new_status = Some(format!("❌ {e}"));
                             }
                         }
                     }
@@ -1580,7 +1828,7 @@ fn load_hex_preview(path: &Path) -> PreviewContent {
         out.push_str(&format!("{:08X}  ", row_idx * 16));
         for i in 0..16 {
             if let Some(b) = chunk.get(i) {
-                out.push_str(&format!("{:02X} ", b));
+                out.push_str(&format!("{b:02X} "));
             } else {
                 out.push_str("   ");
             }
