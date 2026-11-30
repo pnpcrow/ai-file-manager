@@ -158,7 +158,7 @@ pub fn folder_hints(tpl: &BuiltInOrganizeTemplate) -> Vec<(String, String)> {
 
 /// The ids of a batch's files in the requests: `f0`, `f1`, …
 pub fn file_id(i: usize) -> String {
-    format!("f{}", i)
+    format!("f{i}")
 }
 
 /// The state shared by all questions of one batch: per file only its id, name,
@@ -195,7 +195,7 @@ pub fn systemone_request(
         let hint = hints
             .iter()
             .find(|(name, h)| name == f && !h.is_empty())
-            .map(|(_, h)| Value::String(format!("For example: {}", h)));
+            .map(|(_, h)| Value::String(format!("For example: {h}")));
         criteria.insert(f.clone(), hint.unwrap_or(Value::Null));
     }
     let mut questions = Map::new();

@@ -143,13 +143,13 @@ pub fn apply_image_operation(
                     ImageEditOp::ResizePercent(p) => {
                         return save_image_to_disk(
                             &transformed,
-                            &parent.join(format!("{}_{}pct.{}", stem, p, orig_ext)),
+                            &parent.join(format!("{stem}_{p}pct.{orig_ext}")),
                         );
                     }
                     ImageEditOp::ResizeExact { width, height, .. } => {
                         return save_image_to_disk(
                             &transformed,
-                            &parent.join(format!("{}_{}x{}.{}", stem, width, height, orig_ext)),
+                            &parent.join(format!("{stem}_{width}x{height}.{orig_ext}")),
                         );
                     }
                     ImageEditOp::Grayscale => "gray",
@@ -158,7 +158,7 @@ pub fn apply_image_operation(
                     ImageEditOp::Contrast(_) => "contrast",
                     ImageEditOp::ConvertFormat(_) => "conv",
                 };
-                parent.join(format!("{}_{}.{}", stem, suffix, orig_ext))
+                parent.join(format!("{stem}_{suffix}.{orig_ext}"))
             }
         },
     };
@@ -283,7 +283,7 @@ pub fn render_image_context_menu(
             (800, 600, "Web 800x600"),
             (512, 512, "Icon 512x512"),
         ] {
-            if ui.button(format!("📐 {}", tag)).clicked() {
+            if ui.button(format!("📐 {tag}")).clicked() {
                 result = Some(apply_image_operation(
                     image_path,
                     &ImageEditOp::ResizeExact {
@@ -367,6 +367,7 @@ pub fn render_image_context_menu(
 /// Renders a compact, floating Material 3 Overlay Pill Bar over the bottom of the Image Preview canvas.
 /// Takes zero layout space from the image viewer and provides 1-click Rotate, Flip, Resize popover,
 /// Filters/Save-mode popover, and Zoom controls.
+#[allow(clippy::too_many_arguments)]
 pub fn render_preview_image_overlay(
     ctx: &egui::Context,
     image_path: &Path,
@@ -426,7 +427,7 @@ pub fn render_preview_image_overlay(
 
                     if !state.show_overlay_tools {
                         ui.small(
-                            egui::RichText::new(format!("{}×{}", img_w, img_h))
+                            egui::RichText::new(format!("{img_w}×{img_h}"))
                                 .color(crate::ui_kit::Palette::of(ui).text_3),
                         );
                         return;
@@ -499,7 +500,7 @@ pub fn render_preview_image_overlay(
                             ]));
                             ui.horizontal_wrapped(|ui| {
                                 for pct in [25u32, 50, 75, 150, 200] {
-                                    if ui.small_button(format!("{}%", pct)).clicked() {
+                                    if ui.small_button(format!("{pct}%")).clicked() {
                                         triggered = Some(apply_image_operation(
                                             image_path,
                                             &ImageEditOp::ResizePercent(pct),
@@ -741,7 +742,7 @@ pub fn render_preview_image_overlay(
                     }
 
                     ui.small(
-                        egui::RichText::new(format!("{}×{}", img_w, img_h))
+                        egui::RichText::new(format!("{img_w}×{img_h}"))
                             .color(crate::ui_kit::Palette::of(ui).text_3),
                     );
                 });

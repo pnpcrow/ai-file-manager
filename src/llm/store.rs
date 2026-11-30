@@ -57,11 +57,11 @@ impl Layout {
     }
 
     pub fn part(&self, sha256: &str) -> PathBuf {
-        self.downloads_dir().join(format!("{}.part", sha256))
+        self.downloads_dir().join(format!("{sha256}.part"))
     }
 
     pub fn part_meta(&self, sha256: &str) -> PathBuf {
-        self.downloads_dir().join(format!("{}.part.json", sha256))
+        self.downloads_dir().join(format!("{sha256}.part.json"))
     }
 
     pub fn state_file(&self) -> PathBuf {

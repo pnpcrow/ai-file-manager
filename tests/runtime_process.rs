@@ -213,7 +213,7 @@ fn eventually(secs: u64, mut f: impl FnMut() -> bool) -> bool {
 fn gone(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
-        match fs::read_to_string(format!("/proc/{}/stat", pid)) {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
             Err(_) => true,
             Ok(s) => s
                 .rsplit_once(')')
@@ -648,7 +648,7 @@ fn starts_on_first_use_and_answers_with_the_key() {
     assert!(!ep.is_external());
     assert!(ep.base_url().starts_with("http://127.0.0.1:"));
     let pid = pid_of(&sup);
-    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {}", pid));
+    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {pid}"));
     assert_eq!(sup.status().state, RuntimeState::Ready(Role::Script));
     assert_eq!(sup.status().in_flight, 1);
     drop(ep);
@@ -906,7 +906,7 @@ fn a_server_that_stops_answering_is_replaced() {
     let ep = sup.endpoint(Role::Script).unwrap();
     let pid = pid_of(&sup);
     assert_ne!(pid, first);
-    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {}", pid));
+    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {pid}"));
     drop(ep);
     sup.shutdown();
 }
@@ -1311,7 +1311,7 @@ fn a_request_during_an_idle_stop_gets_a_working_server() {
     assert!(gone(first));
     let pid = pid_of(&sup);
     assert_ne!(pid, first);
-    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {}", pid));
+    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {pid}"));
     assert_eq!(seen.count(), 2);
 }
 
@@ -1333,7 +1333,7 @@ fn a_panic_in_the_supervisor_ends_its_server() {
             drop(f);
             // Long enough for a waiting request to be waiting again.
             std::thread::sleep(Duration::from_millis(200));
-            panic!("test panic in the supervisor at {:?}", at);
+            panic!("test panic in the supervisor at {at:?}");
         }
     }));
     let sup = RuntimeSupervisor::new(cfg);
@@ -1348,7 +1348,7 @@ fn a_panic_in_the_supervisor_ends_its_server() {
     // Ended and collected, not left as a zombie.
     #[cfg(target_os = "linux")]
     assert!(
-        eventually(5, || !Path::new(&format!("/proc/{}", pid)).exists()),
+        eventually(5, || !Path::new(&format!("/proc/{pid}")).exists()),
         "server {pid} not collected"
     );
     assert_eq!(sup.status().pid, None);
@@ -1723,7 +1723,7 @@ fn read_until(child: &mut std::process::Child, prefix: &str) -> String {
             return rest.trim().to_string();
         }
     }
-    panic!("the holder ended without {}", prefix);
+    panic!("the holder ended without {prefix}");
 }
 
 /// Not a test on its own: the second app process in the tests below.
@@ -1774,7 +1774,7 @@ fn holder_process() {
             println!("ENDED {:?}", child::clean_stale(&layout, &held));
             std::io::Write::flush(&mut std::io::stdout()).unwrap();
         }
-        other => panic!("unknown holder action {}", other),
+        other => panic!("unknown holder action {other}"),
     }
 }
 
@@ -2422,7 +2422,7 @@ fn a_change_is_refused_when_the_stop_is_not_confirmed_in_time() {
     release.store(true, Ordering::SeqCst);
     assert!(eventually(10, || past.load(Ordering::SeqCst)));
     let ep = sup.endpoint(Role::Script).unwrap();
-    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {}", pid));
+    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {pid}"));
     assert!(!gone(pid));
     assert_eq!(sup.status().state, RuntimeState::Ready(Role::Script));
     assert_eq!(seen.count(), 1, "not ended and started again");
@@ -2623,7 +2623,7 @@ fn a_change_lets_a_running_request_finish() {
         t.elapsed()
     );
     let answer = asker.join().unwrap().expect("answered, not cut off");
-    assert_eq!(answer, format!("OK from script pid {}", pid));
+    assert_eq!(answer, format!("OK from script pid {pid}"));
     assert!(gone(pid));
     drop(pause);
     sup.shutdown();
@@ -2651,12 +2651,12 @@ fn a_change_refused_for_a_running_request_leaves_the_server() {
     );
     assert_eq!(
         asker.join().unwrap().unwrap(),
-        format!("OK from script pid {}", pid)
+        format!("OK from script pid {pid}")
     );
     std::thread::sleep(Duration::from_millis(300));
     assert!(!gone(pid));
     let ep = sup.endpoint(Role::Script).unwrap();
-    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {}", pid));
+    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {pid}"));
     assert_eq!(seen.count(), 1);
     drop(ep);
     sup.shutdown();
@@ -2788,10 +2788,10 @@ fn get(port: u16, path: &'static str, key: &str) -> Option<Answer> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(2))
         .build();
-    let url = format!("http://127.0.0.1:{}{}", port, path);
+    let url = format!("http://127.0.0.1:{port}{path}");
     let reply = match agent
         .get(&url)
-        .set("Authorization", &format!("Bearer {}", key))
+        .set("Authorization", &format!("Bearer {key}"))
         .call()
     {
         Ok(r) => r,
@@ -2831,10 +2831,10 @@ fn assert_loads_like_b11945(seen: &[Answer]) {
     let loading = |path| (path, 503, fake::LOADING_BODY.to_string());
     let ok = ("/health", 200, r#"{"status":"ok"}"#.to_string());
     let at = |a: &Answer| seen.iter().position(|s| s == a);
-    let ready = at(&ok).unwrap_or_else(|| panic!("never ready: {:?}", seen));
+    let ready = at(&ok).unwrap_or_else(|| panic!("never ready: {seen:?}"));
     for path in ["/health", "/v1/models"] {
-        let i = at(&loading(path)).unwrap_or_else(|| panic!("{} not 503: {:?}", path, seen));
-        assert!(i < ready, "{:?}", seen);
+        let i = at(&loading(path)).unwrap_or_else(|| panic!("{path} not 503: {seen:?}"));
+        assert!(i < ready, "{seen:?}");
     }
 }
 

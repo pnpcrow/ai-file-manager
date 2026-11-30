@@ -285,7 +285,7 @@ pub fn format_bytes(bytes: u64) -> String {
     } else if b >= KB {
         format!("{:.1} KB", b / KB)
     } else {
-        format!("{} B", bytes)
+        format!("{bytes} B")
     }
 }
 
@@ -6146,9 +6146,7 @@ pub fn split_file_into_parts(source: &Path, chunk_size: u64) -> Result<Vec<PathB
 
 pub fn combine_file_parts(first_part: &Path, output_path: &Path) -> Result<u64, String> {
     let first_str = first_part.to_string_lossy();
-    let base_str = if first_str.ends_with(".001") {
-        &first_str[..first_str.len() - 4]
-    } else {
+    let Some(base_str) = first_str.strip_suffix(".001") else {
         return Err("Select a .001 file to combine parts".to_string());
     };
 
@@ -6157,7 +6155,7 @@ pub fn combine_file_parts(first_part: &Path, output_path: &Path) -> Result<u64, 
     let mut part_num = 1usize;
 
     loop {
-        let part_path = PathBuf::from(format!("{}.{:03}", base_str, part_num));
+        let part_path = PathBuf::from(format!("{base_str}.{part_num:03}"));
         if !part_path.exists() {
             break;
         }

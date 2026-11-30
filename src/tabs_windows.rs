@@ -89,7 +89,7 @@ impl TabState {
             .map(|s| s.to_string())
             .unwrap_or_else(|| self.current_dir.to_string_lossy().to_string());
         if self.locked {
-            format!("🔒 {}", base)
+            format!("🔒 {base}")
         } else {
             base
         }

@@ -35,8 +35,7 @@ fn every_pinned_file_is_https_commit_pinned_and_hashed() {
         let rt = m.runtime.as_ref().unwrap();
         assert_eq!(rt.tag, RUNTIME_TAG);
         assert!(rt.archive.url.starts_with(&format!(
-            "https://github.com/ggml-org/llama.cpp/releases/download/{}/",
-            RUNTIME_TAG
+            "https://github.com/ggml-org/llama.cpp/releases/download/{RUNTIME_TAG}/"
         )));
         assert!(rt.unpacked_size > rt.archive.size);
         let mut all: Vec<&Artifact> = vec![&rt.archive];
@@ -73,7 +72,7 @@ fn every_pinned_file_is_https_commit_pinned_and_hashed() {
     assert!(Manifest::pinned_for(None).runtime.is_none());
     assert_eq!(
         hf_url("o/r", REV, "f.gguf"),
-        format!("https://huggingface.co/o/r/resolve/{}/f.gguf", REV)
+        format!("https://huggingface.co/o/r/resolve/{REV}/f.gguf")
     );
 }
 
@@ -106,8 +105,7 @@ fn each_feature_needs_its_model_and_a_license() {
                 .count(),
             // The Qwen repository has no LICENSE file (Apache-2.0 on its model card).
             usize::from(f.is_lfm_licensed()),
-            "{:?}",
-            f
+            "{f:?}"
         );
     }
     assert_eq!(models(Feature::EmbedGemma2), 1);
@@ -263,8 +261,7 @@ fn a_wrong_hash_deletes_the_partial_file() {
         .unwrap_err();
     assert!(
         matches!(&err, FetchError::Failed(m) if m.contains("SHA-256")),
-        "{:?}",
-        err
+        "{err:?}"
     );
     assert!(!layout.part(&a.sha256).exists());
     assert!(!layout.blob(&a.sha256).exists());
@@ -298,15 +295,12 @@ fn a_changed_hugging_face_source_is_refused_before_the_body() {
             .unwrap_err();
         assert!(
             matches!(&err, FetchError::Failed(m) if m.contains(header)),
-            "{}: {:?}",
-            header,
-            err
+            "{header}: {err:?}"
         );
         assert_eq!(
             count(&srv.seen),
             1,
-            "{}: the body must not be requested",
-            header
+            "{header}: the body must not be requested"
         );
     }
 }
@@ -330,8 +324,7 @@ fn more_bytes_than_pinned_are_refused() {
         .unwrap_err();
     assert!(
         matches!(&err, FetchError::Failed(m) if m.contains("more than")),
-        "{:?}",
-        err
+        "{err:?}"
     );
     assert!(!layout.part(&a.sha256).exists());
 
@@ -344,8 +337,7 @@ fn more_bytes_than_pinned_are_refused() {
         .unwrap_err();
     assert!(
         matches!(&err, FetchError::Failed(m) if m.contains("reports")),
-        "{:?}",
-        err
+        "{err:?}"
     );
 }
 
@@ -369,7 +361,7 @@ fn repeated_server_errors_pause_and_keep_the_partial_file() {
     let err = f
         .fetch(&layout, &a, "script", &Control::default())
         .unwrap_err();
-    assert!(matches!(err, FetchError::Paused(_)), "{:?}", err);
+    assert!(matches!(err, FetchError::Paused(_)), "{err:?}");
     // The cut answer counts as the first of max_failures failures in a row.
     assert_eq!(count(&srv.seen), f.max_failures as usize);
     assert_eq!(fs::metadata(layout.part(&a.sha256)).unwrap().len(), 12_345);
@@ -392,8 +384,7 @@ fn the_production_fetcher_refuses_plain_http() {
         .unwrap_err();
     assert!(
         matches!(&err, FetchError::Failed(m) if m.contains("https")),
-        "{:?}",
-        err
+        "{err:?}"
     );
     assert_eq!(count(&srv.seen), 0);
 }
@@ -481,15 +472,14 @@ fn unsafe_archives_are_refused_and_leave_nothing() {
         ("too-big", vec![Entry::File("llama-b1/big", &big, 0o644)]),
     ];
     for (what, entries) in cases {
-        let archive = tmp.path().join(format!("{}.tar.gz", what));
+        let archive = tmp.path().join(format!("{what}.tar.gz"));
         let mut all = vec![Entry::File("llama-b1/llama-server", b"s", 0o755)];
         all.extend(entries);
         tar_gz(&archive, &all);
         let spec = spec_for(&archive, ArchiveKind::TarGz, "llama-b1/llama-server", 0);
         assert!(
             install_runtime(&archive, &spec, &root, &ok_check).is_err(),
-            "{} must be refused",
-            what
+            "{what} must be refused"
         );
         assert!(
             names_in(&root).is_empty(),
@@ -595,7 +585,7 @@ fn a_failed_install_records_nothing() {
     w.manifest.features[0].files[1].sha256 = sha(b"not the license");
     match install(&w, Feature::Classify) {
         InstallOutcome::Failed(m) => assert!(m.contains("SHA-256"), "{}", m),
-        o => panic!("{:?}", o),
+        o => panic!("{o:?}"),
     }
     assert!(!w.layout.state_file().exists());
     let st = InstalledState::load(&w.layout).unwrap();
@@ -682,7 +672,7 @@ fn garbage_collection_needs_the_lock_of_its_own_folder() {
     assert_eq!(wrong.root(), other_layout.root.as_path());
     let st = InstalledState::default();
     let err = installer::collect_garbage(&w.layout, &wrong, &st, &Default::default());
-    assert!(err.is_err(), "{:?}", err);
+    assert!(err.is_err(), "{err:?}");
     assert_eq!(blob_count(&w.layout), 2, "nothing deleted");
 }
 
@@ -1202,8 +1192,7 @@ fn files_that_vanish_before_recording_fail_the_install() {
     );
     assert!(
         matches!(&out, InstallOutcome::Failed(m) if m.contains("disappeared")),
-        "{:?}",
-        out
+        "{out:?}"
     );
     assert!(!w.layout.state_file().exists(), "nothing is recorded");
 }
@@ -1319,7 +1308,7 @@ fn old_model_folders_are_found_and_left_alone() {
     fs::write(data.join("models/.aifm-dl-1.part"), b"12").unwrap();
 
     let found = find_legacy_model_dirs(Some(&cwd), Some(&exe), Some(&data));
-    assert_eq!(found.len(), 2, "{:?}", found);
+    assert_eq!(found.len(), 2, "{found:?}");
     assert_eq!((found[0].files, found[0].bytes), (2, 6));
     assert_eq!((found[1].files, found[1].bytes), (1, 2));
     // The same folder reached twice is listed once.

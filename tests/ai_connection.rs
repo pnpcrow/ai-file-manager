@@ -72,7 +72,7 @@ fn fake_server(
                         body.len()
                     );
                     for (k, v) in headers {
-                        out.push_str(&format!("{}: {}\r\n", k, v));
+                        out.push_str(&format!("{k}: {v}\r\n"));
                     }
                     out.push_str("\r\n");
                     out.push_str(&body);
@@ -149,7 +149,7 @@ fn endpoint_urls_follow_the_base_url() {
         ),
     ];
     for (base, want) in cases {
-        assert_eq!(endpoint_url(base, "chat/completions"), want, "{}", base);
+        assert_eq!(endpoint_url(base, "chat/completions"), want, "{base}");
     }
     assert_eq!(
         endpoint_url("https://api.example.com/v1/chat/completions", "models"),
@@ -198,7 +198,7 @@ fn the_key_goes_in_a_bearer_header_only_when_set() {
     assert!(
         seen[0]
             .head
-            .contains(&format!("Authorization: Bearer {}", KEY)),
+            .contains(&format!("Authorization: Bearer {KEY}")),
         "{}",
         seen[0].head
     );
@@ -296,7 +296,7 @@ fn presets_fill_their_defaults_and_anthropic_sends_no_temperature() {
 #[test]
 fn http_errors_map_to_kinds_and_the_key_is_redacted_from_bodies() {
     let (base, _) = fake_server(|_, path| {
-        let echo = format!(r#"{{"error":"bad key {} for {}"}}"#, KEY, path);
+        let echo = format!(r#"{{"error":"bad key {KEY} for {path}"}}"#);
         let status = match path {
             "/a/v1/chat/completions" => "401 Unauthorized",
             "/b/v1/chat/completions" => "404 Not Found",
@@ -308,7 +308,7 @@ fn http_errors_map_to_kinds_and_the_key_is_redacted_from_bodies() {
     });
     let host = base.trim_end_matches("/v1");
     let call = |prefix: &str| {
-        OpenAiCompatClient::new(target(&format!("{}/{}/v1", host, prefix), KEY))
+        OpenAiCompatClient::new(target(&format!("{host}/{prefix}/v1"), KEY))
             .chat(&hello())
             .unwrap_err()
     };
@@ -322,10 +322,10 @@ fn http_errors_map_to_kinds_and_the_key_is_redacted_from_bodies() {
         for text in [
             e.message(ai_file_manager::config::Language::Korean),
             e.message(ai_file_manager::config::Language::English),
-            format!("{:?}", e),
+            format!("{e:?}"),
         ] {
-            assert!(!text.contains(KEY), "key leaked: {}", text);
-            assert!(text.contains("bad key"), "body kept: {}", text);
+            assert!(!text.contains(KEY), "key leaked: {text}");
+            assert!(text.contains("bad key"), "body kept: {text}");
         }
     }
     assert!(errs[0]
@@ -344,7 +344,7 @@ fn a_long_error_body_is_redacted_before_it_is_cut() {
         .chat(&hello())
         .unwrap_err();
     let text = err.message(ai_file_manager::config::Language::English);
-    assert!(!text.contains(&KEY[..7]), "part of the key left: {}", text);
+    assert!(!text.contains(&KEY[..7]), "part of the key left: {text}");
     assert!(text.chars().count() < 400, "{}", text);
 }
 
@@ -355,7 +355,7 @@ fn a_server_that_never_answers_times_out() {
     t.timeout = Duration::from_millis(300);
     let started = Instant::now();
     let err = OpenAiCompatClient::new(t).chat(&hello()).unwrap_err();
-    assert!(matches!(err, AiError::Timeout(_)), "{:?}", err);
+    assert!(matches!(err, AiError::Timeout(_)), "{err:?}");
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
@@ -759,7 +759,7 @@ fn the_host_checked_is_the_host_ureq_connects_to() {
         .trim_start_matches("http://")
         .trim_end_matches("/v1")
         .to_string();
-    let tricky = format!("http://{}\\@localhost:9/v1", authority);
+    let tricky = format!("http://{authority}\\@localhost:9/v1");
     assert_eq!(url_host(&tricky), "127.0.0.1");
     assert!(OpenAiCompatClient::new(target(&tricky, ""))
         .chat(&hello())
@@ -829,7 +829,7 @@ fn a_refused_chat_in_the_test_is_shown_as_refused_and_keeps_the_chat_flag() {
             assert!(text.contains("refused the request"), "{}", text);
             assert!(!text.contains("does not support"), "{}", text);
         }
-        other => panic!("{:?}", other),
+        other => panic!("{other:?}"),
     }
     assert!(report.caps.chat, "a 400 does not turn chat off");
     assert!(!report.caps.vision, "the image step proved nothing");
@@ -847,12 +847,12 @@ fn a_refused_chat_in_the_test_is_shown_as_refused_and_keeps_the_chat_flag() {
     ] {
         match &report.steps[step].1 {
             StepOutcome::Rejected(text) => assert!(text.contains(want), "{}", text),
-            other => panic!("{:?}", other),
+            other => panic!("{other:?}"),
         }
     }
     match &report.steps[3].1 {
         StepOutcome::Unsupported(text) => assert!(!text.is_ascii(), "{}", text),
-        other => panic!("{:?}", other),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -873,7 +873,7 @@ fn origins_compare_scheme_host_and_effective_port() {
         ("not a url", ""),
         ("", ""),
     ] {
-        assert_eq!(url_origin(url), want, "{}", url);
+        assert_eq!(url_origin(url), want, "{url}");
     }
 }
 
@@ -890,8 +890,7 @@ fn an_address_must_start_with_http_or_https() {
         assert_eq!(
             base_url_problem(ok, ai_file_manager::config::Language::Korean),
             None,
-            "{}",
-            ok
+            "{ok}"
         );
     }
     for bad in [
@@ -905,16 +904,12 @@ fn an_address_must_start_with_http_or_https() {
         let ko = base_url_problem(bad, ai_file_manager::config::Language::Korean).expect(bad);
         assert!(
             ko.contains("http:// 또는 https://로 시작해야"),
-            "{}: {}",
-            bad,
-            ko
+            "{bad}: {ko}"
         );
         let en = base_url_problem(bad, ai_file_manager::config::Language::English).expect(bad);
         assert!(
             en.contains("must start with http:// or https://"),
-            "{}: {}",
-            bad,
-            en
+            "{bad}: {en}"
         );
     }
     // A scheme but no host.
@@ -978,17 +973,16 @@ fn a_connection_test_sends_only_the_fixed_sample() {
     const PRIVATE: &str = "private-folder-7f3a";
     let mut cfg = AppConfig {
         bookmarks: vec![std::path::PathBuf::from(format!(
-            "/home/u/{}/a.pdf",
-            PRIVATE
+            "/home/u/{PRIVATE}/a.pdf"
         ))],
-        data_dir: Some(std::path::PathBuf::from(format!("/home/u/{}", PRIVATE))),
+        data_dir: Some(std::path::PathBuf::from(format!("/home/u/{PRIVATE}"))),
         ..AppConfig::default()
     };
     let id = cfg.ai.add_connection(ConnectionPreset::Custom);
     let conn = cfg.ai.connection_mut(&id).unwrap();
     conn.base_url = base;
     conn.model = "m-1".into();
-    conn.name = format!("{} connection", PRIVATE);
+    conn.name = format!("{PRIVATE} connection");
 
     let mut window = AiSettingsWindow::default();
     window.start_test(&cfg, &id, ai_file_manager::config::Language::English);

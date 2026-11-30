@@ -114,8 +114,7 @@ pub fn normalize_file_name(name: &str) -> Result<String, String> {
     }
     if name.len() > MAX_FILE_NAME_BYTES {
         return Err(format!(
-            "File name is longer than {} bytes",
-            MAX_FILE_NAME_BYTES
+            "File name is longer than {MAX_FILE_NAME_BYTES} bytes"
         ));
     }
     if let Some(c) = name.chars().find(|&c| {
@@ -139,7 +138,7 @@ pub fn normalize_file_name(name: &str) -> Result<String, String> {
     let stem = name.split('.').next().unwrap_or("").trim_end();
     let stem_upper = stem.to_uppercase();
     if WINDOWS_RESERVED_NAMES.contains(&stem_upper.as_str()) || is_reserved_port_name(&stem_upper) {
-        return Err(format!("File name uses a reserved device name ({})", stem));
+        return Err(format!("File name uses a reserved device name ({stem})"));
     }
     if looks_like_short_name(&name) {
         return Err("File name looks like an 8.3 short name (~digit)".to_string());
@@ -217,8 +216,7 @@ fn check_digest(actual_hex: &str, expected_hex: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "SHA-256 mismatch: expected {}, got {}",
-            expected_hex, actual_hex
+            "SHA-256 mismatch: expected {expected_hex}, got {actual_hex}"
         ))
     }
 }
@@ -259,7 +257,7 @@ where
     write(temp.as_file_mut())?;
     temp.as_file()
         .sync_all()
-        .map_err(|e| format!("Cannot flush download to disk: {}", e))?;
+        .map_err(|e| format!("Cannot flush download to disk: {e}"))?;
     temp.persist(target)
         .map_err(|e| format!("Cannot move download into place: {}", e.error))?;
     Ok(target.to_path_buf())
@@ -269,7 +267,7 @@ where
 pub fn write_bytes_via_temp(target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     write_file_via_temp(target, |f| {
         f.write_all(bytes)
-            .map_err(|e| format!("Write error: {}", e))
+            .map_err(|e| format!("Write error: {e}"))
     })
 }
 
@@ -374,7 +372,7 @@ fn fetch_verified(
     let resp = agent
         .get(url)
         .call()
-        .map_err(|e| format!("HTTP error: {}", e))?;
+        .map_err(|e| format!("HTTP error: {e}"))?;
 
     if let Some(len) = resp
         .header("Content-Length")
@@ -423,7 +421,7 @@ fn stream_verified<R: Read>(
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("Read error: {}", e)),
+            Err(e) => return Err(format!("Read error: {e}")),
         };
         received += n as u64;
         if received > expected.size {
@@ -433,7 +431,7 @@ fn stream_verified<R: Read>(
             ));
         }
         out.write_all(&buf[..n])
-            .map_err(|e| format!("Write error: {}", e))?;
+            .map_err(|e| format!("Write error: {e}"))?;
         hasher.update(&buf[..n]);
         progress.downloaded_bytes.store(received, Ordering::Relaxed);
         (progress.on_chunk)();
@@ -503,13 +501,13 @@ mod tests {
             }
             let mut head = "HTTP/1.1 200 OK\r\nConnection: close\r\n".to_string();
             if let Some(len) = content_length {
-                head.push_str(&format!("Content-Length: {}\r\n", len));
+                head.push_str(&format!("Content-Length: {len}\r\n"));
             }
             head.push_str("\r\n");
             let _ = stream.write_all(head.as_bytes());
             let _ = stream.write_all(&body);
         });
-        format!("http://{}/model.gguf", addr)
+        format!("http://{addr}/model.gguf")
     }
 
     /// Fails if `dir` still contains a download temporary file.
@@ -522,8 +520,7 @@ mod tests {
             .collect();
         assert!(
             leftovers.is_empty(),
-            "temporary files left: {:?}",
-            leftovers
+            "temporary files left: {leftovers:?}"
         );
     }
 
@@ -541,8 +538,7 @@ mod tests {
         ] {
             assert!(
                 validate_file_name(name).is_ok(),
-                "{} should be accepted",
-                name
+                "{name} should be accepted"
             );
         }
     }
@@ -575,8 +571,7 @@ mod tests {
         ] {
             assert!(
                 validate_file_name(name).is_err(),
-                "{:?} should be rejected",
-                name
+                "{name:?} should be rejected"
             );
         }
     }
@@ -595,8 +590,7 @@ mod tests {
         ] {
             assert!(
                 validate_file_name(name).is_err(),
-                "{} should be rejected",
-                name
+                "{name} should be rejected"
             );
         }
     }
@@ -661,9 +655,9 @@ mod tests {
             3 * HASH_BUF_SIZE + 17,
         ] {
             let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
-            let path = tmp.path().join(format!("f{}", len));
+            let path = tmp.path().join(format!("f{len}"));
             fs::write(&path, &data).unwrap();
-            assert_eq!(sha256_file(&path).unwrap(), digest(&data), "len {}", len);
+            assert_eq!(sha256_file(&path).unwrap(), digest(&data), "len {len}");
         }
     }
 
@@ -974,15 +968,13 @@ mod tests {
         ] {
             assert!(
                 validate_file_name(name).is_err(),
-                "{} should be rejected",
-                name
+                "{name} should be rejected"
             );
         }
         for name in ["COM10.gguf", "LPT.txt", "COMx", "CONINX.txt", "COM¹0"] {
             assert!(
                 validate_file_name(name).is_ok(),
-                "{} should be accepted",
-                name
+                "{name} should be accepted"
             );
         }
     }
@@ -999,8 +991,7 @@ mod tests {
         ] {
             assert!(
                 validate_file_name(name).is_err(),
-                "{:?} should be rejected",
-                name
+                "{name:?} should be rejected"
             );
         }
     }
@@ -1018,8 +1009,7 @@ mod tests {
         ] {
             assert!(
                 validate_file_name(name).is_err(),
-                "{} should be rejected",
-                name
+                "{name} should be rejected"
             );
         }
         for name in [
@@ -1035,8 +1025,7 @@ mod tests {
         ] {
             assert!(
                 validate_file_name(name).is_ok(),
-                "{} should be accepted",
-                name
+                "{name} should be accepted"
             );
         }
     }
@@ -1083,12 +1072,11 @@ mod tests {
                 line.clear();
             }
             let head = format!(
-                "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                location
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             let _ = stream.write_all(head.as_bytes());
         });
-        format!("http://{}/model.gguf", addr)
+        format!("http://{addr}/model.gguf")
     }
 
     #[test]
@@ -1303,18 +1291,18 @@ mod tests {
     fn cleanup_removes_only_old_regular_temp_files() {
         let base = tempfile::tempdir().unwrap();
         let dir = base.path();
-        let stale = dir.join(format!("{}abc123{}", TEMP_PREFIX, TEMP_SUFFIX));
-        let fresh = dir.join(format!("{}def456{}", TEMP_PREFIX, TEMP_SUFFIX));
+        let stale = dir.join(format!("{TEMP_PREFIX}abc123{TEMP_SUFFIX}"));
+        let fresh = dir.join(format!("{TEMP_PREFIX}def456{TEMP_SUFFIX}"));
         let model = dir.join("model.gguf");
         let legacy_part = dir.join("model.gguf.part");
-        let other = dir.join(format!("{}notes.txt", TEMP_PREFIX));
+        let other = dir.join(format!("{TEMP_PREFIX}notes.txt"));
         for p in [&stale, &fresh, &model, &legacy_part, &other] {
             fs::write(p, b"x").unwrap();
         }
         for p in [&stale, &model, &legacy_part, &other] {
             age(p, 3600);
         }
-        let sub = dir.join(format!("{}dir{}", TEMP_PREFIX, TEMP_SUFFIX));
+        let sub = dir.join(format!("{TEMP_PREFIX}dir{TEMP_SUFFIX}"));
         fs::create_dir(&sub).unwrap();
 
         assert_eq!(cleanup_stale_temp_files(dir, STALE_TEMP_AGE).unwrap(), 1);
@@ -1337,12 +1325,12 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let victim = outside
             .path()
-            .join(format!("{}victim{}", TEMP_PREFIX, TEMP_SUFFIX));
+            .join(format!("{TEMP_PREFIX}victim{TEMP_SUFFIX}"));
         fs::write(&victim, b"keep").unwrap();
         age(&victim, 3600);
         let link = base
             .path()
-            .join(format!("{}link{}", TEMP_PREFIX, TEMP_SUFFIX));
+            .join(format!("{TEMP_PREFIX}link{TEMP_SUFFIX}"));
         std::os::unix::fs::symlink(&victim, &link).unwrap();
 
         assert_eq!(

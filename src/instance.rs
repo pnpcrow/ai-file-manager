@@ -484,7 +484,7 @@ pub fn parse_request(line: &[u8], token: &str) -> Result<Command, Reply> {
         return Err(Reply::error(TOO_LONG));
     }
     let v: serde_json::Value =
-        serde_json::from_slice(line).map_err(|e| Reply::error(&format!("bad request: {}", e)))?;
+        serde_json::from_slice(line).map_err(|e| Reply::error(&format!("bad request: {e}")))?;
     if v.get("v").and_then(|v| v.as_u64()) != Some(PROTOCOL as u64) {
         return Err(Reply::error(BAD_VERSION));
     }
@@ -878,15 +878,15 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 fn random_hex(len: usize) -> Result<String, String> {
     let mut b = vec![0u8; len];
-    getrandom::getrandom(&mut b).map_err(|e| format!("no random numbers: {}", e))?;
-    Ok(b.iter().map(|x| format!("{:02x}", x)).collect())
+    getrandom::getrandom(&mut b).map_err(|e| format!("no random numbers: {e}"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 /// A short name for the data folder, so two data folders never share a channel.
 fn folder_tag(layout: &Layout) -> String {
     use sha2::{Digest, Sha256};
     let h = Sha256::digest(layout.root.to_string_lossy().as_bytes());
-    h[..6].iter().map(|x| format!("{:02x}", x)).collect()
+    h[..6].iter().map(|x| format!("{x:02x}")).collect()
 }
 
 #[cfg(unix)]
@@ -1050,7 +1050,7 @@ mod imp {
                     });
                 }
             })
-            .map_err(|e| format!("Cannot start the channel thread: {}", e))?;
+            .map_err(|e| format!("Cannot start the channel thread: {e}"))?;
         Ok((endpoint, thread))
     }
 
@@ -1438,7 +1438,7 @@ mod imp {
         let sd = OnlyMe::new()?;
         let mut pipe = Some(
             create(&name, true, &sd)
-                .map_err(|e| format!("Cannot create the pipe {}: {}", endpoint, e))?,
+                .map_err(|e| format!("Cannot create the pipe {endpoint}: {e}"))?,
         );
         let thread = std::thread::Builder::new()
             .name("instance-channel".into())
@@ -1486,7 +1486,7 @@ mod imp {
                     let _ = answering.join();
                 });
             })
-            .map_err(|e| format!("Cannot start the channel thread: {}", e))?;
+            .map_err(|e| format!("Cannot start the channel thread: {e}"))?;
         Ok((endpoint, thread))
     }
 
@@ -2573,11 +2573,10 @@ mod tests {
         let mut buf = Vec::new();
         let _ = r.read_to_end(&mut buf);
         let took = t.elapsed();
-        assert!(took >= ANSWER_LIMIT, "{:?}", took);
+        assert!(took >= ANSWER_LIMIT, "{took:?}");
         assert!(
             took < ANSWER_LIMIT + Duration::from_millis(1500),
-            "{:?}",
-            took
+            "{took:?}"
         );
         let _ = r.shutdown(std::net::Shutdown::Both);
         dribble.join().unwrap();

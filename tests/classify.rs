@@ -186,9 +186,9 @@ fn external(w: &World, decide: Option<&str>) -> External {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let base = format!("http://127.0.0.1:{}", port);
+    let base = format!("http://127.0.0.1:{port}");
     let until = Instant::now() + Duration::from_secs(20);
-    while ureq::get(&format!("{}/health", base)).call().is_err() {
+    while ureq::get(&format!("{base}/health")).call().is_err() {
         assert!(Instant::now() < until, "the fake server did not start");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -220,7 +220,7 @@ fn job(n: usize, layout: Option<&Layout>) -> Job {
     let tpl = &builtin_organize_templates()[0];
     let files: Vec<FileFacts> = (0..n)
         .map(|i| FileFacts {
-            name: format!("파일 file {}.bin", i),
+            name: format!("파일 file {i}.bin"),
             extension: "bin".into(),
             size: 10 + i as u64,
             modified: "2026-10-30 12:00".into(),
@@ -232,7 +232,7 @@ fn job(n: usize, layout: Option<&Layout>) -> Job {
             // Below RULE_TRUST_THRESHOLD, so acceptable AI answers replace it.
             confidence: Some(0.5),
             source: Source::Rules,
-            reason: format!("rule {}", i),
+            reason: format!("rule {i}"),
             conflict: None,
         })
         .collect();
@@ -277,7 +277,7 @@ fn rules_kept(out: &Outcome, range: std::ops::Range<usize>, why: &str) {
 fn local_d1_answers_go_into_the_plan_in_batches_of_32() {
     let _g = serial();
     let w = world(true);
-    let (sup, starts) = local_supervisor(&w, &format!("pick:{}", SCREENSHOTS));
+    let (sup, starts) = local_supervisor(&w, &format!("pick:{SCREENSHOTS}"));
     let out = go(&job(40, Some(&w.layout)), Route::Local);
     sup.shutdown();
     assert_eq!(starts.load(Ordering::SeqCst), 1);
@@ -391,7 +391,7 @@ fn local_answers_outside_the_list_or_below_the_threshold_keep_the_rules() {
     rules_kept(&out, 0..3, "'Not/A/Folder'은 후보 폴더가 아님");
 
     let w = world(true);
-    let (sup, _) = local_supervisor(&w, &format!("low:{}", SCREENSHOTS));
+    let (sup, _) = local_supervisor(&w, &format!("low:{SCREENSHOTS}"));
     let out = go(&job(3, Some(&w.layout)), Route::Local);
     sup.shutdown();
     rules_kept(&out, 0..3, "AI 확률 30% < 기준 65%");
@@ -492,7 +492,7 @@ fn an_external_connection_without_consent_is_sent_nothing() {
 fn external_d1_answers_are_used_and_a_missing_systemone_falls_back_to_chat() {
     let _g = serial();
     let w = world(false);
-    let srv = external(&w, Some(&format!("pick:{}", SCREENSHOTS)));
+    let srv = external(&w, Some(&format!("pick:{SCREENSHOTS}")));
     let _ext = treat_as_external_for_tests("127.0.0.1");
     let (cfg, _) = external_config(&srv.base, true, true);
     let route = route_for(
@@ -754,7 +754,7 @@ fn a_consent_revoked_during_a_429_wait_ends_the_wait_and_sends_nothing_more() {
     );
     let (out, took) = run_revoking(&w, &job(40, None), route, Duration::from_millis(100));
     // The server asked for a 2 s wait; the revoke cut it short.
-    assert!(took < Duration::from_millis(1500), "{:?}", took);
+    assert!(took < Duration::from_millis(1500), "{took:?}");
     rules_kept(&out, 0..40, "(동의 철회로 보내지 않음)");
     assert_eq!(w.requests(), ["POST /v1/systemone"]);
 }
@@ -816,9 +816,9 @@ fn a_consent_revoked_before_the_chat_fallback_keeps_it_unsent() {
 fn window_files(dir: &Path, n: usize) -> Vec<ai_file_manager::fs_engine::FileEntry> {
     (0..n)
         .map(|i| {
-            let path = dir.join(format!("blob{}.qqq", i));
+            let path = dir.join(format!("blob{i}.qqq"));
             ai_file_manager::fs_engine::FileEntry {
-                name: format!("blob{}.qqq", i),
+                name: format!("blob{i}.qqq"),
                 extension: "qqq".into(),
                 category: ai_file_manager::fs_engine::FileCategory::from_path(&path, false),
                 path,
@@ -906,7 +906,7 @@ fn rules_plan(n: usize) -> Vec<(String, Source)> {
 fn the_window_classifies_on_a_worker_and_keeps_what_the_user_ticked() {
     let _g = serial();
     let w = world(false);
-    let srv = external(&w, Some(&format!("pick:{}", SCREENSHOTS)));
+    let srv = external(&w, Some(&format!("pick:{SCREENSHOTS}")));
     let _ext = treat_as_external_for_tests("127.0.0.1");
     let (mut cfg, _) = external_config(&srv.base, true, true);
     let mut win = Window::open(&w, 3);
@@ -945,7 +945,7 @@ fn the_window_classifies_on_a_worker_and_keeps_what_the_user_ticked() {
 fn a_new_plan_or_closing_the_window_drops_the_running_classification() {
     let _g = serial();
     let w = world(false);
-    let srv = external(&w, Some(&format!("pick:{}", SCREENSHOTS)));
+    let srv = external(&w, Some(&format!("pick:{SCREENSHOTS}")));
     let _ext = treat_as_external_for_tests("127.0.0.1");
     let (mut cfg, _) = external_config(&srv.base, true, true);
 
@@ -975,7 +975,7 @@ fn a_new_plan_or_closing_the_window_drops_the_running_classification() {
 fn nothing_moves_while_the_ai_may_still_change_the_plan() {
     let _g = serial();
     let w = world(false);
-    let srv = external(&w, Some(&format!("pick:{}", SCREENSHOTS)));
+    let srv = external(&w, Some(&format!("pick:{SCREENSHOTS}")));
     let _ext = treat_as_external_for_tests("127.0.0.1");
     let (mut cfg, _) = external_config(&srv.base, true, true);
     let mut win = Window::open(&w, 3);
@@ -994,7 +994,7 @@ fn nothing_moves_while_the_ai_may_still_change_the_plan() {
 fn a_result_for_a_plan_that_changed_is_not_applied() {
     let _g = serial();
     let w = world(false);
-    let srv = external(&w, Some(&format!("pick:{}", SCREENSHOTS)));
+    let srv = external(&w, Some(&format!("pick:{SCREENSHOTS}")));
     let _ext = treat_as_external_for_tests("127.0.0.1");
     let (mut cfg, _) = external_config(&srv.base, true, true);
     let mut win = Window::open(&w, 3);
@@ -1153,7 +1153,7 @@ fn a_cancelled_window_run_sends_no_further_request() {
 fn a_confident_rule_keeps_its_folder_and_a_disagreeing_ai_is_marked_for_review() {
     let _g = serial();
     let w = world(false);
-    let srv = external(&w, Some(&format!("pick:{}", SCREENSHOTS)));
+    let srv = external(&w, Some(&format!("pick:{SCREENSHOTS}")));
     let _ext = treat_as_external_for_tests("127.0.0.1");
     let (mut cfg, _) = external_config(&srv.base, true, true);
     let mut win = Window::open(&w, 3);

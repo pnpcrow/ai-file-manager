@@ -2355,7 +2355,7 @@ mod tests {
             if ok(&s) {
                 return s;
             }
-            assert!(Instant::now() < until, "waiting for {}: {:?}", what, s);
+            assert!(Instant::now() < until, "waiting for {what}: {s:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -2373,7 +2373,7 @@ mod tests {
                     return out;
                 }
             }
-            assert!(Instant::now() < until, "no answer to {}", what);
+            assert!(Instant::now() < until, "no answer to {what}");
             std::thread::sleep(Duration::from_millis(5));
         }
     }

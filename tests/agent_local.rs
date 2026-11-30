@@ -216,7 +216,7 @@ fn the_local_model_writes_the_script_without_thinking_or_fences() {
     // The approval step still sees it.
     assert!(!review.user_confirmed_high_risk);
     let sent = w.script_requests();
-    assert_eq!(sent.len(), 1, "{:?}", sent);
+    assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(
         sent[0]["chat_template_kwargs"],
         serde_json::json!({ "enable_thinking": false })
@@ -583,9 +583,9 @@ fn busy_server(w: &World) -> Server {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let base = format!("http://127.0.0.1:{}", port);
+    let base = format!("http://127.0.0.1:{port}");
     let until = std::time::Instant::now() + Duration::from_secs(20);
-    while ureq::get(&format!("{}/health", base)).call().is_err() {
+    while ureq::get(&format!("{base}/health")).call().is_err() {
         assert!(
             std::time::Instant::now() < until,
             "the fake server did not start"

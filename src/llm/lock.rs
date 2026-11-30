@@ -38,7 +38,7 @@ pub fn localize(error: &str, lang: crate::config::Language) -> String {
             .strip_prefix(" (pid ")
             .and_then(|r| r.strip_suffix(')'))
             .and_then(|p| p.parse::<u32>().ok());
-        let who = pid.map(|p| format!(" (pid {})", p)).unwrap_or_default();
+        let who = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
         crate::config::fill(lang, [
                 "이 앱의 다른 실행본{}이 같은 데이터 폴더에서 로컬 AI를 쓰고 있습니다(예: 다른 버전의 앱). 그 앱에서 \"지금 모두 내리기\"를 누르거나 그 앱을 닫은 뒤 다시 시도하세요.",
                 "Another running copy of the app{} uses the local AI of this data folder (for example another version of the app). Press \"Unload all now\" there, or close it, and try again.",
@@ -317,11 +317,10 @@ fn cannot_open(path: &Path, e: &std::io::Error) -> String {
 #[cfg(unix)]
 fn owner_note(text: String, owner: u32, me: u32) -> String {
     if owner == me {
-        format!("{}. Check its permissions, or remove it.", text)
+        format!("{text}. Check its permissions, or remove it.")
     } else {
         format!(
-            "{}. It belongs to user id {}, not this user (id {}), for example after a run with sudo. Remove it if no such run is open.",
-            text, owner, me
+            "{text}. It belongs to user id {owner}, not this user (id {me}), for example after a run with sudo. Remove it if no such run is open."
         )
     }
 }

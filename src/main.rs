@@ -69,7 +69,7 @@ fn main() -> eframe::Result<()> {
         }
         Start::Primary(p) => {
             if let Some(e) = &p.channel_error {
-                eprintln!("Other launches cannot reach this app: {}", e);
+                eprintln!("Other launches cannot reach this app: {e}");
             }
             (Some(p), None)
         }

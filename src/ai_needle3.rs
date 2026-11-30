@@ -4272,11 +4272,9 @@ impl Needle3Engine {
                     ]),
                 )
                 .clicked()
-            {
-                if self.execute_organize_plan(i18n.lang) > 0 {
+                && self.execute_organize_plan(i18n.lang) > 0 {
                     changed = true;
                 }
-            }
 
             if !self.organize_undo_stack.is_empty() {
                 let base = i18n.pick([
@@ -4293,11 +4291,10 @@ impl Needle3Engine {
                     Some(folder) => format!("{base} — {folder}"),
                     None => base.to_string(),
                 };
-                if ui.button(label).clicked() {
-                    if self.undo_last_organize(i18n.lang) > 0 {
+                if ui.button(label).clicked()
+                    && self.undo_last_organize(i18n.lang) > 0 {
                         changed = true;
                     }
-                }
             }
         });
 
@@ -4823,11 +4820,9 @@ impl Needle3Engine {
                         "Letzte Umbenennung rückgängig machen",
                     ]))
                     .clicked()
-            {
-                if self.undo_last_rename(i18n.lang) > 0 {
+                && self.undo_last_rename(i18n.lang) > 0 {
                     changed = true;
                 }
-            }
         });
 
         if self.rename_apply_armed {
@@ -5346,12 +5341,12 @@ fn classify_single_file(
                 .and_then(|s| s.to_str())
                 .unwrap_or("general");
             let token = stem
-                .split(|c: char| c == '_' || c == '-' || c == ' ' || c == '.')
+                .split(['_', '-', ' ', '.'])
                 .find(|s| s.len() >= 2)
                 .unwrap_or("General");
             let clean_token = capitalize_first(&token.to_lowercase());
             (
-                format!("Topic_{}", clean_token),
+                format!("Topic_{clean_token}"),
                 0.86,
                 match lang {
                     Language::Korean => format!("공통 주제 토큰 '{clean_token}' 클러스터링"),
@@ -5437,7 +5432,7 @@ pub fn compute_needle3_smart_name(
     }
 
     let words: Vec<String> = cleaned
-        .split(|c: char| c == '_' || c == '-' || c == ' ' || c == '.')
+        .split(['_', '-', ' ', '.'])
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
@@ -5501,7 +5496,7 @@ pub fn compute_needle3_smart_name(
     let final_name = if entry.is_dir || ext.is_empty() {
         with_prefix
     } else {
-        format!("{}.{}", with_prefix, ext)
+        format!("{with_prefix}.{ext}")
     };
 
     let reason = I18n::new(lang)
@@ -5808,6 +5803,7 @@ thread_local! {
 }
 
 #[cfg(test)]
+#[cfg_attr(windows, allow(dead_code))]
 fn same_file_reads() -> u32 {
     SAME_FILE_READS.with(|c| c.get())
 }
@@ -6843,9 +6839,9 @@ pub fn ensure_unique_destination(dest: &Path) -> Result<PathBuf, String> {
 
     for i in 1..10000 {
         let candidate = if ext.is_empty() {
-            parent.join(format!("{}_{}", stem, i))
+            parent.join(format!("{stem}_{i}"))
         } else {
-            parent.join(format!("{}_{}.{}", stem, i, ext))
+            parent.join(format!("{stem}_{i}.{ext}"))
         };
         if !candidate.exists() {
             return Ok(candidate);
@@ -6908,7 +6904,7 @@ pub fn image_name_plan(
                     "Noch kein Vorschlag angefragt",
                 ])
             }
-            Some(Some(Err(e))) => prop.reason = format!("❌ {}", e),
+            Some(Some(Err(e))) => prop.reason = format!("❌ {e}"),
             Some(Some(Ok(name))) if *name == entry.name => {
                 prop.reason = tr([
                     "추천 이름이 지금 이름과 같습니다",
@@ -6932,7 +6928,7 @@ pub fn image_name_plan(
                     prop.proposed_name = name;
                     prop.proposed_path = path;
                 }
-                Err(e) => prop.reason = format!("❌ {}", e),
+                Err(e) => prop.reason = format!("❌ {e}"),
             },
         }
         taken.insert(prop.proposed_name.to_lowercase());
@@ -6963,8 +6959,8 @@ fn free_name(
     for n in 1..=99 {
         let candidate = match (n, ext) {
             (1, _) => name.to_string(),
-            (_, Some(ext)) => format!("{}_{}.{}", stem, n, ext),
-            (_, None) => format!("{}_{}", stem, n),
+            (_, Some(ext)) => format!("{stem}_{n}.{ext}"),
+            (_, None) => format!("{stem}_{n}"),
         };
         let path = vision::proposed_path(dir, &candidate)?;
         let on_disk = path.exists() && path != own;

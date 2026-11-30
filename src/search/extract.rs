@@ -1834,8 +1834,7 @@ pub(crate) mod tests {
         }
         // Rows at the limit are allowed.
         let at_limit = format!(
-            "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns {} >>",
-            MAX_PDF_ROW_BYTES
+            "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns {MAX_PDF_ROW_BYTES} >>"
         );
         let pdf = raw_pdf(&at_limit, "\n", &tiny, "");
         assert_eq!(

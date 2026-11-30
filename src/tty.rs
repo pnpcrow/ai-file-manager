@@ -516,15 +516,14 @@ impl PersistentShell {
             ShellKind::PowerShell => {
                 let escaped_cwd = cwd_str.replace('\'', "''");
                 format!(
-                    "Set-Location -LiteralPath '{}'; & {{ {} }} | Out-String -Stream -Width 160; [Console]::Out.WriteLine('{}')\n",
-                    escaped_cwd, cmd, DONE_MARKER
+                    "Set-Location -LiteralPath '{escaped_cwd}'; & {{ {cmd} }} | Out-String -Stream -Width 160; [Console]::Out.WriteLine('{DONE_MARKER}')\n"
                 )
             }
             ShellKind::Cmd => {
-                format!("cd /d \"{}\" & {} & echo {}\r\n", cwd_str, cmd, DONE_MARKER)
+                format!("cd /d \"{cwd_str}\" & {cmd} & echo {DONE_MARKER}\r\n")
             }
             ShellKind::BashOrSh => {
-                format!("cd \"{}\" && {}; echo {}\n", cwd_str, cmd, DONE_MARKER)
+                format!("cd \"{cwd_str}\" && {cmd}; echo {DONE_MARKER}\n")
             }
         };
         self.stdin_tx.send(payload).is_ok()
@@ -596,7 +595,7 @@ impl TtySession {
             .and_then(|n| n.to_str())
             .unwrap_or("root")
             .to_string();
-        let title = format!("TTY #{}: {}", id, folder_name);
+        let title = format!("TTY #{id}: {folder_name}");
 
         let mut lines = Vec::new();
         lines.push(TerminalLine::plain(
@@ -705,7 +704,7 @@ impl TtySession {
                 TtyEvent::Finished(code) => {
                     if code != 0 {
                         self.lines.push(TerminalLine::plain(
-                            format!("[Process exited with code {}]", code),
+                            format!("[Process exited with code {code}]"),
                             TermColor::Warning,
                         ));
                     }
@@ -836,7 +835,7 @@ impl TtySession {
                     }
                     Err(e) => {
                         self.lines.push(TerminalLine::plain(
-                            format!("ls/dir error: {}", e),
+                            format!("ls/dir error: {e}"),
                             TermColor::Danger,
                         ));
                     }
@@ -1169,8 +1168,8 @@ impl TtyManager {
                     });
             crate::ui_kit::name_if_empty(&shell_box.response, i18n.shell_choice());
 
-            if self.active_session_mut().is_running {
-                if ui
+            if self.active_session_mut().is_running
+                && ui
                     .button(
                         egui::RichText::new("⏹ Ctrl+C (Kill)")
                             .color(crate::ui_kit::Palette::of_ctx(ui.ctx()).danger),
@@ -1179,7 +1178,6 @@ impl TtyManager {
                 {
                     self.active_session_mut().kill_running();
                 }
-            }
 
             if ui
                 .small_button(i18n.pick([

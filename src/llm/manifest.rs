@@ -374,14 +374,13 @@ fn runtime_for(platform: Platform) -> RuntimeSpec {
             98_202_046,
         ),
     };
-    let file = format!("llama-{}-bin-{}.{}", RUNTIME_TAG, asset_platform, ext);
+    let file = format!("llama-{RUNTIME_TAG}-bin-{asset_platform}.{ext}");
     RuntimeSpec {
         tag: RUNTIME_TAG.to_string(),
         platform: asset_platform.to_string(),
         archive: Artifact {
             url: format!(
-                "https://github.com/ggml-org/llama.cpp/releases/download/{}/{}",
-                RUNTIME_TAG, file
+                "https://github.com/ggml-org/llama.cpp/releases/download/{RUNTIME_TAG}/{file}"
             ),
             name: file,
             size,
@@ -423,8 +422,7 @@ const LFM_LICENSE_OID: &str = "25e731c697c4fe4c52ee654cedf7106a827748d2";
 /// `https://huggingface.co/<repo>/resolve/<revision>/<file>`.
 pub fn hf_url(repo: &str, revision: &str, file: &str) -> String {
     format!(
-        "https://huggingface.co/{}/resolve/{}/{}",
-        repo, revision, file
+        "https://huggingface.co/{repo}/resolve/{revision}/{file}"
     )
 }
 
@@ -446,7 +444,7 @@ fn hf_model(repo: &str, rev: &str, file: &str, size: u64, sha256: &str) -> Artif
 /// other two only in whitespace, so it has its own hash.
 fn hf_license(repo: &str, rev: &str, sha256: &str, git_oid: &str) -> Artifact {
     Artifact {
-        name: format!("LICENSE ({})", repo),
+        name: format!("LICENSE ({repo})"),
         url: hf_url(repo, rev, "LICENSE"),
         size: 10_574,
         sha256: sha256.to_string(),

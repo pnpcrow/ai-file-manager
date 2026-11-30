@@ -38,7 +38,7 @@ pub fn install_runtime(
     let staging = tempfile::Builder::new()
         .prefix(".staging-")
         .tempdir_in(runtime_root)
-        .map_err(|e| format!("Cannot create a staging folder: {}", e))?;
+        .map_err(|e| format!("Cannot create a staging folder: {e}"))?;
     let limit = spec.unpacked_size + SIZE_SLACK;
     match spec.archive_kind {
         ArchiveKind::Zip => unpack_zip(archive, staging.path(), limit)?,
@@ -67,7 +67,7 @@ pub fn install_runtime(
         ));
         if let Err(e) = rename_with_retry(&target, &aside) {
             let _ = fs::remove_dir_all(&staged);
-            return Err(format!("Cannot move the old runtime aside: {}", e));
+            return Err(format!("Cannot move the old runtime aside: {e}"));
         }
         Some(aside)
     } else {
@@ -78,7 +78,7 @@ pub fn install_runtime(
         if let Some(aside) = &aside {
             let _ = rename_with_retry(aside, &target);
         }
-        return Err(format!("Cannot move the runtime into place: {}", e));
+        return Err(format!("Cannot move the runtime into place: {e}"));
     }
     if let Some(aside) = aside {
         let _ = fs::remove_dir_all(aside);
@@ -113,11 +113,11 @@ fn rel_path(name: &str) -> Result<PathBuf, String> {
         match c {
             Component::Normal(s) => out.push(s),
             Component::CurDir => {}
-            _ => return Err(format!("Unsafe path in archive: {}", name)),
+            _ => return Err(format!("Unsafe path in archive: {name}")),
         }
     }
     if out.as_os_str().is_empty() {
-        return Err(format!("Empty path in archive: {:?}", name));
+        return Err(format!("Empty path in archive: {name:?}"));
     }
     Ok(out)
 }
@@ -139,13 +139,12 @@ fn copy_limited<R: Read>(
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("Cannot read the archive: {}", e)),
+            Err(e) => return Err(format!("Cannot read the archive: {e}")),
         };
         *used += n as u64;
         if *used > limit {
             return Err(format!(
-                "The archive unpacks to more than the expected {} bytes",
-                limit
+                "The archive unpacks to more than the expected {limit} bytes"
             ));
         }
         out.write_all(&buf[..n])
@@ -174,13 +173,13 @@ fn create_parent(dst: &Path) -> Result<(), String> {
 }
 
 fn unpack_zip(archive: &Path, dest: &Path, limit: u64) -> Result<(), String> {
-    let file = File::open(archive).map_err(|e| format!("Cannot open the archive: {}", e))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("Bad zip archive: {}", e))?;
+    let file = File::open(archive).map_err(|e| format!("Cannot open the archive: {e}"))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("Bad zip archive: {e}"))?;
     let mut used = 0u64;
     for i in 0..zip.len() {
         let mut entry = zip
             .by_index(i)
-            .map_err(|e| format!("Bad zip entry: {}", e))?;
+            .map_err(|e| format!("Bad zip entry: {e}"))?;
         let Some(rel) = entry.enclosed_name() else {
             return Err(format!("Unsafe path in archive: {}", entry.name()));
         };
@@ -204,18 +203,18 @@ fn unpack_zip(archive: &Path, dest: &Path, limit: u64) -> Result<(), String> {
 }
 
 fn unpack_tar_gz(archive: &Path, dest: &Path, limit: u64) -> Result<(), String> {
-    let file = File::open(archive).map_err(|e| format!("Cannot open the archive: {}", e))?;
+    let file = File::open(archive).map_err(|e| format!("Cannot open the archive: {e}"))?;
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
     let mut used = 0u64;
     let mut links: Vec<(PathBuf, String)> = Vec::new();
     let entries = tar
         .entries()
-        .map_err(|e| format!("Bad tar archive: {}", e))?;
+        .map_err(|e| format!("Bad tar archive: {e}"))?;
     for entry in entries {
-        let mut entry = entry.map_err(|e| format!("Bad tar entry: {}", e))?;
+        let mut entry = entry.map_err(|e| format!("Bad tar entry: {e}"))?;
         let name = entry
             .path()
-            .map_err(|e| format!("Bad tar entry name: {}", e))?
+            .map_err(|e| format!("Bad tar entry name: {e}"))?
             .to_string_lossy()
             .into_owned();
         let rel = rel_path(&name)?;
@@ -233,16 +232,16 @@ fn unpack_tar_gz(archive: &Path, dest: &Path, limit: u64) -> Result<(), String> 
         } else if kind.is_symlink() {
             let target = entry
                 .link_name()
-                .map_err(|e| format!("Bad link in archive: {}", e))?
+                .map_err(|e| format!("Bad link in archive: {e}"))?
                 .map(|t| t.to_string_lossy().into_owned())
                 .unwrap_or_default();
             // Only `libfoo.so -> libfoo.so.0` style links: a plain name in the same folder.
             if !is_plain_file_name(&target) {
-                return Err(format!("Unsafe link in archive: {} -> {}", name, target));
+                return Err(format!("Unsafe link in archive: {name} -> {target}"));
             }
             links.push((dst, target));
         } else {
-            return Err(format!("Unsupported entry in archive: {}", name));
+            return Err(format!("Unsupported entry in archive: {name}"));
         }
     }
     // Links last, so they never become a path that a later entry writes through.
@@ -308,7 +307,7 @@ pub fn run_version_check(exe: &Path, spec: &RuntimeSpec) -> Result<String, Strin
                 let _ = child.wait();
                 return Err("llama-server --version did not finish in 30 seconds".to_string());
             }
-            Err(e) => return Err(format!("Cannot wait for llama-server: {}", e)),
+            Err(e) => return Err(format!("Cannot wait for llama-server: {e}")),
         }
     };
     let mut text = String::new();
@@ -319,7 +318,7 @@ pub fn run_version_check(exe: &Path, spec: &RuntimeSpec) -> Result<String, Strin
         let _ = e.read_to_string(&mut text);
     }
     if !status.success() {
-        return Err(format!("llama-server --version failed ({})", status));
+        return Err(format!("llama-server --version failed ({status})"));
     }
     check_version_text(&text, &spec.tag)
 }
@@ -327,8 +326,8 @@ pub fn run_version_check(exe: &Path, spec: &RuntimeSpec) -> Result<String, Strin
 /// The `version:` line, if it names build `<tag without b>`.
 pub fn check_version_text(text: &str, tag: &str) -> Result<String, String> {
     let build = tag.trim_start_matches('b');
-    let want = format!("build {},", build);
-    let want_end = format!("build {})", build);
+    let want = format!("build {build},");
+    let want_end = format!("build {build})");
     match text
         .lines()
         .find(|l| l.trim_start().starts_with("version:"))
