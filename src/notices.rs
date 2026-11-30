@@ -65,7 +65,7 @@ pub const NOTICES: &[Notice] = &[
     Notice {
         name: "FFmpeg n8.1.3-27-g8dca1586f4",
         copyright: "FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project",
-        license: "GNU Lesser General Public License, version 2.1 or later",
+        license: "GNU Lesser General Public License, version 3 (LGPL-3.0-or-later)",
         url: "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-10-31-12-59",
         text: concat!(
             include_str!("../assets/licenses/ffmpeg/NOTICE"),

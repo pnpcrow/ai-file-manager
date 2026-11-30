@@ -87,11 +87,13 @@ its installer.
 - LFM2.5-Embedding-350M (GGUF): LFM Open License v1.0 by
   Liquid AI; commercial use is limited for companies with USD 10 million or more in
   annual revenue. The app shows this next to the model.
-- FFmpeg `n8.1.3-27-g8dca1586f4`, LGPL-2.1-or-later, from the FFmpeg-Builds
-  tag `autobuild-2026-10-31-12-59` (the lgpl static variant). The app does not
-  link it. It runs the `ffmpeg` executable as a separate process, and only
-  after the user agrees. The licence text and the source notice ship with the
-  app at `assets/licenses/ffmpeg/LICENSE.txt` and `assets/licenses/ffmpeg/NOTICE`.
+- FFmpeg `n8.1.3-27-g8dca1586f4`, LGPL-3.0-or-later (`--enable-version3`), from
+  the FFmpeg-Builds tag `autobuild-2026-10-31-12-59` (the lgpl static variant).
+  The codecs are compiled into the executable. On Linux that executable still
+  dynamically links glibc. The app does not link it. It runs the `ffmpeg`
+  executable as a separate process, and only after the user agrees. The licence
+  text and the source notice ship with the app at
+  `assets/licenses/ffmpeg/LICENSE.txt` and `assets/licenses/ffmpeg/NOTICE`.
 
 ## Shipping
 

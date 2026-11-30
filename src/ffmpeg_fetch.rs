@@ -111,6 +111,8 @@ pub enum Fail {
     Stopped,
     /// This platform has no pinned build.
     NoBuild,
+    /// Another download already holds the app-data lock.
+    Busy,
 }
 
 /// The app data folder models already use.
@@ -203,6 +205,7 @@ pub fn download_pinned(
     available: u64,
 ) -> Result<PathBuf, Fail> {
     ensure_dir(root)?;
+    let _lock = hold_download_lock(root)?;
     let have = bytes_on_disk(root, spec);
     let need = bytes_needed(spec.size, spec.exe_bytes, have);
     if !may_start(available, need) {
@@ -243,6 +246,21 @@ fn from_fetch(err: FetchError) -> Fail {
                 Fail::Network(msg)
             }
         }
+    }
+}
+
+/// One download at a time. The second caller is told, and does not open the URL.
+/// The guard is the open file, so a pause that returns from `download_pinned`
+/// releases it.
+fn hold_download_lock(root: &Path) -> Result<File, Fail> {
+    let path = root.join("ffmpeg.lock");
+    if crate::nofollow::contains_link(&path) {
+        return Err(Fail::Archive("refused a link".into()));
+    }
+    match crate::llm::lock::try_lock_path(&path) {
+        Ok(Some(file)) => Ok(file),
+        Ok(None) => Err(Fail::Busy),
+        Err(msg) => Err(Fail::Archive(msg)),
     }
 }
 
@@ -448,13 +466,74 @@ fn write_exe(dest: &Path, bytes: &[u8]) -> Result<(), Fail> {
             let _ = fs::remove_file(&temp);
             return Err(Fail::Archive("refused a link".into()));
         }
-        Ok(_) => fs::remove_file(dest).map_err(|err| Fail::Archive(err.to_string()))?,
+        Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(Fail::Archive(err.to_string())),
     }
-    fs::rename(&temp, dest).map_err(|err| Fail::Archive(err.to_string()))?;
+    // Unix `rename` replaces a regular file. Removing it first would lose the
+    // installed ffmpeg if the rename then failed. Windows uses MoveFileEx.
+    rename_over(&temp, dest).map_err(|err| Fail::Archive(err.to_string()))?;
     Ok(())
 }
+
+fn rename_over(temp: &Path, dest: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if replace_should_fail().load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(io::Error::other("replace refused"));
+    }
+    #[cfg(windows)]
+    {
+        move_file_replace(temp, dest)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(temp, dest)
+    }
+}
+
+/// `MOVEFILE_REPLACE_EXISTING` swaps the name in one call. A failure leaves
+/// the file that was already installed.
+#[cfg(windows)]
+fn move_file_replace(temp: &Path, dest: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+    let from = wide(temp);
+    let to = wide(dest);
+    // SAFETY: both pointers are NUL-terminated wide paths and live for the
+    // call. The flags replace an existing regular file without deleting it
+    // first, and flush the directory entry before returning.
+    let rc = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if rc == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn replace_should_fail() -> &'static std::sync::atomic::AtomicBool {
+    static FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    &FLAG
+}
+
+/// Decoder memory for the pinned archive. `xz -lvv` on that file reports
+/// 9 MiB for its 8 MiB dictionary. 64 MiB is the headroom above that, and it
+/// is far below the ~256 MiB a hostile dictionary would ask for.
+#[cfg(unix)]
+const XZ_MEM_LIMIT: u64 = 64 * 1024 * 1024;
+#[cfg(unix)]
+const XZ_INPUT: usize = 64 * 1024;
 
 /// xz via `liblzma.so.5`. No xz crate is linked; the system library is opened
 /// at runtime. A missing library is an archive error, not a new dependency.
@@ -507,11 +586,19 @@ impl<R: Read> XzDecoder<R> {
         if std::mem::size_of::<LzmaStream>() != 136 {
             return Err(Fail::Archive("liblzma ABI does not match".into()));
         }
+        // Before the decoder, so a later panic cannot skip `lzma_end`.
+        let input = vec![0u8; XZ_INPUT];
         unsafe {
+            // SAFETY: `liblzma.so.5` is opened by SONAME. `RTLD_LAZY` resolves
+            // symbols on use. A null handle means it is not installed, and
+            // liblzma has not allocated a stream.
             let library = libc::dlopen(c"liblzma.so.5".as_ptr(), libc::RTLD_LAZY);
             if library.is_null() {
                 return Err(Fail::Archive("liblzma.so.5 is not installed".into()));
             }
+            // SAFETY: the C names are `lzma_stream_decoder`, `lzma_code`, and
+            // `lzma_end`. A null result is a missing symbol. The handle is
+            // closed on that path, and no stream exists yet.
             let decoder = libc::dlsym(library, c"lzma_stream_decoder".as_ptr());
             let code = libc::dlsym(library, c"lzma_code".as_ptr());
             let end = libc::dlsym(library, c"lzma_end".as_ptr());
@@ -519,24 +606,35 @@ impl<R: Read> XzDecoder<R> {
                 libc::dlclose(library);
                 return Err(Fail::Archive("liblzma.so.5 is missing a symbol".into()));
             }
+            // SAFETY: each symbol was non-null. The C types are
+            // `lzma_ret lzma_stream_decoder(lzma_stream *, uint64_t, uint32_t)`,
+            // `lzma_ret lzma_code(lzma_stream *, lzma_action)`, and
+            // `void lzma_end(lzma_stream *)`. `LzmaStream` is 136 bytes, which
+            // was checked above and is the x86_64 layout of `lzma_stream`.
             let decoder: LzmaStreamDecoder = std::mem::transmute(decoder);
             let code: LzmaCode = std::mem::transmute(code);
             let end: LzmaEnd = std::mem::transmute(end);
+            // SAFETY: a zeroed `lzma_stream` is the documented `LZMA_STREAM_INIT`.
+            // The flags word `0x08` is `LZMA_CONCATENATED`. On failure,
+            // `lzma_end` frees anything the call allocated, then the library
+            // is closed. The memory cap is `XZ_MEM_LIMIT`, not "unlimited".
             let mut stream = std::mem::zeroed::<LzmaStream>();
-            // LZMA_CONCATENATED. UINT64_MAX is "no memory limit".
-            let ret = decoder(&mut stream, u64::MAX, 0x08);
+            let ret = decoder(&mut stream, XZ_MEM_LIMIT, 0x08);
             if ret != 0 {
                 end(&mut stream);
                 libc::dlclose(library);
                 return Err(Fail::Archive(format!("liblzma refused the stream ({ret})")));
             }
+            // The stream is live. `input` is already allocated, so this move
+            // does not allocate between success and the `Drop` that calls
+            // `lzma_end`.
             Ok(Self {
                 inner,
                 stream,
                 code,
                 end,
                 library,
-                input: vec![0; 64 * 1024],
+                input,
                 in_pos: 0,
                 in_len: 0,
                 eof: false,
@@ -561,8 +659,12 @@ impl<R: Read> Read for XzDecoder<R> {
                     self.eof = true;
                 }
             }
-            let action = if self.eof { 3 } else { 0 }; // FINISH or RUN
+            let action = if self.eof { 3 } else { 0 }; // LZMA_FINISH or LZMA_RUN
             let produced = unsafe {
+                // SAFETY: `code` is `lzma_code`. `next_in` points into `input`,
+                // which this value owns and which outlives the call. `next_out`
+                // points at the caller's `out` buffer, which is valid for the
+                // call. `action` is `LZMA_RUN` (0) or `LZMA_FINISH` (3).
                 self.stream.next_in = self.input[self.in_pos..self.in_len].as_ptr();
                 self.stream.avail_in = self.in_len - self.in_pos;
                 self.stream.next_out = out.as_mut_ptr();
@@ -577,6 +679,13 @@ impl<R: Read> Read for XzDecoder<R> {
                     1 => {
                         self.finished = true;
                         produced
+                    }
+                    // LZMA_MEMLIMIT_ERROR. The dictionary does not fit the cap.
+                    6 => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "liblzma memory limit",
+                        ));
                     }
                     other => {
                         return Err(io::Error::new(
@@ -603,6 +712,8 @@ impl<R: Read> Read for XzDecoder<R> {
 impl<R: Read> Drop for XzDecoder<R> {
     fn drop(&mut self) {
         unsafe {
+            // SAFETY: `end` is `lzma_end` for the stream `open` created, and
+            // `library` is that `dlopen` handle. `Drop` runs once.
             (self.end)(&mut self.stream);
             libc::dlclose(self.library);
         }
@@ -903,6 +1014,135 @@ mod tests {
         extract_ffmpeg(&xz_path, &spec, &dest).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"xz-ffmpeg");
         assert!(!tmp.path().join("ffprobe").exists());
+    }
+
+    #[cfg(unix)]
+    fn xz_dict(payload: &[u8], dict: &str) -> Vec<u8> {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("in.bin");
+        fs::write(&src, payload).unwrap();
+        let output = std::process::Command::new("xz")
+            .args(["-c", &format!("--lzma2=dict={dict}"), "--check=crc64"])
+            .arg(&src)
+            .output()
+            .expect("xz");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_256mib_dictionary_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xz = xz_dict(b"x", "256MiB");
+        assert!(xz.len() < 256, "the bomb should stay tiny, got {}", xz.len());
+        let path = tmp.path().join("bomb.tar.xz");
+        fs::write(&path, &xz).unwrap();
+        let spec = Spec {
+            url: String::new(),
+            size: xz.len() as u64,
+            sha256: "ab".into(),
+            packed: Packed::TarXz,
+            exe_name: "ffmpeg".into(),
+            exe_bytes: 64,
+            version: "test".into(),
+        };
+        let err = extract_ffmpeg(&path, &spec, &tmp.path().join("ffmpeg")).unwrap_err();
+        assert!(
+            matches!(err, Fail::Archive(ref msg) if msg.contains("memory")),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_eight_mib_dictionary_and_the_pinned_archive_fit() {
+        assert_eq!(XZ_MEM_LIMIT, 64 * 1024 * 1024);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut raw = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut raw);
+            let bytes: &[u8] = b"fits";
+            let mut header = tar::Header::new_gnu();
+            header.set_path("bin/ffmpeg").unwrap();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append(&header, bytes).unwrap();
+            builder.finish().unwrap();
+        }
+        let xz = xz_dict(&raw, "8MiB");
+        let path = tmp.path().join("ok.tar.xz");
+        fs::write(&path, &xz).unwrap();
+        let spec = Spec {
+            url: String::new(),
+            size: xz.len() as u64,
+            sha256: "ab".into(),
+            packed: Packed::TarXz,
+            exe_name: "ffmpeg".into(),
+            exe_bytes: 4,
+            version: "test".into(),
+        };
+        let dest = tmp.path().join("ffmpeg");
+        extract_ffmpeg(&path, &spec, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"fits");
+
+        let pin = Path::new("/tmp/ffmpeg-pin/linux.tar.xz");
+        if pin.is_file() {
+            let file = crate::nofollow::open_read(pin).unwrap();
+            let mut dec = XzDecoder::open(file).unwrap();
+            let mut buf = [0u8; 4096];
+            let n = std::io::Read::read(&mut dec, &mut buf).unwrap();
+            assert!(n > 0, "the pinned archive did not decode under the limit");
+        }
+    }
+
+    #[test]
+    fn a_second_download_does_not_start_while_one_is_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path()).unwrap();
+        let lock_path = tmp.path().join("ffmpeg.lock");
+        let held = crate::llm::lock::try_lock_path(&lock_path)
+            .unwrap()
+            .expect("lock");
+        let body = zip_bytes(&[("bin/ffmpeg", b"second")], None);
+        let spec = spec_for(&body, Packed::Zip);
+        let seen = Arc::new(Mutex::new(0u32));
+        let seen2 = Arc::clone(&seen);
+        let server = crate::llm::fake_http::serve(move |_req, _n| {
+            *seen2.lock().unwrap() += 1;
+            crate::llm::fake_http::Reply::new(200, body.clone())
+        });
+        let mut spec = spec;
+        spec.url = format!("{}/ffmpeg.zip", server.base);
+        spec.exe_bytes = b"second".len() as u64;
+        let err = download_pinned(
+            tmp.path(),
+            &spec,
+            &Fetcher::allowing_plain_http_for_tests(),
+            &Control::default(),
+            u64::MAX,
+        )
+        .unwrap_err();
+        assert_eq!(err, Fail::Busy);
+        assert_eq!(*seen.lock().unwrap(), 0);
+        drop(held);
+    }
+
+    #[test]
+    fn a_failed_replace_keeps_the_installed_ffmpeg() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("ffmpeg");
+        fs::write(&dest, b"old").unwrap();
+        replace_should_fail().store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = write_exe(&dest, b"new").unwrap_err();
+        replace_should_fail().store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(err, Fail::Archive(_)), "{err:?}");
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
     }
 
     #[test]

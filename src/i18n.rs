@@ -3883,12 +3883,12 @@ impl I18n {
 
     pub fn ffmpeg_size_free(&self) -> &'static str {
         self.pick([
-            "받을 크기 {} · 남은 공간 {}",
-            "Download size {} · Free space {}",
-            "ダウンロードサイズ {} · 空き容量 {}",
-            "下载大小 {} · 剩余空间 {}",
-            "Tamaño de la descarga {} · Espacio libre {}",
-            "Downloadgröße {} · Freier Speicher {}",
+            "받을 크기 {} · 필요한 공간 {} · 남은 공간 {}",
+            "Download size {} · Space needed {} · Free space {}",
+            "ダウンロードサイズ {} · 必要な容量 {} · 空き容量 {}",
+            "下载大小 {} · 所需空间 {} · 剩余空间 {}",
+            "Tamaño de la descarga {} · Espacio necesario {} · Espacio libre {}",
+            "Downloadgröße {} · Benötigter Speicher {} · Freier Speicher {}",
         ])
     }
 
@@ -3958,6 +3958,39 @@ impl I18n {
         ])
     }
 
+    pub fn ffmpeg_paused(&self) -> &'static str {
+        self.pick([
+            "받기를 잠시 멈췄습니다. 받은 부분은 남아 있고, 이어서 받을 수 있습니다.",
+            "The download is paused. What was received is kept, and it can continue.",
+            "ダウンロードを一時停止しました。受信済みの部分は残っており、続きから受けられます。",
+            "下载已暂停。已接收的部分会保留，可以继续下载。",
+            "La descarga está en pausa. Lo recibido se conserva y se puede continuar.",
+            "Der Download ist pausiert. Das Empfangene bleibt erhalten und kann fortgesetzt werden.",
+        ])
+    }
+
+    pub fn ffmpeg_resume(&self) -> &'static str {
+        self.pick([
+            "이어서 받기",
+            "Resume",
+            "続きから受信",
+            "继续下载",
+            "Continuar",
+            "Fortsetzen",
+        ])
+    }
+
+    pub fn ffmpeg_busy(&self) -> &'static str {
+        self.pick([
+            "다른 창에서 이미 FFmpeg를 받는 중입니다.",
+            "Another window is already downloading FFmpeg.",
+            "別のウィンドウがすでに FFmpeg をダウンロードしています。",
+            "另一个窗口正在下载 FFmpeg。",
+            "Otra ventana ya está descargando FFmpeg.",
+            "Ein anderes Fenster lädt FFmpeg bereits herunter.",
+        ])
+    }
+
     pub fn ffmpeg_downloading(&self) -> &'static str {
         self.pick([
             "FFmpeg를 받는 중",
@@ -3971,12 +4004,12 @@ impl I18n {
 
     pub fn ffmpeg_notice(&self) -> &'static str {
         self.pick([
-            "FFmpeg {} 은(는) LGPL-2.1 이후 버전입니다. 이 앱은 FFmpeg를 링크하지 않고 별도 프로그램으로 실행합니다. 출처: {}",
-            "FFmpeg {} is LGPL-2.1-or-later. This app runs it as a separate program and does not link it. Source: {}",
-            "FFmpeg {} は LGPL-2.1 以降です。このアプリは FFmpeg をリンクせず、別プロセスとして実行します。入手元: {}",
-            "FFmpeg {} 采用 LGPL-2.1 或更高版本。本应用不链接 FFmpeg，而是将其作为独立程序运行。来源：{}",
-            "FFmpeg {} es LGPL-2.1 o posterior. Esta aplicación lo ejecuta como un programa aparte y no lo enlaza. Origen: {}",
-            "FFmpeg {} steht unter der LGPL-2.1 oder später. Diese App startet es als eigenes Programm und verlinkt es nicht. Quelle: {}",
+            "FFmpeg {} 은(는) LGPL-3.0-or-later 입니다. 이 앱은 FFmpeg를 링크하지 않고 별도 프로그램으로 실행합니다. 출처: {}",
+            "FFmpeg {} is LGPL-3.0-or-later. This app runs it as a separate program and does not link it. Source: {}",
+            "FFmpeg {} は LGPL-3.0-or-later です。このアプリは FFmpeg をリンクせず、別プロセスとして実行します。入手元: {}",
+            "FFmpeg {} 采用 LGPL-3.0-or-later。本应用不链接 FFmpeg，而是将其作为独立程序运行。来源：{}",
+            "FFmpeg {} es LGPL-3.0-or-later. Esta aplicación lo ejecuta como un programa aparte y no lo enlaza. Origen: {}",
+            "FFmpeg {} steht unter LGPL-3.0-or-later. Diese App startet es als eigenes Programm und verlinkt es nicht. Quelle: {}",
         ])
     }
 

@@ -77,9 +77,15 @@ The keyboard Menu (Apps) key does the same thing as Shift+F10: the highlighted r
 1. 이 프로그램 실행 파일 옆의 `ffmpeg`(Windows에서는 `ffmpeg.exe`)
 2. 앱 데이터 폴더(모델을 저장하는 곳과 같은 기준)의 같은 이름
 
-없는 상태에서 동영상을 미리 보면, 받기 전에 받을 크기와 대상 디스크의 남은 공간을 보여 주고 물어볼 수 있습니다. 공간이 부족하면 받기를 시작하지 않습니다. 받는 파일은 고정된 LGPL 정적 빌드이며, SHA-256이 맞지 않으면 설치하지 않고 지웁니다. 고지와 출처는 받기 창과 `assets/licenses/ffmpeg/LICENSE.txt`, `assets/licenses/ffmpeg/NOTICE`에 있습니다.
+없는 상태에서 동영상을 미리 보면, 받기 전에 받을 크기, 설치에 필요한 공간, 대상 디스크의 남은 공간을 보여 주고 물어볼 수 있습니다. 공간이 부족하면 받기를 시작하지 않습니다. 받는 파일은 고정된 LGPL-3.0-or-later 정적 빌드이며, SHA-256이 맞지 않으면 설치하지 않고 지웁니다. 고지와 출처는 받기 창과 `assets/licenses/ffmpeg/LICENSE.txt`, `assets/licenses/ffmpeg/NOTICE`에 있습니다.
 
 직접 두려면 그 실행 파일만 프로그램 옆에 두면 됩니다. 링크는 따르지 않습니다.
+
+## 알려진 한계
+
+앱 창에 파일을 끌어다 놓을 때, 목록이 아주 크면 X11(Xdnd)에서는 일부가 빠질 수 있습니다. 창은 winit이 만들고, 큰 목록을 여러 조각으로 받는 처리(INCR)는 그 창에 연결되어 있지 않습니다. 이번 판에서는 winit을 고치지 않습니다. 이 프로그램이 직접 연 창으로 받는 조각 전송은 시험으로 확인합니다.
+
+A very large file list dropped onto the app window over X11 (Xdnd) can arrive incomplete. The window belongs to winit, and the piece-by-piece INCR receiver is not attached to that window. This version does not patch winit. INCR into a window this program opens itself is covered by tests.
 
 ## 빌드 및 실행 방법 (Build & Run)
 

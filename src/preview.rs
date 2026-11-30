@@ -22,7 +22,17 @@ enum FfmpegOffer {
         control: Arc<crate::llm::fetch::Control>,
         rx: std::sync::mpsc::Receiver<Result<(), crate::ffmpeg_fetch::Fail>>,
     },
+    /// Pause left the `.part` and the byte counters. Resume starts again.
+    Paused {
+        control: Arc<crate::llm::fetch::Control>,
+    },
     Failed(crate::ffmpeg_fetch::Fail),
+}
+
+/// Pause keeps the dialog. Cancel closes it. The `.part` stays either way;
+/// the fetcher already keeps it for both.
+fn pause_keeps_ffmpeg_dialog(code: u8) -> bool {
+    code == crate::llm::fetch::PAUSE
 }
 
 #[derive(Debug, Clone)]
@@ -370,7 +380,10 @@ impl QuickLookPreview {
         self.wav = None;
         self.speaker = None;
         self.video_rx = None;
-        if !matches!(self.ffmpeg, FfmpegOffer::Running { .. }) {
+        if !matches!(
+            self.ffmpeg,
+            FfmpegOffer::Running { .. } | FfmpegOffer::Paused { .. }
+        ) {
             self.ffmpeg = FfmpegOffer::Idle;
         }
 
@@ -595,7 +608,10 @@ impl QuickLookPreview {
     }
 
     fn note_ffmpeg(&mut self) {
-        if matches!(self.ffmpeg, FfmpegOffer::Running { .. }) {
+        if matches!(
+            self.ffmpeg,
+            FfmpegOffer::Running { .. } | FfmpegOffer::Paused { .. }
+        ) {
             return;
         }
         match crate::ffmpeg_fetch::locate() {
@@ -628,6 +644,7 @@ impl QuickLookPreview {
             crate::ffmpeg_fetch::Fail::Archive(_) => i18n.ffmpeg_archive().to_string(),
             crate::ffmpeg_fetch::Fail::Stopped => String::new(),
             crate::ffmpeg_fetch::Fail::NoBuild => i18n.ffmpeg_no_build().to_string(),
+            crate::ffmpeg_fetch::Fail::Busy => i18n.ffmpeg_busy().to_string(),
         }
     }
 
@@ -691,7 +708,11 @@ impl QuickLookPreview {
                     }
                 }
             }
-            Ok(Err(crate::ffmpeg_fetch::Fail::Stopped)) => {}
+            Ok(Err(crate::ffmpeg_fetch::Fail::Stopped)) => {
+                if pause_keeps_ffmpeg_dialog(control.stop.load(Ordering::Relaxed)) {
+                    self.ffmpeg = FfmpegOffer::Paused { control };
+                }
+            }
             Ok(Err(err)) => {
                 self.status_banner = Some(self.ffmpeg_fail_text(&err));
                 self.ffmpeg = FfmpegOffer::Failed(err);
@@ -714,18 +735,19 @@ impl QuickLookPreview {
         }
         let spec = crate::ffmpeg_fetch::pinned_spec();
         let root = crate::ffmpeg_fetch::data_root();
-        let (size_text, free_text, enough) = match (&spec, &root) {
+        let (size_text, need_text, free_text, enough) = match (&spec, &root) {
             (Some(spec), Some(root)) => {
                 let free = crate::llm::disk::available_space(root).unwrap_or(0);
                 let have = crate::ffmpeg_fetch::bytes_on_disk(root, spec);
                 let need = crate::ffmpeg_fetch::bytes_needed(spec.size, spec.exe_bytes, have);
                 (
                     format_bytes(spec.size),
+                    format_bytes(need),
                     format_bytes(free),
                     crate::ffmpeg_fetch::may_start(free, need),
                 )
             }
-            _ => (String::new(), String::new(), false),
+            _ => (String::new(), String::new(), String::new(), false),
         };
         let mut start = false;
         let mut decline = false;
@@ -754,6 +776,20 @@ impl QuickLookPreview {
                         }
                     });
                 }
+                FfmpegOffer::Paused { control } => {
+                    let done = control.downloaded.load(Ordering::Relaxed);
+                    let total = control.total.load(Ordering::Relaxed);
+                    ui.label(i18n.ffmpeg_paused());
+                    ui.label(format!("{} / {}", format_bytes(done), format_bytes(total)));
+                    ui.horizontal(|ui| {
+                        if ui.button(i18n.ffmpeg_resume()).clicked() {
+                            start = true;
+                        }
+                        if ui.button(i18n.ffmpeg_cancel()).clicked() {
+                            decline = true;
+                        }
+                    });
+                }
                 FfmpegOffer::Failed(err) => {
                     ui.label(self.ffmpeg_fail_text(err));
                     if ui.button(i18n.ffmpeg_later()).clicked() {
@@ -765,7 +801,7 @@ impl QuickLookPreview {
                     if spec.is_some() && root.is_some() {
                         ui.label(fill_in(
                             i18n.ffmpeg_size_free(),
-                            &[&size_text, &free_text],
+                            &[&size_text, &need_text, &free_text],
                         ));
                     }
                     if !enough {
@@ -2151,5 +2187,37 @@ mod tests {
             .status_banner
             .as_ref()
             .is_some_and(|text| text.contains("link")));
+    }
+
+    #[test]
+    fn pausing_ffmpeg_keeps_the_dialog_and_cancel_closes_it() {
+        assert!(pause_keeps_ffmpeg_dialog(crate::llm::fetch::PAUSE));
+        assert!(!pause_keeps_ffmpeg_dialog(crate::llm::fetch::CANCEL));
+        assert!(!pause_keeps_ffmpeg_dialog(crate::llm::fetch::RUN));
+        use crate::config::Language;
+        for lang in [
+            Language::Korean,
+            Language::English,
+            Language::Japanese,
+            Language::ChineseSimplified,
+            Language::Spanish,
+            Language::German,
+        ] {
+            let i18n = I18n::new(lang);
+            assert_eq!(
+                i18n.ffmpeg_size_free().matches("{}").count(),
+                3,
+                "{lang:?} {}",
+                i18n.ffmpeg_size_free()
+            );
+            assert!(
+                i18n.ffmpeg_notice().contains("LGPL-3.0-or-later"),
+                "{lang:?} {}",
+                i18n.ffmpeg_notice()
+            );
+            assert!(!i18n.ffmpeg_paused().is_empty());
+            assert!(!i18n.ffmpeg_resume().is_empty());
+            assert!(i18n.ffmpeg_busy().contains("FFmpeg"));
+        }
     }
 }

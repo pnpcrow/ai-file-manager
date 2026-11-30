@@ -433,7 +433,7 @@ pub fn read_selection_bytes(
     if notify.property == 0 {
         return Ok(Vec::new());
     }
-    let first = get_prop(conn, window, property)?;
+    let first = read_property(conn, window, property, 1_000_000, SELECTION_CAP)?;
     if first.0 != incr {
         return Ok(first.1);
     }
@@ -443,11 +443,11 @@ pub fn read_selection_bytes(
         if state != Property::NEW_VALUE {
             continue;
         }
-        let (_ty, chunk) = get_prop(conn, window, property)?;
+        let (_ty, chunk) = read_property(conn, window, property, 1_000_000, SELECTION_CAP)?;
         if chunk.is_empty() {
             return Ok(out);
         }
-        out.extend_from_slice(&chunk);
+        extend_capped(&mut out, &chunk, SELECTION_CAP)?;
     }
     Err("INCR selection did not end".into())
 }
@@ -501,31 +501,88 @@ fn wait_property(
     Err("INCR chunk was not delivered".into())
 }
 
+/// URI lists are small. A selection past this is refused instead of kept short.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+const SELECTION_CAP: usize = 16 * 1024 * 1024;
+
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn extend_capped(out: &mut Vec<u8>, chunk: &[u8], cap: usize) -> Result<(), String> {
+    if out.len().saturating_add(chunk.len()) > cap {
+        return Err("selection is too large".into());
+    }
+    out.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// The whole property. `units` is one `GetProperty` window, in 4-byte units.
+///
+/// `delete` true drops the property even when `bytes_after` says bytes were
+/// left unread, so this reads with `delete` false until `bytes_after` is 0
+/// and only then deletes. Crossing `cap` is an error, not a short `Ok`.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn get_prop(
+fn read_property(
     conn: &x11rb::rust_connection::RustConnection,
     window: u32,
     property: u32,
+    units: u32,
+    cap: usize,
 ) -> Result<(u32, Vec<u8>), String> {
+    use x11rb::connection::Connection;
     use x11rb::protocol::xproto::ConnectionExt;
-    let reply = conn
-        .get_property(
-            true,
-            window,
-            property,
-            x11rb::protocol::xproto::AtomEnum::ANY,
-            0,
-            1_000_000,
-        )
-        .map_err(|err| err.to_string())?
-        .reply()
+    let units = units.max(1);
+    let mut out = Vec::new();
+    let mut offset = 0u32;
+    let mut ty = 0u32;
+    loop {
+        let reply = conn
+            .get_property(
+                false,
+                window,
+                property,
+                x11rb::protocol::xproto::AtomEnum::ANY,
+                offset,
+                units,
+            )
+            .map_err(|err| err.to_string())?
+            .reply()
+            .map_err(|err| err.to_string())?;
+        if ty == 0 {
+            ty = reply.type_;
+        }
+        if reply.bytes_after != 0 && reply.value.len() < 4 {
+            let _ = conn.delete_property(window, property);
+            let _ = conn.flush();
+            return Err("selection did not advance".into());
+        }
+        if let Err(err) = extend_capped(&mut out, &reply.value, cap) {
+            let _ = conn.delete_property(window, property);
+            let _ = conn.flush();
+            return Err(err);
+        }
+        if reply.bytes_after == 0 {
+            break;
+        }
+        offset = offset.saturating_add((reply.value.len() / 4) as u32);
+    }
+    conn.delete_property(window, property)
         .map_err(|err| err.to_string())?;
-    Ok((reply.type_, reply.value))
+    conn.flush().map_err(|err| err.to_string())?;
+    Ok((ty, out))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_chunks_stop_at_the_cap() {
+        let mut out = vec![0u8; 10];
+        let err = extend_capped(&mut out, &[0u8; 10], 16).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert_eq!(out.len(), 10);
+        extend_capped(&mut out, &[1, 2], 16).unwrap();
+        assert_eq!(out.len(), 12);
+    }
 
     #[test]
     fn an_unaware_leaf_uses_the_aware_ancestor() {
@@ -798,6 +855,116 @@ mod tests {
         assert_eq!(paths.len(), 3, "{paths:?}");
         assert_eq!(rejected, 0);
         owner.join().unwrap();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_property_longer_than_one_window_is_not_a_short_ok() {
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        use std::os::unix::io::AsRawFd;
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, CreateWindowAux, PropMode, WindowClass};
+        use x11rb::wrapper::ConnectionExt as _;
+        let Ok((conn, screen)) = x11rb::rust_connection::RustConnection::connect(None) else {
+            return;
+        };
+        let window = conn.generate_id().unwrap();
+        let root = conn.setup().roots[screen].root;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open("/tmp/aifm-xdnd-test.lock")
+            .unwrap();
+        let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+        assert_eq!(rc, 0, "the xdnd test lock failed");
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        let property = intern_test(&conn, b"AIFM_LONG_PROP");
+        let payload = vec![0x5Au8; 40];
+        conn.change_property8(
+            PropMode::REPLACE,
+            window,
+            property,
+            AtomEnum::STRING,
+            &payload,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        let (_ty, got) = read_property(&conn, window, property, 1, 1024).unwrap();
+        assert_eq!(got, payload, "bytes_after was ignored");
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_property_over_the_cap_is_not_a_short_ok() {
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        use std::os::unix::io::AsRawFd;
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, CreateWindowAux, PropMode, WindowClass};
+        use x11rb::wrapper::ConnectionExt as _;
+        let Ok((conn, screen)) = x11rb::rust_connection::RustConnection::connect(None) else {
+            return;
+        };
+        let window = conn.generate_id().unwrap();
+        let root = conn.setup().roots[screen].root;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open("/tmp/aifm-xdnd-test.lock")
+            .unwrap();
+        let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+        assert_eq!(rc, 0, "the xdnd test lock failed");
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        let property = intern_test(&conn, b"AIFM_CAP_PROP");
+        let payload = vec![0x5Au8; 40];
+        conn.change_property8(
+            PropMode::REPLACE,
+            window,
+            property,
+            AtomEnum::STRING,
+            &payload,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        let err = read_property(&conn, window, property, 1, 8).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

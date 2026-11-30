@@ -1859,19 +1859,20 @@ impl AiCommanderApp {
         let dest = crate::file_drag::destination_for_os_drop(spot, active);
         #[cfg(windows)]
         {
-            match crate::file_drag::claim_os_drop(crate::ole_drag::take_incoming(), dest.clone()) {
-                crate::file_drag::OsDrop::Apply {
+            match crate::file_drag::accept_queued(
+                crate::ole_drag::take_incoming(),
+                dest.clone(),
+                |(sources, mods)| crate::ole_drag::restore_incoming(sources, mods),
+            ) {
+                crate::file_drag::Accepted::Apply {
                     item: (sources, mods),
                     dest,
                 } => {
                     self.apply_explorer_drop(sources, dest, mods);
                     return;
                 }
-                crate::file_drag::OsDrop::Keep((sources, mods)) => {
-                    crate::ole_drag::restore_incoming(sources, mods);
-                    return;
-                }
-                crate::file_drag::OsDrop::Idle => {}
+                crate::file_drag::Accepted::Kept => return,
+                crate::file_drag::Accepted::Idle => {}
             }
         }
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
