@@ -663,9 +663,8 @@ impl QuickLookPreview {
             return;
         };
         let Some(root) = crate::ffmpeg_fetch::data_root() else {
-            self.ffmpeg = FfmpegOffer::Failed(crate::ffmpeg_fetch::Fail::Archive(
-                "no data folder".into(),
-            ));
+            self.ffmpeg =
+                FfmpegOffer::Failed(crate::ffmpeg_fetch::Fail::Archive("no data folder".into()));
             return;
         };
         let available = crate::llm::disk::available_space(&root).unwrap_or(0);
@@ -681,8 +680,13 @@ impl QuickLookPreview {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let fetcher = crate::llm::fetch::Fetcher::new();
-            let result =
-                crate::ffmpeg_fetch::download_pinned(&root, &spec, &fetcher, &control_thread, available);
+            let result = crate::ffmpeg_fetch::download_pinned(
+                &root,
+                &spec,
+                &fetcher,
+                &control_thread,
+                available,
+            );
             let _ = tx.send(result.map(|_| ()));
             ctx.request_repaint();
         });
@@ -844,7 +848,11 @@ impl QuickLookPreview {
     pub fn tick_motion(&mut self, ctx: &egui::Context, dt_ms: u32) {
         self.poll_video(ctx);
         self.poll_ffmpeg(ctx);
-        if self.speaker.as_ref().is_some_and(|speaker| speaker.failed()) {
+        if self
+            .speaker
+            .as_ref()
+            .is_some_and(|speaker| speaker.failed())
+        {
             if let Some(wav) = self.wav.as_mut() {
                 wav.pause();
             }

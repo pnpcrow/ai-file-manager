@@ -91,10 +91,7 @@ mod tests {
             ),
             ("Lucide", ["ISC License", "Cole Bemis"]),
             ("egui", ["BITSTREAM VERA LICENSE", "UBUNTU FONT LICENCE"]),
-            (
-                "FFmpeg",
-                ["GNU LESSER GENERAL PUBLIC LICENSE", "Version 3"],
-            ),
+            ("FFmpeg", ["GNU LESSER GENERAL PUBLIC LICENSE", "Version 3"]),
         ];
         assert_eq!(NOTICES.len(), wants.len());
         for (notice, (name, phrases)) in NOTICES.iter().zip(wants) {

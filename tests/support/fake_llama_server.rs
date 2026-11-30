@@ -197,9 +197,7 @@ pub fn fake_server_main() {
     let key = std::env::var("LLAMA_API_KEY").unwrap_or_default();
     let port: u16 = arg(&args, "--port").unwrap().parse().unwrap();
     let alias = arg(&args, "--alias").unwrap();
-    eprintln!(
-        "fake llama-server: mode {mode} port {port} alias {alias}"
-    );
+    eprintln!("fake llama-server: mode {mode} port {port} alias {alias}");
     // Real servers can print request headers; the key must not reach the log.
     eprintln!("fake llama-server: echo [{key}]");
     if mode == "exit" {
@@ -215,9 +213,7 @@ pub fn fake_server_main() {
             // Short lines: many fit in the pipe, still unread when it exits.
             let filler = ".";
             eprint!("{}", format!("{filler}\n").repeat(lines));
-            eprintln!(
-                "couldn't bind HTTP server socket, hostname: 127.0.0.1, port: {port}"
-            );
+            eprintln!("couldn't bind HTTP server socket, hostname: 127.0.0.1, port: {port}");
             std::process::exit(1);
         }
     };

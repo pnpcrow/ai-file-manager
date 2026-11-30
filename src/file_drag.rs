@@ -443,7 +443,11 @@ mod tests {
         let mut restored = None;
         let applied = accept_queued(Some(clip.clone()), None, |item| restored = Some(item));
         assert_eq!(applied, Accepted::Kept);
-        assert_eq!(restored, Some(clip.clone()), "a drop with no folder was not handed back");
+        assert_eq!(
+            restored,
+            Some(clip.clone()),
+            "a drop with no folder was not handed back"
+        );
         let mut restored = Some(PathBuf::from("untouched"));
         let applied = accept_queued(Some(clip.clone()), Some(dest.clone()), |item| {
             restored = Some(item);
@@ -494,11 +498,9 @@ mod tests {
             shift: false,
             alt: true,
         };
-        let applied = accept_queued(
-            Some((vec![path.clone()], mods)),
-            None,
-            |(paths, mods)| crate::ole_drag::restore_incoming(paths, mods),
-        );
+        let applied = accept_queued(Some((vec![path.clone()], mods)), None, |(paths, mods)| {
+            crate::ole_drag::restore_incoming(paths, mods)
+        });
         assert_eq!(applied, Accepted::Kept);
         let (got, got_mods) = crate::ole_drag::take_incoming().expect("the drop was not restored");
         assert_eq!(got, vec![path]);

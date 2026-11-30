@@ -3948,14 +3948,7 @@ impl I18n {
     }
 
     pub fn ffmpeg_pause(&self) -> &'static str {
-        self.pick([
-            "일시 중지",
-            "Pause",
-            "一時停止",
-            "暂停",
-            "Pausar",
-            "Pause",
-        ])
+        self.pick(["일시 중지", "Pause", "一時停止", "暂停", "Pausar", "Pause"])
     }
 
     pub fn ffmpeg_paused(&self) -> &'static str {

@@ -266,8 +266,7 @@ where
 /// [`write_file_via_temp`] for an in-memory buffer (e.g. a generated built-in pack).
 pub fn write_bytes_via_temp(target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     write_file_via_temp(target, |f| {
-        f.write_all(bytes)
-            .map_err(|e| format!("Write error: {e}"))
+        f.write_all(bytes).map_err(|e| format!("Write error: {e}"))
     })
 }
 
@@ -518,10 +517,7 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.starts_with(TEMP_PREFIX) || n.ends_with(TEMP_SUFFIX))
             .collect();
-        assert!(
-            leftovers.is_empty(),
-            "temporary files left: {leftovers:?}"
-        );
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
     }
 
     // ---- file name validation -------------------------------------------------------
@@ -1328,9 +1324,7 @@ mod tests {
             .join(format!("{TEMP_PREFIX}victim{TEMP_SUFFIX}"));
         fs::write(&victim, b"keep").unwrap();
         age(&victim, 3600);
-        let link = base
-            .path()
-            .join(format!("{TEMP_PREFIX}link{TEMP_SUFFIX}"));
+        let link = base.path().join(format!("{TEMP_PREFIX}link{TEMP_SUFFIX}"));
         std::os::unix::fs::symlink(&victim, &link).unwrap();
 
         assert_eq!(

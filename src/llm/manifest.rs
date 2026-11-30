@@ -421,9 +421,7 @@ const LFM_LICENSE_OID: &str = "25e731c697c4fe4c52ee654cedf7106a827748d2";
 
 /// `https://huggingface.co/<repo>/resolve/<revision>/<file>`.
 pub fn hf_url(repo: &str, revision: &str, file: &str) -> String {
-    format!(
-        "https://huggingface.co/{repo}/resolve/{revision}/{file}"
-    )
+    format!("https://huggingface.co/{repo}/resolve/{revision}/{file}")
 }
 
 fn hf_model(repo: &str, rev: &str, file: &str, size: u64, sha256: &str) -> Artifact {

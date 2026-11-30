@@ -4272,9 +4272,10 @@ impl Needle3Engine {
                     ]),
                 )
                 .clicked()
-                && self.execute_organize_plan(i18n.lang) > 0 {
-                    changed = true;
-                }
+                && self.execute_organize_plan(i18n.lang) > 0
+            {
+                changed = true;
+            }
 
             if !self.organize_undo_stack.is_empty() {
                 let base = i18n.pick([
@@ -4291,10 +4292,9 @@ impl Needle3Engine {
                     Some(folder) => format!("{base} — {folder}"),
                     None => base.to_string(),
                 };
-                if ui.button(label).clicked()
-                    && self.undo_last_organize(i18n.lang) > 0 {
-                        changed = true;
-                    }
+                if ui.button(label).clicked() && self.undo_last_organize(i18n.lang) > 0 {
+                    changed = true;
+                }
             }
         });
 
@@ -4820,9 +4820,10 @@ impl Needle3Engine {
                         "Letzte Umbenennung rückgängig machen",
                     ]))
                     .clicked()
-                && self.undo_last_rename(i18n.lang) > 0 {
-                    changed = true;
-                }
+                && self.undo_last_rename(i18n.lang) > 0
+            {
+                changed = true;
+            }
         });
 
         if self.rename_apply_armed {

@@ -812,10 +812,7 @@ fn test_external_ai_error_text_never_shows_api_key() {
     );
     let msg = agent.status_message.unwrap_or_default();
     assert!(msg.contains("failed"), "{}", msg);
-    assert!(
-        msg.contains("127.0.0.1"),
-        "error detail should stay: {msg}"
-    );
+    assert!(msg.contains("127.0.0.1"), "error detail should stay: {msg}");
     assert!(!msg.contains(SECRET), "key leaked: {msg}");
 }
 
@@ -933,10 +930,7 @@ fn test_an_address_without_a_scheme_is_reported_before_consent() {
                     ai_file_manager::config::Language::English
                 },
             );
-            assert!(
-                agent.pending_consent.is_none(),
-                "{addr} asked for consent"
-            );
+            assert!(agent.pending_consent.is_none(), "{addr} asked for consent");
             assert!(!agent.is_busy());
             assert!(agent.pending_review.is_none());
             let msg = agent.status_message.clone().unwrap_or_default();

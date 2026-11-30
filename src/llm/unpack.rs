@@ -177,9 +177,7 @@ fn unpack_zip(archive: &Path, dest: &Path, limit: u64) -> Result<(), String> {
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("Bad zip archive: {e}"))?;
     let mut used = 0u64;
     for i in 0..zip.len() {
-        let mut entry = zip
-            .by_index(i)
-            .map_err(|e| format!("Bad zip entry: {e}"))?;
+        let mut entry = zip.by_index(i).map_err(|e| format!("Bad zip entry: {e}"))?;
         let Some(rel) = entry.enclosed_name() else {
             return Err(format!("Unsafe path in archive: {}", entry.name()));
         };
@@ -207,9 +205,7 @@ fn unpack_tar_gz(archive: &Path, dest: &Path, limit: u64) -> Result<(), String> 
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
     let mut used = 0u64;
     let mut links: Vec<(PathBuf, String)> = Vec::new();
-    let entries = tar
-        .entries()
-        .map_err(|e| format!("Bad tar archive: {e}"))?;
+    let entries = tar.entries().map_err(|e| format!("Bad tar archive: {e}"))?;
     for entry in entries {
         let mut entry = entry.map_err(|e| format!("Bad tar entry: {e}"))?;
         let name = entry

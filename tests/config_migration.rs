@@ -1211,11 +1211,7 @@ fn the_old_key_goes_only_to_the_migrated_connection_of_the_same_provider() {
         let path = write_v1_with_key_in_file(&dir, base, origin);
         let store = Arc::new(MemoryKeyStore::new());
         let cfg = load(&path, &store);
-        assert_eq!(
-            store.peek(LEGACY_CONNECTION_ID),
-            None,
-            "{base} {origin:?}"
-        );
+        assert_eq!(store.peek(LEGACY_CONNECTION_ID), None, "{base} {origin:?}");
         assert_eq!(cfg.ai.key(LEGACY_CONNECTION_ID).expose(), "");
         assert!(cfg.ai.legacy_key_in_file.is_some());
         assert!(cfg

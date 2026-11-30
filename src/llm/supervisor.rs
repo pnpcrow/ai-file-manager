@@ -1679,9 +1679,8 @@ impl Worker {
                 Ok(lock) => {
                     let ended = child::clean_stale(self.layout(), &lock);
                     for pid in ended {
-                        self.shared.log(&format!(
-                            "[app] ended server {pid} left by an earlier run"
-                        ));
+                        self.shared
+                            .log(&format!("[app] ended server {pid} left by an earlier run"));
                     }
                     self.lock = Some(lock);
                 }
@@ -2694,8 +2693,7 @@ mod tests {
     #[test]
     fn a_check_reply_counts_only_with_status_200_and_a_message() {
         let ok = r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#;
-        let reply =
-            |status: &str, body: &str| format!("HTTP/1.1 {status} X\r\nA: b\r\n\r\n{body}");
+        let reply = |status: &str, body: &str| format!("HTTP/1.1 {status} X\r\nA: b\r\n\r\n{body}");
         assert_eq!(
             reply_to_check(&reply("200", ok), "k", Role::Script),
             CheckAnswer::Answered
@@ -2750,8 +2748,7 @@ mod tests {
     #[test]
     fn a_systemone_answer_counts_and_an_endpoint_mismatch_is_not_a_failed_server() {
         let answers = r#"{"model":"classify","answers":{"q":{"type":"choice","choice":"yes","probabilities":{"yes":0.8,"no":0.2},"confidence":0.6}},"usage":{"input_tokens":10,"output_tokens":0}}"#;
-        let reply =
-            |status: &str, body: &str| format!("HTTP/1.1 {status} X\r\nA: b\r\n\r\n{body}");
+        let reply = |status: &str, body: &str| format!("HTTP/1.1 {status} X\r\nA: b\r\n\r\n{body}");
         assert_eq!(
             reply_to_check(&reply("200", answers), "k", Role::Classify),
             CheckAnswer::Answered

@@ -139,7 +139,8 @@ pub fn may_start(available: u64, need: u64) -> bool {
 pub fn bytes_on_disk(root: &Path, spec: &Spec) -> u64 {
     let layout = Layout::new(root.to_path_buf());
     let blob = layout.blob(&spec.sha256);
-    if fs::symlink_metadata(&blob).is_ok_and(|meta| meta.file_type().is_file() && meta.len() == spec.size)
+    if fs::symlink_metadata(&blob)
+        .is_ok_and(|meta| meta.file_type().is_file() && meta.len() == spec.size)
     {
         return spec.size;
     }
@@ -279,7 +280,8 @@ fn hash_nofollow(path: &Path) -> Result<String, Fail> {
     if crate::nofollow::contains_link(path) {
         return Err(Fail::Archive("refused a link".into()));
     }
-    let mut file = crate::nofollow::open_read(path).map_err(|err| Fail::Archive(err.to_string()))?;
+    let mut file =
+        crate::nofollow::open_read(path).map_err(|err| Fail::Archive(err.to_string()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -425,7 +427,9 @@ fn read_limited<R: Read>(reader: &mut R, limit: u64) -> Result<Vec<u8>, Fail> {
         .read_to_end(&mut buf)
         .map_err(|err| Fail::Archive(err.to_string()))?;
     if buf.len() as u64 > limit {
-        return Err(Fail::Archive("ffmpeg in the archive is larger than the pin".into()));
+        return Err(Fail::Archive(
+            "ffmpeg in the archive is larger than the pin".into(),
+        ));
     }
     Ok(buf)
 }
@@ -500,7 +504,10 @@ fn move_file_replace(temp: &Path, dest: &Path) -> io::Result<()> {
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
     fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
     let from = wide(temp);
     let to = wide(dest);
@@ -870,7 +877,10 @@ mod tests {
     #[test]
     fn a_partial_file_resumes_with_range() {
         let tmp = tempfile::tempdir().unwrap();
-        let body = zip_bytes(&[("bin/ffmpeg", b"resumed-ffmpeg"), ("bin/ffprobe", b"no")], None);
+        let body = zip_bytes(
+            &[("bin/ffmpeg", b"resumed-ffmpeg"), ("bin/ffprobe", b"no")],
+            None,
+        );
         let spec = spec_for(&body, Packed::Zip);
         let layout = Layout::new(tmp.path().to_path_buf());
         fs::create_dir_all(layout.downloads_dir()).unwrap();
@@ -903,13 +913,14 @@ mod tests {
         spec.url = format!("{}/ffmpeg.zip", server.base);
         spec.exe_bytes = b"resumed-ffmpeg".len() as u64;
         let fetcher = Fetcher::allowing_plain_http_for_tests();
-        let dest = download_pinned(tmp.path(), &spec, &fetcher, &Control::default(), u64::MAX)
-            .unwrap();
+        let dest =
+            download_pinned(tmp.path(), &spec, &fetcher, &Control::default(), u64::MAX).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"resumed-ffmpeg");
         assert!(!tmp.path().join("ffprobe").exists());
         let seen = server.seen.lock().unwrap();
         assert!(
-            seen.iter().all(|req| crate::llm::fake_http::range_start(req) == Some(half as u64)),
+            seen.iter()
+                .all(|req| crate::llm::fake_http::range_start(req) == Some(half as u64)),
             "{seen:?}"
         );
     }
@@ -936,18 +947,27 @@ mod tests {
         };
         let dest = outside.join("ffmpeg");
         let err = extract_ffmpeg(&zip_path, &spec, &dest).unwrap_err();
-        assert!(matches!(err, Fail::Archive(ref msg) if msg.contains("escapes")), "{err:?}");
+        assert!(
+            matches!(err, Fail::Archive(ref msg) if msg.contains("escapes")),
+            "{err:?}"
+        );
         assert!(!dest.exists());
         assert!(!tmp.path().join("ffmpeg").exists());
 
         let link_zip = tmp.path().join("link.zip");
         fs::write(
             &link_zip,
-            zip_bytes(&[("bin/ffprobe", b"no")], Some(("bin/ffmpeg", "/tmp/elsewhere"))),
+            zip_bytes(
+                &[("bin/ffprobe", b"no")],
+                Some(("bin/ffmpeg", "/tmp/elsewhere")),
+            ),
         )
         .unwrap();
         let err = extract_ffmpeg(&link_zip, &spec, &dest).unwrap_err();
-        assert!(matches!(err, Fail::Archive(ref msg) if msg.contains("link")), "{err:?}");
+        assert!(
+            matches!(err, Fail::Archive(ref msg) if msg.contains("link")),
+            "{err:?}"
+        );
         assert!(!dest.exists());
         assert!(dest.symlink_metadata().is_err());
 
@@ -964,7 +984,10 @@ mod tests {
         let link_tar = tmp.path().join("link.tar.gz");
         fs::write(&link_tar, linked).unwrap();
         let err = extract_ffmpeg(&link_tar, &spec, &dest).unwrap_err();
-        assert!(matches!(err, Fail::Archive(ref msg) if msg.contains("link")), "{err:?}");
+        assert!(
+            matches!(err, Fail::Archive(ref msg) if msg.contains("link")),
+            "{err:?}"
+        );
         assert_eq!(fs::read(&dest).unwrap(), b"from-tar");
     }
 
@@ -976,8 +999,10 @@ mod tests {
             let mut raw = Vec::new();
             {
                 let mut builder = tar::Builder::new(&mut raw);
-                for (name, bytes) in [("bin/ffmpeg", &b"xz-ffmpeg"[..]), ("bin/ffprobe", &b"no"[..])]
-                {
+                for (name, bytes) in [
+                    ("bin/ffmpeg", &b"xz-ffmpeg"[..]),
+                    ("bin/ffprobe", &b"no"[..]),
+                ] {
                     let mut header = tar::Header::new_gnu();
                     header.set_path(name).unwrap();
                     header.set_size(bytes.len() as u64);
@@ -1039,7 +1064,11 @@ mod tests {
     fn a_256mib_dictionary_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let xz = xz_dict(b"x", "256MiB");
-        assert!(xz.len() < 256, "the bomb should stay tiny, got {}", xz.len());
+        assert!(
+            xz.len() < 256,
+            "the bomb should stay tiny, got {}",
+            xz.len()
+        );
         let path = tmp.path().join("bomb.tar.xz");
         fs::write(&path, &xz).unwrap();
         let spec = Spec {

@@ -472,7 +472,9 @@ fn wait_selection(
     use x11rb::protocol::Event;
     while std::time::Instant::now() < deadline {
         match conn.poll_for_event().map_err(|err| err.to_string())? {
-            Some(Event::SelectionNotify(notify)) if notify.requestor == window => return Ok(notify),
+            Some(Event::SelectionNotify(notify)) if notify.requestor == window => {
+                return Ok(notify)
+            }
             Some(_) => {}
             None => std::thread::sleep(std::time::Duration::from_millis(5)),
         }
@@ -711,7 +713,8 @@ mod tests {
         };
         use x11rb::protocol::Event;
         use x11rb::wrapper::ConnectionExt as _;
-        let payload = b"file:///tmp/clip-one\nfile:///tmp/clip-two\nfile:///tmp/clip-three\n".to_vec();
+        let payload =
+            b"file:///tmp/clip-one\nfile:///tmp/clip-two\nfile:///tmp/clip-three\n".to_vec();
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -773,7 +776,8 @@ mod tests {
                         };
                         conn.change_window_attributes(
                             requestor,
-                            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+                            &ChangeWindowAttributesAux::new()
+                                .event_mask(EventMask::PROPERTY_CHANGE),
                         )
                         .unwrap()
                         .check()
@@ -812,10 +816,16 @@ mod tests {
                         } else {
                             &owner_payload[offset..end]
                         };
-                        conn.change_property8(PropMode::REPLACE, requestor, property, target, chunk)
-                            .unwrap()
-                            .check()
-                            .unwrap();
+                        conn.change_property8(
+                            PropMode::REPLACE,
+                            requestor,
+                            property,
+                            target,
+                            chunk,
+                        )
+                        .unwrap()
+                        .check()
+                        .unwrap();
                         conn.flush().unwrap();
                         if chunk.is_empty() {
                             return;
@@ -865,7 +875,9 @@ mod tests {
         }
         use std::os::unix::io::AsRawFd;
         use x11rb::connection::Connection;
-        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, CreateWindowAux, PropMode, WindowClass};
+        use x11rb::protocol::xproto::{
+            AtomEnum, ConnectionExt, CreateWindowAux, PropMode, WindowClass,
+        };
         use x11rb::wrapper::ConnectionExt as _;
         let Ok((conn, screen)) = x11rb::rust_connection::RustConnection::connect(None) else {
             return;
@@ -920,7 +932,9 @@ mod tests {
         }
         use std::os::unix::io::AsRawFd;
         use x11rb::connection::Connection;
-        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, CreateWindowAux, PropMode, WindowClass};
+        use x11rb::protocol::xproto::{
+            AtomEnum, ConnectionExt, CreateWindowAux, PropMode, WindowClass,
+        };
         use x11rb::wrapper::ConnectionExt as _;
         let Ok((conn, screen)) = x11rb::rust_connection::RustConnection::connect(None) else {
             return;

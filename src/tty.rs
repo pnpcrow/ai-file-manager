@@ -1175,9 +1175,9 @@ impl TtyManager {
                             .color(crate::ui_kit::Palette::of_ctx(ui.ctx()).danger),
                     )
                     .clicked()
-                {
-                    self.active_session_mut().kill_running();
-                }
+            {
+                self.active_session_mut().kill_running();
+            }
 
             if ui
                 .small_button(i18n.pick([

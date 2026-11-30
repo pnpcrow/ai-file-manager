@@ -8986,9 +8986,7 @@ fn relaunch(exe: std::io::Result<PathBuf>, dir: Option<PathBuf>) -> Option<std::
     match exe.and_then(|exe| relaunch_command(exe, dir).spawn()) {
         Ok(child) => Some(child),
         Err(e) => {
-            eprintln!(
-                "Cannot start the app again for a window asked for at the end: {e}"
-            );
+            eprintln!("Cannot start the app again for a window asked for at the end: {e}");
             None
         }
     }

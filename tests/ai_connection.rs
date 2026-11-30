@@ -972,9 +972,7 @@ fn a_connection_test_sends_only_the_fixed_sample() {
     // App state the test must not send: folders, bookmarks, data paths.
     const PRIVATE: &str = "private-folder-7f3a";
     let mut cfg = AppConfig {
-        bookmarks: vec![std::path::PathBuf::from(format!(
-            "/home/u/{PRIVATE}/a.pdf"
-        ))],
+        bookmarks: vec![std::path::PathBuf::from(format!("/home/u/{PRIVATE}/a.pdf"))],
         data_dir: Some(std::path::PathBuf::from(format!("/home/u/{PRIVATE}"))),
         ..AppConfig::default()
     };

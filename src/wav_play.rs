@@ -253,7 +253,11 @@ impl Speaker {
         std::thread::spawn(move || {
             play_thread(pcm, from_frame, stop_flag, frame_flag, failed_flag)
         });
-        Self { stop, frame, failed }
+        Self {
+            stop,
+            frame,
+            failed,
+        }
     }
 
     pub fn frame(&self) -> u64 {

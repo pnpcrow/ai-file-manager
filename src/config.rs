@@ -2900,8 +2900,7 @@ impl AppConfig {
                     let secs = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs());
-                    aside =
-                        path.with_file_name(format!("pending-key-deletes.json.{secs}.corrupt"));
+                    aside = path.with_file_name(format!("pending-key-deletes.json.{secs}.corrupt"));
                 }
                 if std::fs::rename(&path, &aside).is_ok() {
                     self.pending_deletes_corrupt = Some(aside);
