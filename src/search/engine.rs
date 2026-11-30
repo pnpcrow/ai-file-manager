@@ -87,18 +87,59 @@ pub struct LocalModels {
     pub layout: crate::llm::store::Layout,
 }
 
-impl Models for LocalModels {
-    fn embed(
+impl LocalModels {
+    /// A question's embedding while the embed server is being replaced.
+    ///
+    /// The replacement is waited out, up to 15 s, without asking the supervisor
+    /// to start or stop a server. Asking then would cut the server that is
+    /// already coming up, and the question read that follows. When the wait
+    /// runs out the error is [`MODEL_CHANGING`], which the search already shows.
+    fn embed_question(
         &self,
         model: &EmbedModel,
         texts: &[String],
-        for_question: bool,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let sup = crate::llm::supervisor::for_layout(&self.layout);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(MODEL_CHANGING.into());
+            }
+            let left = deadline.saturating_duration_since(now);
+            if sup.replace_pending() {
+                sup.wait_replace(left.min(Duration::from_millis(50)));
+                continue;
+            }
+            match self.embed_request(model, texts, Some(left)) {
+                Ok(vectors) => return Ok(vectors),
+                Err(err) if err == MODEL_CHANGING || sup.replace_pending() => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(MODEL_CHANGING.into());
+                    }
+                    let left = deadline.saturating_duration_since(now);
+                    sup.wait_replace(left.min(Duration::from_millis(50)));
+                    if !sup.replace_pending() {
+                        std::thread::sleep(left.min(Duration::from_millis(50)));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn embed_request(
+        &self,
+        model: &EmbedModel,
+        texts: &[String],
+        wait: Option<Duration>,
     ) -> Result<Vec<Vec<f32>>, String> {
         use crate::ai_connection::AiEndpoint;
         use crate::llm::launch::Role;
         let sup = crate::llm::supervisor::for_layout(&self.layout);
-        let ep = if for_question {
-            sup.endpoint_within(Role::Embed, Duration::from_secs(15))
+        let ep = if let Some(wait) = wait {
+            sup.endpoint_within(Role::Embed, wait)
         } else {
             sup.endpoint(Role::Embed)
         }
@@ -171,6 +212,21 @@ impl Models for LocalModels {
             }
         }
         ep.embeddings(texts).map_err(|e| e.to_string())
+    }
+}
+
+impl Models for LocalModels {
+    fn embed(
+        &self,
+        model: &EmbedModel,
+        texts: &[String],
+        for_question: bool,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if for_question {
+            self.embed_question(model, texts)
+        } else {
+            self.embed_request(model, texts, None)
+        }
     }
 
     fn read_question(&self, req: &ChatRequest, stop: &AtomicBool) -> Result<String, String> {

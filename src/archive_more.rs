@@ -1,6 +1,7 @@
 //! 7z, bzip2, zstd, cabinet, and ISO listings.
 //!
-//! xz and rar stay unsupported: xz2 is LGPL and rar is not an approved crate.
+//! rar stays unsupported. xz is listed in `archive_list` through the system
+//! liblzma, not the LGPL xz2 crate.
 //! Every decoder stops at [`MAX_MEMBERS`] and [`MAX_UNCOMPRESSED`].
 
 use crate::archive_list::{safe_store_name, ListError, Listed, MAX_MEMBERS, MAX_UNCOMPRESSED};

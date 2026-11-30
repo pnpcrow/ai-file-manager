@@ -361,7 +361,8 @@ fn extract_tar(archive: &Path, spec: &Spec, kind: TarKind) -> Result<Vec<u8>, Fa
 
 #[cfg(unix)]
 fn open_xz(file: File, spec: &Spec) -> Result<Vec<u8>, Fail> {
-    let dec = XzDecoder::open(file)?;
+    let dec =
+        crate::xz_decode::XzDecoder::open(file).map_err(|err| Fail::Archive(err.to_string()))?;
     scan_tar(dec, spec)
 }
 
@@ -482,7 +483,7 @@ fn write_exe(dest: &Path, bytes: &[u8]) -> Result<(), Fail> {
 
 fn rename_over(temp: &Path, dest: &Path) -> io::Result<()> {
     #[cfg(test)]
-    if replace_should_fail().load(std::sync::atomic::Ordering::Relaxed) {
+    if replace_refused() {
         return Err(io::Error::other("replace refused"));
     }
     #[cfg(windows)]
@@ -529,201 +530,32 @@ fn move_file_replace(temp: &Path, dest: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-fn replace_should_fail() -> &'static std::sync::atomic::AtomicBool {
-    static FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    &FLAG
+std::thread_local! {
+    static REPLACE_SHOULD_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Decoder memory for the pinned archive. `xz -lvv` on that file reports
-/// 9 MiB for its 8 MiB dictionary. 64 MiB is the headroom above that, and it
-/// is far below the ~256 MiB a hostile dictionary would ask for.
-#[cfg(unix)]
-const XZ_MEM_LIMIT: u64 = 64 * 1024 * 1024;
-#[cfg(unix)]
-const XZ_INPUT: usize = 64 * 1024;
-
-/// xz via `liblzma.so.5`. No xz crate is linked; the system library is opened
-/// at runtime. A missing library is an archive error, not a new dependency.
-#[cfg(unix)]
-struct XzDecoder<R: Read> {
-    inner: R,
-    stream: LzmaStream,
-    code: LzmaCode,
-    end: LzmaEnd,
-    library: *mut libc::c_void,
-    input: Vec<u8>,
-    in_pos: usize,
-    in_len: usize,
-    eof: bool,
-    finished: bool,
+#[cfg(test)]
+fn replace_refused() -> bool {
+    REPLACE_SHOULD_FAIL.with(|flag| flag.get())
 }
 
-#[cfg(unix)]
-type LzmaCode = unsafe extern "C" fn(*mut LzmaStream, u32) -> u32;
-#[cfg(unix)]
-type LzmaEnd = unsafe extern "C" fn(*mut LzmaStream);
-#[cfg(unix)]
-type LzmaStreamDecoder = unsafe extern "C" fn(*mut LzmaStream, u64, u32) -> u32;
-#[cfg(unix)]
-#[repr(C)]
-struct LzmaStream {
-    next_in: *const u8,
-    avail_in: usize,
-    total_in: u64,
-    next_out: *mut u8,
-    avail_out: usize,
-    total_out: u64,
-    allocator: *mut libc::c_void,
-    internal: *mut libc::c_void,
-    reserved_ptr1: *mut libc::c_void,
-    reserved_ptr2: *mut libc::c_void,
-    reserved_ptr3: *mut libc::c_void,
-    reserved_ptr4: *mut libc::c_void,
-    reserved_int1: u64,
-    reserved_int2: u64,
-    reserved_int3: usize,
-    reserved_int4: usize,
-    reserved_enum1: u32,
-    reserved_enum2: u32,
-}
+/// Turns the next `rename` on this thread into an error. Another thread is
+/// unaffected. Drop clears it, including when the test panics.
+#[cfg(test)]
+struct RefuseReplace;
 
-#[cfg(unix)]
-impl<R: Read> XzDecoder<R> {
-    fn open(inner: R) -> Result<Self, Fail> {
-        if std::mem::size_of::<LzmaStream>() != 136 {
-            return Err(Fail::Archive("liblzma ABI does not match".into()));
-        }
-        // Before the decoder, so a later panic cannot skip `lzma_end`.
-        let input = vec![0u8; XZ_INPUT];
-        unsafe {
-            // SAFETY: `liblzma.so.5` is opened by SONAME. `RTLD_LAZY` resolves
-            // symbols on use. A null handle means it is not installed, and
-            // liblzma has not allocated a stream.
-            let library = libc::dlopen(c"liblzma.so.5".as_ptr(), libc::RTLD_LAZY);
-            if library.is_null() {
-                return Err(Fail::Archive("liblzma.so.5 is not installed".into()));
-            }
-            // SAFETY: the C names are `lzma_stream_decoder`, `lzma_code`, and
-            // `lzma_end`. A null result is a missing symbol. The handle is
-            // closed on that path, and no stream exists yet.
-            let decoder = libc::dlsym(library, c"lzma_stream_decoder".as_ptr());
-            let code = libc::dlsym(library, c"lzma_code".as_ptr());
-            let end = libc::dlsym(library, c"lzma_end".as_ptr());
-            if decoder.is_null() || code.is_null() || end.is_null() {
-                libc::dlclose(library);
-                return Err(Fail::Archive("liblzma.so.5 is missing a symbol".into()));
-            }
-            // SAFETY: each symbol was non-null. The C types are
-            // `lzma_ret lzma_stream_decoder(lzma_stream *, uint64_t, uint32_t)`,
-            // `lzma_ret lzma_code(lzma_stream *, lzma_action)`, and
-            // `void lzma_end(lzma_stream *)`. `LzmaStream` is 136 bytes, which
-            // was checked above and is the x86_64 layout of `lzma_stream`.
-            let decoder: LzmaStreamDecoder = std::mem::transmute(decoder);
-            let code: LzmaCode = std::mem::transmute(code);
-            let end: LzmaEnd = std::mem::transmute(end);
-            // SAFETY: a zeroed `lzma_stream` is the documented `LZMA_STREAM_INIT`.
-            // The flags word `0x08` is `LZMA_CONCATENATED`. On failure,
-            // `lzma_end` frees anything the call allocated, then the library
-            // is closed. The memory cap is `XZ_MEM_LIMIT`, not "unlimited".
-            let mut stream = std::mem::zeroed::<LzmaStream>();
-            let ret = decoder(&mut stream, XZ_MEM_LIMIT, 0x08);
-            if ret != 0 {
-                end(&mut stream);
-                libc::dlclose(library);
-                return Err(Fail::Archive(format!("liblzma refused the stream ({ret})")));
-            }
-            // The stream is live. `input` is already allocated, so this move
-            // does not allocate between success and the `Drop` that calls
-            // `lzma_end`.
-            Ok(Self {
-                inner,
-                stream,
-                code,
-                end,
-                library,
-                input,
-                in_pos: 0,
-                in_len: 0,
-                eof: false,
-                finished: false,
-            })
-        }
+#[cfg(test)]
+impl RefuseReplace {
+    fn arm() -> Self {
+        REPLACE_SHOULD_FAIL.with(|flag| flag.set(true));
+        Self
     }
 }
 
-#[cfg(unix)]
-impl<R: Read> Read for XzDecoder<R> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() || self.finished {
-            return Ok(0);
-        }
-        loop {
-            if self.in_pos >= self.in_len && !self.eof {
-                let n = self.inner.read(&mut self.input)?;
-                self.in_pos = 0;
-                self.in_len = n;
-                if n == 0 {
-                    self.eof = true;
-                }
-            }
-            let action = if self.eof { 3 } else { 0 }; // LZMA_FINISH or LZMA_RUN
-            let produced = unsafe {
-                // SAFETY: `code` is `lzma_code`. `next_in` points into `input`,
-                // which this value owns and which outlives the call. `next_out`
-                // points at the caller's `out` buffer, which is valid for the
-                // call. `action` is `LZMA_RUN` (0) or `LZMA_FINISH` (3).
-                self.stream.next_in = self.input[self.in_pos..self.in_len].as_ptr();
-                self.stream.avail_in = self.in_len - self.in_pos;
-                self.stream.next_out = out.as_mut_ptr();
-                self.stream.avail_out = out.len();
-                let before_in = self.stream.avail_in;
-                let before_out = self.stream.avail_out;
-                let ret = (self.code)(&mut self.stream, action);
-                self.in_pos += before_in - self.stream.avail_in;
-                let produced = before_out - self.stream.avail_out;
-                match ret {
-                    0 | 2 | 3 | 4 => produced,
-                    1 => {
-                        self.finished = true;
-                        produced
-                    }
-                    // LZMA_MEMLIMIT_ERROR. The dictionary does not fit the cap.
-                    6 => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "liblzma memory limit",
-                        ));
-                    }
-                    other => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("liblzma failed ({other})"),
-                        ));
-                    }
-                }
-            };
-            if produced > 0 || self.finished {
-                return Ok(produced);
-            }
-            if self.eof && self.in_pos >= self.in_len {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "xz stream ended early",
-                ));
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl<R: Read> Drop for XzDecoder<R> {
+#[cfg(test)]
+impl Drop for RefuseReplace {
     fn drop(&mut self) {
-        unsafe {
-            // SAFETY: `end` is `lzma_end` for the stream `open` created, and
-            // `library` is that `dlopen` handle. `Drop` runs once.
-            (self.end)(&mut self.stream);
-            libc::dlclose(self.library);
-        }
+        REPLACE_SHOULD_FAIL.with(|flag| flag.set(false));
     }
 }
 
@@ -1090,7 +922,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_eight_mib_dictionary_and_the_pinned_archive_fit() {
-        assert_eq!(XZ_MEM_LIMIT, 64 * 1024 * 1024);
+        assert_eq!(crate::xz_decode::MEM_LIMIT, 64 * 1024 * 1024);
         let tmp = tempfile::tempdir().unwrap();
         let mut raw = Vec::new();
         {
@@ -1123,7 +955,7 @@ mod tests {
         let pin = Path::new("/tmp/ffmpeg-pin/linux.tar.xz");
         if pin.is_file() {
             let file = crate::nofollow::open_read(pin).unwrap();
-            let mut dec = XzDecoder::open(file).unwrap();
+            let mut dec = crate::xz_decode::XzDecoder::open(file).unwrap();
             let mut buf = [0u8; 4096];
             let n = std::io::Read::read(&mut dec, &mut buf).unwrap();
             assert!(n > 0, "the pinned archive did not decode under the limit");
@@ -1167,11 +999,31 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("ffmpeg");
         fs::write(&dest, b"old").unwrap();
-        replace_should_fail().store(true, std::sync::atomic::Ordering::Relaxed);
+        let _guard = RefuseReplace::arm();
         let err = write_exe(&dest, b"new").unwrap_err();
-        replace_should_fail().store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(matches!(err, Fail::Archive(_)), "{err:?}");
         assert_eq!(fs::read(&dest).unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_refused_replace_on_one_thread_does_not_fail_another() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("ffmpeg");
+        fs::write(&dest, b"old").unwrap();
+        let _guard = RefuseReplace::arm();
+        let joined = std::thread::spawn(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let other = tmp.path().join("ffmpeg");
+            fs::write(&other, b"kept").unwrap();
+            write_exe(&other, b"new").unwrap();
+            fs::read(&other).unwrap()
+        })
+        .join()
+        .unwrap();
+        let err = write_exe(&dest, b"new").unwrap_err();
+        assert!(matches!(err, Fail::Archive(_)), "{err:?}");
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        assert_eq!(joined, b"new");
     }
 
     #[test]

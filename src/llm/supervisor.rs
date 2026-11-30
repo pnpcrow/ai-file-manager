@@ -393,6 +393,9 @@ struct Inner {
     ready: Option<Ready>,
     /// A swap is waiting for running requests: no new ones for the current role.
     swapping: bool,
+    /// `Ensure`s sent while a replacement was already underway. A question
+    /// embed waits that replacement out instead of sending one.
+    ensure_during_replace: u64,
     in_flight: usize,
     last_used: Instant,
     /// Counts finished start attempts; `results` holds the failed ones.
@@ -516,6 +519,7 @@ impl RuntimeSupervisor {
                 state: RuntimeState::Stopped,
                 ready: None,
                 swapping: false,
+                ensure_during_replace: 0,
                 in_flight: 0,
                 last_used: Instant::now(),
                 attempts: 0,
@@ -558,6 +562,33 @@ impl RuntimeSupervisor {
     /// an error at once and no server.
     pub fn endpoint(&self, role: Role) -> Result<LocalRuntimeEndpoint, RuntimeError> {
         self.wait_endpoint(role, None, None)
+    }
+
+    /// The embed server is being stopped or swapped. A question embed waits this
+    /// out instead of asking for another start.
+    pub(crate) fn replace_pending(&self) -> bool {
+        let g = self.shared.lock();
+        g.swapping || g.stop_waiting()
+    }
+
+    /// Waits up to `slice` for a replacement to finish. Does not ask for a server.
+    pub(crate) fn wait_replace(&self, slice: Duration) {
+        let g = self.shared.lock();
+        if !g.swapping && !g.stop_waiting() {
+            return;
+        }
+        let _ = self.shared.cv.wait_timeout(g, slice);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_swapping_for_test(&self, on: bool) {
+        self.shared.lock().swapping = on;
+        self.shared.cv.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ensures_during_replace(&self) -> u64 {
+        self.shared.lock().ensure_during_replace
     }
 
     /// Like [`endpoint`](Self::endpoint), but waits at most `wait`: a model still
@@ -641,6 +672,9 @@ impl RuntimeSupervisor {
             // before the pause's stop, so it ends as a finished attempt (or `failed`).
             if g.paused == 0 && asked.is_none_or(|since| g.attempts > since) {
                 asked = Some(g.attempts);
+                if g.swapping || g.stop_waiting() {
+                    g.ensure_during_replace = g.ensure_during_replace.saturating_add(1);
+                }
                 sh.send(Cmd::Ensure(role));
             }
             let now = Instant::now();
@@ -3526,5 +3560,187 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, [path.file_name().unwrap()]);
+    }
+
+    /// A question embed while the embed server is being replaced must not ask
+    /// for that server again. The old path sent `Ensure` during the swap, which
+    /// cuts the server the replacement is bringing up and the question read
+    /// that follows. After the swap ends, the same embed returns the vectors.
+    #[test]
+    fn a_question_embed_during_replacement_waits_and_does_not_ask_again() {
+        use std::io::Read;
+        use std::net::TcpStream;
+
+        use crate::llm::launch::EmbedSource;
+        use crate::llm::store::RuntimeRecord;
+        use crate::search::engine::{LocalModels, Models};
+        use crate::search::models::EmbedModel;
+
+        fn flag<'a>(args: &'a [String], name: &str) -> &'a str {
+            args.windows(2)
+                .find(|pair| pair[0] == name)
+                .map(|pair| pair[1].as_str())
+                .unwrap_or("")
+        }
+
+        fn answer(mut stream: TcpStream, alias: &str) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let Ok(peer) = stream.try_clone() else {
+                return;
+            };
+            let mut reader = BufReader::new(peer);
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                return;
+            }
+            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_length > 0 && content_length < 1_000_000 {
+                let mut body = vec![0u8; content_length];
+                let _ = reader.read_exact(&mut body);
+            }
+            let body = if path == "/v1/models" {
+                format!(r#"{{"object":"list","data":[{{"id":"{alias}"}}]}}"#)
+            } else if path.contains("embeddings") {
+                r#"{"data":[{"embedding":[0.25,0.5]}]}"#.to_string()
+            } else {
+                r#"{"status":"ok"}"#.to_string()
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+
+        fn stand_in(args: &[String]) -> Command {
+            let port: u16 = flag(args, "--port").parse().unwrap_or(0);
+            let alias = flag(args, "--alias").to_string();
+            let mut bound = None;
+            for _ in 0..20 {
+                match TcpListener::bind(("127.0.0.1", port)) {
+                    Ok(listener) => {
+                        bound = Some(listener);
+                        break;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            if let Some(listener) = bound {
+                std::thread::spawn(move || {
+                    for conn in listener.incoming() {
+                        let Ok(stream) = conn else { continue };
+                        let alias = alias.clone();
+                        std::thread::spawn(move || answer(stream, &alias));
+                    }
+                });
+                let mut cmd = Command::new("sleep");
+                cmd.arg("3600");
+                cmd
+            } else {
+                Command::new("false")
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::new(tmp.path().join("data"));
+        let model = tmp.path().join("m.gguf");
+        fs::write(&model, b"model one").unwrap();
+        let exe = layout
+            .runtime_root()
+            .join("llama-b0-test")
+            .join("bin")
+            .join("llama-server");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"not run").unwrap();
+        let mut state = InstalledState::default();
+        state.runtimes.insert(
+            "llama-b0-test".into(),
+            RuntimeRecord {
+                tag: "b0".into(),
+                platform: "test".into(),
+                archive_sha256: "0".repeat(64),
+                exe_rel_path: "bin/llama-server".into(),
+            },
+        );
+        state.save(&layout).unwrap();
+
+        let mut cfg = SupervisorConfig::new(layout.clone());
+        cfg.launcher = Arc::new(|_launch, args| stand_in(args));
+        cfg.load_timeout = Duration::from_secs(10);
+        cfg.poll = Duration::from_millis(20);
+        cfg.health_every = Duration::from_secs(60);
+        cfg.stop_idle = Duration::from_secs(3600);
+        cfg.grace = Duration::from_millis(50);
+        cfg.swap_wait = Duration::from_secs(2);
+        cfg.request_timeout = Duration::from_secs(2);
+        cfg.restart_backoff = vec![Duration::from_millis(20)];
+        let sup = register(cfg);
+        struct Stop(Arc<RuntimeSupervisor>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.set_swapping_for_test(false);
+                self.0.shutdown();
+            }
+        }
+        let _stop = Stop(sup.clone());
+        sup.set_embed_choice(Some(EmbedChoice {
+            source: EmbedSource::File(model.clone()),
+            context: 512,
+            pooling: None,
+        }));
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            match sup.endpoint(Role::Embed) {
+                Ok(ep) => {
+                    drop(ep);
+                    break;
+                }
+                Err(RuntimeError::Busy(_)) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => panic!(
+                    "the server did not start: {err:?}\n{}",
+                    sup.status().log_tail.join("\n")
+                ),
+            }
+        }
+
+        sup.set_swapping_for_test(true);
+        let embed_model = EmbedModel {
+            file: Some(model),
+            feature: None,
+            ..EmbedModel::default()
+        };
+        let models = LocalModels { layout };
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = models.embed(&embed_model, &["where".into()], true);
+            let _ = tx.send(result);
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            sup.ensures_during_replace(),
+            0,
+            "the question embed asked for the server while it was being replaced"
+        );
+        sup.set_swapping_for_test(false);
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the question embed hung during the replacement");
+        worker.join().unwrap();
+        let vectors = result.expect("the question embed failed after the replacement");
+        assert_eq!(vectors, vec![vec![0.25_f32, 0.5]]);
     }
 }
