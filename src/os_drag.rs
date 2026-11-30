@@ -504,7 +504,7 @@ fn wait_property(
 }
 
 /// URI lists are small. A selection past this is refused instead of kept short.
-#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const SELECTION_CAP: usize = 16 * 1024 * 1024;
 
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
