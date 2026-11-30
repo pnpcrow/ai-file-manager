@@ -96,6 +96,8 @@ pub fn remember_drop_hwnd(hwnd: isize, installed: &mut std::collections::BTreeSe
 
 /// Run an OLE callback. A panic becomes `Err` so the caller can return
 /// `E_UNEXPECTED` (`0x8000FFFF`) instead of aborting the process.
+/// The error carries no payload: the HRESULT is the whole report.
+#[allow(clippy::result_unit_err)]
 pub fn catch_com<T>(body: impl FnOnce() -> T + std::panic::UnwindSafe) -> Result<T, ()> {
     std::panic::catch_unwind(body).map_err(|_| ())
 }
@@ -246,6 +248,68 @@ pub fn spot_at(spots: &[Spot], pos: egui::Pos2) -> Option<&Spot> {
     spots.iter().rev().find(|spot| spot.rect.contains(pos))
 }
 
+/// One queued operating-system drop, after it has been taken off the queue.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OsDrop<T> {
+    /// Nothing was queued.
+    Idle,
+    /// No folder yet. The caller must put `item` back, or the drop is gone.
+    Keep(T),
+    /// Land `item` in `dest`.
+    Apply { item: T, dest: PathBuf },
+}
+
+/// Pairs a drop that [`crate::ole_drag::take_incoming`] already removed with the
+/// folder under the pointer.
+///
+/// A missing folder is [`OsDrop::Keep`]. The caller puts the paths back on the
+/// queue. Returning without the paths is how a drop used to disappear: the
+/// queue had already been popped, and the early return dropped the values.
+pub fn claim_os_drop<T>(queued: Option<T>, dest: Option<PathBuf>) -> OsDrop<T> {
+    match (queued, dest) {
+        (None, _) => OsDrop::Idle,
+        (Some(item), None) => OsDrop::Keep(item),
+        (Some(item), Some(dest)) => OsDrop::Apply { item, dest },
+    }
+}
+
+/// What [`accept_queued`] did with a drop that was already off the queue.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Accepted<T> {
+    /// Nothing was queued.
+    Idle,
+    /// No folder yet. `restore` was called with the drop.
+    Kept,
+    /// Land the drop in `dest`.
+    Apply { item: T, dest: PathBuf },
+}
+
+/// Applies a queued drop, or hands it back when there is no folder yet.
+///
+/// `Kept` means `restore` ran. Dropping the value instead is how a drop used
+/// to disappear after it had already been popped. The caller stops there:
+/// a kept drop is not also taken from the toolkit.
+pub fn accept_queued<T>(
+    queued: Option<T>,
+    dest: Option<PathBuf>,
+    restore: impl FnOnce(T),
+) -> Accepted<T> {
+    match claim_os_drop(queued, dest) {
+        OsDrop::Idle => Accepted::Idle,
+        OsDrop::Apply { item, dest } => Accepted::Apply { item, dest },
+        OsDrop::Keep(item) => {
+            restore(item);
+            Accepted::Kept
+        }
+    }
+}
+
+/// The folder a drop uses. A row or a tab wins. Otherwise the active folder,
+/// so a drop on the rest of the window is not thrown away.
+pub fn destination_for_os_drop(spot: Option<PathBuf>, active: Option<PathBuf>) -> Option<PathBuf> {
+    spot.or(active)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,6 +425,52 @@ mod tests {
     }
 
     #[test]
+    fn a_drop_with_no_folder_is_not_thrown_away() {
+        let clip = PathBuf::from("/clip.mp4");
+        match claim_os_drop(Some(clip.clone()), None) {
+            OsDrop::Keep(path) => assert_eq!(path, clip),
+            other => panic!("the drop was lost: {other:?}"),
+        }
+        let dest = PathBuf::from("/inbox");
+        match claim_os_drop(Some(clip.clone()), Some(dest.clone())) {
+            OsDrop::Apply { item, dest: got } => {
+                assert_eq!(item, clip);
+                assert_eq!(got, dest);
+            }
+            other => panic!("a folder did not receive the drop: {other:?}"),
+        }
+        assert!(matches!(claim_os_drop::<PathBuf>(None, None), OsDrop::Idle));
+        let mut restored = None;
+        let applied = accept_queued(Some(clip.clone()), None, |item| restored = Some(item));
+        assert_eq!(applied, Accepted::Kept);
+        assert_eq!(
+            restored,
+            Some(clip.clone()),
+            "a drop with no folder was not handed back"
+        );
+        let mut restored = Some(PathBuf::from("untouched"));
+        let applied = accept_queued(Some(clip.clone()), Some(dest.clone()), |item| {
+            restored = Some(item);
+        });
+        assert_eq!(
+            applied,
+            Accepted::Apply {
+                item: clip,
+                dest: dest.clone(),
+            }
+        );
+        assert_eq!(restored.as_deref(), Some(Path::new("untouched")));
+        assert!(matches!(
+            accept_queued(None::<PathBuf>, None, |_| panic!("idle called restore")),
+            Accepted::Idle
+        ));
+        assert_eq!(
+            destination_for_os_drop(None, Some(PathBuf::from("/active"))),
+            Some(PathBuf::from("/active"))
+        );
+    }
+
+    #[test]
     fn the_spot_under_the_pointer_is_the_drop_target() {
         let spots = vec![
             Spot {
@@ -377,5 +487,23 @@ mod tests {
             PathBuf::from("/later")
         );
         assert!(spot_at(&spots, egui::pos2(80.0, 30.0)).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_kept_drop_is_put_back_on_the_ole_queue() {
+        let path = PathBuf::from(format!(r"C:\aifm-restore-{}", std::process::id()));
+        let mods = Mods {
+            ctrl: true,
+            shift: false,
+            alt: true,
+        };
+        let applied = accept_queued(Some((vec![path.clone()], mods)), None, |(paths, mods)| {
+            crate::ole_drag::restore_incoming(paths, mods)
+        });
+        assert_eq!(applied, Accepted::Kept);
+        let (got, got_mods) = crate::ole_drag::take_incoming().expect("the drop was not restored");
+        assert_eq!(got, vec![path]);
+        assert_eq!(got_mods, mods);
     }
 }

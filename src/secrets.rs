@@ -47,7 +47,7 @@ impl SecretString {
         let chars: Vec<char> = self.0.chars().collect();
         if chars.len() >= 12 {
             let tail: String = chars[chars.len() - 4..].iter().collect();
-            format!("…{}", tail)
+            format!("…{tail}")
         } else {
             "****".to_string()
         }
@@ -156,9 +156,9 @@ impl KeyStoreError {
 impl fmt::Display for KeyStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable(why) => write!(f, "key store unavailable: {}", why),
-            Self::TimedOut(why) => write!(f, "key store did not answer: {}", why),
-            Self::Failed(why) => write!(f, "key store error: {}", why),
+            Self::Unavailable(why) => write!(f, "key store unavailable: {why}"),
+            Self::TimedOut(why) => write!(f, "key store did not answer: {why}"),
+            Self::Failed(why) => write!(f, "key store error: {why}"),
         }
     }
 }
@@ -432,7 +432,7 @@ pub fn env_var_name(connection_id: &str) -> String {
             }
         })
         .collect();
-    format!("{}{}", ENV_KEY_PREFIX, id)
+    format!("{ENV_KEY_PREFIX}{id}")
 }
 
 /// The key from the environment variable for `connection_id`, if it is set and not
@@ -456,11 +456,11 @@ mod tests {
     #[test]
     fn secret_string_never_prints_the_key() {
         let short = SecretString::from("sk-short");
-        assert_eq!(format!("{:?}", short), "SecretString(****)");
+        assert_eq!(format!("{short:?}"), "SecretString(****)");
         assert_eq!(short.to_string(), "****");
         let long = SecretString::from("sk-proj-0123456789abcd");
         assert_eq!(long.to_string(), "…abcd");
-        assert!(!format!("{:?}", long).contains("0123"));
+        assert!(!format!("{long:?}").contains("0123"));
         assert_eq!(long.expose(), "sk-proj-0123456789abcd");
     }
 
@@ -631,7 +631,7 @@ mod tests {
         let started = std::time::Instant::now();
         let result = store.get("aifm-manual-check");
         let elapsed = started.elapsed();
-        eprintln!("result {:?} after {:?}", result, elapsed);
+        eprintln!("result {result:?} after {elapsed:?}");
         assert!(elapsed < OS_STORE_TIMEOUT + Duration::from_secs(1));
         let started = std::time::Instant::now();
         let _ = store.set("aifm-manual-check", &SecretString::from("x"));

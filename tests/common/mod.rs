@@ -30,7 +30,7 @@ pub fn body(n: usize, seed: u8) -> Vec<u8> {
 pub fn art(base: &str, path: &str, data: &[u8], hf: bool) -> Artifact {
     Artifact {
         name: path.trim_start_matches('/').to_string(),
-        url: format!("{}{}", base, path),
+        url: format!("{base}{path}"),
         size: data.len() as u64,
         sha256: sha(data),
         hf: hf.then(|| HfPin {

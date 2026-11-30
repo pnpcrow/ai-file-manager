@@ -109,7 +109,7 @@ fn decode_encoded_header(file: &[u8], body: &[u8]) -> Result<Vec<u8>, ListError>
     if cur.u8()? != 0x0A {
         return Err(ListError::Broken("7z: broken header".into()));
     }
-    let _ = cur.bits_or_crcs(1)?;
+    cur.bits_or_crcs(1)?;
     if cur.u8()? != 0x00 {
         return Err(ListError::Broken("7z: broken header".into()));
     }
@@ -197,7 +197,7 @@ fn one_coder(cur: &mut Cur<'_>) -> Result<(Vec<u8>, Vec<u8>, u64), ListError> {
     }
     let nid = cur.u8()?;
     if nid == 0x0A {
-        let _ = cur.bits_or_crcs(1)?;
+        cur.bits_or_crcs(1)?;
         if cur.u8()? != 0x00 {
             return Err(ListError::Broken("7z: broken header".into()));
         }
@@ -349,7 +349,7 @@ fn skip_pack(cur: &mut Cur<'_>) -> Result<(), ListError> {
         nid = cur.u8()?;
     }
     if nid == 0x0A {
-        let _ = cur.bits_or_crcs(streams)?;
+        cur.bits_or_crcs(streams)?;
         nid = cur.u8()?;
     }
     if nid != 0x00 {
@@ -494,7 +494,7 @@ fn skip_substreams(cur: &mut Cur<'_>, has_crc: &[bool]) -> Result<(), ListError>
         return Err(ListError::Broken("7z has too many entries".into()));
     }
     if nid == 0x0A {
-        let _ = cur.bits_or_crcs(num_digests)?;
+        cur.bits_or_crcs(num_digests)?;
         nid = cur.u8()?;
     }
     if nid != 0x00 {

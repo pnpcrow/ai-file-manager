@@ -96,7 +96,7 @@ fn append(log_env: &str, line: &str) {
             .append(true)
             .open(log)
             .unwrap();
-        f.write_all(format!("{}\n", line).as_bytes()).unwrap();
+        f.write_all(format!("{line}\n").as_bytes()).unwrap();
     }
 }
 
@@ -197,12 +197,9 @@ pub fn fake_server_main() {
     let key = std::env::var("LLAMA_API_KEY").unwrap_or_default();
     let port: u16 = arg(&args, "--port").unwrap().parse().unwrap();
     let alias = arg(&args, "--alias").unwrap();
-    eprintln!(
-        "fake llama-server: mode {} port {} alias {}",
-        mode, port, alias
-    );
+    eprintln!("fake llama-server: mode {mode} port {port} alias {alias}");
     // Real servers can print request headers; the key must not reach the log.
-    eprintln!("fake llama-server: echo [{}]", key);
+    eprintln!("fake llama-server: echo [{key}]");
     if mode == "exit" {
         eprintln!("error: failed to load model");
         std::process::exit(1);
@@ -215,11 +212,8 @@ pub fn fake_server_main() {
                 .map_or(0, |n| n.parse().unwrap());
             // Short lines: many fit in the pipe, still unread when it exits.
             let filler = ".";
-            eprint!("{}", format!("{}\n", filler).repeat(lines));
-            eprintln!(
-                "couldn't bind HTTP server socket, hostname: 127.0.0.1, port: {}",
-                port
-            );
+            eprint!("{}", format!("{filler}\n").repeat(lines));
+            eprintln!("couldn't bind HTTP server socket, hostname: 127.0.0.1, port: {port}");
             std::process::exit(1);
         }
     };
@@ -237,7 +231,7 @@ pub fn fake_server_main() {
             std::process::exit(3);
         });
     }
-    println!("main: server is listening on http://127.0.0.1:{}", port);
+    println!("main: server is listening on http://127.0.0.1:{port}");
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             continue;
@@ -291,11 +285,11 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
     }
     let mut body = vec![0u8; len];
     let _ = reader.read_exact(&mut body);
-    let authed = auth == format!("Bearer {}", key);
+    let authed = auth == format!("Bearer {key}");
     if path == "/health" {
         append(HEALTH_LOG_ENV, "health");
     } else {
-        append(REQUEST_LOG_ENV, &format!("{} {}", method, path));
+        append(REQUEST_LOG_ENV, &format!("{method} {path}"));
     }
     let (status, text) = match (method.as_str(), path.as_str()) {
         ("GET", "/health") if ready => (200, r#"{"status":"ok"}"#.to_string()),
@@ -313,7 +307,7 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
             let id = if mode == "wrongalias" { "other" } else { alias };
             (
                 200,
-                format!(r#"{{"object":"list","data":[{{"id":"{}"}}]}}"#, id),
+                format!(r#"{{"object":"list","data":[{{"id":"{id}"}}]}}"#),
             )
         }
         ("POST", "/v1/chat/completions") if mode == "freeze" => {

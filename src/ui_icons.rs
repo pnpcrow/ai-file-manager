@@ -365,7 +365,7 @@ pub fn explorer_action_button(
         ui.horizontal(|ui| {
             ui.strong(label);
             if !shortcut.is_empty() {
-                ui.colored_label(ui.visuals().hyperlink_color, format!("[{}]", shortcut));
+                ui.colored_label(ui.visuals().hyperlink_color, format!("[{shortcut}]"));
             }
         });
         if !description.is_empty() {

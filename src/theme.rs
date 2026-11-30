@@ -907,7 +907,7 @@ impl ThemeLayoutEditorState {
                 config.theme.name = name.clone();
                 config.custom_themes.retain(|t| t.name != name);
                 config.custom_themes.push(saved);
-                self.status_message = format!("Saved theme '{}'", name);
+                self.status_message = format!("Saved theme '{name}'");
                 changed = true;
             }
         });
@@ -1765,7 +1765,7 @@ impl ThemeLayoutEditorState {
                         changed = true;
                     }
                     Err(e) => {
-                        self.status_message = format!("JSON Error: {}", e);
+                        self.status_message = format!("JSON Error: {e}");
                     }
                 }
             }

@@ -249,7 +249,7 @@ fn a_second_launch_opens_a_window_in_the_first_and_ends() {
     let b = Launch::new(&w, "any", Some(&dir("photos")), 0);
     let (lines, status) = b.finish(Duration::from_secs(10));
     assert!(status.success());
-    assert!(has(&lines, "FORWARDED"), "{:?}", lines);
+    assert!(has(&lines, "FORWARDED"), "{lines:?}");
     assert_eq!(a.line("GOT", Duration::from_secs(5)), Some(dir("photos")));
 }
 
@@ -258,7 +258,7 @@ fn of_eight_launches_at_once_one_is_the_main_process_and_gets_all_others() {
     let _one = serial();
     let w = world();
     let launches: Vec<Launch> = (0..8)
-        .map(|i| Launch::new(&w, "any", Some(&dir(&format!("d{}", i))), 7))
+        .map(|i| Launch::new(&w, "any", Some(&dir(&format!("d{i}"))), 7))
         .collect();
     let mut primaries = 0;
     let mut forwarded = 0;
@@ -321,7 +321,7 @@ fn after_a_crash_the_next_launch_is_the_main_process_even_with_a_child_left() {
     assert!(instance::unix_endpoint_path(&new.endpoint).exists());
     let c = Launch::new(&w, "any", Some(&dir("after")), 0);
     let (lines, _) = c.finish(Duration::from_secs(10));
-    assert!(has(&lines, "FORWARDED"), "{:?}", lines);
+    assert!(has(&lines, "FORWARDED"), "{lines:?}");
     assert_eq!(b.line("GOT", Duration::from_secs(5)), Some(dir("after")));
     kill(child);
 }
@@ -336,7 +336,7 @@ fn a_main_process_that_does_not_answer_is_reported_and_not_replaced() {
     let b = Launch::new(&w, "any", Some(&dir("x")), 0);
     let (lines, status) = b.finish(Duration::from_secs(10));
     assert!(status.success());
-    assert!(has(&lines, "REFUSED"), "{:?}", lines);
+    assert!(has(&lines, "REFUSED"), "{lines:?}");
     assert!(!has(&lines, "PRIMARY"));
     assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
     std::fs::write(w.layout.root.join("go"), b"").unwrap();
@@ -358,7 +358,7 @@ fn a_launch_during_the_end_of_the_app_waits_and_becomes_the_main_process() {
     std::fs::write(w.layout.root.join("go"), b"").unwrap();
     let (lines, status) = b.finish(Duration::from_secs(20));
     assert!(status.success());
-    assert!(has(&lines, "PRIMARY"), "{:?}", lines);
+    assert!(has(&lines, "PRIMARY"), "{lines:?}");
     let (_, status) = a.finish(Duration::from_secs(10));
     assert!(status.success());
 }

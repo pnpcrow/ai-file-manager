@@ -128,7 +128,7 @@ fn dump() -> String {
                 ai_file_manager::config::Language::English
             };
             engine.generate_organize_plan(&dir, &entries, lang);
-            writeln!(out, "## {:?} {} ko={}", strategy, tpl, is_ko).unwrap();
+            writeln!(out, "## {strategy:?} {tpl} ko={is_ko}").unwrap();
             for p in &engine.organize_proposals {
                 writeln!(
                     out,

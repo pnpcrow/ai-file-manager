@@ -13,7 +13,7 @@ pub(crate) mod winit_integration;
 mod glow_integration;
 
 #[cfg(all(feature = "glow", feature = "accesskit"))]
-pub use glow_integration::child_viewport_show_after_accesskit;
+mod child_accesskit;
 
 #[cfg(feature = "wgpu")]
 mod wgpu_integration;

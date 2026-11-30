@@ -111,7 +111,7 @@ where
                 head.push_str(&format!("Content-Length: {}\r\n", reply.body.len()));
             }
             for (k, v) in &reply.headers {
-                head.push_str(&format!("{}: {}\r\n", k, v));
+                head.push_str(&format!("{k}: {v}\r\n"));
             }
             head.push_str("\r\n");
             let body = match reply.cut_after {

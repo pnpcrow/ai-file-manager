@@ -173,7 +173,7 @@ fn existing_backups_are_made_owner_only_on_load() {
 
     load(&path);
     for name in names {
-        assert_eq!(mode(&dir.path().join(name)), 0o600, "{}", name);
+        assert_eq!(mode(&dir.path().join(name)), 0o600, "{name}");
     }
     assert_eq!(mode(&other), 0o644, "an unrelated file was changed");
 }
@@ -193,7 +193,7 @@ fn saving_keeps_the_config_mode_without_group_or_other_write() {
     for (before, after) in [(0o640, 0o640), (0o666, 0o644), (0o604, 0o604)] {
         fs::set_permissions(&path, fs::Permissions::from_mode(before)).unwrap();
         cfg.save_to(&path).unwrap();
-        assert_eq!(mode(&path), after, "{:o}", before);
+        assert_eq!(mode(&path), after, "{before:o}");
     }
 
     // Through a symlink the target keeps its mode and the link stays a link.

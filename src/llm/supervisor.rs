@@ -477,7 +477,7 @@ impl Shared {
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
-            let _ = writeln!(f, "{}", line);
+            let _ = writeln!(f, "{line}");
         }
         #[cfg(test)]
         {
@@ -911,7 +911,7 @@ impl RuntimeSupervisor {
                     g.last_error = None;
                 }
                 Err(e) => {
-                    self.shared.lock().worker_dead = Some(format!("cannot start it again: {}", e));
+                    self.shared.lock().worker_dead = Some(format!("cannot start it again: {e}"));
                     return;
                 }
             }
@@ -1037,7 +1037,7 @@ fn target(
     ConnectionTarget {
         id: format!("local-{}", role.alias()),
         name: format!("Local {}", role.alias()),
-        base_url: format!("http://127.0.0.1:{}", port),
+        base_url: format!("http://127.0.0.1:{port}"),
         model: role.alias().to_string(),
         key,
         timeout: cfg.request_timeout,
@@ -1275,7 +1275,7 @@ fn check_request(
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = match std::net::TcpStream::connect_timeout(&addr, timeout) {
         Ok(s) => s,
-        Err(e) => return CheckAnswer::Failed(format!("cannot connect: {}", e)),
+        Err(e) => return CheckAnswer::Failed(format!("cannot connect: {e}")),
     };
     if !conn.keep(&stream) {
         return CheckAnswer::Failed("ended".into());
@@ -1305,7 +1305,7 @@ fn check_request(
                 std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
             ) =>
         {
-            return CheckAnswer::TimedOut(format!("no answer within {:?}", timeout));
+            return CheckAnswer::TimedOut(format!("no answer within {timeout:?}"));
         }
         Err(e) => return CheckAnswer::Failed(e.to_string()),
     }
@@ -1679,10 +1679,8 @@ impl Worker {
                 Ok(lock) => {
                     let ended = child::clean_stale(self.layout(), &lock);
                     for pid in ended {
-                        self.shared.log(&format!(
-                            "[app] ended server {} left by an earlier run",
-                            pid
-                        ));
+                        self.shared
+                            .log(&format!("[app] ended server {pid} left by an earlier run"));
                     }
                     self.lock = Some(lock);
                 }
@@ -1845,7 +1843,7 @@ impl Worker {
                     .log(&format!("[app] {} works after the update", feature.id()));
                 if let Err(e) = record_check(self.layout(), feature, &print) {
                     self.shared
-                        .log(&format!("[app] cannot record the passed check: {}", e));
+                        .log(&format!("[app] cannot record the passed check: {e}"));
                 }
                 return true;
             }
@@ -1885,7 +1883,7 @@ impl Worker {
                 return false;
             }
             Ok(false) => why,
-            Err(e) => format!("{}; the previous version could not be restored: {}", why, e),
+            Err(e) => format!("{why}; the previous version could not be restored: {e}"),
         };
         // Not restored: never start the version that just failed without the user asking.
         self.release();
@@ -1928,8 +1926,7 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
                     let timeout = self.cfg().check_timeout;
                     Some(CheckAnswer::TimedOut(format!(
-                        "no whole answer within {:?}",
-                        timeout
+                        "no whole answer within {timeout:?}"
                     )))
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -2010,7 +2007,7 @@ impl Worker {
     }
 
     fn spawn_and_wait(&mut self, launch: &ServerLaunch) -> Result<Running, StartFail> {
-        let port = free_port().map_err(|e| StartFail::Other(format!("no free port: {}", e)))?;
+        let port = free_port().map_err(|e| StartFail::Other(format!("no free port: {e}")))?;
         let key = SecretString::new(random_key().map_err(StartFail::Other)?);
         // Read before the start, so a file replaced while it loads is not taken
         // for the one loaded. A failed attribute open keeps the path, size and
@@ -2115,7 +2112,7 @@ impl Worker {
                     let l = l.to_ascii_lowercase();
                     l.contains("bind") || l.contains("address already in use")
                 });
-                let why = format!("the server exited ({}) while starting", status);
+                let why = format!("the server exited ({status}) while starting");
                 return Err(if bind {
                     StartFail::PortTaken(why)
                 } else {
@@ -2139,13 +2136,11 @@ impl Worker {
         } else if let Some(status) = exited_within(child, Duration::from_millis(200)) {
             // Ours answered /health and then died: a failed start, not a taken port.
             Err(StartFail::Other(format!(
-                "the server exited ({}) while starting",
-                status
+                "the server exited ({status}) while starting"
             )))
         } else {
             Err(StartFail::PortTaken(format!(
-                "port {} answered without our key and alias",
-                port
+                "port {port} answered without our key and alias"
             )))
         }
     }
@@ -2168,7 +2163,7 @@ impl Worker {
             h(Hook::Tick);
         }
         if let Ok(Some(status)) = r.child.try_wait() {
-            let why = format!("the server exited ({})", status);
+            let why = format!("the server exited ({status})");
             return self.crashed(why);
         }
         let (suspect, idle) = {
@@ -2213,7 +2208,7 @@ impl Worker {
         let Some(role) = self.running.as_ref().map(|r| r.role) else {
             return;
         };
-        self.shared.log(&format!("[app] {}", why));
+        self.shared.log(&format!("[app] {why}"));
         self.stop_running();
         let gave_up = self.count_failure(role, &why, self.cfg().failure_window);
         let mut g = self.shared.lock();
@@ -2307,7 +2302,7 @@ fn record_check(layout: &Layout, feature: Feature, print: &str) -> std::io::Resu
 /// 32 random bytes from the operating system, as hex.
 pub fn random_key() -> Result<String, String> {
     let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).map_err(|e| format!("no random numbers: {}", e))?;
+    getrandom::getrandom(&mut bytes).map_err(|e| format!("no random numbers: {e}"))?;
     Ok(hex::encode(bytes))
 }
 
@@ -2333,7 +2328,7 @@ fn exited_within(child: &mut Child, wait: Duration) -> Option<std::process::Exit
 /// The status of `GET /health`; `None` without an HTTP answer.
 fn health(port: u16) -> Option<u16> {
     match short_agent()
-        .get(&format!("http://127.0.0.1:{}/health", port))
+        .get(&format!("http://127.0.0.1:{port}/health"))
         .call()
     {
         Ok(r) => Some(r.status()),
@@ -2345,7 +2340,7 @@ fn health(port: u16) -> Option<u16> {
 /// Whether `GET /v1/models` with our key lists `alias`.
 fn serves_alias(port: u16, key: &SecretString, alias: &str) -> bool {
     let Ok(resp) = short_agent()
-        .get(&format!("http://127.0.0.1:{}/v1/models", port))
+        .get(&format!("http://127.0.0.1:{port}/v1/models"))
         .set("Authorization", &format!("Bearer {}", key.expose()))
         .call()
     else {
@@ -2504,8 +2499,10 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let other = thread::spawn(move || {
             let _restore = Restore(super::current_purpose_prefs());
-            let mut on = PurposePrefs::default();
-            on.see_images = Some(true);
+            let on = PurposePrefs {
+                see_images: Some(true),
+                ..PurposePrefs::default()
+            };
             let _ = super::publish_purpose_prefs(on);
             let _ = ready_tx.send(());
             let _ = release_rx.recv_timeout(Duration::from_secs(5));
@@ -2519,8 +2516,10 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("the other thread published");
         let _restore = Restore(super::current_purpose_prefs());
-        let mut off = PurposePrefs::default();
-        off.see_images = Some(false);
+        let off = PurposePrefs {
+            see_images: Some(false),
+            ..PurposePrefs::default()
+        };
         let _ = super::publish_purpose_prefs(off);
         assert_eq!(super::current_purpose_prefs().see_images, Some(false));
         let _ = release_tx.send(());
@@ -2665,8 +2664,7 @@ mod tests {
             assert_eq!(
                 of(role).thinking_off,
                 ThinkingOff::ChatTemplateKwargs,
-                "{:?}",
-                role
+                "{role:?}"
             );
         }
         assert_eq!(of(Role::Classify).thinking_off, ThinkingOff::None);
@@ -2695,8 +2693,7 @@ mod tests {
     #[test]
     fn a_check_reply_counts_only_with_status_200_and_a_message() {
         let ok = r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#;
-        let reply =
-            |status: &str, body: &str| format!("HTTP/1.1 {} X\r\nA: b\r\n\r\n{}", status, body);
+        let reply = |status: &str, body: &str| format!("HTTP/1.1 {status} X\r\nA: b\r\n\r\n{body}");
         assert_eq!(
             reply_to_check(&reply("200", ok), "k", Role::Script),
             CheckAnswer::Answered
@@ -2751,8 +2748,7 @@ mod tests {
     #[test]
     fn a_systemone_answer_counts_and_an_endpoint_mismatch_is_not_a_failed_server() {
         let answers = r#"{"model":"classify","answers":{"q":{"type":"choice","choice":"yes","probabilities":{"yes":0.8,"no":0.2},"confidence":0.6}},"usage":{"input_tokens":10,"output_tokens":0}}"#;
-        let reply =
-            |status: &str, body: &str| format!("HTTP/1.1 {} X\r\nA: b\r\n\r\n{}", status, body);
+        let reply = |status: &str, body: &str| format!("HTTP/1.1 {status} X\r\nA: b\r\n\r\n{body}");
         assert_eq!(
             reply_to_check(&reply("200", answers), "k", Role::Classify),
             CheckAnswer::Answered
@@ -3487,7 +3483,7 @@ mod tests {
         BlobRef {
             sha256: sha.into(),
             size: 1,
-            name: format!("{}.gguf", sha),
+            name: format!("{sha}.gguf"),
         }
     }
 

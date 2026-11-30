@@ -3193,7 +3193,7 @@ impl<'a> Ctx<'a> {
             }
             // sh looks a relative `cd docs` up in CDPATH first; `./docs` it does not.
             Some(v)
-                if !self.shell.ps() && !(v == "." || v.starts_with("./") || v.starts_with('/')) =>
+                if !(self.shell.ps() || v == "." || v.starts_with("./") || v.starts_with('/')) =>
             {
                 self.problem(line, Reason::Option(name.into(), v));
                 None

@@ -511,7 +511,7 @@ fn change_banner(
                     "🗑 Se desactivó {} y se borró {}.",
                     "🗑 {} wurde ausgeschaltet und {} gelöscht.",
                 ],
-                [&label, &freed],
+                [label, &freed],
             )
         }
         Ok(FileChangeDone::Removed { .. }) => fill(
@@ -524,7 +524,7 @@ fn change_banner(
                 "Se desactivó {}. Sus archivos se conservan.",
                 "{} wurde ausgeschaltet. Die Dateien bleiben erhalten.",
             ],
-            [&label],
+            [label],
         ),
         Ok(FileChangeDone::Verified(bad)) => {
             if bad.is_empty() {
@@ -704,7 +704,7 @@ pub fn runtime_status_line(layout: Option<&Layout>, lang: Language) -> (Tone, St
         "Entorno local",
         "Lokale Laufzeit",
     ]);
-    (tone, format!("{}: {}", prefix, text), passing)
+    (tone, format!("{prefix}: {text}"), passing)
 }
 
 /// Where a feature's local model stands, as the AI settings show it.
@@ -825,7 +825,7 @@ impl LocalModelLine {
         let size = installer::gb(self.size);
         match &self.model {
             LocalModel::Status(FeatureStatus::Installed) => match &self.name {
-                Some(name) => format!("{} · {}", name, size),
+                Some(name) => format!("{name} · {size}"),
                 None => size,
             },
             LocalModel::Status(FeatureStatus::Damaged(file)) => fill(
@@ -1373,7 +1373,7 @@ impl ModelInstallerHub {
                     self.start_tried = Some(Instant::now());
                     return true;
                 }
-                Err(e) => self.banner = Some(format!("❌ {}", e)),
+                Err(e) => self.banner = Some(format!("❌ {e}")),
                 Ok(()) => {}
             }
         }
@@ -1504,7 +1504,7 @@ impl ModelInstallerHub {
                     "✅ {} instalado (se comprobó el tamaño y el SHA-256 de cada archivo)",
                     "✅ {} installiert (Größe und SHA-256 jeder Datei geprüft)",
                 ],
-                [&label],
+                [label],
             ),
             InstallOutcome::Paused(why) => {
                 self.paused = Some(feature);
@@ -1519,7 +1519,7 @@ impl ModelInstallerHub {
                         "⏸ Instalación de {} en pausa: {} (lo descargado se conserva)",
                         "⏸ Installation von {} pausiert: {} (Heruntergeladenes bleibt erhalten)",
                     ],
-                    [&label, &why],
+                    [label, &why],
                 )
             }
             InstallOutcome::Cancelled => fill(
@@ -1532,7 +1532,7 @@ impl ModelInstallerHub {
                     "✖ Instalación de {} cancelada.",
                     "✖ Installation von {} abgebrochen.",
                 ],
-                [&label],
+                [label],
             ),
             InstallOutcome::Failed(why) => fill(
                 lang,
@@ -1544,7 +1544,7 @@ impl ModelInstallerHub {
                     "❌ Falló la instalación de {}: {}",
                     "❌ Installation von {} fehlgeschlagen: {}",
                 ],
-                [&label, &why],
+                [label, &why],
             ),
         });
     }
@@ -1812,7 +1812,7 @@ impl ModelInstallerHub {
                 ui_kit::chip(ui, text, tone);
                 if let Some(s) = &status {
                     if let (Some(pid), Some(port)) = (s.pid, s.port) {
-                        ui.small(format!("pid {} · 127.0.0.1:{}", pid, port));
+                        ui.small(format!("pid {pid} · 127.0.0.1:{port}"));
                     }
                     if s.in_flight > 0 {
                         let n = s.in_flight.to_string();
@@ -3287,7 +3287,7 @@ mod tests {
             (LocalModel::Installing, false),
             (LocalModel::Unavailable, false),
         ] {
-            assert_eq!(line(model.clone()).is_ready(), ready, "{:?}", model);
+            assert_eq!(line(model.clone()).is_ready(), ready, "{model:?}");
         }
     }
 

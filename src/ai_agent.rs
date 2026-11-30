@@ -5257,7 +5257,7 @@ mod tests {
             LocalModel::Unavailable,
         ] {
             let l = line(model);
-            assert_eq!(prompt_controls(Some(&l), false, true), none, "{:?}", l);
+            assert_eq!(prompt_controls(Some(&l), false, true), none, "{l:?}");
         }
         let ready = line(LocalModel::Status(FeatureStatus::Installed));
         assert_eq!(prompt_controls(Some(&ready), false, true), all);
@@ -5373,7 +5373,7 @@ mod tests {
             "<think>a</think><think>b</think>Get-ChildItem *.pdf",
             "reasoning the template opened\n</think>\nGet-ChildItem *.pdf",
         ] {
-            assert_eq!(strip_think(raw).trim(), script, "{:?}", raw);
+            assert_eq!(strip_think(raw).trim(), script, "{raw:?}");
         }
         assert_eq!(strip_think("Get-ChildItem *.pdf<think>cut off"), script);
         assert_eq!(strip_think("<think>only thinking</think>").trim(), "");
@@ -5404,7 +5404,7 @@ mod tests {
                     Language::English
                 },
             );
-            assert!(agent.pending_review.is_none(), "{:?}", answer);
+            assert!(agent.pending_review.is_none(), "{answer:?}");
             assert!(agent.can_retry);
             let msg = agent.status_message.clone().unwrap_or_default();
             assert!(
@@ -6244,7 +6244,7 @@ mod tests {
             "K-4",
             "u:",
         ] {
-            assert!(!out.contains(leaked), "{} leaked: {}", leaked, out);
+            assert!(!out.contains(leaked), "{leaked} leaked: {out}");
         }
         assert!(
             out.contains("https://[REDACTED]@api.example.com/v1?access_token=[REDACTED]"),
@@ -6266,7 +6266,7 @@ mod tests {
             "password=p@ss,word",
             "password=p@ss)word",
         ] {
-            assert_eq!(redact_secrets(raw, ""), "password=[REDACTED]", "{}", raw);
+            assert_eq!(redact_secrets(raw, ""), "password=[REDACTED]", "{raw}");
         }
 
         // A token-only userinfo (`https://TOKEN@host`) is masked too.
@@ -6283,7 +6283,7 @@ mod tests {
         let out = redact_secrets(raw, "");
         for n in 1..=6 {
             let leaked = format!("K-0{}", n);
-            assert!(!out.contains(&leaked), "{} leaked: {}", leaked, out);
+            assert!(!out.contains(&leaked), "{leaked} leaked: {out}");
         }
         assert!(out.contains("x-api-key=[REDACTED]"), "{}", out);
         assert!(out.contains("access%5Ftoken=[REDACTED]"), "{}", out);
@@ -6324,7 +6324,7 @@ mod tests {
         let out = redact_secrets(headers, "");
         for n in 1..=6 {
             let leaked = format!("H-{}", n);
-            assert!(!out.contains(&leaked), "{} leaked: {}", leaked, out);
+            assert!(!out.contains(&leaked), "{leaked} leaked: {out}");
         }
         assert!(out.contains("x-api-key: [REDACTED]\n"), "{}", out);
 
@@ -6407,7 +6407,7 @@ mod tests {
             ("smtp passwd: p", "smtp passwd: [REDACTED]"),
             ("secret: s", "secret: [REDACTED]"),
         ] {
-            assert_eq!(redact_secrets(raw, ""), masked, "{}", raw);
+            assert_eq!(redact_secrets(raw, ""), masked, "{raw}");
         }
         assert_eq!(
             redact_secrets("error: token: sk-proj-abcdefgh", ""),

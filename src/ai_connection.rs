@@ -240,9 +240,9 @@ pub fn endpoint_url(base: &str, path: &str) -> String {
     let bare_host =
         url::Url::parse(base).is_ok_and(|u| matches!(u.path(), "" | "/") && u.query().is_none());
     if bare_host {
-        format!("{}/v1/{}", base, path)
+        format!("{base}/v1/{path}")
     } else {
-        format!("{}/{}", base, path)
+        format!("{base}/{path}")
     }
 }
 
@@ -316,7 +316,7 @@ pub fn url_origin(base: &str) -> String {
     let host = match host {
         url::Host::Domain(d) => d.to_ascii_lowercase(),
         url::Host::Ipv4(ip) => ip.to_string(),
-        url::Host::Ipv6(ip) => format!("[{}]", ip),
+        url::Host::Ipv6(ip) => format!("[{ip}]"),
     };
     format!("{}://{}:{}", u.scheme(), host, port)
 }
@@ -664,7 +664,7 @@ fn clean_error_text(text: &str, key: &SecretString) -> String {
     let flat = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > MAX_ERROR_BODY_CHARS {
         let cut: String = flat.chars().take(MAX_ERROR_BODY_CHARS).collect();
-        format!("{}…", cut)
+        format!("{cut}…")
     } else {
         flat
     }
@@ -746,7 +746,7 @@ impl OpenAiCompatClient {
         if key.is_empty() {
             req
         } else {
-            req.set("Authorization", &format!("Bearer {}", key))
+            req.set("Authorization", &format!("Bearer {key}"))
         }
     }
 

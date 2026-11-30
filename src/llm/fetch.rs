@@ -315,7 +315,7 @@ impl Fetcher {
                 Err(e) => {
                     let _ = file.sync_all();
                     return Attempt::Retry {
-                        why: format!("connection lost: {}", e),
+                        why: format!("connection lost: {e}"),
                         progressed: received > start,
                     };
                 }
@@ -365,7 +365,7 @@ impl Fetcher {
             }
             let mut req = self.agent.get(&url);
             if have > 0 {
-                req = req.set("Range", &format!("bytes={}-", have));
+                req = req.set("Range", &format!("bytes={have}-"));
                 if let Some(tag) = etag {
                     req = req.set("If-Range", tag);
                 }
@@ -376,7 +376,7 @@ impl Fetcher {
                     if code == 416 {
                         return Ok(r);
                     }
-                    let why = format!("HTTP {}", code);
+                    let why = format!("HTTP {code}");
                     return Err(if code == 408 || code == 429 || code >= 500 {
                         Attempt::Retry {
                             why,

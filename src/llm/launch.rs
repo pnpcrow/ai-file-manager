@@ -1346,7 +1346,7 @@ fn launch_for(
     let rec = state
         .runtimes
         .get(runtime)
-        .ok_or_else(|| NotReady::Broken(format!("runtime {} not recorded", runtime)))?;
+        .ok_or_else(|| NotReady::Broken(format!("runtime {runtime} not recorded")))?;
     let rel = std::path::Path::new(&rec.exe_rel_path);
     if !rel
         .components()

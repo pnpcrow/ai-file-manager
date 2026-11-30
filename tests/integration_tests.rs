@@ -611,8 +611,10 @@ fn test_explorer_ui_and_menubar_customization() {
 fn test_legacy_config_with_needle3_fields_loads_and_keeps_settings() {
     use ai_file_manager::config::LargeAiProviderType;
 
-    let mut cfg = AppConfig::default();
-    cfg.language = Language::English;
+    let mut cfg = AppConfig {
+        language: Language::English,
+        ..AppConfig::default()
+    };
     cfg.layout.show_button_labels = !cfg.layout.show_button_labels;
     let show_labels = cfg.layout.show_button_labels;
     cfg.theme.name = "Legacy Custom Theme".to_string();
@@ -789,7 +791,7 @@ fn test_external_ai_error_text_never_shows_api_key() {
     let tmp = tempdir().unwrap();
     // The transport error echoes this URL, which carries the key twice.
     let mut ai_cfg = script_connection_config(
-        &format!("http://127.0.0.1:9/v1?key={0}&token={0}", SECRET),
+        &format!("http://127.0.0.1:9/v1?key={SECRET}&token={SECRET}"),
         true,
     );
     *ai_cfg.script_key_mut() = SECRET.into();
@@ -810,12 +812,8 @@ fn test_external_ai_error_text_never_shows_api_key() {
     );
     let msg = agent.status_message.unwrap_or_default();
     assert!(msg.contains("failed"), "{}", msg);
-    assert!(
-        msg.contains("127.0.0.1"),
-        "error detail should stay: {}",
-        msg
-    );
-    assert!(!msg.contains(SECRET), "key leaked: {}", msg);
+    assert!(msg.contains("127.0.0.1"), "error detail should stay: {msg}");
+    assert!(!msg.contains(SECRET), "key leaked: {msg}");
 }
 
 #[test]
@@ -932,11 +930,7 @@ fn test_an_address_without_a_scheme_is_reported_before_consent() {
                     ai_file_manager::config::Language::English
                 },
             );
-            assert!(
-                agent.pending_consent.is_none(),
-                "{} asked for consent",
-                addr
-            );
+            assert!(agent.pending_consent.is_none(), "{addr} asked for consent");
             assert!(!agent.is_busy());
             assert!(agent.pending_review.is_none());
             let msg = agent.status_message.clone().unwrap_or_default();
@@ -1216,7 +1210,7 @@ fn test_unparseable_config_is_backed_up_before_defaults() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with("config.json.") && n.ends_with(".bak") && n != "config.json.bak")
         .collect();
-    assert_eq!(extra.len(), 1, "{:?}", extra);
+    assert_eq!(extra.len(), 1, "{extra:?}");
     assert_eq!(fs::read(tmp.path().join(&extra[0])).unwrap(), broken2);
 }
 
@@ -1254,12 +1248,12 @@ fn test_config_backups_are_capped_and_first_is_kept() {
     let path = tmp.path().join("config.json");
     let total = MAX_TIMESTAMPED_CONFIG_BACKUPS + 4;
     for i in 0..total {
-        fs::write(&path, format!("broken #{}", i)).unwrap();
+        fs::write(&path, format!("broken #{i}")).unwrap();
         let _ = AppConfig::load_from(&path);
     }
     let backups = config_backups(tmp.path());
     let kept = MAX_TIMESTAMPED_CONFIG_BACKUPS + 1;
-    assert_eq!(backups.len(), kept, "{:?}", backups);
+    assert_eq!(backups.len(), kept, "{backups:?}");
     // The first backup is never pruned.
     assert_eq!(
         fs::read_to_string(tmp.path().join("config.json.bak")).unwrap(),
@@ -1271,9 +1265,9 @@ fn test_config_backups_are_capped_and_first_is_kept() {
         .map(|n| fs::read_to_string(tmp.path().join(n)).unwrap())
         .collect();
     let newest = format!("broken #{}", total - 1);
-    assert!(contents.contains(&newest), "{:?}", contents);
+    assert!(contents.contains(&newest), "{contents:?}");
     let pruned = "broken #1".to_string();
-    assert!(!contents.contains(&pruned), "{:?}", contents);
+    assert!(!contents.contains(&pruned), "{contents:?}");
 }
 
 #[test]
@@ -1300,7 +1294,7 @@ fn test_concurrent_loads_never_delete_each_others_backup() {
         let configs: Vec<AppConfig> = handles.into_iter().map(|h| h.join().unwrap()).collect();
 
         // Loading never touches the original.
-        assert_eq!(fs::read(&path).unwrap(), broken, "round {}", round);
+        assert_eq!(fs::read(&path).unwrap(), broken, "round {round}");
         let has_backup = || {
             config_backups(tmp.path())
                 .iter()
@@ -1316,9 +1310,9 @@ fn test_concurrent_loads_never_delete_each_others_backup() {
                     config_backups(tmp.path())
                 );
                 cfg.save_to(&path).unwrap();
-                assert!(has_backup(), "round {}", round);
+                assert!(has_backup(), "round {round}");
             } else {
-                assert!(cfg.save_to(&path).is_err(), "round {}", round);
+                assert!(cfg.save_to(&path).is_err(), "round {round}");
             }
         }
     }
@@ -1356,7 +1350,7 @@ fn test_config_save_replaces_file_atomically() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|n| n.ends_with(".tmp"))
         .collect();
-    assert!(leftovers.is_empty(), "{:?}", leftovers);
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
 #[test]
@@ -1531,7 +1525,7 @@ fn test_user_visible_ai_text_makes_no_inflated_claims() {
     ];
     for text in &texts {
         for word in banned {
-            assert!(!text.contains(word), "{:?} contains {:?}", text, word);
+            assert!(!text.contains(word), "{text:?} contains {word:?}");
         }
     }
 }

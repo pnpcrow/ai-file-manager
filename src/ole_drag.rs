@@ -52,6 +52,13 @@ pub fn take_incoming() -> Option<(Vec<PathBuf>, Mods)> {
     queue.pop().map(|row| (row.paths, row.mods))
 }
 
+/// Puts a drop back. [`take_incoming`] pops from the back, so this is the
+/// next drop the window will see.
+pub fn restore_incoming(paths: Vec<PathBuf>, mods: Mods) {
+    let mut queue = queue().lock().unwrap_or_else(|err| err.into_inner());
+    queue.push(Incoming { paths, mods });
+}
+
 /// Register this process as the window's drop target. A second call does nothing.
 pub fn install_from_frame(frame: &eframe::Frame) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -189,19 +196,17 @@ unsafe extern "system" fn data_query(
 }
 
 unsafe extern "system" fn data_add(this: *mut core::ffi::c_void) -> u32 {
-    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+    crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
         unsafe { &*(this as *const FileData) }
             .refs
             .fetch_add(1, Ordering::Relaxed)
             + 1
-    })) {
-        Ok(value) => value,
-        Err(()) => 1,
-    }
+    }))
+    .unwrap_or(1)
 }
 
 unsafe extern "system" fn data_release(this: *mut core::ffi::c_void) -> u32 {
-    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+    crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
         let left = unsafe { &*(this as *const FileData) }
             .refs
             .fetch_sub(1, Ordering::Release)
@@ -211,10 +216,8 @@ unsafe extern "system" fn data_release(this: *mut core::ffi::c_void) -> u32 {
             let _ = unsafe { Box::from_raw(this as *mut FileData) };
         }
         left
-    })) {
-        Ok(value) => value,
-        Err(()) => 1,
-    }
+    }))
+    .unwrap_or(1)
 }
 
 unsafe extern "system" fn data_get(
@@ -454,19 +457,17 @@ unsafe extern "system" fn enum_query(
 }
 
 unsafe extern "system" fn enum_add(this: *mut core::ffi::c_void) -> u32 {
-    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+    crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
         unsafe { &*(this as *const FormatEnum) }
             .refs
             .fetch_add(1, Ordering::Relaxed)
             + 1
-    })) {
-        Ok(value) => value,
-        Err(()) => 1,
-    }
+    }))
+    .unwrap_or(1)
 }
 
 unsafe extern "system" fn enum_release(this: *mut core::ffi::c_void) -> u32 {
-    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+    crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
         let left = unsafe { &*(this as *const FormatEnum) }
             .refs
             .fetch_sub(1, Ordering::Release)
@@ -476,10 +477,8 @@ unsafe extern "system" fn enum_release(this: *mut core::ffi::c_void) -> u32 {
             let _ = unsafe { Box::from_raw(this as *mut FormatEnum) };
         }
         left
-    })) {
-        Ok(value) => value,
-        Err(()) => 1,
-    }
+    }))
+    .unwrap_or(1)
 }
 
 unsafe extern "system" fn enum_next(
@@ -639,19 +638,17 @@ unsafe extern "system" fn source_query(
 }
 
 unsafe extern "system" fn source_add(this: *mut core::ffi::c_void) -> u32 {
-    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+    crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
         unsafe { &*(this as *const DropSource) }
             .refs
             .fetch_add(1, Ordering::Relaxed)
             + 1
-    })) {
-        Ok(value) => value,
-        Err(()) => 1,
-    }
+    }))
+    .unwrap_or(1)
 }
 
 unsafe extern "system" fn source_release(this: *mut core::ffi::c_void) -> u32 {
-    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+    crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
         let left = unsafe { &*(this as *const DropSource) }
             .refs
             .fetch_sub(1, Ordering::Release)
@@ -661,10 +658,8 @@ unsafe extern "system" fn source_release(this: *mut core::ffi::c_void) -> u32 {
             let _ = unsafe { Box::from_raw(this as *mut DropSource) };
         }
         left
-    })) {
-        Ok(value) => value,
-        Err(()) => 1,
-    }
+    }))
+    .unwrap_or(1)
 }
 
 unsafe extern "system" fn source_continue(
@@ -755,19 +750,17 @@ unsafe extern "system" fn target_query(
 }
 
 unsafe extern "system" fn target_add(this: *mut core::ffi::c_void) -> u32 {
-    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+    crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
         unsafe { &*(this as *const DropTarget) }
             .refs
             .fetch_add(1, Ordering::Relaxed)
             + 1
-    })) {
-        Ok(value) => value,
-        Err(()) => 1,
-    }
+    }))
+    .unwrap_or(1)
 }
 
 unsafe extern "system" fn target_release(this: *mut core::ffi::c_void) -> u32 {
-    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+    crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
         let left = unsafe { &*(this as *const DropTarget) }
             .refs
             .fetch_sub(1, Ordering::Release)
@@ -777,10 +770,8 @@ unsafe extern "system" fn target_release(this: *mut core::ffi::c_void) -> u32 {
             let _ = unsafe { Box::from_raw(this as *mut DropTarget) };
         }
         left
-    })) {
-        Ok(value) => value,
-        Err(()) => 1,
-    }
+    }))
+    .unwrap_or(1)
 }
 
 unsafe extern "system" fn target_enter(
@@ -913,7 +904,9 @@ mod tests {
             let mut buf = [FORMATETC::default(); 4];
             let mut fetched = 0u32;
             let hr = enumerator.Next(&mut buf, Some(&mut fetched as *mut u32));
-            assert_eq!(hr, S_OK, "{hr:?}");
+            // The buffer has four slots and the enumerator has two formats.
+            // `Next` returns `S_FALSE` when it returns fewer items than asked.
+            assert_eq!(hr, S_FALSE, "{hr:?}");
             assert_eq!(fetched, 2);
             assert_eq!(buf[0].cfFormat, 15);
             assert_eq!(buf[0].tymed, TYMED_HGLOBAL.0 as u32);

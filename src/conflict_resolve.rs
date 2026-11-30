@@ -1237,7 +1237,9 @@ mod tests {
         }
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     struct ForceSizeMismatch;
+    #[cfg_attr(windows, allow(dead_code))]
     impl ForceSizeMismatch {
         fn on() -> Self {
             FORCE_SIZE_MISMATCH.with(|slot| slot.set(true));

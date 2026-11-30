@@ -51,10 +51,18 @@ fn glow_child_windows_init_accesskit_while_hidden() {
         "visibility after the adapter comes from the child-only decision"
     );
 
-    let decision = src
+    let decision_src = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/vendor/eframe-0.29.1-patched/src/native/child_accesskit.rs"
+    ));
+    let decision = decision_src
         .find("fn child_viewport_show_after_accesskit")
         .expect("decision function");
-    let decision = &src[decision..];
+    let decision = &decision_src[decision..];
+    assert!(
+        decision_src.contains("pub(crate) fn child_viewport_show_after_accesskit"),
+        "the decision stays crate-visible"
+    );
     assert!(
         decision.contains("viewport_id == ViewportId::ROOT || !proxy_ready"),
         "root windows and a missing proxy do not take the child path"
@@ -78,7 +86,7 @@ fn glow_child_windows_init_accesskit_while_hidden() {
 #[test]
 fn child_accesskit_follows_the_builder_and_leaves_the_root_alone() {
     let child = egui::ViewportId::from_hash_of("child");
-    let decide = eframe::child_viewport_show_after_accesskit;
+    let decide = crate::eframe_child_decision::child_viewport_show_after_accesskit;
     assert_eq!(decide(child, true, true), Some(true));
     assert_eq!(decide(child, false, true), Some(false));
     assert_eq!(decide(child, true, false), None);

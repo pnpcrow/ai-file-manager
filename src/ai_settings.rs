@@ -414,14 +414,14 @@ impl AiSettingsWindow {
                     ui_kit::hint(
                         ui,
                         match lang {
-                            Language::Korean => format!("로컬 모델: {} (약 {})", chip, size),
-                            Language::English => format!("Local model: {} (about {})", chip, size),
-                            Language::Japanese => format!("ローカルモデル: {}（約 {}）", chip, size),
+                            Language::Korean => format!("로컬 모델: {chip} (약 {size})"),
+                            Language::English => format!("Local model: {chip} (about {size})"),
+                            Language::Japanese => format!("ローカルモデル: {chip}（約 {size}）"),
                             Language::ChineseSimplified => {
-                                format!("本地模型：{}（约 {}）", chip, size)
+                                format!("本地模型：{chip}（约 {size}）")
                             }
-                            Language::Spanish => format!("Modelo local: {} (unos {})", chip, size),
-                            Language::German => format!("Lokales Modell: {} (etwa {})", chip, size),
+                            Language::Spanish => format!("Modelo local: {chip} (unos {size})"),
+                            Language::German => format!("Lokales Modell: {chip} (etwa {size})"),
                         },
                     );
                 }
@@ -612,12 +612,12 @@ impl AiSettingsWindow {
             health.reconnect(&id);
             if let Err(e) = cfg.remove_connection(&id) {
                 self.status = Some(match lang {
-                    Language::Korean => format!("연결은 지웠지만 키 저장소의 키는 지우지 못했습니다(다음 실행 때 다시 지웁니다): {}", e),
-                    Language::English => format!("Removed, but the stored key could not be deleted (retried on the next start): {}", e),
-                    Language::Japanese => format!("接続は削除しましたが、キー保管場所のキーは削除できませんでした（次回の起動時に再試行します）: {}", e),
-                    Language::ChineseSimplified => format!("连接已删除，但未能删除密钥库中的密钥（下次启动时会重试）：{}", e),
-                    Language::Spanish => format!("Se eliminó, pero no se pudo borrar la clave almacenada (se reintentará en el próximo inicio): {}", e),
-                    Language::German => format!("Entfernt, aber der gespeicherte Schlüssel konnte nicht gelöscht werden (wird beim nächsten Start erneut versucht): {}", e),
+                    Language::Korean => format!("연결은 지웠지만 키 저장소의 키는 지우지 못했습니다(다음 실행 때 다시 지웁니다): {e}"),
+                    Language::English => format!("Removed, but the stored key could not be deleted (retried on the next start): {e}"),
+                    Language::Japanese => format!("接続は削除しましたが、キー保管場所のキーは削除できませんでした（次回の起動時に再試行します）: {e}"),
+                    Language::ChineseSimplified => format!("连接已删除，但未能删除密钥库中的密钥（下次启动时会重试）：{e}"),
+                    Language::Spanish => format!("Se eliminó, pero no se pudo borrar la clave almacenada (se reintentará en el próximo inicio): {e}"),
+                    Language::German => format!("Entfernt, aber der gespeicherte Schlüssel konnte nicht gelöscht werden (wird beim nächsten Start erneut versucht): {e}"),
                 });
             }
             self.selected = None;
@@ -835,7 +835,7 @@ impl AiSettingsWindow {
                 .changed();
             changed |= ui.checkbox(&mut c.caps.systemone, "/systemone").changed();
             if let Some(dim) = c.caps.embedding_dim {
-                ui_kit::hint(ui, format!("dim {}", dim));
+                ui_kit::hint(ui, format!("dim {dim}"));
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -985,12 +985,12 @@ impl AiSettingsWindow {
                 ui_kit::toned(
                     ui,
                     match lang {
-                        Language::Korean => format!("끊김 ({}초 남음)", secs),
-                        Language::English => format!("Disconnected ({} s left)", secs),
-                        Language::Japanese => format!("切断（残り {} 秒）", secs),
-                        Language::ChineseSimplified => format!("已断开（剩余 {} 秒）", secs),
-                        Language::Spanish => format!("Desconectado (quedan {} s)", secs),
-                        Language::German => format!("Getrennt (noch {} s)", secs),
+                        Language::Korean => format!("끊김 ({secs}초 남음)"),
+                        Language::English => format!("Disconnected ({secs} s left)"),
+                        Language::Japanese => format!("切断（残り {secs} 秒）"),
+                        Language::ChineseSimplified => format!("已断开（剩余 {secs} 秒）"),
+                        Language::Spanish => format!("Desconectado (quedan {secs} s)"),
+                        Language::German => format!("Getrennt (noch {secs} s)"),
                     },
                     Tone::Danger,
                 );
@@ -1463,28 +1463,22 @@ fn parked_key_offer_ui(ui: &mut egui::Ui, cfg: &mut AppConfig, lang: Language) -
         let host = conn.host();
         ui.label(match lang {
             Language::Korean => format!(
-                "이전 설정에 저장해 둔 API 키가 있습니다. 어느 서비스의 키인지 알 수 없습니다. 새 연결 '{}' ({})에 쓸까요?",
-                name, host
+                "이전 설정에 저장해 둔 API 키가 있습니다. 어느 서비스의 키인지 알 수 없습니다. 새 연결 '{name}' ({host})에 쓸까요?"
             ),
             Language::English => format!(
-                "There is an API key saved from the old settings, for an unknown service. Use it for the new connection '{}' ({})?",
-                name, host
+                "There is an API key saved from the old settings, for an unknown service. Use it for the new connection '{name}' ({host})?"
             ),
             Language::Japanese => format!(
-                "以前の設定に保存された API キーがあります。どのサービスのキーかは分かりません。新しい接続 '{}' ({}) に使いますか？",
-                name, host
+                "以前の設定に保存された API キーがあります。どのサービスのキーかは分かりません。新しい接続 '{name}' ({host}) に使いますか？"
             ),
             Language::ChineseSimplified => format!(
-                "旧设置中保存了一个 API 密钥，无法得知它属于哪个服务。要将它用于新连接 '{}' ({}) 吗？",
-                name, host
+                "旧设置中保存了一个 API 密钥，无法得知它属于哪个服务。要将它用于新连接 '{name}' ({host}) 吗？"
             ),
             Language::Spanish => format!(
-                "Hay una clave de API guardada de los ajustes antiguos, de un servicio desconocido. ¿Usarla para la nueva conexión '{}' ({})?",
-                name, host
+                "Hay una clave de API guardada de los ajustes antiguos, de un servicio desconocido. ¿Usarla para la nueva conexión '{name}' ({host})?"
             ),
             Language::German => format!(
-                "Es gibt einen API-Schlüssel aus den alten Einstellungen für einen unbekannten Dienst. Für die neue Verbindung '{}' ({}) verwenden?",
-                name, host
+                "Es gibt einen API-Schlüssel aus den alten Einstellungen für einen unbekannten Dienst. Für die neue Verbindung '{name}' ({host}) verwenden?"
             ),
         });
         ui.horizontal(|ui| {
@@ -1540,28 +1534,22 @@ pub fn add_connection(
     cfg.ai.routes.script = FeatureRoute::External(id);
     Some(match lang {
         Language::Korean => format!(
-            "첫 AI 연결 '{}'을(를) 스크립트 생성에 쓰도록 정했습니다. [AI 연결 설정]에서 바꿀 수 있습니다.",
-            name
+            "첫 AI 연결 '{name}'을(를) 스크립트 생성에 쓰도록 정했습니다. [AI 연결 설정]에서 바꿀 수 있습니다."
         ),
         Language::English => format!(
-            "The first AI connection '{}' now writes the scripts. Change it in [AI Connection Settings].",
-            name
+            "The first AI connection '{name}' now writes the scripts. Change it in [AI Connection Settings]."
         ),
         Language::Japanese => format!(
-            "最初の AI 接続 '{}' をスクリプト生成に使うように設定しました。[AI 接続設定] で変更できます。",
-            name
+            "最初の AI 接続 '{name}' をスクリプト生成に使うように設定しました。[AI 接続設定] で変更できます。"
         ),
         Language::ChineseSimplified => format!(
-            "已将第一个 AI 连接 '{}' 设为用于生成脚本。可在 [AI 连接设置] 中更改。",
-            name
+            "已将第一个 AI 连接 '{name}' 设为用于生成脚本。可在 [AI 连接设置] 中更改。"
         ),
         Language::Spanish => format!(
-            "La primera conexión de AI '{}' ahora escribe los scripts. Cámbielo en [Ajustes de conexión de AI].",
-            name
+            "La primera conexión de AI '{name}' ahora escribe los scripts. Cámbielo en [Ajustes de conexión de AI]."
         ),
         Language::German => format!(
-            "Die erste AI-Verbindung '{}' schreibt jetzt die Skripte. Ändern Sie das unter [AI-Verbindungseinstellungen].",
-            name
+            "Die erste AI-Verbindung '{name}' schreibt jetzt die Skripte. Ändern Sie das unter [AI-Verbindungseinstellungen]."
         ),
     })
 }
@@ -1829,7 +1817,7 @@ mod tests {
             let segments = route_segments(feature, false, false, Language::Korean);
             assert_eq!(segments.len(), 3);
             assert_eq!(why(&segments, RouteKind::Off), None);
-            assert_eq!(why(&segments, RouteKind::Local), None, "{:?}", feature);
+            assert_eq!(why(&segments, RouteKind::Local), None, "{feature:?}");
         }
     }
 

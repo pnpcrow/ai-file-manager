@@ -1,0 +1,40 @@
+FFmpeg (separate program, not linked)
+
+AI File Manager does not link libavcodec, libavformat, libavutil, or any other
+FFmpeg library. Video preview runs the `ffmpeg` executable as its own process.
+Nothing in this repository is a derivative work of FFmpeg.
+
+The executable is optional. It is not in the download of this application.
+The user can place `ffmpeg` (or `ffmpeg.exe`) next to this program, or ask
+the program to download one pinned build:
+
+- Project: FFmpeg-Builds (formerly BtbN/FFmpeg-Builds)
+  https://github.com/FFmpeg-Builds/FFmpeg-Builds
+- Release tag (kept as a month-end autobuild, not the floating "latest" URL):
+  autobuild-2026-10-31-12-59
+  https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-10-31-12-59
+- FFmpeg revision: n8.1.3-27-g8dca1586f4 (release branch 8.1, commit 8dca1586f4)
+- Variant: lgpl, static, configured with --enable-version3. The lgpl variant
+  is built without the libraries that are GPL-only, in particular libx264 and
+  libx265. FFmpeg itself, configured this way, is under the GNU Lesser General
+  Public License, version 3 (LGPL-3.0-or-later). The archive ships LICENSE.txt,
+  the GNU LGPL version 3 text. That file is copied here unchanged as
+  assets/licenses/ffmpeg/LICENSE.txt.
+  The codecs are compiled into the executable. On Linux that file still
+  dynamically links glibc and the libraries that ship with it: libc.so.6,
+  libm.so.6, libdl.so.2, librt.so.1, libpthread.so.0, libmvec.so.1,
+  ld-linux-x86-64.so.2, and libgcc_s.so.1. It does not dynamically link
+  libavcodec, libavformat, or libavutil.
+- Linux x86_64:
+  ffmpeg-n8.1.3-27-g8dca1586f4-linux64-lgpl-8.1.tar.xz
+  size 135188284
+  SHA-256 a64f3171e6ad1f7d358d28890a907ee478c331d1177ec696a93418f79ac3f1f3
+- Windows x86_64:
+  ffmpeg-n8.1.3-27-g8dca1586f4-win64-lgpl-8.1.zip
+  size 167778744
+  SHA-256 d4c2a42673917b4a97104a3e9f082729a9730796b98664e37c0b7eba6c6c613d
+
+Corresponding source for this revision is the FFmpeg git tree at 8dca1586f4
+(https://git.ffmpeg.org/ffmpeg.git) plus the build scripts of FFmpeg-Builds at
+the tag above. The build's release page also points at the dependency sources
+used for that autobuild.

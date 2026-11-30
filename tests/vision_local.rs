@@ -181,7 +181,7 @@ fn the_local_model_names_images_from_a_reduced_copy_without_thinking() {
     let args = lines.lock().unwrap()[0].clone();
     let mmproj = args.iter().position(|a| a == "--mmproj").expect("--mmproj");
     let projector = hex::encode(Sha256::digest(b"mmproj"));
-    assert!(args[mmproj + 1].ends_with(&projector), "{:?}", args);
+    assert!(args[mmproj + 1].ends_with(&projector), "{args:?}");
     assert_eq!(out.note, None);
     let names: Vec<_> = out.answers.iter().map(|(_, r)| r.clone()).collect();
     assert_eq!(
@@ -192,7 +192,7 @@ fn the_local_model_names_images_from_a_reduced_copy_without_thinking() {
         ]
     );
     let sent = w.image_requests();
-    assert_eq!(sent.len(), 2, "{:?}", sent);
+    assert_eq!(sent.len(), 2, "{sent:?}");
     for body in &sent {
         assert_eq!(body["model"], "vision");
         assert_eq!(
@@ -315,9 +315,9 @@ fn server_in(w: &World, mode: &str) -> Server {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let base = format!("http://127.0.0.1:{}", port);
+    let base = format!("http://127.0.0.1:{port}");
     let until = std::time::Instant::now() + Duration::from_secs(20);
-    while ureq::get(&format!("{}/health", base)).call().is_err() {
+    while ureq::get(&format!("{base}/health")).call().is_err() {
         assert!(
             std::time::Instant::now() < until,
             "the fake server did not start"

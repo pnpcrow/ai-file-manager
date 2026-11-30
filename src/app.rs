@@ -872,12 +872,10 @@ impl AiCommanderApp {
         }
         let status_text = match config.save_blocked_reason() {
             Some(reason) if config.language == Language::Korean => format!(
-                "⚠ 설정 파일을 읽지 못했고 백업도 만들지 못해, 원본을 지키려고 이번 실행에서는 설정을 저장하지 않습니다. ({})",
-                reason
+                "⚠ 설정 파일을 읽지 못했고 백업도 만들지 못해, 원본을 지키려고 이번 실행에서는 설정을 저장하지 않습니다. ({reason})"
             ),
             Some(reason) => format!(
-                "⚠ Settings could not be loaded or backed up, so they will not be saved this session to protect the original. ({})",
-                reason
+                "⚠ Settings could not be loaded or backed up, so they will not be saved this session to protect the original. ({reason})"
             ),
             None => config
                 .startup_notice(config.language)
@@ -1842,15 +1840,40 @@ impl AiCommanderApp {
         crate::file_drag::spot_at(&self.drop_spots, pos)
     }
 
-    /// Files the operating system dropped on this window, into the active folder.
+    /// Files the operating system dropped on this window.
+    ///
+    /// A folder row or a tab is the destination. Anywhere else in the window
+    /// uses the active folder. The Windows queue is only removed once that
+    /// folder is known; popping it and then returning used to throw the files
+    /// away for the rest of the session.
     fn take_os_file_drop(&mut self, ctx: &egui::Context) {
+        let spot = self.drop_target(ctx).map(|spot| spot.dest.clone());
+        let active = if self.window_mgr.windows.is_empty() {
+            None
+        } else {
+            let index = self
+                .last_active
+                .min(self.window_mgr.windows.len().saturating_sub(1));
+            Some(self.active_dir(index))
+        };
+        let dest = crate::file_drag::destination_for_os_drop(spot, active);
         #[cfg(windows)]
-        if let Some((sources, mods)) = crate::ole_drag::take_incoming() {
-            let Some(dest) = self.drop_target(ctx).map(|spot| spot.dest.clone()) else {
-                return;
-            };
-            self.apply_explorer_drop(sources, dest, mods);
-            return;
+        {
+            match crate::file_drag::accept_queued(
+                crate::ole_drag::take_incoming(),
+                dest.clone(),
+                |(sources, mods)| crate::ole_drag::restore_incoming(sources, mods),
+            ) {
+                crate::file_drag::Accepted::Apply {
+                    item: (sources, mods),
+                    dest,
+                } => {
+                    self.apply_explorer_drop(sources, dest, mods);
+                    return;
+                }
+                crate::file_drag::Accepted::Kept => return,
+                crate::file_drag::Accepted::Idle => {}
+            }
         }
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
         if dropped.is_empty() {
@@ -1860,19 +1883,19 @@ impl AiCommanderApp {
         if sources.is_empty() {
             return;
         }
-        let Some(dest) = self.drop_target(ctx).map(|spot| spot.dest.clone()) else {
-            return;
-        };
         let mods = ctx.input(|input| input.modifiers);
-        self.apply_explorer_drop(
-            sources,
+        let mods = crate::file_drag::Mods {
+            ctrl: crate::file_drag::copy_key(mods.ctrl, mods.command),
+            shift: mods.shift,
+            alt: mods.alt,
+        };
+        if let crate::file_drag::OsDrop::Apply {
+            item: (sources, mods),
             dest,
-            crate::file_drag::Mods {
-                ctrl: crate::file_drag::copy_key(mods.ctrl, mods.command),
-                shift: mods.shift,
-                alt: mods.alt,
-            },
-        );
+        } = crate::file_drag::claim_os_drop(Some((sources, mods)), dest)
+        {
+            self.apply_explorer_drop(sources, dest, mods);
+        }
     }
 
     fn apply_explorer_drop(
@@ -5748,8 +5771,7 @@ impl AiCommanderApp {
                                                 Err(err) => {
                                                     deferred_actions.push(
                                                         DeferredPaneAction::StatusMessage(format!(
-                                                            "❌ Image edit error: {}",
-                                                            err
+                                                            "❌ Image edit error: {err}"
                                                         )),
                                                     );
                                                 }
@@ -6295,7 +6317,7 @@ impl AiCommanderApp {
             self.config.ai.resolve_legacy_key(choice);
             self.legacy_key_prompt_open = false;
             if let Err(e) = self.config.save() {
-                self.status_text = format!("⚠ {}", e);
+                self.status_text = format!("⚠ {e}");
             } else if let Some(notice) = self.config.ai.key_notice(i18n.lang) {
                 self.status_text = notice;
             }
@@ -7108,7 +7130,7 @@ impl AiCommanderApp {
     }
 
     fn secondary_viewport(window_id: usize) -> egui::ViewportId {
-        egui::ViewportId::from_hash_of(format!("commander_secondary_win_{}", window_id))
+        egui::ViewportId::from_hash_of(format!("commander_secondary_win_{window_id}"))
     }
 
     fn forget_viewport_touches(&mut self, viewport: egui::ViewportId) {
@@ -8931,8 +8953,11 @@ impl AiCommanderApp {
             let released = ctx.input(|i| i.pointer.primary_released());
             if released {
                 self.finish_name_drag(ctx);
-                self.take_os_file_drop(ctx);
             }
+            // Not only on the release frame. An OLE drop can land in the queue
+            // after that frame, and a drop with no folder yet is put back to
+            // be tried once the active folder is known.
+            self.take_os_file_drop(ctx);
             self.list_drag = None;
             self.list_press = None;
             self.list_drag_cancelled = false;
@@ -8961,10 +8986,7 @@ fn relaunch(exe: std::io::Result<PathBuf>, dir: Option<PathBuf>) -> Option<std::
     match exe.and_then(|exe| relaunch_command(exe, dir).spawn()) {
         Ok(child) => Some(child),
         Err(e) => {
-            eprintln!(
-                "Cannot start the app again for a window asked for at the end: {}",
-                e
-            );
+            eprintln!("Cannot start the app again for a window asked for at the end: {e}");
             None
         }
     }

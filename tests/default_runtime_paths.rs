@@ -55,7 +55,7 @@ fn test_default_installer_hub_writes_nothing() {
     for f in Feature::ALL {
         hub.ask_install(f);
         let Some(HubDialog::Consent(plan)) = &hub.dialog else {
-            panic!("no consent screen for {:?}", f);
+            panic!("no consent screen for {f:?}");
         };
         assert!(plan.download_bytes > 0);
         draw(&mut hub);
@@ -64,7 +64,7 @@ fn test_default_installer_hub_writes_nothing() {
 
     // The old folder is reported, not touched.
     let legacy = hub.legacy.clone().unwrap();
-    assert_eq!(legacy.len(), 1, "{:?}", legacy);
+    assert_eq!(legacy.len(), 1, "{legacy:?}");
     assert_eq!(legacy[0].files, 1);
     assert_eq!(entries(&cwd.path().join("models")), vec!["old.gguf"]);
 

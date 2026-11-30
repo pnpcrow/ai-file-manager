@@ -168,6 +168,22 @@ fn declared_over_edge(raw: &str) -> bool {
     }
 }
 
+fn strip_animate_tags(svg: &str) -> String {
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg;
+    while let Some(start) = rest.find("<animate") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let Some(end) = after.find('>') else {
+            break;
+        };
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out.replace("</animate>", "")
+        .replace("</animateTransform>", "")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,20 +199,4 @@ mod tests {
         assert!(!declared_over_edge("20"));
         assert!(!declared_over_edge("100%"));
     }
-}
-
-fn strip_animate_tags(svg: &str) -> String {
-    let mut out = String::with_capacity(svg.len());
-    let mut rest = svg;
-    while let Some(start) = rest.find("<animate") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start..];
-        let Some(end) = after.find('>') else {
-            break;
-        };
-        rest = &after[end + 1..];
-    }
-    out.push_str(rest);
-    out.replace("</animate>", "")
-        .replace("</animateTransform>", "")
 }

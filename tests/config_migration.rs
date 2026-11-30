@@ -118,15 +118,14 @@ fn legacy_provider_configs_migrate_per_table() {
         let store = Arc::new(MemoryKeyStore::new());
         let cfg = load(&path, &store);
         let ai = &cfg.ai;
-        assert_eq!(ai.config_version, AI_CONFIG_VERSION, "{}", provider);
-        assert_eq!(ai.connections.len(), 1, "{} {}", provider, endpoint);
+        assert_eq!(ai.config_version, AI_CONFIG_VERSION, "{provider}");
+        assert_eq!(ai.connections.len(), 1, "{provider} {endpoint}");
         let c = &ai.connections[0];
         assert_eq!(c.id, LEGACY_CONNECTION_ID);
         assert_eq!(
             (c.preset, c.base_url.as_str()),
             (preset, base),
-            "{}",
-            endpoint
+            "{endpoint}"
         );
         assert_eq!(c.model, "m-1");
         assert!(!c.has_api_key);
@@ -136,19 +135,17 @@ fn legacy_provider_configs_migrate_per_table() {
         assert_eq!(
             c.has_consent(ai_file_manager::ai_connection::AiFeature::Script),
             !c.is_external(),
-            "{} {}",
-            provider,
-            endpoint
+            "{provider} {endpoint}"
         );
-        assert_eq!(c.caps, preset.default_caps(), "{}", provider);
+        assert_eq!(c.caps, preset.default_caps(), "{provider}");
         assert_eq!(c.thinking_off, preset.default_thinking_off());
         assert_eq!(
             ai.routes.script,
             FeatureRoute::External(LEGACY_CONNECTION_ID.into())
         );
         assert_eq!(ai.routes.classify_setting(), &FeatureRoute::Local);
-        assert_eq!(ai.large_ai_provider, view_provider, "{}", endpoint);
-        assert_eq!(ai.endpoint_url, view_endpoint, "{}", endpoint);
+        assert_eq!(ai.large_ai_provider, view_provider, "{endpoint}");
+        assert_eq!(ai.endpoint_url, view_endpoint, "{endpoint}");
         assert_eq!(ai.model_name, "m-1");
         assert_eq!(cfg.language, ai_file_manager::config::Language::English);
 
@@ -247,7 +244,7 @@ fn legacy_key_moves_to_the_key_store_and_leaves_the_file() {
     assert!(cfg.ai.connections[0].has_api_key);
     assert!(!cfg.ai.needs_legacy_key_decision());
     let text = fs::read_to_string(&path).unwrap();
-    assert!(!text.contains(KEY), "key still in config.json: {}", text);
+    assert!(!text.contains(KEY), "key still in config.json: {text}");
     assert!(text.contains("\"has_api_key\": true"));
 
     // The pre-migration copy keeps the old settings but not the key.
@@ -258,7 +255,7 @@ fn legacy_key_moves_to_the_key_store_and_leaves_the_file() {
     // Next run: the key comes from the store; Debug output never shows it.
     let again = load(&path, &store);
     assert_eq!(again.ai.script_key().expose(), KEY);
-    assert!(!format!("{:?}", again).contains(KEY));
+    assert!(!format!("{again:?}").contains(KEY));
 }
 
 #[test]
@@ -408,7 +405,7 @@ fn openai_compatible_base_url_keeps_the_request_url() {
         ),
     ];
     for (endpoint, base) in cases {
-        assert_eq!(openai_compatible_base_url(endpoint), base, "{}", endpoint);
+        assert_eq!(openai_compatible_base_url(endpoint), base, "{endpoint}");
     }
 }
 
@@ -456,7 +453,7 @@ fn legacy_local_ai_flag_decides_only_the_classify_route() {
         let cfg = load(&path, &Arc::new(MemoryKeyStore::new()));
         let mut expected = AiRoutes::default();
         expected.set_classify(classify.clone());
-        assert_eq!(cfg.ai.routes, expected, "local_ai_enabled = {:?}", flag);
+        assert_eq!(cfg.ai.routes, expected, "local_ai_enabled = {flag:?}");
         // Without a usable local model, classify quietly falls back to off.
         assert_eq!(cfg.ai.routes.effective_classify(false), FeatureRoute::Off);
         assert_eq!(cfg.ai.routes.effective_classify(true), classify);
@@ -896,7 +893,7 @@ fn previous_release_still_finds_its_provider_settings() {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let ai = &json["ai"];
         assert_eq!(ai["large_ai_provider"], provider);
-        assert_eq!(ai["endpoint_url"], written, "{}", provider);
+        assert_eq!(ai["endpoint_url"], written, "{provider}");
         assert_eq!(ai["model_name"], "m-1");
         assert_eq!(ai["local_ai_enabled"], true);
         assert!(ai.get("api_key").is_none(), "plaintext key written back");
@@ -1193,8 +1190,7 @@ fn the_old_key_goes_only_to_the_migrated_connection_of_the_same_provider() {
         assert_eq!(
             store.peek(LEGACY_CONNECTION_ID).as_deref(),
             Some(KEY),
-            "{}",
-            base
+            "{base}"
         );
         assert_eq!(cfg.ai.key(LEGACY_CONNECTION_ID).expose(), KEY);
         assert!(!fs::read_to_string(&path).unwrap().contains(KEY));
@@ -1215,13 +1211,7 @@ fn the_old_key_goes_only_to_the_migrated_connection_of_the_same_provider() {
         let path = write_v1_with_key_in_file(&dir, base, origin);
         let store = Arc::new(MemoryKeyStore::new());
         let cfg = load(&path, &store);
-        assert_eq!(
-            store.peek(LEGACY_CONNECTION_ID),
-            None,
-            "{} {:?}",
-            base,
-            origin
-        );
+        assert_eq!(store.peek(LEGACY_CONNECTION_ID), None, "{base} {origin:?}");
         assert_eq!(cfg.ai.key(LEGACY_CONNECTION_ID).expose(), "");
         assert!(cfg.ai.legacy_key_in_file.is_some());
         assert!(cfg
@@ -1329,7 +1319,7 @@ fn two_running_copies_keep_each_others_pending_deletes() {
     assert!(second.remove_connection(&b).is_err());
     let list = fs::read_to_string(first.pending_deletes_path().unwrap()).unwrap();
     let ids: Vec<String> = serde_json::from_str(&list).unwrap();
-    assert!(ids.contains(&a) && ids.contains(&b), "{:?}", ids);
+    assert!(ids.contains(&a) && ids.contains(&b), "{ids:?}");
 
     // Once deletes work, both keys go.
     store.set_failing_deletes(false);

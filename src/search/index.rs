@@ -778,8 +778,8 @@ impl FolderIndex {
         };
         self.state.vectors_stale = false;
         // Files changed while another model was in use are embedded again.
-        let current: BTreeSet<&String> = self.state.files.keys().collect();
-        v.retain_paths(|p| current.contains(&p.to_string()));
+        let current: BTreeSet<&str> = self.state.files.keys().map(String::as_str).collect();
+        v.retain_paths(|p| current.contains(p));
         self.vectors = Some((key, v));
         Ok(())
     }

@@ -89,8 +89,7 @@ pub fn spawn_guarded(cmd: &mut Command) -> io::Result<Child> {
             let _ = child.kill();
             let _ = child.wait();
             return Err(io::Error::other(format!(
-                "cannot tie llama-server to the app (job object): {}",
-                e
+                "cannot tie llama-server to the app (job object): {e}"
             )));
         }
         Ok(child)
@@ -263,7 +262,7 @@ fn end_if_recorded(rec: &PidRecord) -> bool {
 /// read, and always on macOS.
 #[cfg(target_os = "linux")]
 pub fn process_start_id(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The name (field 2) is in parentheses and may hold spaces; start time is field 22.
     let rest = &stat[stat.rfind(')')? + 1..];
     rest.split_whitespace().nth(19)?.parse().ok()
@@ -283,7 +282,7 @@ pub fn process_start_id(_pid: u32) -> Option<u64> {
 /// is no such process or it cannot be inspected.
 #[cfg(target_os = "linux")]
 pub fn process_exe(pid: u32) -> Option<PathBuf> {
-    fs::read_link(format!("/proc/{}/exe", pid)).ok()
+    fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
 #[cfg(target_os = "macos")]

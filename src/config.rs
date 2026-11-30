@@ -48,7 +48,7 @@ impl Language {
     }
 
     /// Korean, English, Japanese, Simplified Chinese, Spanish, German.
-    pub fn pick<'a>(self, texts: [&'a str; 6]) -> &'a str {
+    pub fn pick(self, texts: [&str; 6]) -> &str {
         texts[match self {
             Self::Korean => 0,
             Self::English => 1,
@@ -1616,9 +1616,9 @@ pub fn chat_completions_url(base: &str) -> String {
     if base.ends_with("/chat/completions") {
         base.to_string()
     } else if base.ends_with("/v1") {
-        format!("{}/chat/completions", base)
+        format!("{base}/chat/completions")
     } else {
-        format!("{}/v1/chat/completions", base)
+        format!("{base}/v1/chat/completions")
     }
 }
 
@@ -1634,7 +1634,7 @@ pub fn openai_compatible_base_url(endpoint: &str) -> String {
     let candidate = if stripped.ends_with("/v1") {
         stripped.to_string()
     } else {
-        format!("{}/v1", stripped)
+        format!("{stripped}/v1")
     };
     if chat_completions_url(&candidate) == chat_completions_url(endpoint) {
         candidate
@@ -1656,7 +1656,7 @@ pub fn legacy_connection_target(
             let base = if endpoint.ends_with("/v1") {
                 endpoint.to_string()
             } else {
-                format!("{}/v1", endpoint)
+                format!("{endpoint}/v1")
             };
             Some((ConnectionPreset::Ollama, base))
         }
@@ -2900,8 +2900,7 @@ impl AppConfig {
                     let secs = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs());
-                    aside =
-                        path.with_file_name(format!("pending-key-deletes.json.{}.corrupt", secs));
+                    aside = path.with_file_name(format!("pending-key-deletes.json.{secs}.corrupt"));
                 }
                 if std::fs::rename(&path, &aside).is_ok() {
                     self.pending_deletes_corrupt = Some(aside);
@@ -2932,7 +2931,7 @@ impl AppConfig {
                 ids.push(id.clone());
             }
         }
-        if ids == before && path.exists() == !ids.is_empty() {
+        if ids == before && path.exists() != ids.is_empty() {
             return;
         }
         if ids.is_empty() {
@@ -3149,7 +3148,7 @@ impl AppConfig {
     /// overwritten.
     pub fn backup_path(path: &Path) -> PathBuf {
         let name = Self::config_file_name(path);
-        let first = path.with_file_name(format!("{}.bak", name));
+        let first = path.with_file_name(format!("{name}.bak"));
         if !first.exists() {
             return first;
         }
@@ -3163,9 +3162,9 @@ impl AppConfig {
         };
         loop {
             let file = if n == 0 {
-                format!("{}.{}.bak", name, secs)
+                format!("{name}.{secs}.bak")
             } else {
-                format!("{}.{}-{}.bak", name, secs, n)
+                format!("{name}.{secs}-{n}.bak")
             };
             let candidate = path.with_file_name(file);
             if !candidate.exists() {
@@ -3192,7 +3191,7 @@ impl AppConfig {
     /// Timestamped backups with their `(secs, n)` stamp, oldest first.
     fn stamped_backups(path: &Path) -> Vec<((u64, u32), PathBuf)> {
         let name = Self::config_file_name(path);
-        let prefix = format!("{}.", name);
+        let prefix = format!("{name}.");
         let dir = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
             _ => PathBuf::from("."),
@@ -3478,7 +3477,7 @@ const TEMP_SUFFIX: &str = ".tmp";
 pub const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 fn temp_prefix(file_name: &str) -> String {
-    format!(".{}.", file_name)
+    format!(".{file_name}.")
 }
 
 /// On Windows a rename fails while another process (an antivirus scanner, a backup
@@ -3563,12 +3562,12 @@ pub fn recovery_dir() -> Option<PathBuf> {
 pub fn in_place_backup_path(target: &Path, recovery_dir: &Path) -> PathBuf {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(target.to_string_lossy().as_bytes());
-    let short: String = hash[..8].iter().map(|b| format!("{:02x}", b)).collect();
+    let short: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
     let name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    recovery_dir.join(format!("{}-{}.inplace.bak", name, short))
+    recovery_dir.join(format!("{name}-{short}.inplace.bak"))
 }
 
 /// The safety backup an interrupted in-place save of `path` left in `recovery_dir`.

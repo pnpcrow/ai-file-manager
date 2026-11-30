@@ -59,7 +59,7 @@ fn child_process() {
         // Another window removing a feature with its files.
         "remove" => {
             let r = installer::remove_feature(&layout, Feature::Script, true);
-            println!("CHILD-RESULT {:?}", r);
+            println!("CHILD-RESULT {r:?}");
         }
         // Another window that crashes while it holds the lock.
         "crash" => {
@@ -71,7 +71,7 @@ fn child_process() {
             }
             std::process::abort();
         }
-        other => panic!("unknown child action {}", other),
+        other => panic!("unknown child action {other}"),
     }
 }
 

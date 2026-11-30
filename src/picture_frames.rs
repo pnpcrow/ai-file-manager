@@ -128,10 +128,10 @@ fn decode_gif(bytes: &[u8]) -> Result<Vec<Frame>, String> {
     }
     let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(image_err)?;
     decoder.set_limits(preview_limits()).map_err(image_err)?;
-    let mut sequence = image::AnimationDecoder::into_frames(decoder);
+    let sequence = image::AnimationDecoder::into_frames(decoder);
     let mut out = Vec::new();
     let mut total = 0usize;
-    while let Some(frame) = sequence.next() {
+    for frame in sequence {
         if out.len() >= MAX_PICTURE_FRAMES {
             return Err("image is too large".into());
         }

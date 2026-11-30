@@ -305,8 +305,7 @@ pub fn run_install(
     }
     if !runtime_present(layout, &state, &rt_name_check) {
         return InstallOutcome::Failed(format!(
-            "{} disappeared before the install was recorded",
-            rt_name_check
+            "{rt_name_check} disappeared before the install was recorded"
         ));
     }
     state.set_current(feature, want);
