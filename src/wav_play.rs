@@ -512,10 +512,12 @@ pub fn record_windows_play(
     }
 }
 
-/// `PlaySound` and `FreeLibrary` both have to return non-zero. `stop` is the
-/// `SND_PURGE` result, checked the same way.
-pub fn release_succeeded(play_rc: i32, stop_rc: i32, free_rc: i32) -> bool {
-    play_rc != 0 && stop_rc != 0 && free_rc != 0
+/// `PlaySound` and `FreeLibrary` both have to return non-zero.
+///
+/// Stopping is `PlaySound(NULL, NULL, 0)`. Microsoft documents `SND_PURGE` as
+/// not supported, so that call's return value is not part of this check.
+pub fn release_succeeded(play_rc: i32, free_rc: i32) -> bool {
+    play_rc != 0 && free_rc != 0
 }
 
 #[cfg(windows)]
@@ -546,11 +548,10 @@ fn windows_play(pcm: &Pcm, from_frame: usize, stop: &AtomicBool) -> bool {
         let symbol = GetProcAddress(module, c"PlaySoundA".as_ptr().cast());
         if symbol.is_null() {
             let freed = FreeLibrary(module);
-            return release_succeeded(0, 0, freed);
+            return release_succeeded(0, freed);
         }
         let play: PlaySound = std::mem::transmute(symbol);
-        // SND_ASYNC (1) | SND_MEMORY (4) | SND_NODEFAULT (2). The buffer stays
-        // alive until SND_PURGE (0x40).
+        // SND_ASYNC (1) | SND_MEMORY (4) | SND_NODEFAULT (2).
         let played = play(wav.as_ptr(), std::ptr::null_mut(), 1 | 4 | 2);
         let frames = partial.frames();
         let rate = u64::from(partial.rate.max(1));
@@ -559,13 +560,13 @@ fn windows_play(pcm: &Pcm, from_frame: usize, stop: &AtomicBool) -> bool {
         while played != 0 && !stop.load(Ordering::Relaxed) && started.elapsed() < duration {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let stopped = if played != 0 {
-            play(std::ptr::null(), std::ptr::null_mut(), 0x40)
-        } else {
-            0
-        };
+        if played != 0 {
+            // Flags 0. SND_PURGE (0x40) is documented as not supported, and
+            // its return value is not a success condition.
+            let _ = play(std::ptr::null(), std::ptr::null_mut(), 0);
+        }
         let freed = FreeLibrary(module);
-        release_succeeded(played, stopped, freed)
+        release_succeeded(played, freed)
     }
 }
 
@@ -593,11 +594,10 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_release_needs_play_stop_and_free() {
-        assert!(release_succeeded(1, 1, 1));
-        assert!(!release_succeeded(1, 0, 1));
-        assert!(!release_succeeded(1, 1, 0));
-        assert!(!release_succeeded(0, 1, 1));
+    fn a_windows_release_needs_play_and_free() {
+        assert!(release_succeeded(1, 1));
+        assert!(!release_succeeded(1, 0));
+        assert!(!release_succeeded(0, 1));
     }
 
     #[test]
