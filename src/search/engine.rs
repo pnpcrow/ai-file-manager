@@ -90,10 +90,13 @@ pub struct LocalModels {
 impl LocalModels {
     /// A question's embedding while the embed server is being replaced.
     ///
-    /// The replacement is waited out, up to 15 s, without asking the supervisor
-    /// to start or stop a server. Asking then would cut the server that is
-    /// already coming up, and the question read that follows. When the wait
-    /// runs out the error is [`MODEL_CHANGING`], which the search already shows.
+    /// A replacement that is already underway is waited out, up to 15 s, without
+    /// asking the supervisor to start or stop a server. Asking then would cut
+    /// the server that is already coming up, and the question read that follows.
+    /// [`MODEL_CHANGING`] on its own, with no replacement in progress, is returned
+    /// at once: that is the notice the search already shows, not a reason to sit
+    /// out the whole budget. When a real replacement does not finish in time the
+    /// error is the same notice.
     fn embed_question(
         &self,
         model: &EmbedModel,
@@ -113,16 +116,15 @@ impl LocalModels {
             }
             match self.embed_request(model, texts, Some(left)) {
                 Ok(vectors) => return Ok(vectors),
-                Err(err) if err == MODEL_CHANGING || sup.replace_pending() => {
+                // `embed_request` may have just asked for the replacement.
+                // Wait only for that. A bare MODEL_CHANGING returns below.
+                Err(_) if sup.replace_pending() => {
                     let now = Instant::now();
                     if now >= deadline {
                         return Err(MODEL_CHANGING.into());
                     }
                     let left = deadline.saturating_duration_since(now);
                     sup.wait_replace(left.min(Duration::from_millis(50)));
-                    if !sup.replace_pending() {
-                        std::thread::sleep(left.min(Duration::from_millis(50)));
-                    }
                 }
                 Err(err) => return Err(err),
             }

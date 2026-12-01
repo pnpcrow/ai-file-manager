@@ -3743,4 +3743,57 @@ mod tests {
         let vectors = result.expect("the question embed failed after the replacement");
         assert_eq!(vectors, vec![vec![0.25_f32, 0.5]]);
     }
+
+    /// MODEL_CHANGING with no replacement in progress is the notice itself.
+    /// The question embed must return it at once. The bug sat out the whole
+    /// 15 s budget, so this fails the call if it is still going after 2 s:
+    /// long enough for one local lookup under load, short of that budget.
+    #[test]
+    fn a_question_embed_without_a_replacement_does_not_wait() {
+        use crate::search::engine::{LocalModels, Models};
+        use crate::search::models::{EmbedModel, MODEL_CHANGING};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::new(tmp.path().join("data"));
+        let running = tmp.path().join("running.gguf");
+        let other = tmp.path().join("other.gguf");
+        fs::write(&running, b"one").unwrap();
+        fs::write(&other, b"two").unwrap();
+        let running_file = ModelFile::of(&running).expect("the running file");
+        let sup = register(SupervisorConfig::new(layout.clone()));
+        struct Stop(Arc<RuntimeSupervisor>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.shutdown();
+            }
+        }
+        let _stop = Stop(sup.clone());
+        sup.ready_for_test(None, Some(running_file));
+        assert!(
+            !sup.replace_pending(),
+            "the stand-in server is not being replaced"
+        );
+        let models = LocalModels { layout };
+        let model = EmbedModel {
+            file: Some(other),
+            feature: None,
+            ..EmbedModel::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = models.embed(&model, &["where".into()], true);
+            let _ = tx.send((started.elapsed(), result));
+        });
+        let (elapsed, result) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| panic!("question embed waited though no replacement was running"));
+        worker.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "waited {elapsed:?} without a replacement"
+        );
+        assert_eq!(result.unwrap_err(), MODEL_CHANGING);
+        assert!(!sup.replace_pending());
+    }
 }

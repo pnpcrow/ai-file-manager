@@ -58,47 +58,48 @@ pub fn list_path(path: &Path) -> Result<Vec<Listed>, ListError> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    list_named(&name, &bytes)
+        .unwrap_or("");
+    list_named(name, &bytes)
 }
 
 pub fn list_named(name: &str, bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
-    let name = name.to_ascii_lowercase();
-    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+    // Extensions are compared without case. A single xz member keeps the
+    // caller's spelling; only `.xz` is removed.
+    let folded = name.to_ascii_lowercase();
+    if folded.ends_with(".tar.gz") || folded.ends_with(".tgz") {
         return list_tar_gz(bytes);
     }
-    if name.ends_with(".tar") {
+    if folded.ends_with(".tar") {
         return list_tar(bytes);
     }
-    if name.ends_with(".gz") {
+    if folded.ends_with(".gz") {
         return list_gzip(bytes);
     }
-    if name.ends_with(".zip") {
+    if folded.ends_with(".zip") {
         return list_zip(bytes);
     }
-    if name.ends_with(".7z") {
+    if folded.ends_with(".7z") {
         return crate::archive_more::list_7z(bytes);
     }
-    if name.ends_with(".rar") {
+    if folded.ends_with(".rar") {
         return Err(ListError::Unsupported("rar"));
     }
-    if name.ends_with(".tar.xz") || name.ends_with(".txz") {
+    if folded.ends_with(".tar.xz") || folded.ends_with(".txz") {
         return list_tar_xz(bytes);
     }
-    if name.ends_with(".xz") {
-        return list_xz(&name, bytes);
+    if folded.ends_with(".xz") {
+        return list_xz(name, bytes);
     }
-    if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") || name.ends_with(".bz2") {
-        return crate::archive_more::list_bzip2(&name, bytes);
+    if folded.ends_with(".tar.bz2") || folded.ends_with(".tbz2") || folded.ends_with(".bz2") {
+        return crate::archive_more::list_bzip2(&folded, bytes);
     }
-    if name.ends_with(".tar.zst") || name.ends_with(".tzst") || name.ends_with(".zst") {
-        return crate::archive_more::list_zstd(&name, bytes);
+    if folded.ends_with(".tar.zst") || folded.ends_with(".tzst") || folded.ends_with(".zst") {
+        return crate::archive_more::list_zstd(&folded, bytes);
     }
-    if name.ends_with(".cab") {
+    if folded.ends_with(".cab") {
         return crate::archive_more::list_cab(bytes);
     }
-    if name.ends_with(".iso") {
+    if folded.ends_with(".iso") {
         return crate::archive_more::list_iso(bytes);
     }
     Err(ListError::Unsupported("archive"))
@@ -162,9 +163,18 @@ fn list_tar_xz(bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
     list_tar(&plain)
 }
 
+fn xz_shown_name(name: &str) -> String {
+    let end = name.len().saturating_sub(".xz".len());
+    if name.is_char_boundary(end) && name[end..].eq_ignore_ascii_case(".xz") {
+        name[..end].to_string()
+    } else {
+        "content".to_string()
+    }
+}
+
 fn list_xz(name: &str, bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
     let plain = decode_xz(bytes)?;
-    let shown = name.strip_suffix(".xz").unwrap_or("content").to_string();
+    let shown = xz_shown_name(name);
     Ok(vec![Listed {
         store_name: safe_store_name(&shown),
         name: shown,
@@ -351,6 +361,27 @@ mod tests {
         assert_eq!(listed[0].name, "hello.txt");
         assert_eq!(listed[0].size, 5);
         let listed = list_named("notes.txz", &packed).unwrap();
+        assert_eq!(listed[0].name, "hello.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_xz_name_keeps_its_letters_and_upper_extensions_list() {
+        let single = xz_bytes(b"hi");
+        let listed = list_named("Report.TXT.XZ", &single).unwrap();
+        assert_eq!(listed[0].name, "Report.TXT");
+        assert_eq!(listed[0].size, 2);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Report.TXT.XZ");
+        std::fs::write(&path, &single).unwrap();
+        let listed = list_path(&path).unwrap();
+        assert_eq!(listed[0].name, "Report.TXT");
+
+        let packed = xz_bytes(&sample_tar());
+        let listed = list_named("Notes.TAR.XZ", &packed).unwrap();
+        assert_eq!(listed[0].name, "hello.txt");
+        let listed = list_named("Notes.TXZ", &packed).unwrap();
         assert_eq!(listed[0].name, "hello.txt");
     }
 
