@@ -67,3 +67,4 @@ pub mod ui_kit;
 mod video_play;
 pub mod vision;
 pub mod wav_play;
+mod xz_decode;

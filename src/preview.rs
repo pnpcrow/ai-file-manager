@@ -950,7 +950,7 @@ impl QuickLookPreview {
                 };
             }
             Err(err) => {
-                self.status_banner = Some(err.to_string());
+                self.status_banner = Some(archive_notice(self.lang, &err));
                 self.content = PreviewContent::None;
             }
         }
@@ -1898,6 +1898,14 @@ fn load_hex_preview(path: &Path) -> PreviewContent {
     }
 }
 
+fn archive_notice(lang: Language, err: &crate::archive_list::ListError) -> String {
+    if matches!(err, crate::archive_list::ListError::NoDecoder) {
+        I18n::new(lang).preview_xz_no_decoder().to_string()
+    } else {
+        err.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1905,6 +1913,19 @@ mod tests {
     use crate::config::{AppConfig, ConnectionPreset, FeatureRoute};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_missing_xz_decoder_is_said_in_the_preview_language() {
+        let err = crate::archive_list::ListError::NoDecoder;
+        for lang in Language::all() {
+            assert_eq!(
+                archive_notice(*lang, &err),
+                I18n::new(*lang).preview_xz_no_decoder()
+            );
+        }
+        let other = crate::archive_list::ListError::Broken("torn".into());
+        assert_eq!(archive_notice(Language::English, &other), "torn");
+    }
 
     /// A connection on this computer that reads images (nothing listens there).
     fn route() -> (AiConfig, Route) {

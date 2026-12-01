@@ -3094,6 +3094,17 @@ impl I18n {
         ])
     }
 
+    pub fn preview_xz_no_decoder(&self) -> &'static str {
+        self.pick([
+            "xz 압축을 열 디코더가 없습니다.",
+            "There is no decoder for this xz archive.",
+            "この xz アーカイブを開くデコーダーがありません。",
+            "没有可用于此 xz 压缩包的解码器。",
+            "No hay un decodificador para este archivo xz.",
+            "Für dieses xz-Archiv ist kein Decoder vorhanden.",
+        ])
+    }
+
     pub fn preview_animated_webp(&self) -> &'static str {
         self.pick([
             "움직이는 WebP는 이 빌드가 연결하지 않은 WebP 디코더가 있어야 재생됩니다.",
@@ -4653,6 +4664,7 @@ mod u2_tests {
             I18n::preview_unavailable,
             I18n::preview_no_page_text,
             I18n::preview_refused_link,
+            I18n::preview_xz_no_decoder,
             I18n::preview_animated_webp,
             I18n::preview_pdf_version,
             I18n::preview_archive_items,

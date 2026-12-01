@@ -503,6 +503,28 @@ fn wait_property(
     Err("INCR chunk was not delivered".into())
 }
 
+/// How many 4-byte units a property read of `got` bytes moves `long_offset`.
+/// X11 counts that offset in 32-bit units. A short fragment of 1–3 bytes still
+/// occupies one unit; only a read of nothing stays put.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn property_units(got: usize) -> u32 {
+    u32::try_from(got.div_ceil(4)).unwrap_or(u32::MAX)
+}
+
+/// The next `long_offset`, or `None` when `bytes_after` says the property is
+/// finished. `Err` when bytes remain and this read moved the window by nothing.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn next_property_offset(offset: u32, got: usize, bytes_after: u32) -> Result<Option<u32>, ()> {
+    if bytes_after == 0 {
+        return Ok(None);
+    }
+    let step = property_units(got);
+    if step == 0 {
+        return Err(());
+    }
+    Ok(Some(offset.saturating_add(step)))
+}
+
 /// URI lists are small. A selection past this is refused instead of kept short.
 #[cfg(all(unix, not(target_os = "macos")))]
 const SELECTION_CAP: usize = 16 * 1024 * 1024;
@@ -551,20 +573,20 @@ fn read_property(
         if ty == 0 {
             ty = reply.type_;
         }
-        if reply.bytes_after != 0 && reply.value.len() < 4 {
-            let _ = conn.delete_property(window, property);
-            let _ = conn.flush();
-            return Err("selection did not advance".into());
-        }
         if let Err(err) = extend_capped(&mut out, &reply.value, cap) {
             let _ = conn.delete_property(window, property);
             let _ = conn.flush();
             return Err(err);
         }
-        if reply.bytes_after == 0 {
-            break;
+        match next_property_offset(offset, reply.value.len(), reply.bytes_after) {
+            Ok(None) => break,
+            Ok(Some(next)) => offset = next,
+            Err(()) => {
+                let _ = conn.delete_property(window, property);
+                let _ = conn.flush();
+                return Err("selection did not advance".into());
+            }
         }
-        offset = offset.saturating_add((reply.value.len() / 4) as u32);
     }
     conn.delete_property(window, property)
         .map_err(|err| err.to_string())?;
@@ -575,6 +597,19 @@ fn read_property(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_property_fragment_still_advances_the_offset() {
+        // `got / 4` is 0 for 1, 2 and 3 bytes, so the next read repeats the
+        // same window and the transfer is reported as stalled.
+        assert_eq!(next_property_offset(0, 1, 10), Ok(Some(1)));
+        assert_eq!(next_property_offset(0, 2, 10), Ok(Some(1)));
+        assert_eq!(next_property_offset(4, 3, 10), Ok(Some(5)));
+        assert_eq!(next_property_offset(0, 4, 10), Ok(Some(1)));
+        assert_eq!(next_property_offset(0, 5, 10), Ok(Some(2)));
+        assert_eq!(next_property_offset(0, 0, 10), Err(()));
+        assert_eq!(next_property_offset(3, 2, 0), Ok(None));
+    }
 
     #[test]
     fn selection_chunks_stop_at_the_cap() {

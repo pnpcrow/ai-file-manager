@@ -1,8 +1,9 @@
 //! List the files inside an archive for the preview.
 //!
-//! Zip was already listed. tar, tar.gz, tgz, gzip, 7z, bzip2, zstd, cabinet,
-//! and ISO 9660 are listed. rar and xz stay unsupported: rar was not approved,
-//! and the xz decoder that was declined is LGPL.
+//! Zip was already listed. tar, tar.gz, tgz, gzip, xz, tar.xz, txz, 7z,
+//! bzip2, zstd, cabinet, and ISO 9660 are listed. rar stays unsupported.
+//! xz is the system `liblzma.so.5` opened at runtime ([`crate::xz_decode`]),
+//! not an xz crate.
 
 use std::io::Read;
 use std::path::Path;
@@ -33,6 +34,8 @@ pub struct Listed {
 pub enum ListError {
     /// The bytes are not an archive this preview can read.
     Unsupported(&'static str),
+    /// xz needs `liblzma`, and it could not be opened (or this platform does not).
+    NoDecoder,
     /// The archive is a link, or it could not be read without following one.
     Read(String),
     Broken(String),
@@ -42,6 +45,7 @@ impl std::fmt::Display for ListError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unsupported(kind) => write!(f, "{kind} needs a decoder that is not linked"),
+            Self::NoDecoder => write!(f, "xz needs a decoder that is not linked"),
             Self::Read(err) | Self::Broken(err) => write!(f, "{err}"),
         }
     }
@@ -54,44 +58,48 @@ pub fn list_path(path: &Path) -> Result<Vec<Listed>, ListError> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    list_named(&name, &bytes)
+        .unwrap_or("");
+    list_named(name, &bytes)
 }
 
 pub fn list_named(name: &str, bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
-    let name = name.to_ascii_lowercase();
-    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+    // Extensions are compared without case. A single xz member keeps the
+    // caller's spelling; only `.xz` is removed.
+    let folded = name.to_ascii_lowercase();
+    if folded.ends_with(".tar.gz") || folded.ends_with(".tgz") {
         return list_tar_gz(bytes);
     }
-    if name.ends_with(".tar") {
+    if folded.ends_with(".tar") {
         return list_tar(bytes);
     }
-    if name.ends_with(".gz") {
+    if folded.ends_with(".gz") {
         return list_gzip(bytes);
     }
-    if name.ends_with(".zip") {
+    if folded.ends_with(".zip") {
         return list_zip(bytes);
     }
-    if name.ends_with(".7z") {
+    if folded.ends_with(".7z") {
         return crate::archive_more::list_7z(bytes);
     }
-    if name.ends_with(".rar") {
+    if folded.ends_with(".rar") {
         return Err(ListError::Unsupported("rar"));
     }
-    if name.ends_with(".xz") || name.ends_with(".txz") {
-        return Err(ListError::Unsupported("xz"));
+    if folded.ends_with(".tar.xz") || folded.ends_with(".txz") {
+        return list_tar_xz(bytes);
     }
-    if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") || name.ends_with(".bz2") {
-        return crate::archive_more::list_bzip2(&name, bytes);
+    if folded.ends_with(".xz") {
+        return list_xz(name, bytes);
     }
-    if name.ends_with(".tar.zst") || name.ends_with(".tzst") || name.ends_with(".zst") {
-        return crate::archive_more::list_zstd(&name, bytes);
+    if folded.ends_with(".tar.bz2") || folded.ends_with(".tbz2") || folded.ends_with(".bz2") {
+        return crate::archive_more::list_bzip2(&folded, bytes);
     }
-    if name.ends_with(".cab") {
+    if folded.ends_with(".tar.zst") || folded.ends_with(".tzst") || folded.ends_with(".zst") {
+        return crate::archive_more::list_zstd(&folded, bytes);
+    }
+    if folded.ends_with(".cab") {
         return crate::archive_more::list_cab(bytes);
     }
-    if name.ends_with(".iso") {
+    if folded.ends_with(".iso") {
         return crate::archive_more::list_iso(bytes);
     }
     Err(ListError::Unsupported("archive"))
@@ -148,6 +156,41 @@ fn list_tar_gz(bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
     let mut decoder = flate2::read::GzDecoder::new(bytes);
     let plain = read_limited(&mut decoder, MAX_UNCOMPRESSED)?;
     list_tar(&plain)
+}
+
+fn list_tar_xz(bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
+    let plain = decode_xz(bytes)?;
+    list_tar(&plain)
+}
+
+fn xz_shown_name(name: &str) -> String {
+    let end = name.len().saturating_sub(".xz".len());
+    if name.is_char_boundary(end) && name[end..].eq_ignore_ascii_case(".xz") {
+        name[..end].to_string()
+    } else {
+        "content".to_string()
+    }
+}
+
+fn list_xz(name: &str, bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
+    let plain = decode_xz(bytes)?;
+    let shown = xz_shown_name(name);
+    Ok(vec![Listed {
+        store_name: safe_store_name(&shown),
+        name: shown,
+        is_dir: false,
+        size: plain.len() as u64,
+    }])
+}
+
+fn decode_xz(bytes: &[u8]) -> Result<Vec<u8>, ListError> {
+    let mut decoder = crate::xz_decode::XzDecoder::open(std::io::Cursor::new(bytes)).map_err(
+        |err| match err {
+            crate::xz_decode::XzError::NoDecoder => ListError::NoDecoder,
+            crate::xz_decode::XzError::Broken(msg) => ListError::Broken(msg),
+        },
+    )?;
+    read_limited(&mut decoder, MAX_UNCOMPRESSED)
 }
 
 fn list_gzip(bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
@@ -281,9 +324,114 @@ mod tests {
 
     #[test]
     fn other_archive_formats_are_not_pretended_to_be_empty() {
-        for (name, kind) in [("a.rar", "rar"), ("a.xz", "xz"), ("a.txz", "xz")] {
-            let err = list_named(name, b"not really").unwrap_err();
-            assert_eq!(err, ListError::Unsupported(kind), "{name}");
+        let err = list_named("a.rar", b"not really").unwrap_err();
+        assert_eq!(err, ListError::Unsupported("rar"));
+    }
+
+    #[cfg(unix)]
+    fn xz_bytes(payload: &[u8]) -> Vec<u8> {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("in.bin");
+        std::fs::write(&src, payload).unwrap();
+        let output = std::process::Command::new("xz")
+            .args(["-c", "-k"])
+            .arg(&src)
+            .output()
+            .expect("xz");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_xz_and_a_tar_xz_list_their_members() {
+        let single = xz_bytes(b"hi");
+        let listed = list_named("notes.txt.xz", &single).unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].name, "notes.txt");
+        assert_eq!(listed[0].size, 2);
+        assert!(!listed[0].is_dir);
+
+        let packed = xz_bytes(&sample_tar());
+        let listed = list_named("notes.tar.xz", &packed).unwrap();
+        assert_eq!(listed[0].name, "hello.txt");
+        assert_eq!(listed[0].size, 5);
+        let listed = list_named("notes.txz", &packed).unwrap();
+        assert_eq!(listed[0].name, "hello.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_xz_name_keeps_its_letters_and_upper_extensions_list() {
+        let single = xz_bytes(b"hi");
+        let listed = list_named("Report.TXT.XZ", &single).unwrap();
+        assert_eq!(listed[0].name, "Report.TXT");
+        assert_eq!(listed[0].size, 2);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Report.TXT.XZ");
+        std::fs::write(&path, &single).unwrap();
+        let listed = list_path(&path).unwrap();
+        assert_eq!(listed[0].name, "Report.TXT");
+
+        let packed = xz_bytes(&sample_tar());
+        let listed = list_named("Notes.TAR.XZ", &packed).unwrap();
+        assert_eq!(listed[0].name, "hello.txt");
+        let listed = list_named("Notes.TXZ", &packed).unwrap();
+        assert_eq!(listed[0].name, "hello.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_xz_over_the_preview_limit_is_refused() {
+        let payload = vec![0u8; MAX_UNCOMPRESSED + 1];
+        let packed = xz_bytes(&payload);
+        assert!(
+            packed.len() < MAX_UNCOMPRESSED,
+            "the compressed file should stay under the cap, got {}",
+            packed.len()
+        );
+        let err = list_named("big.xz", &packed).unwrap_err();
+        assert!(
+            matches!(err, ListError::Broken(ref msg) if msg.contains("preview limit")),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_xz_is_an_error() {
+        let err = list_named("notes.xz", b"not really xz").unwrap_err();
+        assert!(matches!(err, ListError::Broken(_)), "{err}");
+    }
+
+    #[test]
+    fn a_missing_liblzma_says_there_is_no_decoder() {
+        let _guard = crate::xz_decode::ForceNoDecoder::arm();
+        for name in ["notes.xz", "notes.tar.xz", "notes.txz"] {
+            let err = list_named(name, b"not really xz").unwrap_err();
+            assert_eq!(err, ListError::NoDecoder, "{name}");
+        }
+        let texts: Vec<_> = crate::config::Language::all()
+            .iter()
+            .map(|lang| {
+                crate::i18n::I18n::new(*lang)
+                    .preview_xz_no_decoder()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(texts.len(), 6);
+        for text in &texts {
+            assert!(!text.trim().is_empty(), "{texts:?}");
+        }
+        for (i, text) in texts.iter().enumerate() {
+            for other in &texts[i + 1..] {
+                assert_ne!(text, other, "{texts:?}");
+            }
         }
     }
 

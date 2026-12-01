@@ -51,7 +51,7 @@
 
 ### 4. macOS Finder 스타일 빠른 미리보기 (`Space`) & 이미지 간편 편집기
 - 탐색기에서 `Space` 키를 누르면 크롬리스(Chromeless) 미리보기 창([`src/preview.rs`](src/preview.rs))이 열리며, 방향키(`↑`/`↓`)나 마우스 클릭으로 다른 파일/폴더를 선택하면 미리보기 내용이 실시간으로 동기화됩니다.
-- **지원 포맷**: 이미지(줌/팬, 해상도), 동영상/오디오(파형 시각화, 재생 컨트롤, OS 플레이어 연동), PDF(페이지 텍스트 추출 및 리더 뷰), 텍스트/코드(줄 번호 및 인라인 편집), ZIP 압축 파일, 폴더 요약, 헥스(Hex) 뷰
+- **지원 포맷**: 이미지(줌/팬, 해상도), 동영상/오디오(파형 시각화, 재생 컨트롤, OS 플레이어 연동), PDF(페이지 텍스트 추출 및 리더 뷰), 텍스트/코드(줄 번호 및 인라인 편집), ZIP·tar·gzip·xz(`.xz`, `.tar.xz`, `.txz`) 압축 파일, 폴더 요약, 헥스(Hex) 뷰
 - **이미지 빠른 편집 오버레이 & 우클릭 컨텍스트 메뉴 ([`src/image_editor.rs`](src/image_editor.rs))**: 90° 회전, 상하/좌우 반전, 비율/해상도 리사이즈, 그레이스케일, 밝기 조절, 포맷 변환(`PNG`/`JPG`/`WEBP`/`BMP`)을 미리보기 오버레이 바 및 파일 우클릭 메뉴에서 모두 지원합니다.
 
 ### 5. 내장 터미널 (Built-in TTY) ([`src/tty.rs`](src/tty.rs))
@@ -86,6 +86,14 @@ The keyboard Menu (Apps) key does the same thing as Shift+F10: the highlighted r
 앱 창에 파일을 끌어다 놓을 때, 목록이 아주 크면 X11(Xdnd)에서는 일부가 빠질 수 있습니다. 창은 winit이 만들고, 큰 목록을 여러 조각으로 받는 처리(INCR)는 그 창에 연결되어 있지 않습니다. 이번 판에서는 winit을 고치지 않습니다. 이 프로그램이 직접 연 창으로 받는 조각 전송은 시험으로 확인합니다.
 
 A very large file list dropped onto the app window over X11 (Xdnd) can arrive incomplete. The window belongs to winit, and the piece-by-piece INCR receiver is not attached to that window. This version does not patch winit. INCR into a window this program opens itself is covered by tests.
+
+의미 검색은 로컬 서버를 하나만 씁니다. 임베딩, 질문 읽기, 이미지, 스크립트처럼 역할이 다르면 서로의 요청이 끝날 때까지 기다리지 않습니다. 다른 역할이 서버를 쓰면 돌고 있던 요청은 짧은 대기 뒤에 끊길 수 있습니다.
+
+Meaning search uses one local server. Different roles (embedding, question reading, images, scripts) do not wait for each other's requests to finish. A request that is running can be cut after a short wait when another role needs the server.
+
+`.xz`와 `.tar.xz` 미리보기는 Linux에서 시스템의 `liblzma.so.5`를 실행 중에 불러 옵니다. Windows에는 그 라이브러리를 불러 오는 경로가 없어, 미리보기는 디코더 없음으로 남습니다.
+
+`.xz` and `.tar.xz` previews load the system `liblzma.so.5` at runtime on Linux. Windows has no such load path, so those previews stay on the no-decoder notice.
 
 ## 빌드 및 실행 방법 (Build & Run)
 
