@@ -425,14 +425,6 @@ impl QuickLookPreview {
     }
 
     fn load_image_preview(&mut self, ctx: &egui::Context, path: &Path) {
-        if crate::nofollow::contains_link(path) {
-            self.status_banner = Some(crate::config::fill_in(
-                I18n::new(self.lang).preview_refused_link(),
-                &[&path.display()],
-            ));
-            self.content = PreviewContent::None;
-            return;
-        }
         let ext = path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -442,13 +434,8 @@ impl QuickLookPreview {
             self.load_svg_preview(ctx, path);
             return;
         }
-        let bytes = match crate::nofollow::read(path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.status_banner = Some(err.to_string());
-                self.content = PreviewContent::None;
-                return;
-            }
+        let Some(bytes) = self.read_for_preview(path) else {
+            return;
         };
         match crate::picture_frames::classify(&bytes, &ext) {
             Ok(crate::picture_frames::Picture::AnimatedWebp) => {
@@ -470,13 +457,8 @@ impl QuickLookPreview {
     }
 
     fn load_svg_preview(&mut self, ctx: &egui::Context, path: &Path) {
-        let bytes = match crate::nofollow::read(path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.status_banner = Some(err.to_string());
-                self.content = PreviewContent::None;
-                return;
-            }
+        let Some(bytes) = self.read_for_preview(path) else {
+            return;
         };
         let source = String::from_utf8_lossy(&bytes).into_owned();
         let Ok(raster) = crate::svg_draw::raster_at(&source, 0) else {
@@ -914,16 +896,10 @@ impl QuickLookPreview {
     fn load_text_preview(&mut self, path: &Path, extension: &str) {
         let ext = extension.to_ascii_lowercase();
         if ext == "md" || ext == "markdown" {
-            match crate::nofollow::read(path) {
-                Ok(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
-                    self.markdown = Some(crate::markdown_view::parse(&text));
-                    self.content = text_content(text);
-                }
-                Err(err) => {
-                    self.status_banner = Some(err.to_string());
-                    self.content = PreviewContent::None;
-                }
+            if let Some(bytes) = self.read_for_preview(path) {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                self.markdown = Some(crate::markdown_view::parse(&text));
+                self.content = text_content(text);
             }
             return;
         }
@@ -950,7 +926,7 @@ impl QuickLookPreview {
                 };
             }
             Err(err) => {
-                self.status_banner = Some(archive_notice(self.lang, &err));
+                self.status_banner = Some(archive_notice(self.lang, path, &err));
                 self.content = PreviewContent::None;
             }
         }
@@ -1169,7 +1145,9 @@ impl QuickLookPreview {
 
         match &mut self.content {
             PreviewContent::None => {
-                ui.label(i18n.preview_unavailable());
+                let text =
+                    preview_none_body(self.status_banner.as_deref(), i18n.preview_unavailable());
+                ui.add(egui::Label::new(text).wrap());
             }
             PreviewContent::Directory {
                 folder_count,
@@ -1898,11 +1876,56 @@ fn load_hex_preview(path: &Path) -> PreviewContent {
     }
 }
 
-fn archive_notice(lang: Language, err: &crate::archive_list::ListError) -> String {
-    if matches!(err, crate::archive_list::ListError::NoDecoder) {
-        I18n::new(lang).preview_xz_no_decoder().to_string()
-    } else {
-        err.to_string()
+/// The preview body when there is nothing to draw. A refusal or a failure
+/// is this text. The title bar is a separate label and can clip a long path.
+pub(crate) fn preview_none_body(reason: Option<&str>, unavailable: &str) -> String {
+    match reason {
+        Some(reason) if !reason.is_empty() => reason.to_string(),
+        _ => unavailable.to_string(),
+    }
+}
+
+impl QuickLookPreview {
+    /// Bytes of `path` without following a symlink or a junction.
+    ///
+    /// A confirmed name surrogate and an open error both leave the body as the
+    /// reason. An open error is not reported as a link.
+    fn read_for_preview(&mut self, path: &Path) -> Option<Vec<u8>> {
+        match crate::nofollow::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                self.status_banner = Some(open_failure_notice(self.lang, path, &err));
+                self.content = PreviewContent::None;
+                None
+            }
+        }
+    }
+}
+
+fn open_failure_notice(lang: Language, path: &Path, err: &crate::nofollow::OpenError) -> String {
+    match err {
+        crate::nofollow::OpenError::Link(_) => {
+            fill_in(I18n::new(lang).preview_refused_link(), &[&path.display()])
+        }
+        crate::nofollow::OpenError::Io(err) => {
+            fill_in(I18n::new(lang).preview_file_unopenable(), &[err])
+        }
+    }
+}
+
+fn archive_notice(lang: Language, path: &Path, err: &crate::archive_list::ListError) -> String {
+    match err {
+        crate::archive_list::ListError::NoDecoder => {
+            I18n::new(lang).preview_xz_no_decoder().to_string()
+        }
+        crate::archive_list::ListError::Link => {
+            fill_in(I18n::new(lang).preview_refused_link(), &[&path.display()])
+        }
+        crate::archive_list::ListError::Unreadable(detail) => {
+            fill_in(I18n::new(lang).preview_file_unopenable(), &[detail])
+        }
+        crate::archive_list::ListError::Unsupported(_)
+        | crate::archive_list::ListError::Broken(_) => err.to_string(),
     }
 }
 
@@ -1919,12 +1942,27 @@ mod tests {
         let err = crate::archive_list::ListError::NoDecoder;
         for lang in Language::all() {
             assert_eq!(
-                archive_notice(*lang, &err),
+                archive_notice(*lang, Path::new("notes.xz"), &err),
                 I18n::new(*lang).preview_xz_no_decoder()
             );
+            let unopenable = I18n::new(*lang).preview_file_unopenable();
+            assert_eq!(unopenable.matches("{}").count(), 1, "{lang:?} {unopenable}");
+            assert_ne!(unopenable, I18n::new(*lang).preview_refused_link());
         }
         let other = crate::archive_list::ListError::Broken("torn".into());
-        assert_eq!(archive_notice(Language::English, &other), "torn");
+        assert_eq!(
+            archive_notice(Language::English, Path::new("x.7z"), &other),
+            "torn"
+        );
+        let texts: Vec<_> = Language::all()
+            .iter()
+            .map(|lang| I18n::new(*lang).preview_file_unopenable())
+            .collect();
+        for (i, text) in texts.iter().enumerate() {
+            for other in &texts[i + 1..] {
+                assert_ne!(text, other, "{texts:?}");
+            }
+        }
     }
 
     /// A connection on this computer that reads images (nothing listens there).
@@ -2216,6 +2254,213 @@ mod tests {
             .status_banner
             .as_ref()
             .is_some_and(|text| text.contains("link")));
+    }
+
+    fn manual_entry(path: &Path, category: FileCategory) -> FileEntry {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        FileEntry {
+            extension: path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("")
+                .to_string(),
+            category,
+            name,
+            path: path.to_path_buf(),
+            is_dir: false,
+            is_hidden: false,
+            is_readonly: false,
+            size: 1,
+            modified: None,
+            modified_str: "-".into(),
+        }
+    }
+
+    /// Body text for an empty preview. The title-bar label is not this text.
+    fn shown_body(preview: &QuickLookPreview) -> String {
+        preview_none_body(
+            preview.status_banner.as_deref(),
+            I18n::new(preview.lang).preview_unavailable(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_open_error_on_a_plain_file_is_not_a_link_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plain");
+        std::fs::create_dir(&dir).unwrap();
+        let photo = dir.join("pic.gif");
+        let archive = dir.join("pack.zip");
+        std::fs::write(&photo, b"GIF89a").unwrap();
+        std::fs::write(&archive, b"PK\x03\x04").unwrap();
+        let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&dir, perms).unwrap();
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let mut perms = std::fs::metadata(&self.0).unwrap().permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(&self.0, perms);
+            }
+        }
+        let _restore = Restore(dir);
+
+        assert!(
+            !crate::nofollow::is_name_surrogate(&photo),
+            "a directory we cannot search is not a symlink"
+        );
+        assert!(
+            crate::nofollow::contains_link(&photo),
+            "writes still fail closed when the walk cannot be sure"
+        );
+
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &manual_entry(&photo, FileCategory::Image), true);
+        let photo_body = shown_body(&preview);
+        let unavailable = I18n::new(preview.lang).preview_unavailable();
+        assert_ne!(
+            photo_body, unavailable,
+            "an open error cleared the body with no reason"
+        );
+        assert!(
+            !photo_body.contains("거부") && !photo_body.contains("refused"),
+            "an open error was reported as a link: {photo_body}"
+        );
+        assert!(
+            photo_body.contains("열 수 없습니다"),
+            "the body did not say the file could not be opened: {photo_body}"
+        );
+        assert!(
+            matches!(preview.content, PreviewContent::None),
+            "the unreadable photo was decoded"
+        );
+
+        preview.load_entry(&ctx, &manual_entry(&archive, FileCategory::Archive), true);
+        let archive_body = shown_body(&preview);
+        assert_eq!(
+            photo_body, archive_body,
+            "a zip with the same open failure was not handled like the photo"
+        );
+        assert!(
+            matches!(preview.content, PreviewContent::None),
+            "the unreadable zip was listed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_real_symlink_is_refused_and_a_broken_archive_is_not_called_unopenable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.gif");
+        std::fs::write(&real, b"GIF89a").unwrap();
+        let link = tmp.path().join("link.gif");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &entry(&link), true);
+        let body = shown_body(&preview);
+        assert!(
+            body.contains("거부"),
+            "a symlink was not refused in the body: {body}"
+        );
+        assert!(
+            !body.contains("열 수 없습니다"),
+            "a symlink was told as a file that would not open: {body}"
+        );
+        assert!(preview.frames.is_empty(), "the symlink was followed");
+
+        let seven = tmp.path().join("pack.7z");
+        std::fs::write(&seven, b"7z not really").unwrap();
+        preview.load_entry(&ctx, &entry(&seven), true);
+        let body = shown_body(&preview);
+        assert!(
+            !body.contains("열 수 없습니다"),
+            "a readable broken archive was told as a file that would not open: {body}"
+        );
+        assert_ne!(
+            body,
+            I18n::new(preview.lang).preview_unavailable(),
+            "the broken archive hid its reason"
+        );
+
+        let note = tmp.path().join("real.md");
+        std::fs::write(&note, b"# Secret title\n").unwrap();
+        let note_link = tmp.path().join("link.md");
+        std::os::unix::fs::symlink(&note, &note_link).unwrap();
+        preview.load_entry(&ctx, &entry(&note_link), true);
+        assert!(preview.markdown.is_none(), "the markdown link was followed");
+        assert!(
+            !matches!(preview.content, PreviewContent::TextOrCode { .. }),
+            "the markdown link was shown"
+        );
+        let body = shown_body(&preview);
+        assert!(body.contains("거부"), "{body}");
+        assert!(!body.contains("Secret"), "the link target was read");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_will_not_open_uses_the_same_notice_for_a_photo_and_an_archive() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let photo = tmp.path().join("pic.gif");
+        let archive = tmp.path().join("pack.zip");
+        std::fs::write(&photo, b"GIF89a").unwrap();
+        std::fs::write(&archive, b"PK\x03\x04").unwrap();
+        for path in [&photo, &archive] {
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o000);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &manual_entry(&photo, FileCategory::Image), true);
+        let photo_body = shown_body(&preview);
+        preview.load_entry(&ctx, &manual_entry(&archive, FileCategory::Archive), true);
+        let archive_body = shown_body(&preview);
+        assert_eq!(photo_body, archive_body);
+        assert!(
+            photo_body.contains("열 수 없습니다"),
+            "the file itself was not described as unopenable: {photo_body}"
+        );
+        assert!(
+            !photo_body.contains("거부") && !photo_body.contains("refused"),
+            "a file that will not open was refused as a link: {photo_body}"
+        );
+        for path in [&photo, &archive] {
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_missing_photo_and_archive_share_the_unopenable_notice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let photo = tmp.path().join("gone.gif");
+        let archive = tmp.path().join("gone.zip");
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &manual_entry(&photo, FileCategory::Image), true);
+        let photo_body = shown_body(&preview);
+        preview.load_entry(&ctx, &manual_entry(&archive, FileCategory::Archive), true);
+        assert_eq!(photo_body, shown_body(&preview));
+        assert!(photo_body.contains("열 수 없습니다"), "{photo_body}");
+        assert!(!photo_body.contains("거부"), "{photo_body}");
+        assert_ne!(photo_body, I18n::new(preview.lang).preview_unavailable());
     }
 
     #[test]
