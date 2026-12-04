@@ -57,8 +57,19 @@ pub fn reparse_tag_is_name_surrogate(tag: u32) -> bool {
 /// True when any existing component of `path` is a link, or when the walk
 /// cannot be sure (permission denied on an ancestor). A missing final name
 /// is not a link.
+///
+/// An I/O error is included so a write can fail closed. It is not evidence
+/// of a symlink or a junction. [`is_name_surrogate`] is that evidence alone.
+/// A preview reports [`read`]'s error and does not treat this `true` as a
+/// link refusal.
 pub fn contains_link(path: &Path) -> bool {
     matches!(probe(path), Probe::Link | Probe::Io(_))
+}
+
+/// `true` only when a component is a symlink or a name-surrogate reparse
+/// point (a junction or a mount point). An open error is not a link.
+pub fn is_name_surrogate(path: &Path) -> bool {
+    matches!(probe(path), Probe::Link)
 }
 
 /// Refuse a write that would replace a file through a link, and say so on stderr.
@@ -732,9 +743,14 @@ mod tests {
 
     #[test]
     fn a_name_surrogate_reparse_tag_is_a_link_and_a_cloud_tag_is_not() {
+        // Windows reparse tags. The name-surrogate bit is not a Linux symlink.
         assert!(reparse_tag_is_name_surrogate(0xA000_000C)); // IO_REPARSE_TAG_SYMLINK
         assert!(reparse_tag_is_name_surrogate(0xA000_0003)); // IO_REPARSE_TAG_MOUNT_POINT
+        assert!(reparse_tag_is_name_surrogate(0xA000_001D)); // IO_REPARSE_TAG_LX_SYMLINK
         assert!(!reparse_tag_is_name_surrogate(0x9000_001A)); // IO_REPARSE_TAG_CLOUD
+        assert!(!reparse_tag_is_name_surrogate(0x8000_0013)); // IO_REPARSE_TAG_DEDUP
+        assert!(!reparse_tag_is_name_surrogate(0x8000_0014)); // IO_REPARSE_TAG_NFS
+        assert!(!reparse_tag_is_name_surrogate(0x8000_001B)); // IO_REPARSE_TAG_APPEXECLINK
         assert!(!reparse_tag_is_name_surrogate(0));
     }
 
@@ -751,6 +767,8 @@ mod tests {
         let file_link = tmp.path().join("file-link");
         symlink(&secret, &file_link).unwrap();
 
+        assert!(is_name_surrogate(&link));
+        assert!(is_name_surrogate(&file_link));
         assert!(contains_link(&link));
         assert!(contains_link(&file_link));
         assert!(contains_link(&link.join("secret.txt")));
@@ -832,6 +850,14 @@ mod tests {
         perms.set_mode(0o0);
         std::fs::set_permissions(&locked, perms).unwrap();
         assert!(contains_link(&file));
+        assert!(
+            !is_name_surrogate(&file),
+            "permission denied on an ancestor is not a symlink"
+        );
+        assert!(
+            matches!(read(&file), Err(OpenError::Io(_))),
+            "an open error must stay an I/O error"
+        );
         assert!(refuse_link_overwrite(&file));
         assert!(create_new(&locked.join("new.txt")).is_err());
         let mut perms = std::fs::metadata(&locked).unwrap().permissions();

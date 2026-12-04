@@ -36,8 +36,10 @@ pub enum ListError {
     Unsupported(&'static str),
     /// xz needs `liblzma`, and it could not be opened (or this platform does not).
     NoDecoder,
-    /// The archive is a link, or it could not be read without following one.
-    Read(String),
+    /// A symlink, junction, or other name surrogate. The bytes were not read.
+    Link,
+    /// The file itself could not be opened. This is not a link.
+    Unreadable(String),
     Broken(String),
 }
 
@@ -46,7 +48,8 @@ impl std::fmt::Display for ListError {
         match self {
             Self::Unsupported(kind) => write!(f, "{kind} needs a decoder that is not linked"),
             Self::NoDecoder => write!(f, "xz needs a decoder that is not linked"),
-            Self::Read(err) | Self::Broken(err) => write!(f, "{err}"),
+            Self::Link => write!(f, "refused a link"),
+            Self::Unreadable(err) | Self::Broken(err) => write!(f, "{err}"),
         }
     }
 }
@@ -54,7 +57,14 @@ impl std::fmt::Display for ListError {
 /// List `path` for the preview. The extension may be `gz` for both `.gz` and
 /// `.tar.gz`; the file name decides.
 pub fn list_path(path: &Path) -> Result<Vec<Listed>, ListError> {
-    let bytes = crate::nofollow::read(path).map_err(|err| ListError::Read(err.to_string()))?;
+    let bytes = match crate::nofollow::read(path) {
+        Ok(bytes) => bytes,
+        // A link is not opened. An I/O error is the file itself, not a link.
+        Err(crate::nofollow::OpenError::Link(_)) => return Err(ListError::Link),
+        Err(crate::nofollow::OpenError::Io(err)) => {
+            return Err(ListError::Unreadable(err.to_string()))
+        }
+    };
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -443,10 +453,34 @@ mod tests {
         let link = tmp.path().join("link.tar");
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
             std::os::unix::fs::symlink(&real, &link).unwrap();
             let err = list_path(&link).unwrap_err();
-            assert!(matches!(err, ListError::Read(_)), "{err}");
+            assert!(matches!(err, ListError::Link), "{err}");
+            if unsafe { libc::geteuid() } != 0 {
+                let locked = tmp.path().join("locked");
+                std::fs::create_dir(&locked).unwrap();
+                let plain = locked.join("plain.zip");
+                std::fs::write(&plain, b"PK").unwrap();
+                let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+                perms.set_mode(0o000);
+                std::fs::set_permissions(&locked, perms).unwrap();
+                let err = list_path(&plain);
+                let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&locked, perms).unwrap();
+                let err = err.unwrap_err();
+                assert!(
+                    matches!(err, ListError::Unreadable(_)),
+                    "an open error was stored as a link: {err}"
+                );
+            }
         }
+        let missing = list_path(tmp.path().join("missing.zip").as_path()).unwrap_err();
+        assert!(
+            matches!(missing, ListError::Unreadable(_)),
+            "a missing file was not an unreadable file: {missing}"
+        );
         let _ = link;
     }
 

@@ -3094,6 +3094,18 @@ impl I18n {
         ])
     }
 
+    /// The file itself could not be opened. Not a link refusal.
+    pub fn preview_file_unopenable(&self) -> &'static str {
+        self.pick([
+            "파일을 열 수 없습니다: {}",
+            "Could not open the file: {}",
+            "ファイルを開けません: {}",
+            "无法打开文件：{}",
+            "No se pudo abrir el archivo: {}",
+            "Die Datei konnte nicht geöffnet werden: {}",
+        ])
+    }
+
     pub fn preview_xz_no_decoder(&self) -> &'static str {
         self.pick([
             "xz 압축을 열 디코더가 없습니다.",
@@ -4664,6 +4676,7 @@ mod u2_tests {
             I18n::preview_unavailable,
             I18n::preview_no_page_text,
             I18n::preview_refused_link,
+            I18n::preview_file_unopenable,
             I18n::preview_xz_no_decoder,
             I18n::preview_animated_webp,
             I18n::preview_pdf_version,
