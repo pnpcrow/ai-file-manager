@@ -67,9 +67,18 @@ pub fn reparse_tag_is_name_surrogate(tag: u32) -> bool {
 /// junction alike. Wine maps the generic bit inside its own `NtCreateFile`,
 /// so the same call succeeds there.
 pub const NT_FILE_READ_ACCESS: u32 = 0x0012_0089;
-/// `FILE_GENERIC_WRITE`: `READ_CONTROL | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES |
-/// FILE_WRITE_EA | FILE_APPEND_DATA | SYNCHRONIZE`.
-pub const NT_FILE_WRITE_ACCESS: u32 = 0x0012_0116;
+/// `FILE_GENERIC_WRITE` plus `FILE_READ_ATTRIBUTES`: `READ_CONTROL |
+/// FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | FILE_APPEND_DATA |
+/// FILE_READ_ATTRIBUTES | SYNCHRONIZE`.
+///
+/// `FILE_GENERIC_WRITE` is `0x0012_0116` and does not include
+/// `FILE_READ_ATTRIBUTES` (`0x80`). After `NtCreateFile` this module calls
+/// `GetFileInformationByHandleEx(FileAttributeTagInfo)`, and Windows refuses
+/// that query without the read-attributes right (`ERROR_ACCESS_DENIED`, 5).
+/// Wine does not check the right, so the same create succeeds there. The bit
+/// is only enough to read the reparse tag. It is not `DELETE`, and it does
+/// not add write data rights the generic write mask already lacks.
+pub const NT_FILE_WRITE_ACCESS: u32 = 0x0012_0196;
 
 /// Access mask for a direct `NtCreateFile`. `create` selects the write mask.
 pub fn nt_desired_access(create: bool) -> u32 {
@@ -735,7 +744,21 @@ fn nt_open_child(
 ) -> Result<windows_sys::Win32::Foundation::HANDLE, OpenError> {
     use windows_sys::Win32::Foundation::CloseHandle;
     let handle = nt_create(parent, name, create, true)?;
-    match reparse_kind(handle)? {
+    let kind = match reparse_kind(handle) {
+        Ok(kind) => kind,
+        Err(err) => {
+            // The query failed after the open. Close the handle. A `FILE_CREATE`
+            // that already succeeded leaves the zero-byte file it just made:
+            // this mask has no `DELETE`, and removing the path could delete a
+            // different file that replaced the name. A file this call did not
+            // create is not removed either.
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(err);
+        }
+    };
+    match kind {
         ReparseKind::Surrogate => {
             unsafe {
                 CloseHandle(handle);
@@ -897,7 +920,8 @@ mod tests {
     fn nt_create_file_access_includes_synchronize_and_not_the_generic_bit() {
         // `GENERIC_READ` is 0x80000000. `SYNCHRONIZE` is 0x00100000.
         assert_eq!(nt_desired_access(false), 0x0012_0089);
-        assert_eq!(nt_desired_access(true), 0x0012_0116);
+        assert_eq!(nt_desired_access(true), 0x0012_0196);
+        assert_eq!(nt_desired_access(true) & 0x80, 0x80);
         assert_eq!(nt_desired_access(false) & 0x0010_0000, 0x0010_0000);
         assert_eq!(nt_desired_access(true) & 0x0010_0000, 0x0010_0000);
         assert_eq!(nt_desired_access(false) & 0x8000_0000, 0);
@@ -907,9 +931,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_nt_access_mask_matches_file_generic_read_and_write() {
-        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+        };
         assert_eq!(NT_FILE_READ_ACCESS, FILE_GENERIC_READ);
-        assert_eq!(NT_FILE_WRITE_ACCESS, FILE_GENERIC_WRITE);
+        assert_eq!(
+            NT_FILE_WRITE_ACCESS,
+            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES
+        );
+        assert_eq!(NT_FILE_WRITE_ACCESS, 0x0012_0196);
     }
 
     #[test]
@@ -1039,6 +1069,141 @@ mod tests {
     #[cfg(unix)]
     fn secret_was_replaced(real: &Path) -> bool {
         std::fs::read(real.join("secret.txt")).unwrap() != b"secret"
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn create_new_writes_a_new_file_and_does_not_follow_a_link_or_junction() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let created = tmp.path().join("fresh.txt");
+        {
+            let mut file = create_new(&created).unwrap();
+            file.write_all(b"new").unwrap();
+        }
+        assert_eq!(std::fs::read(&created).unwrap(), b"new");
+        match create_new(&created) {
+            Err(OpenError::Io(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            }
+            other => panic!("an existing name was not AlreadyExists: {other:?}"),
+        }
+        assert_eq!(std::fs::read(&created).unwrap(), b"new");
+
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("secret.txt"), b"secret").unwrap();
+        let junction = tmp.path().join("junction");
+        // Wine returns error 50 for the mount-point ioctl. A directory
+        // symlink is the fallback, and the link checks run only when one
+        // of those names was actually created. A normal Windows volume
+        // creates the junction.
+        let linked = match create_junction(&junction, &target) {
+            Ok(()) => true,
+            Err(err) if err.raw_os_error() == Some(50) => {
+                let _ = std::fs::remove_dir(&junction);
+                std::os::windows::fs::symlink_dir(&target, &junction).is_ok()
+            }
+            Err(err) => panic!("junction: {err}"),
+        };
+        if linked && is_name_surrogate(&junction) {
+            match create_new(&junction.join("spawned.txt")) {
+                Err(OpenError::Link(_)) => {}
+                other => panic!("a junction was followed or created through: {other:?}"),
+            }
+            assert!(
+                !target.join("spawned.txt").exists(),
+                "create_new wrote through the junction"
+            );
+            assert_eq!(std::fs::read(target.join("secret.txt")).unwrap(), b"secret");
+        } else {
+            eprintln!("skipped: this environment cannot create a junction");
+        }
+
+        let real = tmp.path().join("real.txt");
+        std::fs::write(&real, b"real").unwrap();
+        let link = tmp.path().join("real.link");
+        if std::os::windows::fs::symlink_file(&real, &link).is_ok() && is_name_surrogate(&link) {
+            assert!(create_new(&link).is_err(), "create_new replaced a symlink");
+            assert_eq!(std::fs::read(&real).unwrap(), b"real");
+        }
+    }
+
+    /// A directory mount point. `mklink /J` is not used: Wine can report
+    /// success and leave the name missing. The reparse buffer is written on
+    /// the directory handle.
+    #[cfg(windows)]
+    fn create_junction(link: &Path, target: &Path) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        std::fs::create_dir(link)?;
+        let absolute = std::fs::canonicalize(target)?;
+        let text = absolute.to_string_lossy();
+        let bare = text.strip_prefix(r"\\?\").unwrap_or(text.as_ref());
+        let substitute: Vec<u16> = format!(r"\??\{bare}").encode_utf16().collect();
+        let print: Vec<u16> = bare.encode_utf16().collect();
+        let mut path_buf = substitute.clone();
+        path_buf.push(0);
+        let print_offset = u16::try_from(path_buf.len() * 2).unwrap();
+        path_buf.extend_from_slice(&print);
+        path_buf.push(0);
+        let sub_len = u16::try_from(substitute.len() * 2).unwrap();
+        let print_len = u16::try_from(print.len() * 2).unwrap();
+        let path_bytes = u16::try_from(path_buf.len() * 2).unwrap();
+        let data_len = 8u16 + path_bytes;
+        let mut buf = Vec::with_capacity(8 + path_buf.len() * 2);
+        buf.extend_from_slice(&0xA000_0003u32.to_le_bytes());
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&sub_len.to_le_bytes());
+        buf.extend_from_slice(&print_offset.to_le_bytes());
+        buf.extend_from_slice(&print_len.to_le_bytes());
+        for unit in &path_buf {
+            buf.extend_from_slice(&unit.to_le_bytes());
+        }
+
+        let mut link_w: Vec<u16> = link.as_os_str().encode_wide().collect();
+        link_w.push(0);
+        let handle = unsafe {
+            CreateFileW(
+                link_w.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                589988,
+                buf.as_ptr().cast(),
+                u32::try_from(buf.len()).unwrap(),
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     }
 
     #[cfg(windows)]

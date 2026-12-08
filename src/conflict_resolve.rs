@@ -1262,6 +1262,19 @@ mod tests {
             .unwrap();
     }
 
+    /// Creation time and modified time in one `SetFileTime`.
+    #[cfg(windows)]
+    fn stamp_birth(path: &Path, born_secs: u64, modified: SystemTime) {
+        use std::os::windows::fs::FileTimesExt;
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(
+            fs::FileTimes::new()
+                .set_created(UNIX_EPOCH + Duration::from_secs(born_secs))
+                .set_modified(modified),
+        )
+        .unwrap();
+    }
+
     fn at_secs(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
     }
@@ -1319,28 +1332,48 @@ mod tests {
         }
         let older = tmp.path().join("older.txt");
         let newer = tmp.path().join("newer.txt");
+        // Each name is created once. Deleting it and creating the same name
+        // again makes NTFS return the old creation time from its tunnel cache.
         fs::write(&older, b"born-first").unwrap();
-        let born = fs::metadata(&older)
-            .unwrap()
-            .created()
-            .expect("this volume keeps a creation time");
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            fs::write(&newer, b"born-later").unwrap();
-            let later = fs::metadata(&newer).unwrap().created().unwrap();
-            if whole_seconds(later) > whole_seconds(born) {
-                break;
-            }
-            fs::remove_file(&newer).unwrap();
-            assert!(
-                std::time::Instant::now() < deadline,
-                "creation times stayed in the same second"
-            );
-            std::thread::sleep(Duration::from_millis(50));
+        fs::write(&newer, b"born-later").unwrap();
+        #[cfg(windows)]
+        {
+            stamp_birth(&older, 1_600_000_000, at_secs(1_900_000_000));
+            stamp_birth(&newer, 1_700_000_000, at_secs(1_600_000_000));
         }
-        // Modified time says the opposite of the birth order.
-        set_mtime(&older, at_secs(1_900_000_000));
-        set_mtime(&newer, at_secs(1_600_000_000));
+        #[cfg(not(windows))]
+        {
+            let born = fs::metadata(&older)
+                .unwrap()
+                .created()
+                .expect("this volume keeps a creation time");
+            let later = fs::metadata(&newer).unwrap().created().unwrap();
+            if whole_seconds(later) <= whole_seconds(born) {
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                let mut n = 0u32;
+                loop {
+                    let scratch = tmp.path().join(format!(".born-{n}"));
+                    fs::write(&scratch, b"born-later").unwrap();
+                    let created = fs::metadata(&scratch).unwrap().created().unwrap();
+                    if whole_seconds(created) > whole_seconds(born) {
+                        fs::rename(&scratch, &newer).unwrap();
+                        break;
+                    }
+                    n += 1;
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "creation times stayed in the same second"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            set_mtime(&older, at_secs(1_900_000_000));
+            set_mtime(&newer, at_secs(1_600_000_000));
+        }
+        assert!(
+            whole_seconds(fs::metadata(&newer).unwrap().created().unwrap())
+                > whole_seconds(fs::metadata(&older).unwrap().created().unwrap())
+        );
         assert_eq!(
             decide(&older, &newer, false).unwrap(),
             AutoOutcome::Winner {
