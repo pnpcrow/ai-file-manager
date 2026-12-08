@@ -3242,12 +3242,12 @@ mod rename_tests {
         let parked = src_dir.join("note.old");
         fs::rename(&note, &parked).unwrap();
         fs::rename(&other, &note).unwrap();
-        // A wrong index is refused even when this volume reuses an index.
-        assert!(
-            reopen_for_rename(&src, OsStr::new("note.txt"), false, id.wrapping_add(1)).is_err()
-        );
-        assert_eq!(fs::read(&note).unwrap(), b"second");
         let now = listed_file_id(&src, &src_dir, OsStr::new("note.txt"));
+        // A listed index is never 0. Do not use `id + 1`: the replacement
+        // file can be the next index, and that would be a real match.
+        let bogus = [0u64, 1].into_iter().find(|n| *n != now).unwrap();
+        assert!(reopen_for_rename(&src, OsStr::new("note.txt"), false, bogus).is_err());
+        assert_eq!(fs::read(&note).unwrap(), b"second");
         if now == id {
             eprintln!(
                 "skipped: this environment reused the file index after the name was replaced"
