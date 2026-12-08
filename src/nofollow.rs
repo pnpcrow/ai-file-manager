@@ -54,6 +54,85 @@ pub fn reparse_tag_is_name_surrogate(tag: u32) -> bool {
     tag & 0x2000_0000 != 0
 }
 
+/// `FILE_GENERIC_READ` from `winnt.h`: `READ_CONTROL | FILE_READ_DATA |
+/// FILE_READ_ATTRIBUTES | FILE_READ_EA | SYNCHRONIZE`. This is the mask
+/// `CreateFileW` passes to `NtCreateFile` after it maps `GENERIC_READ`.
+///
+/// `GENERIC_READ` itself is `0x80000000`. It does not contain `SYNCHRONIZE`
+/// (`0x00100000`) until that map runs. `NtCreateFile` with
+/// `FILE_SYNCHRONOUS_IO_NONALERT` requires `SYNCHRONIZE` in `DesiredAccess`
+/// ([NtCreateFile](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile)).
+/// Passing the unmapped generic bit makes Windows return
+/// `STATUS_INVALID_PARAMETER` (`0xC000000D`) for a file, a directory, and a
+/// junction alike. Wine maps the generic bit inside its own `NtCreateFile`,
+/// so the same call succeeds there.
+pub const NT_FILE_READ_ACCESS: u32 = 0x0012_0089;
+/// `FILE_GENERIC_WRITE`: `READ_CONTROL | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES |
+/// FILE_WRITE_EA | FILE_APPEND_DATA | SYNCHRONIZE`.
+pub const NT_FILE_WRITE_ACCESS: u32 = 0x0012_0116;
+
+/// Access mask for a direct `NtCreateFile`. `create` selects the write mask.
+pub fn nt_desired_access(create: bool) -> u32 {
+    if create {
+        NT_FILE_WRITE_ACCESS
+    } else {
+        NT_FILE_READ_ACCESS
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static NT_TRACE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The last Windows open this thread attempted. `na` off Windows.
+///
+/// A child open records `stage=child` plus the `NtCreateFile` arguments and
+/// the NTSTATUS. The drive root records `stage=root` from `CreateFileW`.
+pub fn last_nt_trace() -> String {
+    #[cfg(windows)]
+    {
+        NT_TRACE.with(|trace| {
+            let text = trace.borrow().clone();
+            if text.is_empty() {
+                "none".into()
+            } else {
+                text
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        "na".into()
+    }
+}
+
+#[cfg(windows)]
+fn clear_nt_trace() {
+    NT_TRACE.with(|trace| trace.borrow_mut().clear());
+}
+
+#[cfg(windows)]
+fn note_nt_call(
+    stage: &str,
+    name: &std::ffi::OsStr,
+    access: u32,
+    options: u32,
+    disposition: u32,
+    attributes: u32,
+    status: i32,
+) {
+    let name = name
+        .to_string_lossy()
+        .replace(|ch: char| ch.is_whitespace(), "_");
+    let name = if name.is_empty() { "-".into() } else { name };
+    let line = format!(
+        "stage={stage},name={name},access=0x{access:08X},options=0x{options:08X},disp={disposition},attr=0x{attributes:02X},status=0x{:08X}",
+        status as u32
+    );
+    NT_TRACE.with(|trace| *trace.borrow_mut() = line);
+}
+
 /// True when any existing component of `path` is a link, or when the walk
 /// cannot be sure (permission denied on an ancestor). A missing final name
 /// is not a link.
@@ -90,6 +169,8 @@ pub struct OpenFacts {
     /// probe had none. On Windows a failed `NtCreateFile` stores the NTSTATUS.
     pub raw_os_error: Option<i32>,
     pub message: String,
+    /// Arguments of the last Windows open on this thread. See [`last_nt_trace`].
+    pub nt: String,
 }
 
 /// Probe `path` and open it for reading, without following a link.
@@ -121,6 +202,7 @@ pub fn open_facts(path: &Path) -> OpenFacts {
         open: open_name,
         raw_os_error,
         message,
+        nt: last_nt_trace(),
     }
 }
 
@@ -558,6 +640,7 @@ fn windows_walk(path: &Path, create: bool) -> Result<File, OpenError> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::CloseHandle;
 
+    clear_nt_trace();
     let path = lexical(path);
     let (root, names) = windows_root(&path);
     let mut current = open_root(&root)?;
@@ -625,7 +708,10 @@ fn open_root(path: &Path) -> Result<windows_sys::Win32::Foundation::HANDLE, Open
         )
     };
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        return Err(OpenError::Io(io::Error::last_os_error()));
+        let err = io::Error::last_os_error();
+        let status = err.raw_os_error().unwrap_or(i32::MIN);
+        note_nt_call("root", path.as_os_str(), GENERIC_READ, 0, 0, 0, status);
+        return Err(OpenError::Io(err));
     }
     keep_or_refuse(handle, path)
 }
@@ -738,10 +824,10 @@ fn nt_create(
 ) -> Result<windows_sys::Win32::Foundation::HANDLE, OpenError> {
     use std::mem::ManuallyDrop;
     use std::os::windows::io::{FromRawHandle, IntoRawHandle};
-    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
     // The parent handle stays open. `File` would close it on drop.
     let parent_file = ManuallyDrop::new(unsafe { File::from_raw_handle(parent as _) });
-    let access = if create { GENERIC_WRITE } else { GENERIC_READ };
+    // `FILE_GENERIC_*`, not `GENERIC_*`. See [`nt_desired_access`].
+    let access = nt_desired_access(create);
     // NT `FILE_CREATE` is 2. Win32 `CREATE_NEW` is 1 and is not passed to
     // `CreateFileW` on the absolute path.
     let disposition = if create { FILE_CREATE } else { FILE_OPEN };
@@ -749,15 +835,29 @@ fn nt_create(
     if reparse {
         options |= FILE_OPEN_REPARSE_POINT_NT;
     }
-    let file = crate::pinned_write::nt_open_relative(
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    let opened = crate::pinned_write::nt_open_relative(
         &parent_file,
         name,
         access,
         disposition,
-        0x80,
+        FILE_ATTRIBUTE_NORMAL,
         options,
-    )
-    .map_err(nt_io)?;
+    );
+    let status = match &opened {
+        Ok(_) => 0,
+        Err(err) => err.raw_os_error().unwrap_or(i32::MIN),
+    };
+    note_nt_call(
+        "child",
+        name,
+        access,
+        options,
+        disposition,
+        FILE_ATTRIBUTE_NORMAL,
+        status,
+    );
+    let file = opened.map_err(nt_io)?;
     Ok(file.into_raw_handle() as _)
 }
 
@@ -791,6 +891,25 @@ mod tests {
     fn lexical_keeps_parent_dir_so_a_link_is_not_folded_away() {
         let path = lexical(Path::new("/tmp/a/../b/./c"));
         assert_eq!(path, PathBuf::from("/tmp/a/../b/c"));
+    }
+
+    #[test]
+    fn nt_create_file_access_includes_synchronize_and_not_the_generic_bit() {
+        // `GENERIC_READ` is 0x80000000. `SYNCHRONIZE` is 0x00100000.
+        assert_eq!(nt_desired_access(false), 0x0012_0089);
+        assert_eq!(nt_desired_access(true), 0x0012_0116);
+        assert_eq!(nt_desired_access(false) & 0x0010_0000, 0x0010_0000);
+        assert_eq!(nt_desired_access(true) & 0x0010_0000, 0x0010_0000);
+        assert_eq!(nt_desired_access(false) & 0x8000_0000, 0);
+        assert_eq!(nt_desired_access(true) & 0x4000_0000, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_nt_access_mask_matches_file_generic_read_and_write() {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+        assert_eq!(NT_FILE_READ_ACCESS, FILE_GENERIC_READ);
+        assert_eq!(NT_FILE_WRITE_ACCESS, FILE_GENERIC_WRITE);
     }
 
     #[test]

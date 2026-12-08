@@ -631,23 +631,20 @@ pub const THUMB_SIDE: u32 = 640;
 
 /// Decodes `path` into a picture no larger than [`THUMB_SIDE`] on its longest side.
 pub fn decode_thumbnail(path: &Path) -> Result<egui::ColorImage, String> {
-    if crate::nofollow::contains_link(path) {
-        if crate::diag::enabled() {
-            let shown = path.display().to_string();
-            crate::diag::record(move || {
-                format!(
-                    "thumb path={} contains_link=yes body=none nonempty=아니오",
-                    crate::diag::one_line(&shown)
-                )
-            });
-        }
-        return Err(format!("refused a link: {}", path.display()));
-    }
-    let len = crate::nofollow::file_len(path).map_err(|err| err.to_string())?;
+    // Preview follows a link. The write path still uses `contains_link`.
+    let len = match crate::nofollow::file_len(path) {
+        Ok(len) => len,
+        Err(_) => std::fs::metadata(path)
+            .map_err(|err| err.to_string())?
+            .len(),
+    };
     if len > THUMB_MAX_BYTES {
         return Err(format!("{len} bytes"));
     }
-    let bytes = crate::nofollow::read(path).map_err(|err| err.to_string())?;
+    let bytes = match crate::nofollow::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => std::fs::read(path).map_err(|err| err.to_string())?,
+    };
     let image = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
     // `thumbnail` also enlarges small pictures; those stay as they are.
     let small = if image.width().max(image.height()) > THUMB_SIDE {
@@ -1157,7 +1154,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_symlinked_picture_is_not_decoded() {
+    fn a_symlinked_picture_is_decoded() {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().join("real.png");
         image::RgbaImage::from_pixel(4, 4, image::Rgba([9, 9, 9, 255]))
@@ -1165,8 +1162,8 @@ mod tests {
             .unwrap();
         let link = tmp.path().join("link.png");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let err = decode_thumbnail(&link).unwrap_err();
-        assert!(err.contains("link"), "{err}");
+        let image = decode_thumbnail(&link).expect("a picture link was not previewed");
+        assert_eq!(image.size, [4, 4]);
     }
 
     #[test]

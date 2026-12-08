@@ -427,10 +427,13 @@ fn test_quick_look_preview_modes_and_selection_sync() {
         PreviewContent::PdfDocument { .. }
     ));
 
-    // Simulate navigating to Media (MP4) file -> preview automatically updates to Media player
+    // A clip with no frames is hex, not an empty player. Frames replace it later.
     let media_entry = entries.iter().find(|e| e.name == "clip.mp4").unwrap();
     preview.sync_with_selection(&ctx, Some(media_entry));
-    assert!(matches!(preview.content, PreviewContent::Media { .. }));
+    match &preview.content {
+        PreviewContent::BinaryHex { hex_dump, .. } => assert!(!hex_dump.is_empty()),
+        other => panic!("an undecoded clip was not hex: {other:?}"),
+    }
 }
 
 #[test]

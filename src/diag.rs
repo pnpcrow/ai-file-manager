@@ -147,18 +147,21 @@ pub fn report_line(path: &Path) -> String {
     };
     let decoded = decoded_flag(&preview, entry.category);
     let rule_gap = rule_gap(body, entry.category, &facts, decoded, &preview);
-    let (dir_folders, dir_files, dir_bytes) = match &preview.content {
+    let (dir_folders, dir_files, dir_bytes, dir_modified) = match &preview.content {
         PreviewContent::Directory {
             folder_count,
             file_count,
             total_size,
+            modified,
             ..
-        } => (*folder_count, *file_count, *total_size),
-        _ => (0, 0, 0),
+        } => (*folder_count, *file_count, *total_size, one_line(modified)),
+        _ => (0, 0, 0, "-".into()),
     };
+    let std_audio = std_audio_probe(path, entry.category);
+    let write_refuse = yes_no(facts.contains_link);
     let content_name = content_name(&preview.content);
     format!(
-        "path=\"{}\" kind={} category={:?} calls=QuickLookPreview::load_entry body={body} nonempty={nonempty} content={content_name} decoded={decoded} rule_gap={rule_gap} banner={} probe={} probe_len={} contains_link={} name_surrogate={} nofollow_open={} nofollow_raw={} std_open={std_open} std_raw={} open_message={} attrs={} dir_folders={dir_folders} dir_files={dir_files} dir_bytes={dir_bytes} entry_modified={} video_frames={} refused_still={}",
+        "path=\"{}\" kind={} category={:?} calls=QuickLookPreview::load_entry body={body} nonempty={nonempty} content={content_name} decoded={decoded} rule_gap={rule_gap} banner={} probe={} probe_len={} contains_link={} name_surrogate={} nofollow_open={} nofollow_raw={} std_open={std_open} std_raw={} open_message={} nt={} std_audio={} write_refuse={} attrs={} dir_folders={dir_folders} dir_files={dir_files} dir_bytes={dir_bytes} dir_modified={} entry_modified={} video_frames={} refused_still={}",
         escape_path(path),
         if entry.is_dir { "dir" } else { "file" },
         entry.category,
@@ -171,10 +174,59 @@ pub fn report_line(path: &Path) -> String {
         raw_token(facts.raw_os_error),
         raw_token(std_raw),
         one_line(&facts.message),
+        one_line(&facts.nt),
+        one_line(&std_audio),
+        write_refuse,
         windows_attrs(path),
+        one_line(&dir_modified),
         one_line(&entry.modified_str),
         preview.frames.len(),
         yes_no(preview.refused_still),
+    )
+}
+
+/// Decode the bytes `std::fs::read` returns. This does not use nofollow, so a
+/// `0xC000000D` walk failure and a decoder failure stay on different fields.
+fn std_audio_probe(path: &Path, category: FileCategory) -> String {
+    if category != FileCategory::Audio {
+        return "na".into();
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => return format!("std_read=err:{}", one_line(&err.to_string())),
+    };
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "wav" {
+        return if crate::wav_play::decode_wav(&bytes).is_some() {
+            "std_read=ok decode=yes err=-".into()
+        } else {
+            "std_read=ok decode=no err=wav".into()
+        };
+    }
+    match crate::audio_decode::decode(&bytes, &ext) {
+        Ok(_) => "std_read=ok decode=yes err=-".into(),
+        Err(err) => format!("std_read=ok decode=no err={}", one_line(&err)),
+    }
+}
+
+/// Read-only check of the write path. Calls [`crate::nofollow::open_facts`],
+/// which probes and opens without creating, truncating, or deleting.
+/// `would_refuse=yes` is `contains_link`: a name surrogate, or an open error.
+pub fn report_write_guard(path: &Path) -> String {
+    let facts = crate::nofollow::open_facts(path);
+    format!(
+        "write_guard path=\"{}\" contains_link={} name_surrogate={} nofollow_open={} nofollow_raw={} would_refuse={} nt={}",
+        escape_path(path),
+        yes_no(facts.contains_link),
+        yes_no(facts.name_surrogate),
+        facts.open,
+        raw_token(facts.raw_os_error),
+        yes_no(facts.contains_link),
+        one_line(&facts.nt),
     )
 }
 
@@ -206,6 +258,10 @@ fn rule_gap(
     preview: &QuickLookPreview,
 ) -> &'static str {
     if preview.refused_still {
+        // The still is not drawn. The body is the file's hex, with the banner.
+        if body == "hex" {
+            return "hex_fallback";
+        }
         return "animated_webp_refused";
     }
     if body == "none" && facts.name_surrogate {
@@ -229,6 +285,11 @@ fn rule_gap(
         return "undecoded_media_not_hex";
     }
     if body == "folder" {
+        if let PreviewContent::Directory { modified, .. } = &preview.content {
+            if !modified.is_empty() && modified != "-" {
+                return "ok";
+            }
+        }
         return "folder_dates_not_in_body";
     }
     if body == "hex"
@@ -441,8 +502,9 @@ mod tests {
         assert!(folder.contains("body=folder"), "{folder}");
         assert!(folder.contains("nonempty=예"), "{folder}");
         assert!(folder.contains("dir_folders=0"), "{folder}");
+        assert!(folder.contains("rule_gap=ok"), "{folder}");
         assert!(
-            folder.contains("rule_gap=folder_dates_not_in_body"),
+            folder.contains("dir_modified=") && !folder.contains("dir_modified=-"),
             "{folder}"
         );
     }

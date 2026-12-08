@@ -9,7 +9,7 @@ use crate::vision::{self, Blocked, Limits, Route, Task};
 use eframe::egui;
 use image::GenericImageView;
 use std::fs;
-use std::io::Read;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -42,6 +42,8 @@ pub enum PreviewContent {
         folder_count: usize,
         file_count: usize,
         total_size: u64,
+        /// The folder's own modified time, the same text the file list uses.
+        modified: String,
         category_counts: Vec<(FileCategory, usize)>,
         sample_items: Vec<String>,
     },
@@ -401,10 +403,13 @@ impl QuickLookPreview {
                 self.content = load_pdf_preview(&entry.path, self.lang);
             }
             FileCategory::Video | FileCategory::Audio => {
-                let (content, wav) =
+                let (content, wav, notice) =
                     load_media_preview(&entry.path, entry.category, entry.size, self.lang);
                 self.content = content;
                 self.wav = wav;
+                if let Some(notice) = notice {
+                    self.status_banner = Some(notice);
+                }
                 if entry.category == FileCategory::Video {
                     self.spawn_video(ctx, entry.path.clone());
                     self.note_ffmpeg();
@@ -472,7 +477,7 @@ impl QuickLookPreview {
             Ok(crate::picture_frames::Picture::AnimatedWebp) => {
                 self.refused_still = true;
                 self.status_banner = Some(I18n::new(self.lang).preview_animated_webp().to_string());
-                self.content = PreviewContent::None;
+                self.content = hex_content(&bytes);
             }
             Ok(crate::picture_frames::Picture::Animation(frames)) => {
                 self.show_animation(ctx, path, frames);
@@ -594,8 +599,8 @@ impl QuickLookPreview {
         };
         match rx.try_recv() {
             Ok(Ok(frames)) if frames.len() >= 2 => {
-                let path = self.current_path.clone();
-                self.frames = frames
+                let path = self.current_path.clone().unwrap_or_default();
+                let frames: Vec<_> = frames
                     .into_iter()
                     .map(|frame| crate::picture_frames::Frame {
                         width: frame.width,
@@ -604,15 +609,18 @@ impl QuickLookPreview {
                         delay_ms: 100,
                     })
                     .collect();
-                self.media_playing = true;
+                self.show_animation(ctx, &path, frames);
                 self.video_rx = None;
-                if let (Some(path), Some(frame)) = (path, self.frames.first().cloned()) {
-                    self.upload_rgba(ctx, &path, frame.width, frame.height, &frame.rgba, 0);
-                }
             }
-            Ok(Ok(_)) => self.video_rx = None,
+            Ok(Ok(_)) => {
+                self.video_rx = None;
+            }
             Ok(Err(err)) => {
                 self.status_banner = Some(self.ffmpeg_error_text(&err));
+                if !matches!(self.content, PreviewContent::BinaryHex { .. }) {
+                    let path = self.current_path.clone().unwrap_or_default();
+                    self.content = load_hex_preview(&path);
+                }
                 self.video_rx = None;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
@@ -938,7 +946,19 @@ impl QuickLookPreview {
     }
 
     fn load_archive_preview(&mut self, path: &Path) {
-        match crate::archive_list::list_path(path) {
+        let bytes = match preview_bytes(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.status_banner = Some(unopenable_notice(self.lang, &err));
+                self.content = hex_reason(&err.to_string());
+                return;
+            }
+        };
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        match crate::archive_list::list_named(name, &bytes) {
             Ok(listed) => {
                 let total_uncompressed = listed.iter().map(|item| item.size).sum();
                 let entries = listed
@@ -958,7 +978,7 @@ impl QuickLookPreview {
             }
             Err(err) => {
                 self.status_banner = Some(archive_notice(self.lang, path, &err));
-                self.content = PreviewContent::None;
+                self.content = hex_content(&bytes);
             }
         }
     }
@@ -1184,17 +1204,20 @@ impl QuickLookPreview {
                 folder_count,
                 file_count,
                 total_size,
+                modified,
                 category_counts: _,
                 sample_items,
             } => {
                 ui.horizontal(|ui| {
                     ui.small(format!(
-                        "📁 {} {}   📄 {} {}   💾 {}",
+                        "📁 {} {}   📄 {} {}   💾 {}   {}: {}",
                         i18n.preview_folders(),
                         folder_count,
                         i18n.preview_files(),
                         file_count,
-                        format_bytes(*total_size)
+                        format_bytes(*total_size),
+                        i18n.preview_modified(),
+                        modified
                     ));
                 });
                 ui.add_space(4.0);
@@ -1601,22 +1624,26 @@ fn load_directory_preview(dir: &Path) -> PreviewContent {
         }
     }
 
+    let modified = FileEntry::from_path(dir.to_path_buf())
+        .map(|entry| entry.modified_str)
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "-".into());
     PreviewContent::Directory {
         folder_count,
         file_count,
         total_size,
+        modified,
         category_counts: cat_map.into_iter().collect(),
         sample_items,
     }
 }
 
 fn load_text_or_doc_preview(path: &Path) -> PreviewContent {
-    let Ok(mut file) = fs::File::open(path) else {
-        return PreviewContent::None;
+    let mut buf = match preview_bytes(path) {
+        Ok(bytes) => bytes,
+        Err(err) => return hex_reason(&err.to_string()),
     };
-    let mut buf = vec![0u8; 262_144]; // Read up to 256 KB
-    let n = file.read(&mut buf).unwrap_or(0);
-    buf.truncate(n);
+    buf.truncate(262_144);
 
     let text = String::from_utf8(buf.clone())
         .unwrap_or_else(|_| String::from_utf8_lossy(&buf).to_string());
@@ -1748,101 +1775,117 @@ fn load_media_preview(
     cat: FileCategory,
     file_size: u64,
     lang: Language,
-) -> (PreviewContent, Option<crate::wav_play::Transport>) {
+) -> (
+    PreviewContent,
+    Option<crate::wav_play::Transport>,
+    Option<String>,
+) {
     let text = I18n::new(lang);
-    let media_kind = if cat == FileCategory::Video {
-        text.preview_media_video().to_string()
+    let within_cap = file_size <= 32 * 1024 * 1024;
+    let bytes = if within_cap {
+        match preview_bytes(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return (
+                    hex_reason(&err.to_string()),
+                    None,
+                    Some(unopenable_notice(lang, &err)),
+                );
+            }
+        }
     } else {
-        text.preview_media_audio().to_string()
+        match preview_head(path, 65_536) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return (
+                    hex_reason(&err.to_string()),
+                    None,
+                    Some(unopenable_notice(lang, &err)),
+                );
+            }
+        }
     };
+    // A video stays hex until frames arrive. An undecoded sound is hex too.
+    if cat == FileCategory::Video {
+        return (hex_content(&bytes), None, None);
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
-        .to_uppercase();
-
-    let mut head = Vec::new();
-    let wav_within_cap = ext.eq_ignore_ascii_case("WAV") && file_size <= 32 * 1024 * 1024;
-    if wav_within_cap {
-        if let Ok(bytes) = crate::nofollow::read(path) {
-            head = bytes;
-        }
-    } else if let Ok(file) = crate::nofollow::open_read(path) {
-        let _ = file.take(65536).read_to_end(&mut head);
-    }
-
-    let mut sample_rate_hz = 0u32;
-    let mut channels = 0u16;
-    let mut bitrate_kbps = 0u32;
-    let mut container_info = fill_in(text.preview_media_stream(), &[&ext]);
-    let mut transport = None;
-    let mut waveform_bars = vec![0.0; 64];
-    // A bitrate guess is not a duration. Only a decoded WAV knows how long it is.
-    let mut estimated_duration_secs = 0.0f32;
-    if (ext.eq_ignore_ascii_case("MP3") || ext.eq_ignore_ascii_case("FLAC"))
-        && file_size <= 32 * 1024 * 1024
-    {
-        if let Ok(bytes) = crate::nofollow::read(path) {
-            if let Ok(clip) = crate::audio_decode::decode(&bytes, &ext.to_ascii_lowercase()) {
-                let pcm = crate::wav_play::Pcm {
-                    rate: clip.rate,
-                    channels: clip.channels,
-                    samples: clip.samples,
-                };
-                sample_rate_hz = pcm.rate;
-                channels = pcm.channels;
-                estimated_duration_secs = pcm.duration().as_secs_f32();
-                container_info = if ext.eq_ignore_ascii_case("FLAC") {
-                    text.preview_media_flac().to_string()
-                } else {
-                    text.preview_media_mpeg().to_string()
-                };
-                waveform_bars = sample_bars(&pcm.samples);
-                transport = Some(crate::wav_play::Transport::new(pcm));
-            }
-        }
-    }
-    if wav_within_cap {
-        if let Some(pcm) = crate::wav_play::decode_wav(&head) {
-            sample_rate_hz = pcm.rate;
-            channels = pcm.channels;
-            estimated_duration_secs = pcm.duration().as_secs_f32();
-            let byte_rate = pcm.rate.saturating_mul(u32::from(pcm.channels.max(1))) * 2;
-            if byte_rate > 0 {
-                bitrate_kbps = byte_rate * 8 / 1000;
-            }
-            container_info = text.preview_media_wave().to_string();
-            waveform_bars = sample_bars(&pcm.samples);
-            transport = Some(crate::wav_play::Transport::new(pcm));
-        }
-    } else if ext.eq_ignore_ascii_case("WAV")
-        && head.len() >= 12
-        && &head[..4] == b"RIFF"
-        && &head[8..12] == b"WAVE"
-    {
-        container_info = text.preview_media_wave().to_string();
-    } else if head.len() >= 12 && &head[4..8] == b"ftyp" {
-        let brand = String::from_utf8_lossy(&head[8..12]).trim().to_string();
-        container_info = fill_in(text.preview_media_mp4(), &[&brand]);
-    } else if head.len() >= 3 && &head[0..3] == b"ID3" {
-        container_info = fill_in(
-            text.preview_media_id3(),
-            &[&head.get(3).copied().unwrap_or(3)],
+        .to_ascii_lowercase();
+    if !within_cap {
+        return (
+            hex_content(&bytes),
+            None,
+            Some(text.preview_unavailable().to_string()),
         );
     }
-
-    (
-        PreviewContent::Media {
-            media_kind,
-            container_info,
-            estimated_duration_secs,
-            bitrate_kbps,
-            sample_rate_hz,
-            channels,
-            waveform_bars,
-        },
-        transport,
-    )
+    if ext == "wav" {
+        if let Some(pcm) = crate::wav_play::decode_wav(&bytes) {
+            let media_kind = text.preview_media_audio().to_string();
+            let sample_rate_hz = pcm.rate;
+            let channels = pcm.channels;
+            let estimated_duration_secs = pcm.duration().as_secs_f32();
+            let byte_rate = pcm.rate.saturating_mul(u32::from(pcm.channels.max(1))) * 2;
+            let bitrate_kbps = if byte_rate > 0 {
+                byte_rate * 8 / 1000
+            } else {
+                0
+            };
+            let waveform_bars = sample_bars(&pcm.samples);
+            let transport = crate::wav_play::Transport::new(pcm);
+            return (
+                PreviewContent::Media {
+                    media_kind,
+                    container_info: text.preview_media_wave().to_string(),
+                    estimated_duration_secs,
+                    bitrate_kbps,
+                    sample_rate_hz,
+                    channels,
+                    waveform_bars,
+                },
+                Some(transport),
+                None,
+            );
+        }
+        return (hex_content(&bytes), None, Some("wav".into()));
+    }
+    match crate::audio_decode::decode(&bytes, &ext) {
+        Ok(clip) => {
+            let pcm = crate::wav_play::Pcm {
+                rate: clip.rate,
+                channels: clip.channels,
+                samples: clip.samples,
+            };
+            let container_info = if ext == "flac" {
+                text.preview_media_flac().to_string()
+            } else if ext == "mp3" {
+                text.preview_media_mpeg().to_string()
+            } else {
+                fill_in(text.preview_media_stream(), &[&ext])
+            };
+            let waveform_bars = sample_bars(&pcm.samples);
+            let estimated_duration_secs = pcm.duration().as_secs_f32();
+            let sample_rate_hz = pcm.rate;
+            let channels = pcm.channels;
+            let transport = crate::wav_play::Transport::new(pcm);
+            (
+                PreviewContent::Media {
+                    media_kind: text.preview_media_audio().to_string(),
+                    container_info,
+                    estimated_duration_secs,
+                    bitrate_kbps: 0,
+                    sample_rate_hz,
+                    channels,
+                    waveform_bars,
+                },
+                Some(transport),
+                None,
+            )
+        }
+        Err(err) => (hex_content(&bytes), None, Some(err)),
+    }
 }
 
 fn sample_bars(samples: &[i16]) -> Vec<f32> {
@@ -1869,13 +1912,64 @@ fn sample_bars(samples: &[i16]) -> Vec<f32> {
 }
 
 fn load_hex_preview(path: &Path) -> PreviewContent {
-    let Ok(mut f) = fs::File::open(path) else {
-        return PreviewContent::None;
-    };
-    let mut buf = vec![0u8; 4096];
-    let n = f.read(&mut buf).unwrap_or(0);
-    buf.truncate(n);
+    match preview_bytes(path) {
+        Ok(bytes) => {
+            let head = if bytes.len() > 4096 {
+                &bytes[..4096]
+            } else {
+                &bytes
+            };
+            hex_content(head)
+        }
+        Err(err) => hex_reason(&err.to_string()),
+    }
+}
 
+/// Bytes for a read-only preview. A link is followed. A nofollow failure falls
+/// back to the ordinary open, which is the open that works when `NtCreateFile`
+/// rejects a parameter. Write paths do not call this.
+fn preview_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    match crate::nofollow::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => fs::read(path),
+    }
+}
+
+fn preview_head(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = match crate::nofollow::open_read(path) {
+        Ok(file) => file,
+        Err(_) => fs::File::open(path)?,
+    };
+    let mut buf = Vec::new();
+    file.take(limit as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn hex_content(buf: &[u8]) -> PreviewContent {
+    PreviewContent::BinaryHex {
+        hex_dump: hex_dump(buf),
+        head_bytes: buf.len(),
+    }
+}
+
+fn hex_reason(reason: &str) -> PreviewContent {
+    let text = if reason.is_empty() {
+        "unreadable"
+    } else {
+        reason
+    };
+    hex_content(text.as_bytes())
+}
+
+fn unopenable_notice(lang: Language, err: &io::Error) -> String {
+    fill_in(I18n::new(lang).preview_file_unopenable(), &[err])
+}
+
+fn hex_dump(buf: &[u8]) -> String {
+    if buf.is_empty() {
+        return "00000000\n".into();
+    }
     let mut out = String::new();
     for (row_idx, chunk) in buf.chunks(16).enumerate() {
         out.push_str(&format!("{:08X}  ", row_idx * 16));
@@ -1900,11 +1994,7 @@ fn load_hex_preview(path: &Path) -> PreviewContent {
         }
         out.push_str("│\n");
     }
-
-    PreviewContent::BinaryHex {
-        hex_dump: out,
-        head_bytes: n,
-    }
+    out
 }
 
 /// The preview body when there is nothing to draw. A refusal or a failure
@@ -1917,29 +2007,16 @@ pub(crate) fn preview_none_body(reason: Option<&str>, unavailable: &str) -> Stri
 }
 
 impl QuickLookPreview {
-    /// Bytes of `path` without following a symlink or a junction.
-    ///
-    /// A confirmed name surrogate and an open error both leave the body as the
-    /// reason. An open error is not reported as a link.
+    /// Bytes of `path` for a read-only preview. A link is followed. An open
+    /// failure leaves a hex body and the unopenable notice, not an empty one.
     fn read_for_preview(&mut self, path: &Path) -> Option<Vec<u8>> {
-        match crate::nofollow::read(path) {
+        match preview_bytes(path) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
-                self.status_banner = Some(open_failure_notice(self.lang, path, &err));
-                self.content = PreviewContent::None;
+                self.status_banner = Some(unopenable_notice(self.lang, &err));
+                self.content = hex_reason(&err.to_string());
                 None
             }
-        }
-    }
-}
-
-fn open_failure_notice(lang: Language, path: &Path, err: &crate::nofollow::OpenError) -> String {
-    match err {
-        crate::nofollow::OpenError::Link(_) => {
-            fill_in(I18n::new(lang).preview_refused_link(), &[&path.display()])
-        }
-        crate::nofollow::OpenError::Io(err) => {
-            fill_in(I18n::new(lang).preview_file_unopenable(), &[err])
         }
     }
 }
@@ -2131,7 +2208,11 @@ mod tests {
         assert!(preview.refused_still);
         assert!(preview.image_texture.is_none());
         assert!(preview.frames.is_empty());
-        assert!(matches!(preview.content, PreviewContent::None));
+        assert!(
+            matches!(preview.content, PreviewContent::BinaryHex { .. }),
+            "an undecoded webp was not hex: {:?}",
+            preview.content
+        );
     }
 
     #[test]
@@ -2180,8 +2261,9 @@ mod tests {
         std::fs::write(&seven, b"7z not really").unwrap();
         preview.load_entry(&ctx, &entry(&seven), true);
         assert!(
-            matches!(preview.content, PreviewContent::None),
-            "7z was listed or dumped as hex"
+            matches!(preview.content, PreviewContent::BinaryHex { .. }),
+            "a broken 7z was not shown as hex: {:?}",
+            preview.content
         );
         let banner = preview.status_banner.as_deref().unwrap_or("");
         assert!(!banner.is_empty(), "a broken 7z should explain itself");
@@ -2234,15 +2316,13 @@ mod tests {
         let caller = std::thread::current().id();
         let before = crate::video_play::last_decode_thread();
         preview.load_entry(&ctx, &entry(&movie), true);
-        match &preview.content {
-            PreviewContent::Media {
-                estimated_duration_secs,
-                ..
-            } => assert_eq!(*estimated_duration_secs, 0.0),
-            other => panic!("video was not media: {other:?}"),
-        }
+        assert!(
+            matches!(preview.content, PreviewContent::BinaryHex { .. }),
+            "an undecoded video was not hex: {:?}",
+            preview.content
+        );
         assert!(preview.wav.is_none());
-        let (_content, wav) = super::load_media_preview(
+        let (_content, wav, _notice) = super::load_media_preview(
             &wav_path,
             super::FileCategory::Audio,
             32 * 1024 * 1024 + 1,
@@ -2262,7 +2342,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_symlinked_gif_is_not_opened() {
+    fn a_symlinked_gif_is_previewed() {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().join("real.gif");
         std::fs::write(
@@ -2279,12 +2359,16 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &entry(&link), true);
-        assert!(preview.frames.is_empty(), "the link was followed");
-        assert!(preview.image_texture.is_none());
-        assert!(preview
-            .status_banner
-            .as_ref()
-            .is_some_and(|text| text.contains("link")));
+        assert!(
+            preview.frames.len() >= 2,
+            "the preview did not follow the gif link"
+        );
+        assert!(preview.image_texture.is_some());
+        let banner = preview.status_banner.as_deref().unwrap_or("");
+        assert!(
+            !banner.contains("거부") && !banner.contains("link"),
+            "{banner}"
+        );
     }
 
     fn manual_entry(path: &Path, category: FileCategory) -> FileEntry {
@@ -2372,8 +2456,9 @@ mod tests {
             "the body did not say the file could not be opened: {photo_body}"
         );
         assert!(
-            matches!(preview.content, PreviewContent::None),
-            "the unreadable photo was decoded"
+            matches!(preview.content, PreviewContent::BinaryHex { .. }),
+            "the unreadable photo had no hex body: {:?}",
+            preview.content
         );
 
         preview.load_entry(&ctx, &manual_entry(&archive, FileCategory::Archive), true);
@@ -2383,14 +2468,14 @@ mod tests {
             "a zip with the same open failure was not handled like the photo"
         );
         assert!(
-            matches!(preview.content, PreviewContent::None),
-            "the unreadable zip was listed"
+            matches!(preview.content, PreviewContent::BinaryHex { .. }),
+            "the unreadable zip had no hex body"
         );
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_real_symlink_is_refused_and_a_broken_archive_is_not_called_unopenable() {
+    fn a_symlink_is_previewed_and_a_broken_archive_is_not_called_unopenable() {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().join("real.gif");
         std::fs::write(&real, b"GIF89a").unwrap();
@@ -2399,16 +2484,19 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &entry(&link), true);
-        let body = shown_body(&preview);
+        let banner = preview.status_banner.as_deref().unwrap_or("");
         assert!(
-            body.contains("거부"),
-            "a symlink was not refused in the body: {body}"
+            !banner.contains("거부") && !banner.contains("refused"),
+            "a symlink was refused: {banner}"
         );
         assert!(
-            !body.contains("열 수 없습니다"),
-            "a symlink was told as a file that would not open: {body}"
+            matches!(
+                preview.content,
+                PreviewContent::BinaryHex { .. } | PreviewContent::Image { .. }
+            ),
+            "a symlink had no body: {:?}",
+            preview.content
         );
-        assert!(preview.frames.is_empty(), "the symlink was followed");
 
         let seven = tmp.path().join("pack.7z");
         std::fs::write(&seven, b"7z not really").unwrap();
@@ -2429,14 +2517,16 @@ mod tests {
         let note_link = tmp.path().join("link.md");
         std::os::unix::fs::symlink(&note, &note_link).unwrap();
         preview.load_entry(&ctx, &entry(&note_link), true);
-        assert!(preview.markdown.is_none(), "the markdown link was followed");
         assert!(
-            !matches!(preview.content, PreviewContent::TextOrCode { .. }),
-            "the markdown link was shown"
+            preview.markdown.is_some(),
+            "the markdown link was not followed"
         );
-        let body = shown_body(&preview);
-        assert!(body.contains("거부"), "{body}");
-        assert!(!body.contains("Secret"), "the link target was read");
+        match &preview.content {
+            PreviewContent::TextOrCode { text, .. } => {
+                assert!(text.contains("Secret"), "{text}");
+            }
+            other => panic!("the markdown link was not shown: {other:?}"),
+        }
     }
 
     #[cfg(unix)]

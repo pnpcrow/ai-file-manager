@@ -2,7 +2,11 @@
 //!
 //! ```text
 //! preview_diag.exe C:\Users\pnpcr\afm-test\preview
+//! preview_diag.exe --write-guard C:\Users\pnpcr\afm-test\preview
 //! ```
+//!
+//! `--write-guard` prints the write path's nofollow judgment and does not
+//! preview. It does not create, change, or delete anything.
 //!
 //! Prints one line for the folder and one line for each child (files and
 //! folders, not recursive). Each line is the body
@@ -16,12 +20,27 @@
 use std::path::PathBuf;
 
 fn main() {
-    let Some(arg) = std::env::args_os().nth(1) else {
-        eprintln!("usage: preview_diag <folder-or-file>");
+    let mut args = std::env::args_os().skip(1);
+    let mut write_guard = false;
+    let mut target = None;
+    for arg in args.by_ref() {
+        if arg == "--write-guard" {
+            write_guard = true;
+            continue;
+        }
+        target = Some(PathBuf::from(arg));
+        break;
+    }
+    let Some(path) = target else {
+        eprintln!("usage: preview_diag [--write-guard] <folder-or-file>");
         std::process::exit(2);
     };
-    let path = PathBuf::from(arg);
-    println!("{}", ai_file_manager::diag::report_line(&path));
+    let line = if write_guard {
+        ai_file_manager::diag::report_write_guard(&path)
+    } else {
+        ai_file_manager::diag::report_line(&path)
+    };
+    println!("{line}");
     if !path.is_dir() {
         return;
     }
@@ -43,6 +62,11 @@ fn main() {
     }
     names.sort();
     for child in names {
-        println!("{}", ai_file_manager::diag::report_line(&child));
+        let line = if write_guard {
+            ai_file_manager::diag::report_write_guard(&child)
+        } else {
+            ai_file_manager::diag::report_line(&child)
+        };
+        println!("{line}");
     }
 }

@@ -97,16 +97,11 @@ pub fn decode_command(
     path: &Path,
     deadline: Duration,
 ) -> Result<Vec<VideoFrame>, String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|err| err.to_string())?;
-    let kind = meta.file_type();
-    if kind.is_symlink() {
-        return Err("refused a link".into());
-    }
-    if !kind.is_file() {
+    // The video itself may be a link. Preview is read-only and follows it.
+    // The decoder binary is still refused when it is a link (`accept_decoder_path`).
+    let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
+    if !meta.is_file() {
         return Err("the video is not a regular file".into());
-    }
-    if crate::nofollow::contains_link(path) {
-        return Err("refused a link".into());
     }
     let frame_bytes = frame_byte_len()?;
     let scale = format!(
