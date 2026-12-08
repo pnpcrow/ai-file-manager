@@ -905,9 +905,11 @@ pub(crate) fn nt_open_relative(
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-/// 16-byte file id from `FILE_ID_128`. All-zero is not an id: callers store
-/// that as `None` and refuse the open. A value passed into `reopen_for_rename`
-/// may still be zero so that function can refuse it itself.
+/// 16-byte file id from `FILE_ID_128`.
+///
+/// MS-FSCC 2.1.10 reserves an all-zero id and an all-ones (`0xFF`) id.
+/// [`FileId::nonzero`] stores both as `None`. A raw sentinel can still reach
+/// [`reopen_checked`], which refuses it before `NtCreateFile`.
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileId([u8; 16]);
@@ -915,10 +917,11 @@ struct FileId([u8; 16]);
 #[cfg(windows)]
 impl FileId {
     fn nonzero(bytes: [u8; 16]) -> Option<Self> {
-        if bytes == [0; 16] {
+        let id = Self(bytes);
+        if id.is_sentinel() {
             None
         } else {
-            Some(Self(bytes))
+            Some(id)
         }
     }
 
@@ -927,8 +930,9 @@ impl FileId {
         Self(bytes)
     }
 
-    fn is_zero(self) -> bool {
-        self.0 == [0; 16]
+    /// All-zero and all-ones are not identities. MS-FSCC 2.1.10.
+    fn is_sentinel(self) -> bool {
+        self.0 == [0; 16] || self.0 == [0xff; 16]
     }
 
     fn bytes(self) -> [u8; 16] {
@@ -936,8 +940,9 @@ impl FileId {
     }
 }
 
-/// `FileIdInfo` for an open handle. `Ok(None)` is an all-zero id, which is
-/// not an identity. A failed query is `Err` and the caller refuses.
+/// `FileIdInfo` for an open handle. `Ok(None)` is a sentinel id (all zero
+/// or all `0xFF`), which is not an identity. A failed query is `Err` and
+/// the caller refuses.
 #[cfg(windows)]
 fn file_id(file: &File) -> io::Result<Option<FileId>> {
     use std::os::windows::io::AsRawHandle;
@@ -1202,7 +1207,7 @@ fn read_one_scan(
 }
 
 /// Append every record in one buffer. The name must lie inside `buf`.
-/// An all-zero `FILE_ID_128` is stored as `None` and is not an identity.
+/// A sentinel `FILE_ID_128` (all zero or all `0xFF`) is stored as `None`.
 #[cfg(windows)]
 fn parse_id_extd(buf: &[u8], names: &mut Vec<(std::ffi::OsString, Listed)>) -> Result<usize, ()> {
     use std::os::windows::ffi::OsStringExt;
@@ -1268,7 +1273,7 @@ fn parse_id_extd(buf: &[u8], names: &mut Vec<(std::ffi::OsString, Listed)>) -> R
 
 /// `FileIdBothDirectoryInfo` only has a 64-bit id. It is stored in the low 8
 /// bytes of a `FILE_ID_128`, which is how NTFS and `FileIdInfo` report it.
-/// The high 8 bytes stay zero. An all-zero id is still `None`.
+/// The high 8 bytes stay zero. A sentinel id is still `None`.
 #[cfg(windows)]
 fn parse_id_both(buf: &[u8], names: &mut Vec<(std::ffi::OsString, Listed)>) -> Result<usize, ()> {
     use std::os::windows::ffi::OsStringExt;
@@ -1540,8 +1545,11 @@ fn open_id_access(hint: &File, id: FileId, access: u32) -> io::Result<File> {
     };
     // The 64-bit `FileId` arm drops the high half. ReFS can reuse that half
     // across two files, so the open uses the 128-bit extended id.
-    if id.is_zero() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero file id"));
+    if id.is_sentinel() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sentinel file id",
+        ));
     }
     let mut desc: FILE_ID_DESCRIPTOR = unsafe { std::mem::zeroed() };
     desc.dwSize = std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32;
@@ -1577,16 +1585,23 @@ fn copy_over(
     dest: &Path,
 ) -> Result<(), Fail> {
     let mut out = if let Some(id) = id {
-        // `set_len` and the attribute update are set-info. NTFS rejects
-        // set-info on an `OpenFileById` handle (`0xC000000D`), so this
-        // overwrite is a relative open checked against the listed id.
-        reopen_checked(
+        // Rename and disposition on an `OpenFileById` handle return
+        // `STATUS_INVALID_PARAMETER`. Length and attribute updates are
+        // set-info on this handle too, so the overwrite is the same
+        // relative open. A sentinel or a different id is `Unreadable`.
+        // The open itself failing (access denied, sharing violation)
+        // stays a copy error.
+        match reopen_checked(
             parent,
             name,
             false,
             id,
             crate::nofollow::NT_FILE_WRITE_ACCESS,
-        )?
+        ) {
+            Ok(file) => file,
+            Err(ReopenError::Fail(fail)) => return Err(fail),
+            Err(ReopenError::Io(err)) => return Err(copy_err(source, dest, err)),
+        }
     } else {
         reopen_listed(parent, parent_path, name, None, false)?
     };
@@ -1653,9 +1668,9 @@ fn rename_handle(
 ///
 /// The name is one component of that handle, not a full path, so a directory
 /// swapped in above the handle is not followed. `expect` is the 128-bit id
-/// from the listing. A different id, an all-zero id, or a failed id query
+/// from the listing. A different id, a sentinel id, or a failed id query
 /// refuses the call and the handle is dropped. `FILE_OPEN_BY_FILE_ID` is not
-/// used: setting information on that handle returns `STATUS_INVALID_PARAMETER`.
+/// used: rename and disposition on that handle return `STATUS_INVALID_PARAMETER`.
 #[cfg(windows)]
 fn reopen_for_rename(
     parent: &File,
@@ -1665,13 +1680,28 @@ fn reopen_for_rename(
 ) -> Result<File, Fail> {
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
     // `0x00110080`: DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE.
-    reopen_checked(
+    // Delete and rename stay `Unreadable` when the open itself fails.
+    // Overwrite maps that io error to `Fail::Copy`.
+    match reopen_checked(
         parent,
         name,
         directory,
         expect,
         DELETE | FILE_READ_ATTRIBUTES | 0x0010_0000,
-    )
+    ) {
+        Ok(file) => Ok(file),
+        Err(ReopenError::Fail(fail)) => Err(fail),
+        Err(ReopenError::Io(_)) => Err(Fail::Unreadable),
+    }
+}
+
+/// Why [`reopen_checked`] did not return a handle.
+#[cfg(windows)]
+enum ReopenError {
+    /// A sentinel id, a different id, a failed id query, or a link.
+    Fail(Fail),
+    /// `NtCreateFile` failed. The name was not opened.
+    Io(io::Error),
 }
 
 /// Open one component of `parent` and keep the handle only when its
@@ -1688,9 +1718,14 @@ fn reopen_checked(
     directory: bool,
     expect: FileId,
     access: u32,
-) -> Result<File, Fail> {
-    if expect.is_zero() {
-        return Err(Fail::Unreadable);
+) -> Result<File, ReopenError> {
+    // Sentinels are refused before `NtCreateFile`. The compare below would
+    // also reject them after a successful open. This return is what
+    // `a_zero_file_id_is_refused_before_the_name_is_opened` locks in:
+    // a parent that cannot be a relative-open root still yields
+    // `Unreadable`, not the io error that open would return.
+    if expect.is_sentinel() {
+        return Err(ReopenError::Fail(Fail::Unreadable));
     }
     let mut options = 0x0020_0000 | 0x20; // OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT
     if directory {
@@ -1698,17 +1733,16 @@ fn reopen_checked(
     } else {
         options |= 0x40; // FILE_NON_DIRECTORY_FILE
     }
-    let file =
-        nt_open_relative(parent, name, access, 1, 0, options).map_err(|_| Fail::Unreadable)?;
+    let file = nt_open_relative(parent, name, access, 1, 0, options).map_err(ReopenError::Io)?;
     let same = match file_id(&file) {
         Ok(Some(id)) => id == expect,
         Ok(None) | Err(_) => false,
     };
     if !same {
         drop(file);
-        return Err(Fail::Unreadable);
+        return Err(ReopenError::Fail(Fail::Unreadable));
     }
-    not_reparse(&file)?;
+    not_reparse(&file).map_err(ReopenError::Fail)?;
     Ok(file)
 }
 
@@ -1970,7 +2004,13 @@ impl PinSession {
         }
         #[cfg(windows)]
         {
-            self.write_from_windows(to, &mut input)
+            let mut source = self.folder.clone();
+            for step in from {
+                if let RelStep::Name(name) = step {
+                    source.push(name);
+                }
+            }
+            self.write_from_windows(to, &mut input, &source)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -2644,7 +2684,12 @@ impl PinSession {
         rename_opened(&file, &to_dir, &to_name, &to_path.join(&to_name), false)
     }
 
-    fn write_from_windows(&self, steps: &[RelStep], input: &mut File) -> Result<(), Fail> {
+    fn write_from_windows(
+        &self,
+        steps: &[RelStep],
+        input: &mut File,
+        source: &Path,
+    ) -> Result<(), Fail> {
         let (dir, dir_path, name) = self.open_parent(
             steps,
             windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE,
@@ -2654,15 +2699,23 @@ impl PinSession {
             Listed::Dir { .. } => Err(Fail::Unreadable),
             Listed::File { id: None } => Err(Fail::Unreadable),
             Listed::File { id: Some(id) } => {
-                // Truncating is `FileEndOfFileInfo`. That set-info is refused
-                // on an `OpenFileById` handle, so the file is reopened by name.
-                let mut out = reopen_checked(
+                // Rename and disposition on an `OpenFileById` handle return
+                // `STATUS_INVALID_PARAMETER`. The truncate is set-info on
+                // this handle too, so the file is reopened by name. A
+                // sentinel or a different id is `Unreadable`. The open
+                // itself failing stays a copy error.
+                let dest = dir_path.join(&name);
+                let mut out = match reopen_checked(
                     &dir,
                     &name,
                     false,
                     id,
                     crate::nofollow::NT_FILE_WRITE_ACCESS,
-                )?;
+                ) {
+                    Ok(file) => file,
+                    Err(ReopenError::Fail(fail)) => return Err(fail),
+                    Err(ReopenError::Io(err)) => return Err(copy_err(source, &dest, err)),
+                };
                 let buffered = if same_or_unknown_id(input, &out) {
                     let mut bytes = Vec::new();
                     std::io::Read::read_to_end(input, &mut bytes).map_err(|_| Fail::Unreadable)?;
@@ -3575,15 +3628,146 @@ mod rename_tests {
         let parked = src_dir.join("note.old");
         fs::rename(&note, &parked).unwrap();
         fs::rename(&other, &note).unwrap();
-        let now = listed_file_id(&src, &src_dir, OsStr::new("note.txt"));
-        if now == id {
-            eprintln!(
-                "skipped: this environment reused the file index after the name was replaced"
-            );
-            return;
+        assert_replaced_name_is_not_deleted(&src, &src_dir, id);
+    }
+
+    /// The parent handle is `OpenFileById`, then used as `NtCreateFile`'s root.
+    fn directory_opened_by_id(hint: &File, hint_path: &Path, name: &OsStr) -> File {
+        let id = match lookup(hint, hint_path, name).unwrap() {
+            Listed::Dir { id: Some(id) } => id,
+            Listed::Dir { id: None } | Listed::File { .. } | Listed::Link | Listed::Missing => {
+                panic!("not a directory with an id")
+            }
+        };
+        let file = open_id(hint, id, true).expect("OpenFileById of the parent directory");
+        not_reparse(&file).unwrap();
+        file
+    }
+
+    /// A high byte that is not the live id is always refused. When the
+    /// volume reused the file index, deleting with `previous` would remove
+    /// the replacement, so that call is made only when the id changed.
+    fn assert_replaced_name_is_not_deleted(parent: &File, dir: &Path, previous: FileId) {
+        let now = listed_file_id(parent, dir, OsStr::new("note.txt"));
+        let mut bogus_bytes = now.bytes();
+        bogus_bytes[15] ^= 0x01;
+        if FileId::raw(bogus_bytes) == previous {
+            bogus_bytes[14] ^= 0x01;
         }
-        assert!(delete_named(&src, &src_dir, OsStr::new("note.txt"), Some(id), false).is_err());
+        let bogus = FileId::raw(bogus_bytes);
+        assert_ne!(bogus.bytes(), now.bytes());
+        assert!(delete_named(parent, dir, OsStr::new("note.txt"), Some(bogus), false).is_err());
+        let note = dir.join("note.txt");
+        let parked = dir.join("note.old");
         assert_eq!(fs::read(&note).unwrap(), b"second");
         assert_eq!(fs::read(&parked).unwrap(), b"first");
+        if now != previous {
+            assert!(
+                delete_named(parent, dir, OsStr::new("note.txt"), Some(previous), false).is_err()
+            );
+            assert_eq!(fs::read(&note).unwrap(), b"second");
+            assert_eq!(fs::read(&parked).unwrap(), b"first");
+        }
+    }
+
+    #[test]
+    fn an_all_ones_file_id_is_not_an_identity() {
+        assert!(FileId::nonzero([0xff; 16]).is_none());
+        assert!(FileId::nonzero([0; 16]).is_none());
+        let mut almost = [0xff; 16];
+        almost[15] = 0;
+        assert_eq!(FileId::nonzero(almost).map(|id| id.bytes()), Some(almost));
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir(&src_dir).unwrap();
+        let note = src_dir.join("note.txt");
+        fs::write(&note, b"body").unwrap();
+        let src = open_directory(&src_dir).unwrap();
+        assert!(
+            reopen_for_rename(&src, OsStr::new("note.txt"), false, FileId::raw([0xff; 16]))
+                .is_err()
+        );
+        assert_eq!(fs::read(&note).unwrap(), b"body");
+    }
+
+    #[test]
+    fn a_zero_file_id_is_refused_before_the_name_is_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let note = tmp.path().join("note.txt");
+        fs::write(&note, b"body").unwrap();
+        // A file is not a directory root. Opening a child of it fails as
+        // an io error. A sentinel must come back as `Unreadable` instead,
+        // which is the return that happens before `NtCreateFile`.
+        let parent = File::open(&note).unwrap();
+        for sentinel in [[0u8; 16], [0xff; 16]] {
+            let err = copy_over(
+                &parent,
+                tmp.path(),
+                OsStr::new("note.txt"),
+                Some(FileId::raw(sentinel)),
+                &note,
+                &tmp.path().join("out.txt"),
+            );
+            assert!(
+                matches!(err, Err(Fail::Unreadable)),
+                "sentinel {sentinel:?} opened or was reported as a copy error: {err:?}"
+            );
+        }
+        assert_eq!(fs::read(&note).unwrap(), b"body");
+        assert!(!tmp.path().join("out.txt").exists());
+    }
+
+    #[test]
+    fn a_file_is_deleted_through_a_parent_opened_by_file_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hold = tmp.path().join("hold");
+        fs::create_dir(&hold).unwrap();
+        let note = hold.join("note.txt");
+        let keep = hold.join("keep.txt");
+        fs::write(&note, b"body").unwrap();
+        fs::write(&keep, b"stay").unwrap();
+        let hint = open_directory(tmp.path()).unwrap();
+        let parent = directory_opened_by_id(&hint, tmp.path(), OsStr::new("hold"));
+        let id = listed_file_id(&parent, &hold, OsStr::new("note.txt"));
+        delete_named(&parent, &hold, OsStr::new("note.txt"), Some(id), false).unwrap();
+        assert!(!note.exists());
+        assert_eq!(fs::read(&keep).unwrap(), b"stay");
+    }
+
+    #[test]
+    fn an_empty_directory_is_deleted_through_a_parent_opened_by_file_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hold = tmp.path().join("hold");
+        let child = hold.join("box");
+        fs::create_dir_all(&child).unwrap();
+        let hint = open_directory(tmp.path()).unwrap();
+        let parent = directory_opened_by_id(&hint, tmp.path(), OsStr::new("hold"));
+        let id = match lookup(&parent, &hold, OsStr::new("box")).unwrap() {
+            Listed::Dir { id: Some(id) } => id,
+            Listed::Dir { id: None } | Listed::File { .. } | Listed::Link | Listed::Missing => {
+                panic!("not a directory with an id")
+            }
+        };
+        delete_named(&parent, &hold, OsStr::new("box"), Some(id), true).unwrap();
+        assert!(!child.exists());
+        assert!(hold.is_dir());
+    }
+
+    #[test]
+    fn a_replaced_name_is_refused_through_a_parent_opened_by_file_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hold = tmp.path().join("hold");
+        fs::create_dir(&hold).unwrap();
+        let note = hold.join("note.txt");
+        let other = hold.join("other.txt");
+        fs::write(&note, b"first").unwrap();
+        fs::write(&other, b"second").unwrap();
+        let hint = open_directory(tmp.path()).unwrap();
+        let parent = directory_opened_by_id(&hint, tmp.path(), OsStr::new("hold"));
+        let id = listed_file_id(&parent, &hold, OsStr::new("note.txt"));
+        let parked = hold.join("note.old");
+        fs::rename(&note, &parked).unwrap();
+        fs::rename(&other, &note).unwrap();
+        assert_replaced_name_is_not_deleted(&parent, &hold, id);
     }
 }
