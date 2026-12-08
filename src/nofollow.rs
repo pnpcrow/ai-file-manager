@@ -72,6 +72,58 @@ pub fn is_name_surrogate(path: &Path) -> bool {
     matches!(probe(path), Probe::Link)
 }
 
+/// What [`probe`] and [`open_read`] say about `path`. Read-only. The preview
+/// diagnostic prints this beside the body [`crate::preview::QuickLookPreview::load_entry`]
+/// actually chose. It does not decide that body.
+#[derive(Debug)]
+pub struct OpenFacts {
+    /// `File`, `Dir`, `Link`, `Missing`, or `Io`.
+    pub probe: &'static str,
+    pub len: Option<u64>,
+    /// [`contains_link`]: a link, or an open error. A write uses this.
+    pub contains_link: bool,
+    /// [`is_name_surrogate`]: a symlink or a junction only.
+    pub name_surrogate: bool,
+    /// `ok`, `link`, or `io` from [`open_read`].
+    pub open: &'static str,
+    /// `io::Error::raw_os_error` from the probe, or from the open when the
+    /// probe had none. On Windows a failed `NtCreateFile` stores the NTSTATUS.
+    pub raw_os_error: Option<i32>,
+    pub message: String,
+}
+
+/// Probe `path` and open it for reading, without following a link.
+pub fn open_facts(path: &Path) -> OpenFacts {
+    let probed = probe(path);
+    let (probe_name, len, probe_raw, probe_message) = match &probed {
+        Probe::Missing => ("Missing", None, None, String::new()),
+        Probe::Link => ("Link", None, None, String::new()),
+        Probe::File { len } => ("File", Some(*len), None, String::new()),
+        Probe::Dir { len } => ("Dir", Some(*len), None, String::new()),
+        Probe::Io(err) => ("Io", None, err.raw_os_error(), err.to_string()),
+    };
+    let (open_name, open_raw, open_message) = match open_read(path) {
+        Ok(_) => ("ok", None, String::new()),
+        Err(OpenError::Link(_)) => ("link", None, String::from("link")),
+        Err(OpenError::Io(err)) => ("io", err.raw_os_error(), err.to_string()),
+    };
+    let raw_os_error = probe_raw.or(open_raw);
+    let message = if probe_message.is_empty() {
+        open_message
+    } else {
+        probe_message
+    };
+    OpenFacts {
+        probe: probe_name,
+        len,
+        contains_link: matches!(probed, Probe::Link | Probe::Io(_)),
+        name_surrogate: matches!(probed, Probe::Link),
+        open: open_name,
+        raw_os_error,
+        message,
+    }
+}
+
 /// Refuse a write that would replace a file through a link, and say so on stderr.
 pub fn refuse_link_overwrite(path: &Path) -> bool {
     if contains_link(path) {

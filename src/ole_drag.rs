@@ -59,6 +59,23 @@ pub fn restore_incoming(paths: Vec<PathBuf>, mods: Mods) {
     queue.push(Incoming { paths, mods });
 }
 
+fn log_ole(call: &str, place: &str, hr: u32, hwnd: isize) {
+    if !crate::diag::enabled() {
+        return;
+    }
+    let call = call.to_string();
+    let place = place.to_string();
+    crate::diag::record(move || format!("ole call={call} place={place} hr=0x{hr:08X} hwnd={hwnd}"));
+}
+
+fn log_ole_result(call: &str, place: &str, result: &windows::core::Result<()>, hwnd: isize) {
+    let hr = match result {
+        Ok(()) => 0,
+        Err(err) => err.code().0 as u32,
+    };
+    log_ole(call, place, hr, hwnd);
+}
+
 /// Register this process as the window's drop target. A second call does nothing.
 pub fn install_from_frame(frame: &eframe::Frame) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -87,17 +104,22 @@ fn install(hwnd: isize) {
     }
     unsafe {
         let code = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        log_ole("CoInitializeEx", "install", code.0 as u32, hwnd);
         if !file_drag::com_init_ready(code.0 as u32) {
             return;
         }
         let window = HWND(hwnd as *mut core::ffi::c_void);
         let target = drop_target();
-        let ready = if RegisterDragDrop(window, &target).is_ok() {
+        let first = RegisterDragDrop(window, &target);
+        log_ole_result("RegisterDragDrop", "install", &first, hwnd);
+        let ready = if first.is_ok() {
             true
         } else {
             let _ = RevokeDragDrop(window);
             let target = drop_target();
-            RegisterDragDrop(window, &target).is_ok()
+            let second = RegisterDragDrop(window, &target);
+            log_ole_result("RegisterDragDrop", "install-retry", &second, hwnd);
+            second.is_ok()
         };
         if ready {
             let mut installed = installed_windows()
@@ -119,6 +141,7 @@ pub fn start(paths: &[PathBuf]) {
     }
     unsafe {
         let code = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        log_ole("CoInitializeEx", "drag-out", code.0 as u32, 0);
         if !file_drag::com_init_ready(code.0 as u32) {
             BUSY.store(false, Ordering::SeqCst);
             return;
@@ -127,7 +150,13 @@ pub fn start(paths: &[PathBuf]) {
         let source = drop_source();
         let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
         let mut chosen = DROPEFFECT_NONE;
-        let _ = DoDragDrop(&data, &source, allowed, &mut chosen);
+        let dragged = DoDragDrop(&data, &source, allowed, &mut chosen);
+        log_ole(
+            "DoDragDrop",
+            &format!("drag-out effect={}", chosen.0),
+            dragged.0 as u32,
+            0,
+        );
     }
     BUSY.store(false, Ordering::SeqCst);
 }

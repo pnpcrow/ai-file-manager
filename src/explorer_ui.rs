@@ -632,6 +632,15 @@ pub const THUMB_SIDE: u32 = 640;
 /// Decodes `path` into a picture no larger than [`THUMB_SIDE`] on its longest side.
 pub fn decode_thumbnail(path: &Path) -> Result<egui::ColorImage, String> {
     if crate::nofollow::contains_link(path) {
+        if crate::diag::enabled() {
+            let shown = path.display().to_string();
+            crate::diag::record(move || {
+                format!(
+                    "thumb path={} contains_link=yes body=none nonempty=아니오",
+                    crate::diag::one_line(&shown)
+                )
+            });
+        }
         return Err(format!("refused a link: {}", path.display()));
     }
     let len = crate::nofollow::file_len(path).map_err(|err| err.to_string())?;

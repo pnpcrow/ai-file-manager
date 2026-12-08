@@ -19,6 +19,7 @@ pub mod classify;
 pub mod config;
 pub mod conflict_auto;
 pub mod conflict_resolve;
+pub mod diag;
 pub mod explorer_ui;
 pub mod ffmpeg_fetch;
 pub mod file_clipboard;

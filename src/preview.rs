@@ -389,6 +389,7 @@ impl QuickLookPreview {
 
         if entry.category == FileCategory::ParentDir || entry.is_dir {
             self.content = load_directory_preview(&entry.path);
+            self.note_diag();
             return;
         }
 
@@ -422,6 +423,36 @@ impl QuickLookPreview {
                 self.content = load_directory_preview(&entry.path);
             }
         }
+        self.note_diag();
+    }
+
+    /// Append one decision line when `AIFM_DIAG_LOG` is set. Unset, this
+    /// builds nothing and writes nothing.
+    fn note_diag(&self) {
+        if !crate::diag::enabled() {
+            return;
+        }
+        let path = self.current_path.clone().unwrap_or_default();
+        let category = self
+            .current_entry
+            .as_ref()
+            .map(|entry| entry.category)
+            .unwrap_or(FileCategory::Binary);
+        let content = self.content.clone();
+        let banner = self.status_banner.clone();
+        crate::diag::record(move || {
+            let body = crate::diag::body_kind(&content, category);
+            let nonempty = if matches!(content, PreviewContent::None) {
+                "아니오"
+            } else {
+                "예"
+            };
+            format!(
+                "preview path={} category={category:?} body={body} nonempty={nonempty} banner={}",
+                crate::diag::one_line(&path.display().to_string()),
+                crate::diag::one_line(banner.as_deref().unwrap_or("-"))
+            )
+        });
     }
 
     fn load_image_preview(&mut self, ctx: &egui::Context, path: &Path) {
