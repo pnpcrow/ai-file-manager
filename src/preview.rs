@@ -1476,9 +1476,14 @@ impl QuickLookPreview {
                     );
                     ui.separator();
                     ui.checkbox(is_editing, i18n.preview_edit());
-                    if *is_editing && ui.small_button(i18n.preview_save()).clicked() {
-                        match fs::write(&entry.path, editable_buffer.as_bytes()) {
-                            Ok(_) => {
+                    // A followed read can show a link's target as text. Saving
+                    // that buffer must not write through the link.
+                    if *is_editing
+                        && preview_save_allowed(&entry.path)
+                        && ui.small_button(i18n.preview_save()).clicked()
+                    {
+                        match save_preview_text(&entry.path, editable_buffer.as_bytes(), i18n) {
+                            Ok(()) => {
                                 *text = editable_buffer.clone();
                                 *line_count = text.lines().count();
                                 *word_count = text.split_whitespace().count();
@@ -1486,8 +1491,8 @@ impl QuickLookPreview {
                                 new_status = Some(i18n.preview_saved().to_string());
                                 disk_modified = true;
                             }
-                            Err(e) => {
-                                new_status = Some(format!("❌ {e}"));
+                            Err(message) => {
+                                new_status = Some(format!("❌ {message}"));
                             }
                         }
                     }
@@ -1918,6 +1923,36 @@ fn load_hex_preview(path: &Path) -> PreviewContent {
     match preview_head(path, HEX_PREVIEW_BYTES) {
         Ok(bytes) => hex_content(&bytes),
         Err(err) => hex_reason(&err.to_string()),
+    }
+}
+
+/// The save control is hidden when the path, or a component of it, is a
+/// symlink or another name-surrogate reparse point.
+fn preview_save_allowed(path: &Path) -> bool {
+    !crate::nofollow::is_name_surrogate(path)
+}
+
+/// Write edited preview text.
+///
+/// A symlink, a junction, or any link component is refused before a byte is
+/// written, and the error is the string the preview shows. The write itself
+/// uses a nofollow handle, so a link swapped in after the check is not
+/// followed either. Reading a preview may still follow a link.
+fn save_preview_text(path: &Path, bytes: &[u8], i18n: &I18n) -> Result<(), String> {
+    if crate::nofollow::is_name_surrogate(path) {
+        return Err(fill_in(i18n.preview_refused_link(), &[&path.display()]));
+    }
+    // `contains_link` is also true when the walk cannot be sure. Fail closed
+    // without writing. That case is an open error, not a confirmed link.
+    if crate::nofollow::contains_link(path) {
+        return Err(fill_in(i18n.preview_file_unopenable(), &[&path.display()]));
+    }
+    match crate::nofollow::overwrite(path, bytes) {
+        Ok(()) => Ok(()),
+        Err(crate::nofollow::OpenError::Link(_)) => {
+            Err(fill_in(i18n.preview_refused_link(), &[&path.display()]))
+        }
+        Err(crate::nofollow::OpenError::Io(err)) => Err(err.to_string()),
     }
 }
 
@@ -2700,6 +2735,263 @@ mod tests {
             assert!(!i18n.ffmpeg_paused().is_empty());
             assert!(!i18n.ffmpeg_resume().is_empty());
             assert!(i18n.ffmpeg_busy().contains("FFmpeg"));
+        }
+    }
+
+    /// Preview the link, then save. The target bytes must be the ones we wrote.
+    fn assert_previewed_link_save_refused(
+        preview: &mut QuickLookPreview,
+        ctx: &egui::Context,
+        link: &Path,
+        original: &[u8],
+        target: &Path,
+    ) {
+        preview.load_entry(ctx, &entry(link), true);
+        let marker = std::str::from_utf8(original).unwrap();
+        match &preview.content {
+            PreviewContent::TextOrCode { text, .. } => {
+                assert!(
+                    text.contains(marker),
+                    "the link was not shown as its target text: {text}"
+                );
+            }
+            other => {
+                panic!("the link was not text, so save would not have been offered: {other:?}")
+            }
+        }
+        let banner = preview.status_banner.as_deref().unwrap_or("");
+        assert!(
+            !banner.contains("거부") && !banner.contains("refused"),
+            "reading the link was refused: {banner}"
+        );
+        assert!(
+            !preview_save_allowed(link),
+            "the save button would still be drawn for {}",
+            link.display()
+        );
+        let err = save_preview_text(link, b"no", &I18n::new(preview.lang)).unwrap_err();
+        assert!(
+            err.contains("거부") || err.contains("refused"),
+            "the save error was not shown as a link refusal: {err}"
+        );
+        assert_eq!(
+            std::fs::read(target).unwrap(),
+            original,
+            "saving the preview changed the link target {}",
+            target.display()
+        );
+    }
+
+    #[test]
+    fn a_plain_text_preview_still_saves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain.txt");
+        std::fs::write(&plain, b"old-contents").unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &entry(&plain), true);
+        match &preview.content {
+            PreviewContent::TextOrCode { text, .. } => assert!(text.contains("old-contents")),
+            other => panic!("the plain file was not text: {other:?}"),
+        }
+        assert!(preview_save_allowed(&plain));
+        save_preview_text(&plain, b"saved-body", &I18n::new(preview.lang)).unwrap();
+        assert_eq!(std::fs::read(&plain).unwrap(), b"saved-body");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_previewed_symlink_is_refused_and_the_target_is_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = b"TARGET-BYTES-MUST-STAY-INTACT";
+        let real = tmp.path().join("real.txt");
+        std::fs::write(&real, original).unwrap();
+        let link = tmp.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        assert_previewed_link_save_refused(&mut preview, &ctx, &link, original, &real);
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let english = save_preview_text(&link, b"no", &I18n::new(Language::English)).unwrap_err();
+        assert!(english.contains("refused"), "{english}");
+        assert_eq!(std::fs::read(&real).unwrap(), original);
+
+        let dir = tmp.path().join("real-dir");
+        std::fs::create_dir(&dir).unwrap();
+        let note = dir.join("note.txt");
+        std::fs::write(&note, original).unwrap();
+        let via = tmp.path().join("via");
+        std::os::unix::fs::symlink(&dir, &via).unwrap();
+        let through = via.join("note.txt");
+        assert_previewed_link_save_refused(&mut preview, &ctx, &through, original, &note);
+        assert!(std::fs::symlink_metadata(&via)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&note).unwrap(), original);
+
+        let plain = tmp.path().join("plain.txt");
+        std::fs::write(&plain, b"old-contents").unwrap();
+        preview.load_entry(&ctx, &entry(&plain), true);
+        assert!(preview_save_allowed(&plain));
+        save_preview_text(&plain, b"saved-body", &I18n::new(preview.lang)).unwrap();
+        assert_eq!(std::fs::read(&plain).unwrap(), b"saved-body");
+        assert_eq!(std::fs::read(&real).unwrap(), original);
+        assert_eq!(std::fs::read(&note).unwrap(), original);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saving_a_previewed_symlink_or_junction_is_refused_and_the_target_is_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = b"TARGET-BYTES-MUST-STAY-INTACT";
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+
+        let real = tmp.path().join("real.txt");
+        std::fs::write(&real, original).unwrap();
+        let link = tmp.path().join("link.txt");
+        if std::os::windows::fs::symlink_file(&real, &link).is_ok()
+            && crate::nofollow::is_name_surrogate(&link)
+        {
+            assert_previewed_link_save_refused(&mut preview, &ctx, &link, original, &real);
+            assert!(std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        } else {
+            eprintln!("skipped: this environment cannot create a file symlink");
+        }
+
+        let dir = tmp.path().join("real-dir");
+        std::fs::create_dir(&dir).unwrap();
+        let note = dir.join("note.txt");
+        std::fs::write(&note, original).unwrap();
+        let via = tmp.path().join("via");
+        if std::os::windows::fs::symlink_dir(&dir, &via).is_ok()
+            && crate::nofollow::is_name_surrogate(&via)
+        {
+            assert_previewed_link_save_refused(
+                &mut preview,
+                &ctx,
+                &via.join("note.txt"),
+                original,
+                &note,
+            );
+        } else {
+            eprintln!("skipped: this environment cannot create a directory symlink");
+        }
+
+        let junction_target = tmp.path().join("junction-target");
+        std::fs::create_dir(&junction_target).unwrap();
+        let secret = junction_target.join("secret.txt");
+        std::fs::write(&secret, original).unwrap();
+        let junction = tmp.path().join("junction");
+        match create_junction(&junction, &junction_target) {
+            Ok(()) if crate::nofollow::is_name_surrogate(&junction) => {
+                assert_previewed_link_save_refused(
+                    &mut preview,
+                    &ctx,
+                    &junction.join("secret.txt"),
+                    original,
+                    &secret,
+                );
+            }
+            Ok(()) => eprintln!("skipped: the junction was not a name surrogate"),
+            Err(err) if err.raw_os_error() == Some(50) => {
+                eprintln!("skipped: this environment cannot create a junction");
+            }
+            Err(err) => panic!("junction: {err}"),
+        }
+
+        let plain = tmp.path().join("plain.txt");
+        std::fs::write(&plain, b"old-contents").unwrap();
+        preview.load_entry(&ctx, &entry(&plain), true);
+        assert!(preview_save_allowed(&plain));
+        save_preview_text(&plain, b"saved-body", &I18n::new(preview.lang)).unwrap();
+        assert_eq!(std::fs::read(&plain).unwrap(), b"saved-body");
+        assert_eq!(std::fs::read(&real).unwrap(), original);
+        assert_eq!(std::fs::read(&note).unwrap(), original);
+        assert_eq!(std::fs::read(&secret).unwrap(), original);
+    }
+
+    /// A directory mount point. `mklink /J` is not used: Wine can report
+    /// success and leave the name missing. The reparse buffer is written on
+    /// the directory handle.
+    #[cfg(windows)]
+    fn create_junction(link: &Path, target: &Path) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        std::fs::create_dir(link)?;
+        let absolute = std::fs::canonicalize(target)?;
+        let text = absolute.to_string_lossy();
+        let bare = text.strip_prefix(r"\\?\").unwrap_or(text.as_ref());
+        let substitute: Vec<u16> = format!(r"\??\{bare}").encode_utf16().collect();
+        let print: Vec<u16> = bare.encode_utf16().collect();
+        let mut path_buf = substitute.clone();
+        path_buf.push(0);
+        let print_offset = u16::try_from(path_buf.len() * 2).unwrap();
+        path_buf.extend_from_slice(&print);
+        path_buf.push(0);
+        let sub_len = u16::try_from(substitute.len() * 2).unwrap();
+        let print_len = u16::try_from(print.len() * 2).unwrap();
+        let path_bytes = u16::try_from(path_buf.len() * 2).unwrap();
+        let data_len = 8u16 + path_bytes;
+        let mut buf = Vec::with_capacity(8 + path_buf.len() * 2);
+        buf.extend_from_slice(&0xA000_0003u32.to_le_bytes());
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&sub_len.to_le_bytes());
+        buf.extend_from_slice(&print_offset.to_le_bytes());
+        buf.extend_from_slice(&print_len.to_le_bytes());
+        for unit in &path_buf {
+            buf.extend_from_slice(&unit.to_le_bytes());
+        }
+
+        let mut link_w: Vec<u16> = link.as_os_str().encode_wide().collect();
+        link_w.push(0);
+        let handle = unsafe {
+            CreateFileW(
+                link_w.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                589988,
+                buf.as_ptr().cast(),
+                u32::try_from(buf.len()).unwrap(),
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
         }
     }
 }

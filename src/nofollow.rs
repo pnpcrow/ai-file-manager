@@ -261,6 +261,27 @@ pub fn create_new(path: &Path) -> Result<File, OpenError> {
     open_kind(path, OpenKind::Create)
 }
 
+/// Replace the bytes of an existing file.
+///
+/// A symlink, a junction, or a link in any earlier component is an error and
+/// nothing is written. The file is opened with `O_NOFOLLOW` (Unix) or
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (Windows). Truncation happens only after
+/// that handle is known not to be a link, so a name swapped in between a
+/// check and the write cannot redirect the bytes.
+pub fn overwrite(path: &Path, bytes: &[u8]) -> Result<(), OpenError> {
+    let mut file = open_kind(path, OpenKind::Overwrite)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() {
+        return Err(OpenError::Link(lexical(path)));
+    }
+    if meta.is_dir() {
+        return Err(OpenError::Io(io::Error::other("not a file")));
+    }
+    file.set_len(0)?;
+    io::Write::write_all(&mut file, bytes)?;
+    Ok(())
+}
+
 /// Device id of the final component (Unix `st_dev`), or the Windows volume key
 /// as a number when the path names a drive. `None` when the path is a link or
 /// cannot be stated without following one.
@@ -271,6 +292,8 @@ pub fn device_id(path: &Path) -> Option<u64> {
 enum OpenKind {
     Read,
     Create,
+    /// Open an existing file for writing. Does not create and does not follow.
+    Overwrite,
 }
 
 enum Probe {
@@ -316,6 +339,7 @@ fn unix_open(path: &Path, kind: OpenKind) -> Result<File, OpenError> {
     let end = match kind {
         OpenKind::Read => WalkEnd::Read,
         OpenKind::Create => WalkEnd::Create,
+        OpenKind::Overwrite => WalkEnd::Overwrite,
     };
     let walked = unix_walk(path, end)?;
     walked.file.ok_or_else(|| {
@@ -336,6 +360,7 @@ enum WalkEnd {
     Stat,
     Read,
     Create,
+    Overwrite,
 }
 
 #[cfg(unix)]
@@ -487,6 +512,42 @@ fn unix_walk(path: &Path, end: WalkEnd) -> Result<Walked, OpenError> {
                     device: None,
                 });
             }
+            WalkEnd::Overwrite => {
+                let Some(info) = info else {
+                    return Err(OpenError::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "not found",
+                    )));
+                };
+                if is_link_mode(info.st_mode) {
+                    return Err(OpenError::Link(lexical));
+                }
+                if is_dir_mode(info.st_mode) {
+                    return Err(OpenError::Io(io::Error::other("not a file")));
+                }
+                // No `O_TRUNC` here. A symlink that appears after the stat
+                // makes `O_NOFOLLOW` fail the open, and a handle that is
+                // itself a link is closed below before anything is truncated.
+                let file = openat(
+                    dir.as_raw_fd(),
+                    &c_name,
+                    libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0,
+                )?;
+                let stated = fstat_buf(file.as_raw_fd())?;
+                if is_link_mode(stated.st_mode) {
+                    return Err(OpenError::Link(lexical));
+                }
+                if is_dir_mode(stated.st_mode) {
+                    return Err(OpenError::Io(io::Error::other("not a file")));
+                }
+                let len = stated.st_size.max(0) as u64;
+                return Ok(Walked {
+                    probe: Probe::File { len },
+                    file: Some(file),
+                    device: Some(dev_id(stated.st_dev)),
+                });
+            }
         }
     }
     Err(OpenError::Io(io::Error::new(
@@ -580,10 +641,12 @@ fn describe(path: &Path) -> Result<Probe, OpenError> {
 
 #[cfg(windows)]
 fn open_kind(path: &Path, kind: OpenKind) -> Result<File, OpenError> {
-    match kind {
-        OpenKind::Read => windows_open(path, false),
-        OpenKind::Create => windows_open(path, true),
-    }
+    let mode = match kind {
+        OpenKind::Read => WinOpen::Read,
+        OpenKind::Create => WinOpen::Create,
+        OpenKind::Overwrite => WinOpen::Overwrite,
+    };
+    windows_open(path, mode)
 }
 
 #[cfg(windows)]
@@ -623,7 +686,7 @@ fn hash_key(text: &str) -> u64 {
 
 #[cfg(windows)]
 fn windows_probe(path: &Path) -> Result<Probe, OpenError> {
-    match windows_walk(path, false) {
+    match windows_walk(path, WinOpen::Read) {
         Ok(file) => {
             let meta = file.metadata()?;
             let len = meta.len();
@@ -638,16 +701,28 @@ fn windows_probe(path: &Path) -> Result<Probe, OpenError> {
     }
 }
 
+/// How the final component is opened. Ancestors are always [`WinOpen::Read`].
 #[cfg(windows)]
-fn windows_open(path: &Path, create: bool) -> Result<File, OpenError> {
-    windows_walk(path, create)
+#[derive(Clone, Copy)]
+enum WinOpen {
+    Read,
+    /// `FILE_CREATE`. Fails when the name already exists.
+    Create,
+    /// `FILE_OPEN` with write access. Does not create and does not truncate
+    /// until the caller has seen that the handle is not a reparse point.
+    Overwrite,
+}
+
+#[cfg(windows)]
+fn windows_open(path: &Path, mode: WinOpen) -> Result<File, OpenError> {
+    windows_walk(path, mode)
 }
 
 /// Open `path` one component at a time from the parent handle. The final name
 /// is not opened again by its absolute path, so a link swapped in after the
 /// ancestor check is not followed.
 #[cfg(windows)]
-fn windows_walk(path: &Path, create: bool) -> Result<File, OpenError> {
+fn windows_walk(path: &Path, end: WinOpen) -> Result<File, OpenError> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::CloseHandle;
 
@@ -660,7 +735,8 @@ fn windows_walk(path: &Path, create: bool) -> Result<File, OpenError> {
     }
     for (index, name) in names.iter().enumerate() {
         let last = index + 1 == names.len();
-        let child = match nt_open_child(current, name, last && create) {
+        let mode = if last { end } else { WinOpen::Read };
+        let child = match nt_open_child(current, name, mode) {
             Ok(child) => child,
             Err(err) => {
                 unsafe {
@@ -742,10 +818,10 @@ const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 fn nt_open_child(
     parent: windows_sys::Win32::Foundation::HANDLE,
     name: &std::ffi::OsStr,
-    create: bool,
+    mode: WinOpen,
 ) -> Result<windows_sys::Win32::Foundation::HANDLE, OpenError> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    let handle = nt_create(parent, name, create, true)?;
+    let handle = nt_create(parent, name, mode, true)?;
     let kind = match reparse_kind(handle) {
         Ok(kind) => kind,
         Err(err) => {
@@ -773,7 +849,7 @@ fn nt_open_child(
             unsafe {
                 CloseHandle(handle);
             }
-            nt_create(parent, name, create, false)
+            nt_create(parent, name, mode, false)
         }
         ReparseKind::None => Ok(handle),
     }
@@ -844,7 +920,7 @@ fn keep_or_refuse(
 fn nt_create(
     parent: windows_sys::Win32::Foundation::HANDLE,
     name: &std::ffi::OsStr,
-    create: bool,
+    mode: WinOpen,
     reparse: bool,
 ) -> Result<windows_sys::Win32::Foundation::HANDLE, OpenError> {
     use std::mem::ManuallyDrop;
@@ -852,10 +928,16 @@ fn nt_create(
     // The parent handle stays open. `File` would close it on drop.
     let parent_file = ManuallyDrop::new(unsafe { File::from_raw_handle(parent as _) });
     // `FILE_GENERIC_*`, not `GENERIC_*`. See [`nt_desired_access`].
-    let access = nt_desired_access(create);
+    // Overwrite uses the write mask with `FILE_OPEN`, not `FILE_OVERWRITE`:
+    // the latter truncates before the reparse tag can be refused.
+    let write = matches!(mode, WinOpen::Create | WinOpen::Overwrite);
+    let access = nt_desired_access(write);
     // NT `FILE_CREATE` is 2. Win32 `CREATE_NEW` is 1 and is not passed to
     // `CreateFileW` on the absolute path.
-    let disposition = if create { FILE_CREATE } else { FILE_OPEN };
+    let disposition = match mode {
+        WinOpen::Create => FILE_CREATE,
+        WinOpen::Read | WinOpen::Overwrite => FILE_OPEN,
+    };
     let mut options = FILE_SYNCHRONOUS_IO_NONALERT | 0x4000; // backup intent, so a directory opens
     if reparse {
         options |= FILE_OPEN_REPARSE_POINT_NT;
@@ -988,6 +1070,43 @@ mod tests {
         assert!(matches!(create_new(&dest), Err(OpenError::Link(_))));
         assert!(!secret_was_replaced(&real));
         assert!(!real.join("out.txt").exists());
+
+        let original = std::fs::read(&secret).unwrap();
+        assert!(matches!(
+            overwrite(&file_link, b"clobber"),
+            Err(OpenError::Link(_))
+        ));
+        assert_eq!(std::fs::read(&secret).unwrap(), original);
+        assert!(std::fs::symlink_metadata(&file_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let broken = tmp.path().join("broken");
+        symlink("missing-target", &broken).unwrap();
+        assert!(matches!(overwrite(&broken, b"x"), Err(OpenError::Link(_))));
+        assert!(!tmp.path().join("missing-target").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_replaces_a_plain_file_and_refuses_a_symlink_component() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain.txt");
+        std::fs::write(&plain, b"old-contents").unwrap();
+        overwrite(&plain, b"new").unwrap();
+        assert_eq!(std::fs::read(&plain).unwrap(), b"new");
+
+        let real = tmp.path().join("real.txt");
+        let original = b"do-not-clobber";
+        std::fs::write(&real, original).unwrap();
+        let via = tmp.path().join("via");
+        symlink(tmp.path(), &via).unwrap();
+        let through = via.join("real.txt");
+        assert!(matches!(
+            overwrite(&through, b"pwned"),
+            Err(OpenError::Link(_))
+        ));
+        assert_eq!(std::fs::read(&real).unwrap(), original);
     }
 
     #[cfg(unix)]
@@ -1094,6 +1213,8 @@ mod tests {
             other => panic!("an existing name was not AlreadyExists: {other:?}"),
         }
         assert_eq!(std::fs::read(&created).unwrap(), b"new");
+        overwrite(&created, b"replaced").unwrap();
+        assert_eq!(std::fs::read(&created).unwrap(), b"replaced");
 
         let target = tmp.path().join("target");
         std::fs::create_dir(&target).unwrap();
@@ -1121,6 +1242,12 @@ mod tests {
                 "create_new wrote through the junction"
             );
             assert_eq!(std::fs::read(target.join("secret.txt")).unwrap(), b"secret");
+            let through = junction.join("secret.txt");
+            assert!(
+                matches!(overwrite(&through, b"pwned"), Err(OpenError::Link(_))),
+                "overwrite followed a junction"
+            );
+            assert_eq!(std::fs::read(target.join("secret.txt")).unwrap(), b"secret");
         } else {
             eprintln!("skipped: this environment cannot create a junction");
         }
@@ -1131,6 +1258,15 @@ mod tests {
         if std::os::windows::fs::symlink_file(&real, &link).is_ok() && is_name_surrogate(&link) {
             assert!(create_new(&link).is_err(), "create_new replaced a symlink");
             assert_eq!(std::fs::read(&real).unwrap(), b"real");
+            assert!(
+                matches!(overwrite(&link, b"pwned"), Err(OpenError::Link(_))),
+                "overwrite followed a file symlink"
+            );
+            assert_eq!(std::fs::read(&real).unwrap(), b"real");
+            assert!(std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
         }
     }
 
