@@ -635,7 +635,7 @@ impl QuickLookPreview {
         ) {
             return;
         }
-        match crate::ffmpeg_fetch::locate() {
+        match crate::ffmpeg_fetch::playback_decoder() {
             Ok(_) => self.ffmpeg = FfmpegOffer::Idle,
             Err(crate::ffmpeg_fetch::LocateError::Missing) => self.ffmpeg = FfmpegOffer::Ask,
             Err(crate::ffmpeg_fetch::LocateError::Link(_)) => {
@@ -1911,16 +1911,12 @@ fn sample_bars(samples: &[i16]) -> Vec<f32> {
         .collect()
 }
 
+/// How many leading bytes a hex preview shows. The rest of the file is not read.
+const HEX_PREVIEW_BYTES: usize = 4096;
+
 fn load_hex_preview(path: &Path) -> PreviewContent {
-    match preview_bytes(path) {
-        Ok(bytes) => {
-            let head = if bytes.len() > 4096 {
-                &bytes[..4096]
-            } else {
-                &bytes
-            };
-            hex_content(head)
-        }
+    match preview_head(path, HEX_PREVIEW_BYTES) {
+        Ok(bytes) => hex_content(&bytes),
         Err(err) => hex_reason(&err.to_string()),
     }
 }
@@ -1936,13 +1932,18 @@ fn preview_bytes(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 fn preview_head(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-    let file = match crate::nofollow::open_read(path) {
+    let mut file = match crate::nofollow::open_read(path) {
         Ok(file) => file,
         Err(_) => fs::File::open(path)?,
     };
+    read_prefix(&mut file, limit)
+}
+
+/// Read at most `limit` bytes. A longer source is left unread.
+fn read_prefix(input: &mut impl std::io::Read, limit: usize) -> io::Result<Vec<u8>> {
+    use std::io::Read;
     let mut buf = Vec::new();
-    file.take(limit as u64).read_to_end(&mut buf)?;
+    input.take(limit as u64).read_to_end(&mut buf)?;
     Ok(buf)
 }
 
@@ -2044,6 +2045,92 @@ mod tests {
     use crate::config::{AppConfig, ConnectionPreset, FeatureRoute};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+
+    /// A source that records every byte it hands out. It keeps offering data
+    /// well past the hex page, so a full-file read cannot hide in the result.
+    struct CountingSource {
+        served: usize,
+        total: usize,
+    }
+
+    impl std::io::Read for CountingSource {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.served >= self.total {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.total - self.served);
+            for (offset, slot) in buf[..n].iter_mut().enumerate() {
+                *slot = ((self.served + offset) % 251) as u8;
+            }
+            self.served += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_hex_preview_reads_only_the_first_page() {
+        let total = 8 * 1024 * 1024;
+        let mut source = CountingSource { served: 0, total };
+        let got = read_prefix(&mut source, HEX_PREVIEW_BYTES).unwrap();
+        assert_eq!(source.served, HEX_PREVIEW_BYTES);
+        assert_eq!(got.len(), HEX_PREVIEW_BYTES);
+        let expected: Vec<u8> = (0..HEX_PREVIEW_BYTES).map(|i| (i % 251) as u8).collect();
+        assert_eq!(got, expected);
+        let page = hex_content(&expected);
+        match hex_content(&got) {
+            PreviewContent::BinaryHex {
+                hex_dump,
+                head_bytes,
+            } => {
+                assert_eq!(head_bytes, HEX_PREVIEW_BYTES);
+                match &page {
+                    PreviewContent::BinaryHex { hex_dump: want, .. } => assert_eq!(&hex_dump, want),
+                    other => panic!("page was not hex: {other:?}"),
+                }
+            }
+            other => panic!("the counted read was not hex: {other:?}"),
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("wide.bin");
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.set_len(64 * 1024 * 1024).unwrap();
+        use std::io::{Seek, Write};
+        file.write_all(&expected).unwrap();
+        file.seek(std::io::SeekFrom::Start(HEX_PREVIEW_BYTES as u64))
+            .unwrap();
+        file.write_all(&[0xFF]).unwrap();
+        drop(file);
+        match load_hex_preview(&path) {
+            PreviewContent::BinaryHex {
+                hex_dump,
+                head_bytes,
+            } => {
+                assert_eq!(head_bytes, HEX_PREVIEW_BYTES);
+                match &page {
+                    PreviewContent::BinaryHex { hex_dump: want, .. } => assert_eq!(&hex_dump, want),
+                    other => panic!("page was not hex: {other:?}"),
+                }
+            }
+            other => panic!("the sparse file was not hex: {other:?}"),
+        }
+
+        let short_path = tmp.path().join("short.bin");
+        std::fs::write(&short_path, b"hello hex").unwrap();
+        match load_hex_preview(&short_path) {
+            PreviewContent::BinaryHex {
+                hex_dump,
+                head_bytes,
+            } => {
+                assert_eq!(head_bytes, b"hello hex".len());
+                match hex_content(b"hello hex") {
+                    PreviewContent::BinaryHex { hex_dump: want, .. } => assert_eq!(hex_dump, want),
+                    other => panic!("short page was not hex: {other:?}"),
+                }
+            }
+            other => panic!("the short file was not hex: {other:?}"),
+        }
+    }
 
     #[test]
     fn a_missing_xz_decoder_is_said_in_the_preview_language() {

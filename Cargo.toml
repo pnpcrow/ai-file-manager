@@ -17,8 +17,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 image-webp = "0.2.4"
 # CSS in an SVG, plus one raster of the SMIL state at a given time.
 resvg = { version = "0.50.0", default-features = false, features = ["text"] }
-# MP3 and FLAC. Playback is rodio; this crate only decodes.
-symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "flac"] }
+# MP3, FLAC, and Ogg Vorbis. Playback is rodio; this crate only decodes.
+symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "flac", "ogg", "vorbis"] }
 # Sound output. Replaces the Pulse and winmm openers.
 rodio = { version = "0.22.2", default-features = false, features = ["playback"] }
 # Spawns the FFmpeg binary placed next to this executable. The download

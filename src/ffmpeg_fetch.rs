@@ -178,6 +178,49 @@ pub fn locate() -> Result<PathBuf, LocateError> {
     resolve_decoder(&beside, data_root().as_deref())
 }
 
+fn playback_only_dir() -> &'static std::sync::Mutex<Option<PathBuf>> {
+    static DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    &DIR
+}
+
+/// Look for the decoder only in `dir`. `None` restores the app default:
+/// beside the executable, then the app data folder. The app never calls this.
+/// The preview diagnostic does, so a test folder is not `%LOCALAPPDATA%`.
+pub fn set_playback_only_dir(dir: Option<PathBuf>) {
+    *playback_only_dir()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = dir;
+}
+
+/// The file `download_pinned` writes for this platform.
+pub fn pinned_exe_name() -> String {
+    pinned_spec().map(|spec| spec.exe_name).unwrap_or_else(|| {
+        if cfg!(windows) {
+            "ffmpeg.exe".into()
+        } else {
+            "ffmpeg".into()
+        }
+    })
+}
+
+/// The regular file `dir/<exe>`. Nothing outside `dir` is opened.
+pub fn decoder_in(dir: &Path) -> Result<PathBuf, LocateError> {
+    resolve_decoder(&dir.join(pinned_exe_name()), None)
+}
+
+/// The decoder playback should spawn. A directory set by
+/// [`set_playback_only_dir`] replaces the beside-exe and app-data search.
+pub fn playback_decoder() -> Result<PathBuf, LocateError> {
+    let only = playback_only_dir()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    if let Some(dir) = only {
+        return decoder_in(&dir);
+    }
+    locate()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocateError {
     Missing,
@@ -1035,5 +1078,19 @@ mod tests {
         assert_eq!(spec.version, VERSION);
         assert_eq!(spec.sha256.len(), 64);
         assert!(spec.url.contains("lgpl"), "{}", spec.url);
+    }
+
+    #[test]
+    fn a_decoder_directory_does_not_open_a_file_outside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inside = tmp.path().join("inside");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&inside).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let name = pinned_exe_name();
+        fs::write(outside.join(&name), b"no").unwrap();
+        assert_eq!(decoder_in(&inside).unwrap_err(), LocateError::Missing);
+        fs::write(inside.join(&name), b"yes").unwrap();
+        assert_eq!(decoder_in(&inside).unwrap(), inside.join(name));
     }
 }

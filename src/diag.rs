@@ -117,7 +117,8 @@ pub fn body_kind(content: &PreviewContent, category: FileCategory) -> &'static s
 ///
 /// A video waits up to eight seconds for the same frame worker the window
 /// polls. That worker looks up ffmpeg beside the executable and under the
-/// app data folder. It does not download ffmpeg. Nothing here is written
+/// app data folder, unless [`install_ffmpeg`] limited the lookup to one
+/// directory. [`report_line`] does not download ffmpeg. Nothing here is written
 /// except the optional `AIFM_DIAG_LOG` file.
 pub fn report_line(path: &Path) -> String {
     let entry = entry_for(path);
@@ -211,6 +212,62 @@ fn std_audio_probe(path: &Path, category: FileCategory) -> String {
         Ok(_) => "std_read=ok decode=yes err=-".into(),
         Err(err) => format!("std_read=ok decode=no err={}", one_line(&err)),
     }
+}
+
+/// Download the pinned FFmpeg into `dir` and look for it only there.
+///
+/// The app's data folder is not used. The archive is checked against the pin
+/// in [`crate::ffmpeg_fetch::download_pinned`]. The installed executable's
+/// sha256 is computed afterwards and is not a second pin. Partial archives,
+/// the lock, and the extract file stay under `dir`. This does not follow
+/// `TMP`.
+pub fn install_ffmpeg(dir: &Path) -> Result<String, String> {
+    let spec = crate::ffmpeg_fetch::pinned_spec().ok_or_else(|| "no pinned ffmpeg".to_string())?;
+    let available = crate::llm::disk::available_space(dir).map_err(|err| err.to_string())?;
+    let fetcher = crate::llm::fetch::Fetcher::new();
+    let control = crate::llm::fetch::Control::default();
+    let path = crate::ffmpeg_fetch::download_pinned(dir, &spec, &fetcher, &control, available)
+        .map_err(|err| fail_text(&err))?;
+    let meta = std::fs::symlink_metadata(&path).map_err(|err| err.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("the installed ffmpeg is not a regular file".into());
+    }
+    let sha = file_sha256(&path)?;
+    crate::ffmpeg_fetch::set_playback_only_dir(Some(dir.to_path_buf()));
+    Ok(format!(
+        "ffmpeg path=\"{}\" bytes={} sha256={} fetch=ok",
+        escape_path(&path),
+        meta.len(),
+        sha
+    ))
+}
+
+fn fail_text(err: &crate::ffmpeg_fetch::Fail) -> String {
+    use crate::ffmpeg_fetch::Fail;
+    match err {
+        Fail::Space => "not enough disk space".into(),
+        Fail::Network(msg) => format!("network {msg}"),
+        Fail::Hash => "sha256 did not match the pin".into(),
+        Fail::Archive(msg) => format!("archive {msg}"),
+        Fail::Stopped => "stopped".into(),
+        Fail::NoBuild => "no pinned ffmpeg".into(),
+        Fail::Busy => "another download holds the lock".into(),
+    }
+}
+
+fn file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut file = crate::nofollow::open_read(path).map_err(|err| err.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf).map_err(|err| err.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Read-only check of the write path. Calls [`crate::nofollow::open_facts`],
@@ -512,5 +569,22 @@ mod tests {
     #[test]
     fn an_unset_log_does_not_create_a_file() {
         assert!(!enabled() || std::env::var_os("AIFM_DIAG_LOG").is_some());
+    }
+
+    #[test]
+    fn preview_tones_decode_as_audio() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/preview");
+        for name in ["tone.ogg", "tone.flac", "tone.mp3", "tone.wav"] {
+            let path = root.join(name);
+            let line = report_line(&path);
+            assert!(line.contains("category=Audio"), "{name} {line}");
+            assert!(line.contains("body=audio"), "{name} {line}");
+            assert!(line.contains("content=Media"), "{name} {line}");
+            assert!(line.contains("decoded=yes"), "{name} {line}");
+            assert!(
+                line.contains("std_audio=std_read=ok_decode=yes_err=-"),
+                "{name} {line}"
+            );
+        }
     }
 }
