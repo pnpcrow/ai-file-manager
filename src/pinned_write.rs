@@ -4,9 +4,10 @@
 //! The copy does not look the destination path up from the root again.
 //! On Unix each component is `openat`/`fstatat`/`renameat` with `O_NOFOLLOW`.
 //! On Windows the pin handle is listed (`FileIdExtdDirectoryInfo`). A rename
-//! opens that name again with `NtCreateFile` relative to the parent and
-//! refuses the call when the 128-bit file id changed. `OpenFileById` is not
-//! used for the rename: that handle returns `STATUS_INVALID_PARAMETER`. A directory the
+//! or a delete opens that name again with `NtCreateFile` relative to the
+//! parent and refuses the call when the 128-bit file id changed.
+//! `OpenFileById` is not used for those calls: set-info on that handle
+//! returns `STATUS_INVALID_PARAMETER`. A directory the
 //! id call cannot list is read with `FindFirstFileW` only after
 //! `OPEN_REPARSE_POINT` shows that path is still the same handle and is not a
 //! reparse point. Nothing here calls `canonicalize`, `read_link`, or
@@ -1398,7 +1399,7 @@ pub(crate) fn directory_without_a_file_id_is_not_opened_by_path() -> bool {
     if reopen_listed(&dir, &parent, name, None, true).is_ok() {
         return false;
     }
-    if delete_named(&dir, &parent, name, None).is_ok() {
+    if delete_named(&dir, &parent, name, None, true).is_ok() {
         return false;
     }
     fs::read(child.join("keep.txt")).ok().as_deref() == Some(b"keep".as_slice())
@@ -1576,7 +1577,16 @@ fn copy_over(
     dest: &Path,
 ) -> Result<(), Fail> {
     let mut out = if let Some(id) = id {
-        open_id(parent, id, false).map_err(|err| copy_err(source, dest, err))?
+        // `set_len` and the attribute update are set-info. NTFS rejects
+        // set-info on an `OpenFileById` handle (`0xC000000D`), so this
+        // overwrite is a relative open checked against the listed id.
+        reopen_checked(
+            parent,
+            name,
+            false,
+            id,
+            crate::nofollow::NT_FILE_WRITE_ACCESS,
+        )?
     } else {
         reopen_listed(parent, parent_path, name, None, false)?
     };
@@ -1642,10 +1652,10 @@ fn rename_handle(
 /// Open `name` under the pinned `parent` for a rename.
 ///
 /// The name is one component of that handle, not a full path, so a directory
-/// swapped in above the handle is not followed. `expect` is the file index
-/// from the listing. A different 128-bit id, an all-zero id, or a failed id
-/// query refuses the rename and the handle is dropped. `FILE_OPEN_BY_FILE_ID`
-/// is not used: renaming that handle returns `STATUS_INVALID_PARAMETER`.
+/// swapped in above the handle is not followed. `expect` is the 128-bit id
+/// from the listing. A different id, an all-zero id, or a failed id query
+/// refuses the call and the handle is dropped. `FILE_OPEN_BY_FILE_ID` is not
+/// used: setting information on that handle returns `STATUS_INVALID_PARAMETER`.
 #[cfg(windows)]
 fn reopen_for_rename(
     parent: &File,
@@ -1654,13 +1664,34 @@ fn reopen_for_rename(
     expect: FileId,
 ) -> Result<File, Fail> {
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
+    // `0x00110080`: DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE.
+    reopen_checked(
+        parent,
+        name,
+        directory,
+        expect,
+        DELETE | FILE_READ_ATTRIBUTES | 0x0010_0000,
+    )
+}
+
+/// Open one component of `parent` and keep the handle only when its
+/// `FileIdInfo` matches `expect`.
+///
+/// `FILE_OPEN` plus `FILE_OPEN_REPARSE_POINT`. A file also gets
+/// `FILE_NON_DIRECTORY_FILE` and a directory `FILE_DIRECTORY_FILE`, so a
+/// swapped kind is not opened. Share mode stays the one `nt_open_relative`
+/// already uses. The path is not opened from the drive root.
+#[cfg(windows)]
+fn reopen_checked(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    directory: bool,
+    expect: FileId,
+    access: u32,
+) -> Result<File, Fail> {
     if expect.is_zero() {
         return Err(Fail::Unreadable);
     }
-    // Synchronous I/O needs SYNCHRONIZE. A directory needs FILE_DIRECTORY_FILE.
-    // A file needs FILE_NON_DIRECTORY_FILE so a directory swapped onto the
-    // name is not opened. Share mode is the one `nt_open_relative` already uses.
-    let access = DELETE | FILE_READ_ATTRIBUTES | 0x0010_0000;
     let mut options = 0x0020_0000 | 0x20; // OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT
     if directory {
         options |= 1; // FILE_DIRECTORY_FILE
@@ -2623,9 +2654,15 @@ impl PinSession {
             Listed::Dir { .. } => Err(Fail::Unreadable),
             Listed::File { id: None } => Err(Fail::Unreadable),
             Listed::File { id: Some(id) } => {
-                let mut out = open_id_access(&dir, id, crate::nofollow::NT_FILE_WRITE_ACCESS)
-                    .map_err(|_| Fail::Unreadable)?;
-                not_reparse(&out)?;
+                // Truncating is `FileEndOfFileInfo`. That set-info is refused
+                // on an `OpenFileById` handle, so the file is reopened by name.
+                let mut out = reopen_checked(
+                    &dir,
+                    &name,
+                    false,
+                    id,
+                    crate::nofollow::NT_FILE_WRITE_ACCESS,
+                )?;
                 let buffered = if same_or_unknown_id(input, &out) {
                     let mut bytes = Vec::new();
                     std::io::Read::read_to_end(input, &mut bytes).map_err(|_| Fail::Unreadable)?;
@@ -2684,7 +2721,6 @@ impl PinSession {
     }
 
     fn remove_windows(&self, steps: &[RelStep], directory: bool) -> Result<(), Fail> {
-        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
         let (dir, dir_path, name) = self.open_parent(steps, 0)?;
         let id = match lookup(&dir, &dir_path, &name)? {
             Listed::Link => return Err(Fail::Link),
@@ -2693,15 +2729,9 @@ impl PinSession {
             Listed::File { id } if !directory => id,
             Listed::Dir { .. } | Listed::File { .. } => return Err(Fail::Unreadable),
         };
-        let Some(id) = id else {
-            return Err(Fail::Unreadable);
-        };
-        let file = open_id_access(&dir, id, DELETE | FILE_READ_ATTRIBUTES)
-            .map_err(|_| Fail::Unreadable)?;
-        not_reparse(&file)?;
         // A directory that still has a skipped file is `NotEmpty`. Any other
         // failure, including access denied, stays `Unreadable`.
-        dispose_handle(&file)
+        delete_named(&dir, &dir_path, &name, id, directory)
     }
 
     fn rename_out_windows(&self, steps: &[RelStep], dest: &Path) -> Result<bool, Fail> {
@@ -2779,9 +2809,9 @@ fn temp_dir_near(near: &Path) -> io::Result<PathBuf> {
 /// Delete `path` without following a symlink at any component.
 ///
 /// Unix opens each component with `O_NOFOLLOW` and deletes with `unlinkat`.
-/// Windows checks each component for a reparse point, then deletes with
-/// `FILE_DISPOSITION_INFO` on a handle opened by file id or with
-/// `FILE_FLAG_OPEN_REPARSE_POINT`. `remove_dir_all` is not used. A link on
+/// Windows checks each component for a reparse point, reopens the name from
+/// its parent, and deletes with `FILE_DISPOSITION_INFO` on that handle.
+/// `remove_dir_all` is not used. A link on
 /// the way, including an ancestor, is [`Fail::Link`] and nothing past it is
 /// removed.
 pub(crate) fn remove_tree_nofollow(path: &Path) -> Result<(), Fail> {
@@ -3228,25 +3258,23 @@ fn dispose_handle(file: &File) -> Result<(), Fail> {
     }
 }
 
-/// Delete one name through a handle opened by its file id. A missing id is
-/// not a path delete.
+/// Delete one name by reopening it from `dir`. A missing or changed id is
+/// not a path delete. `ERROR_DIR_NOT_EMPTY` (145) stays `NotEmpty`.
 #[cfg(windows)]
 fn delete_named(
     dir: &File,
     _dir_path: &Path,
     name: &std::ffi::OsStr,
     id: Option<FileId>,
+    directory: bool,
 ) -> Result<(), Fail> {
-    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
     if name == ".." || name == "." {
         return Err(Fail::Unreadable);
     }
     let Some(id) = id else {
         return Err(Fail::Unreadable);
     };
-    let file =
-        open_id_access(dir, id, DELETE | FILE_READ_ATTRIBUTES).map_err(|_| Fail::Unreadable)?;
-    not_reparse(&file)?;
+    let file = reopen_for_rename(dir, name, directory, id)?;
     dispose_handle(&file)
 }
 
@@ -3300,13 +3328,13 @@ fn clear_windows(dir: &File, dir_path: &Path) -> Result<(), Fail> {
     for (name, listed) in entries {
         match listed {
             Listed::Missing | Listed::Link => return Err(Fail::Link),
-            Listed::File { id } => delete_named(dir, dir_path, &name, id)?,
+            Listed::File { id } => delete_named(dir, dir_path, &name, id, false)?,
             Listed::Dir { id } => {
                 let child = reopen_listed(dir, dir_path, &name, id, true)?;
                 not_reparse(&child)?;
                 let child_path = dir_path.join(&name);
                 clear_windows(&child, &child_path)?;
-                delete_named(dir, dir_path, &name, id)?;
+                delete_named(dir, dir_path, &name, id, true)?;
             }
         }
     }
@@ -3334,13 +3362,13 @@ fn remove_tree_windows(path: &Path) -> Result<(), Fail> {
     match listed_at(&dir, &dir_path, &name)? {
         Listed::Link => Err(Fail::Link),
         Listed::Missing => Ok(()),
-        Listed::File { id } => delete_named(&dir, &dir_path, &name, id),
+        Listed::File { id } => delete_named(&dir, &dir_path, &name, id, false),
         Listed::Dir { id } => {
             let child = reopen_listed(&dir, &dir_path, &name, id, true)?;
             not_reparse(&child)?;
             let child_path = dir_path.join(&name);
             clear_windows(&child, &child_path)?;
-            delete_named(&dir, &dir_path, &name, id)
+            delete_named(&dir, &dir_path, &name, id, true)
         }
     }
 }
@@ -3352,7 +3380,7 @@ fn remove_empty_windows(path: &Path) -> Result<bool, Fail> {
         Listed::Link => Err(Fail::Link),
         Listed::Missing => Ok(false),
         Listed::File { .. } => Err(Fail::Unreadable),
-        Listed::Dir { id } => match delete_named(&dir, &dir_path, &name, id) {
+        Listed::Dir { id } => match delete_named(&dir, &dir_path, &name, id, true) {
             Ok(()) => Ok(true),
             // Only a not-empty directory is left in place. Access errors and
             // a missing id stay errors even when the directory has children.
@@ -3497,5 +3525,65 @@ mod rename_tests {
         };
         assert!(reopen_for_rename(&src, OsStr::new("box"), false, id).is_err());
         assert!(child.is_dir());
+    }
+
+    #[test]
+    fn a_file_reopened_from_its_parent_is_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir(&src_dir).unwrap();
+        let note = src_dir.join("note.txt");
+        let keep = src_dir.join("keep.txt");
+        fs::write(&note, b"body").unwrap();
+        fs::write(&keep, b"stay").unwrap();
+        let src = open_directory(&src_dir).unwrap();
+        let id = listed_file_id(&src, &src_dir, OsStr::new("note.txt"));
+        delete_named(&src, &src_dir, OsStr::new("note.txt"), Some(id), false).unwrap();
+        assert!(!note.exists());
+        assert_eq!(fs::read(&keep).unwrap(), b"stay");
+    }
+
+    #[test]
+    fn an_empty_directory_reopened_from_its_parent_is_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let child = src_dir.join("box");
+        fs::create_dir_all(&child).unwrap();
+        let src = open_directory(&src_dir).unwrap();
+        let id = match lookup(&src, &src_dir, OsStr::new("box")).unwrap() {
+            Listed::Dir { id: Some(id) } => id,
+            Listed::Dir { id: None } | Listed::File { .. } | Listed::Link | Listed::Missing => {
+                panic!("not a directory with an id")
+            }
+        };
+        delete_named(&src, &src_dir, OsStr::new("box"), Some(id), true).unwrap();
+        assert!(!child.exists());
+        assert!(src_dir.is_dir());
+    }
+
+    #[test]
+    fn a_name_replaced_before_the_delete_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir(&src_dir).unwrap();
+        let note = src_dir.join("note.txt");
+        let other = src_dir.join("other.txt");
+        fs::write(&note, b"first").unwrap();
+        fs::write(&other, b"second").unwrap();
+        let src = open_directory(&src_dir).unwrap();
+        let id = listed_file_id(&src, &src_dir, OsStr::new("note.txt"));
+        let parked = src_dir.join("note.old");
+        fs::rename(&note, &parked).unwrap();
+        fs::rename(&other, &note).unwrap();
+        let now = listed_file_id(&src, &src_dir, OsStr::new("note.txt"));
+        if now == id {
+            eprintln!(
+                "skipped: this environment reused the file index after the name was replaced"
+            );
+            return;
+        }
+        assert!(delete_named(&src, &src_dir, OsStr::new("note.txt"), Some(id), false).is_err());
+        assert_eq!(fs::read(&note).unwrap(), b"second");
+        assert_eq!(fs::read(&parked).unwrap(), b"first");
     }
 }
