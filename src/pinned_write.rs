@@ -6,8 +6,8 @@
 //! On Windows the pin handle is listed (`FileIdExtdDirectoryInfo`). A rename
 //! or a delete opens that name again with `NtCreateFile` relative to the
 //! parent and refuses the call when the 128-bit file id changed.
-//! `OpenFileById` is not used for those calls: set-info on that handle
-//! returns `STATUS_INVALID_PARAMETER`. A directory the
+//! `OpenFileById` is not used for those calls: rename and disposition
+//! on that handle return `STATUS_INVALID_PARAMETER`. A directory the
 //! id call cannot list is read with `FindFirstFileW` only after
 //! `OPEN_REPARSE_POINT` shows that path is still the same handle and is not a
 //! reparse point. Nothing here calls `canonicalize`, `read_link`, or
@@ -900,15 +900,35 @@ pub(crate) fn nt_open_relative(
                 CloseHandle(handle);
             }
         }
-        return Err(io::Error::from_raw_os_error(status));
+        return Err(if status < 0 {
+            ntstatus_error(status)
+        } else {
+            io::Error::from_raw_os_error(status)
+        });
     }
     Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// Win32 `io::Error` for an NTSTATUS. `from_raw_os_error` on the status
+/// itself prints `FormatMessageW() returned error 317`.
+#[cfg(windows)]
+fn ntstatus_error(status: i32) -> io::Error {
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+    // SAFETY: `status` is the NTSTATUS from the call that just failed.
+    // The function returns the corresponding Win32 code.
+    let code = unsafe { RtlNtStatusToDosError(status) } as i32;
+    io::Error::from_raw_os_error(code)
 }
 
 /// 16-byte file id from `FILE_ID_128`.
 ///
 /// MS-FSCC 2.1.10 reserves an all-zero id and an all-ones (`0xFF`) id.
-/// [`FileId::nonzero`] stores both as `None`. A raw sentinel can still reach
+/// A 64-bit id of all ones is the same sentinel when the high 8 bytes are
+/// zero, which is how `FileIdBothDirectoryInfo` stores `u64::MAX`.
+/// [`FileId::nonzero`] stores these as `None`. A raw sentinel can still reach
 /// [`reopen_checked`], which refuses it before `NtCreateFile`.
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -930,9 +950,11 @@ impl FileId {
         Self(bytes)
     }
 
-    /// All-zero and all-ones are not identities. MS-FSCC 2.1.10.
+    /// All-zero, all-ones, and a 64-bit all-ones id in the low 8 bytes.
     fn is_sentinel(self) -> bool {
-        self.0 == [0; 16] || self.0 == [0xff; 16]
+        self.0 == [0; 16]
+            || self.0 == [0xff; 16]
+            || (self.0[..8] == [0xff; 8] && self.0[8..] == [0; 8])
     }
 
     fn bytes(self) -> [u8; 16] {
@@ -940,9 +962,8 @@ impl FileId {
     }
 }
 
-/// `FileIdInfo` for an open handle. `Ok(None)` is a sentinel id (all zero
-/// or all `0xFF`), which is not an identity. A failed query is `Err` and
-/// the caller refuses.
+/// `FileIdInfo` for an open handle. `Ok(None)` is a sentinel id, which is
+/// not an identity. A failed query is `Err` and the caller refuses.
 #[cfg(windows)]
 fn file_id(file: &File) -> io::Result<Option<FileId>> {
     use std::os::windows::io::AsRawHandle;
@@ -1273,7 +1294,8 @@ fn parse_id_extd(buf: &[u8], names: &mut Vec<(std::ffi::OsString, Listed)>) -> R
 
 /// `FileIdBothDirectoryInfo` only has a 64-bit id. It is stored in the low 8
 /// bytes of a `FILE_ID_128`, which is how NTFS and `FileIdInfo` report it.
-/// The high 8 bytes stay zero. A sentinel id is still `None`.
+/// The high 8 bytes stay zero. An all-zero id, an all-ones 128-bit id,
+/// and a 64-bit id of all ones in those low 8 bytes are `None`.
 #[cfg(windows)]
 fn parse_id_both(buf: &[u8], names: &mut Vec<(std::ffi::OsString, Listed)>) -> Result<usize, ()> {
     use std::os::windows::ffi::OsStringExt;
@@ -1772,7 +1794,6 @@ fn rename_opened(
             length: u32,
             class: u32,
         ) -> i32;
-        fn RtlNtStatusToDosError(status: i32) -> u32;
     }
     let wide: Vec<u16> = name.encode_wide().collect();
     let bytes = std::mem::size_of::<FILE_RENAME_INFO>() + wide.len().saturating_mul(2);
@@ -1799,8 +1820,7 @@ fn rename_opened(
         )
     };
     if status < 0 {
-        let code = unsafe { RtlNtStatusToDosError(status) } as i32;
-        return Err(copy_err(dest, dest, io::Error::from_raw_os_error(code)));
+        return Err(copy_err(dest, dest, ntstatus_error(status)));
     }
     Ok(())
 }
@@ -3674,6 +3694,9 @@ mod rename_tests {
     fn an_all_ones_file_id_is_not_an_identity() {
         assert!(FileId::nonzero([0xff; 16]).is_none());
         assert!(FileId::nonzero([0; 16]).is_none());
+        let mut low_ones = [0u8; 16];
+        low_ones[..8].fill(0xff);
+        assert!(FileId::nonzero(low_ones).is_none());
         let mut almost = [0xff; 16];
         almost[15] = 0;
         assert_eq!(FileId::nonzero(almost).map(|id| id.bytes()), Some(almost));
@@ -3769,5 +3792,81 @@ mod rename_tests {
         fs::rename(&note, &parked).unwrap();
         fs::rename(&other, &note).unwrap();
         assert_replaced_name_is_not_deleted(&parent, &hold, id);
+    }
+
+    #[test]
+    fn a_sharing_violation_on_overwrite_is_a_copy_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("src");
+        fs::create_dir(&dir).unwrap();
+        let note = dir.join("note.txt");
+        let incoming = dir.join("incoming.txt");
+        fs::write(&note, b"old").unwrap();
+        fs::write(&incoming, b"new").unwrap();
+        let parent = open_directory(&dir).unwrap();
+        let id = listed_file_id(&parent, &dir, OsStr::new("note.txt"));
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&note)
+            .unwrap();
+        let err = copy_over(
+            &parent,
+            &dir,
+            OsStr::new("note.txt"),
+            Some(id),
+            &incoming,
+            &note,
+        )
+        .unwrap_err();
+        let Fail::Copy(report) = err else {
+            panic!("expected a copy error");
+        };
+        assert!(report.contains("os error 32"), "{report}");
+        match reopen_checked(
+            &parent,
+            OsStr::new("note.txt"),
+            false,
+            id,
+            crate::nofollow::NT_FILE_WRITE_ACCESS,
+        ) {
+            Err(ReopenError::Io(err)) => assert_eq!(err.raw_os_error(), Some(32)),
+            Ok(_) => panic!("the exclusive file opened"),
+            Err(ReopenError::Fail(_)) => panic!("identity failure, not the open"),
+        }
+        drop(held);
+        assert_eq!(fs::read(&note).unwrap(), b"old");
+    }
+
+    #[test]
+    fn an_overwrite_of_a_different_id_is_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("src");
+        fs::create_dir(&dir).unwrap();
+        let note = dir.join("note.txt");
+        let incoming = dir.join("incoming.txt");
+        fs::write(&note, b"old").unwrap();
+        fs::write(&incoming, b"new").unwrap();
+        let parent = open_directory(&dir).unwrap();
+        let id = listed_file_id(&parent, &dir, OsStr::new("note.txt"));
+        let mut bogus_bytes = id.bytes();
+        bogus_bytes[15] ^= 0xff;
+        if FileId::nonzero(bogus_bytes).is_none() {
+            bogus_bytes[14] ^= 0x01;
+        }
+        assert!(FileId::nonzero(bogus_bytes).is_some());
+        assert_ne!(bogus_bytes, id.bytes());
+        let err = copy_over(
+            &parent,
+            &dir,
+            OsStr::new("note.txt"),
+            Some(FileId::raw(bogus_bytes)),
+            &incoming,
+            &note,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Fail::Unreadable), "{err:?}");
+        assert_eq!(fs::read(&note).unwrap(), b"old");
     }
 }

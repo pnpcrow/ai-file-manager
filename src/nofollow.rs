@@ -97,7 +97,8 @@ thread_local! {
 /// The last Windows open this thread attempted. `na` off Windows.
 ///
 /// A child open records `stage=child` plus the `NtCreateFile` arguments and
-/// the NTSTATUS. The drive root records `stage=root` from `CreateFileW`.
+/// the Win32 code from `RtlNtStatusToDosError`. The drive root records
+/// `stage=root` from `CreateFileW`.
 pub fn last_nt_trace() -> String {
     #[cfg(windows)]
     {
@@ -175,7 +176,8 @@ pub struct OpenFacts {
     /// `ok`, `link`, or `io` from [`open_read`].
     pub open: &'static str,
     /// `io::Error::raw_os_error` from the probe, or from the open when the
-    /// probe had none. On Windows a failed `NtCreateFile` stores the NTSTATUS.
+    /// probe had none. On Windows a failed child `NtCreateFile` stores the
+    /// Win32 code from `RtlNtStatusToDosError`.
     pub raw_os_error: Option<i32>,
     pub message: String,
     /// Arguments of the last Windows open on this thread. See [`last_nt_trace`].
@@ -886,14 +888,17 @@ fn nt_create(
 
 #[cfg(windows)]
 fn nt_io(err: io::Error) -> OpenError {
-    const NOT_FOUND: i32 = 0xC000_0034u32 as i32;
-    const PATH_NOT_FOUND: i32 = 0xC000_003Au32 as i32;
-    const COLLISION: i32 = 0xC000_0035u32 as i32;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+    };
+    // `nt_open_relative` already mapped the NTSTATUS to these Win32 codes.
     match err.raw_os_error() {
-        Some(NOT_FOUND | PATH_NOT_FOUND) => {
+        Some(code)
+            if code == ERROR_FILE_NOT_FOUND as i32 || code == ERROR_PATH_NOT_FOUND as i32 =>
+        {
             OpenError::Io(io::Error::new(io::ErrorKind::NotFound, "not found"))
         }
-        Some(COLLISION) => OpenError::Io(io::Error::new(
+        Some(code) if code == ERROR_ALREADY_EXISTS as i32 => OpenError::Io(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "the name exists",
         )),
