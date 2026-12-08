@@ -3,10 +3,10 @@
 //!
 //! The copy does not look the destination path up from the root again.
 //! On Unix each component is `openat`/`fstatat`/`renameat` with `O_NOFOLLOW`.
-//! On Windows the pin handle is listed (`FileIdBothDirectoryInfo`). A rename
+//! On Windows the pin handle is listed (`FileIdExtdDirectoryInfo`). A rename
 //! opens that name again with `NtCreateFile` relative to the parent and
-//! refuses the call when the file id changed. `OpenFileById` is not used for
-//! the rename: that handle returns `STATUS_INVALID_PARAMETER`. A directory the
+//! refuses the call when the 128-bit file id changed. `OpenFileById` is not
+//! used for the rename: that handle returns `STATUS_INVALID_PARAMETER`. A directory the
 //! id call cannot list is read with `FindFirstFileW` only after
 //! `OPEN_REPARSE_POINT` shows that path is still the same handle and is not a
 //! reparse point. Nothing here calls `canonicalize`, `read_link`, or
@@ -904,24 +904,72 @@ pub(crate) fn nt_open_relative(
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
+/// 16-byte file id from `FILE_ID_128`. All-zero is not an id: callers store
+/// that as `None` and refuse the open. A value passed into `reopen_for_rename`
+/// may still be zero so that function can refuse it itself.
 #[cfg(windows)]
-fn file_index(file: &File) -> io::Result<u64> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileId([u8; 16]);
+
+#[cfg(windows)]
+impl FileId {
+    fn nonzero(bytes: [u8; 16]) -> Option<Self> {
+        if bytes == [0; 16] {
+            None
+        } else {
+            Some(Self(bytes))
+        }
+    }
+
+    #[cfg(test)]
+    fn raw(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    fn is_zero(self) -> bool {
+        self.0 == [0; 16]
+    }
+
+    fn bytes(self) -> [u8; 16] {
+        self.0
+    }
+}
+
+/// `FileIdInfo` for an open handle. `Ok(None)` is an all-zero id, which is
+/// not an identity. A failed query is `Err` and the caller refuses.
+#[cfg(windows)]
+fn file_id(file: &File) -> io::Result<Option<FileId>> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
-    let mut info = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+    let mut info = FILE_ID_INFO {
+        VolumeSerialNumber: 0,
+        FileId: windows_sys::Win32::Storage::FileSystem::FILE_ID_128 {
+            Identifier: [0; 16],
+        },
+    };
+    // SAFETY: `info` is writable for its own size. The call only writes it.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64)
+    Ok(FileId::nonzero(info.FileId.Identifier))
 }
 
 #[cfg(windows)]
 enum Listed {
     Missing,
     Link,
-    File { id: Option<u64> },
-    Dir { id: Option<u64> },
+    File { id: Option<FileId> },
+    Dir { id: Option<FileId> },
 }
 
 #[cfg(windows)]
@@ -990,8 +1038,8 @@ enum ListErr {
 
 #[cfg(windows)]
 fn list_handle(dir: &File, name: &std::ffi::OsStr) -> Result<Listed, ListErr> {
-    let entries = query_id_both(dir).map_err(|err| match err {
-        QueryErr::Again => ListErr::Again,
+    let entries = query_id_extd(dir).map_err(|err| match err {
+        QueryErr::Again | QueryErr::Unsupported => ListErr::Again,
         QueryErr::Bad => ListErr::Bad,
     })?;
     for (found, listed) in entries {
@@ -1013,6 +1061,7 @@ fn names_eq_os(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
 enum QueryErr {
     Again,
     Bad,
+    Unsupported,
 }
 
 #[cfg(windows)]
@@ -1020,6 +1069,10 @@ enum ScanErr {
     Grow,
     Bad,
     Os,
+    /// The information class is not implemented. The 64-bit listing is safe
+    /// only as a fallback: its id is the low 8 bytes, so it is not used once
+    /// `FileIdExtdDirectoryInfo` has returned a record.
+    Unsupported,
 }
 
 /// One full listing. Each call opens a new handle (or restarts the scan),
@@ -1027,11 +1080,25 @@ enum ScanErr {
 /// `ERROR_NO_MORE_FILES` ends the list. `ERROR_MORE_DATA` retries from the
 /// start on a new handle with a larger buffer.
 #[cfg(windows)]
-fn query_id_both(dir: &File) -> Result<Vec<(std::ffi::OsString, Listed)>, QueryErr> {
+fn query_id_extd(dir: &File) -> Result<Vec<(std::ffi::OsString, Listed)>, QueryErr> {
+    match query_class(dir, true) {
+        // Wine rejects `FileIdExtdDirectoryInfo` with error 87. Windows NTFS
+        // and ReFS accept it. The 64-bit class is used only then, and its id
+        // is stored in the low 8 bytes so it still matches `FileIdInfo`.
+        Err(QueryErr::Unsupported) => match query_class(dir, false) {
+            Err(QueryErr::Unsupported) => Err(QueryErr::Again),
+            other => other,
+        },
+        other => other,
+    }
+}
+
+#[cfg(windows)]
+fn query_class(dir: &File, extended: bool) -> Result<Vec<(std::ffi::OsString, Listed)>, QueryErr> {
     let mut cap = 64 * 1024usize;
     for _ in 0..8 {
         let (scan, restart) = scan_handle(dir).map_err(|_| QueryErr::Again)?;
-        match read_one_scan(&scan, cap, restart) {
+        match read_one_scan(&scan, cap, restart, extended) {
             Ok(names) => return Ok(names),
             Err(ScanErr::Grow) => {
                 cap = cap.saturating_mul(2);
@@ -1040,6 +1107,7 @@ fn query_id_both(dir: &File) -> Result<Vec<(std::ffi::OsString, Listed)>, QueryE
                 }
             }
             Err(ScanErr::Bad) => return Err(QueryErr::Bad),
+            Err(ScanErr::Unsupported) => return Err(QueryErr::Unsupported),
             Err(ScanErr::Os) => return Err(QueryErr::Again),
         }
     }
@@ -1050,7 +1118,7 @@ fn query_id_both(dir: &File) -> Result<Vec<(std::ffi::OsString, Listed)>, QueryE
 /// duplicate shares the cursor, so the first call uses the restart class.
 #[cfg(windows)]
 fn scan_handle(dir: &File) -> io::Result<(File, bool)> {
-    if let Some((_, id)) = windows_file_id(dir) {
+    if let Some(id) = file_id(dir).ok().flatten() {
         if let Ok(fresh) = open_id(dir, id, true) {
             return Ok((fresh, false));
         }
@@ -1063,22 +1131,28 @@ fn read_one_scan(
     dir: &File,
     cap: usize,
     restart: bool,
+    extended: bool,
 ) -> Result<Vec<(std::ffi::OsString, Listed)>, ScanErr> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_FILES};
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED,
+        ERROR_NO_MORE_FILES,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, GetFileInformationByHandleEx,
+        FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileIdExtdDirectoryInfo,
+        FileIdExtdDirectoryRestartInfo, GetFileInformationByHandleEx,
     };
     let mut names = Vec::new();
-    let mut class = if restart {
-        FileIdBothDirectoryRestartInfo
-    } else {
-        FileIdBothDirectoryInfo
+    let mut class = match (extended, restart) {
+        (true, true) => FileIdExtdDirectoryRestartInfo,
+        (true, false) => FileIdExtdDirectoryInfo,
+        (false, true) => FileIdBothDirectoryRestartInfo,
+        (false, false) => FileIdBothDirectoryInfo,
     };
     for _ in 0..1024 {
         let mut buf = vec![0u8; cap];
         // SAFETY: `buf` is writable for `cap` bytes. On success it holds
-        // `FILE_ID_BOTH_DIR_INFO` records. On failure it is discarded.
+        // directory records for `class`. On failure it is discarded.
         let ok = unsafe {
             GetFileInformationByHandleEx(
                 dir.as_raw_handle(),
@@ -1095,18 +1169,105 @@ fn read_one_scan(
             if code == Some(ERROR_MORE_DATA as i32) {
                 return Err(ScanErr::Grow);
             }
+            if names.is_empty()
+                && matches!(
+                    code,
+                    Some(c)
+                        if c == ERROR_INVALID_PARAMETER as i32
+                            || c == ERROR_NOT_SUPPORTED as i32
+                            || c == ERROR_INVALID_FUNCTION as i32
+                )
+            {
+                return Err(ScanErr::Unsupported);
+            }
             return Err(ScanErr::Os);
         }
-        let count = parse_id_both(&buf, &mut names).map_err(|_| ScanErr::Bad)?;
+        let count = if extended {
+            parse_id_extd(&buf, &mut names)
+        } else {
+            parse_id_both(&buf, &mut names)
+        }
+        .map_err(|_| ScanErr::Bad)?;
         if count == 0 {
             return Err(ScanErr::Bad);
         }
-        class = FileIdBothDirectoryInfo;
+        class = if extended {
+            FileIdExtdDirectoryInfo
+        } else {
+            FileIdBothDirectoryInfo
+        };
     }
     Err(ScanErr::Os)
 }
 
 /// Append every record in one buffer. The name must lie inside `buf`.
+/// An all-zero `FILE_ID_128` is stored as `None` and is not an identity.
+#[cfg(windows)]
+fn parse_id_extd(buf: &[u8], names: &mut Vec<(std::ffi::OsString, Listed)>) -> Result<usize, ()> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_EXTD_DIR_INFO,
+    };
+    let header = std::mem::size_of::<FILE_ID_EXTD_DIR_INFO>();
+    let name_field = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+    let mut offset = 0usize;
+    let mut count = 0usize;
+    while offset
+        .checked_add(header)
+        .is_some_and(|end| end <= buf.len())
+    {
+        // SAFETY: `offset + header` is inside `buf`. The copy does not require
+        // the buffer to be aligned.
+        let entry = unsafe {
+            buf.as_ptr()
+                .add(offset)
+                .cast::<FILE_ID_EXTD_DIR_INFO>()
+                .read_unaligned()
+        };
+        let name_at = offset.checked_add(name_field).ok_or(())?;
+        let name_len = entry.FileNameLength as usize;
+        if name_len % 2 != 0 {
+            return Err(());
+        }
+        let name_end = name_at.checked_add(name_len).ok_or(())?;
+        if name_end > buf.len() {
+            return Err(());
+        }
+        let ptr = unsafe { buf.as_ptr().add(name_at) };
+        if ptr.align_offset(std::mem::align_of::<u16>()) != 0 {
+            return Err(());
+        }
+        // SAFETY: `name_at..name_end` is inside `buf` and aligned for `u16`.
+        let written = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), name_len / 2) };
+        let name = std::ffi::OsString::from_wide(written);
+        let id = FileId::nonzero(entry.FileId.Identifier);
+        let listed = if (entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            Listed::Link
+        } else if (entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            Listed::Dir { id }
+        } else {
+            Listed::File { id }
+        };
+        names.push((name, listed));
+        count += 1;
+        let next = entry.NextEntryOffset as usize;
+        if next == 0 {
+            break;
+        }
+        if next < header {
+            return Err(());
+        }
+        offset = offset.checked_add(next).ok_or(())?;
+        if offset > buf.len() {
+            return Err(());
+        }
+    }
+    Ok(count)
+}
+
+/// `FileIdBothDirectoryInfo` only has a 64-bit id. It is stored in the low 8
+/// bytes of a `FILE_ID_128`, which is how NTFS and `FileIdInfo` report it.
+/// The high 8 bytes stay zero. An all-zero id is still `None`.
 #[cfg(windows)]
 fn parse_id_both(buf: &[u8], names: &mut Vec<(std::ffi::OsString, Listed)>) -> Result<usize, ()> {
     use std::os::windows::ffi::OsStringExt;
@@ -1145,11 +1306,9 @@ fn parse_id_both(buf: &[u8], names: &mut Vec<(std::ffi::OsString, Listed)>) -> R
         // SAFETY: `name_at..name_end` is inside `buf` and aligned for `u16`.
         let written = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), name_len / 2) };
         let name = std::ffi::OsString::from_wide(written);
-        let id = if entry.FileId == 0 {
-            None
-        } else {
-            Some(entry.FileId as u64)
-        };
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&(entry.FileId as u64).to_le_bytes());
+        let id = FileId::nonzero(bytes);
         let listed = if (entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             Listed::Link
         } else if (entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
@@ -1176,12 +1335,12 @@ fn parse_id_both(buf: &[u8], names: &mut Vec<(std::ffi::OsString, Listed)>) -> R
 
 #[cfg(all(test, windows))]
 pub(crate) fn directory_record_past_the_buffer_is_rejected() -> bool {
-    use windows_sys::Win32::Storage::FileSystem::FILE_ID_BOTH_DIR_INFO;
-    let mut buf = vec![0u8; std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>()];
-    let at = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength);
+    use windows_sys::Win32::Storage::FileSystem::FILE_ID_EXTD_DIR_INFO;
+    let mut buf = vec![0u8; std::mem::size_of::<FILE_ID_EXTD_DIR_INFO>()];
+    let at = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength);
     buf[at..at + 4].copy_from_slice(&100u32.to_ne_bytes());
     let mut names = Vec::new();
-    parse_id_both(&buf, &mut names).is_err()
+    parse_id_extd(&buf, &mut names).is_err()
 }
 
 /// A directory record whose file id is zero is not opened or deleted by path.
@@ -1191,29 +1350,29 @@ pub(crate) fn directory_record_past_the_buffer_is_rejected() -> bool {
 pub(crate) fn directory_without_a_file_id_is_not_opened_by_path() -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ID_BOTH_DIR_INFO,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ID_EXTD_DIR_INFO,
     };
     let name = std::ffi::OsStr::new("box");
     let wide: Vec<u16> = name.encode_wide().collect();
-    let name_field = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+    let name_field = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
     // `size_of` includes the trailing padding after `FileName: [u16; 1]`.
-    // On x86_64-pc-windows-gnu that padding makes the struct 112 bytes while
-    // a three-character name ends at 110, so a buffer of exactly the name
-    // never enters `parse_id_both`. A real query buffer is the full capacity
-    // and is zero past the name. The synthetic record has to be at least as
-    // long as the struct the parser reads.
+    // A buffer of exactly the name can be shorter than that padding, so the
+    // parser would not enter the record. A real query buffer is the full
+    // capacity and is zero past the name. The synthetic record has to be at
+    // least as long as the struct the parser reads. A zeroed `FileId` is
+    // sixteen zero bytes, which is not an id.
     let mut buf =
-        vec![0u8; (name_field + wide.len() * 2).max(std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>())];
-    let attr_at = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileAttributes);
+        vec![0u8; (name_field + wide.len() * 2).max(std::mem::size_of::<FILE_ID_EXTD_DIR_INFO>())];
+    let attr_at = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileAttributes);
     buf[attr_at..attr_at + 4].copy_from_slice(&FILE_ATTRIBUTE_DIRECTORY.to_ne_bytes());
-    let len_at = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength);
+    let len_at = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength);
     buf[len_at..len_at + 4].copy_from_slice(&((wide.len() * 2) as u32).to_ne_bytes());
     for (index, unit) in wide.iter().enumerate() {
         let at = name_field + index * 2;
         buf[at..at + 2].copy_from_slice(&unit.to_ne_bytes());
     }
     let mut names = Vec::new();
-    if parse_id_both(&buf, &mut names).is_err() {
+    if parse_id_extd(&buf, &mut names).is_err() {
         return false;
     }
     if !matches!(
@@ -1276,8 +1435,8 @@ fn list_find(dir: &File, dir_path: &Path, name: &std::ffi::OsStr) -> Result<List
     };
     let opened = open_directory_with(dir_path, ANCESTOR_DIR_ACCESS)?;
     not_reparse(&opened)?;
-    match (file_index(dir), file_index(&opened)) {
-        (Ok(held), Ok(now)) if held == now => {}
+    match (file_id(dir), file_id(&opened)) {
+        (Ok(Some(held)), Ok(Some(now))) if held == now => {}
         _ => return Err(Fail::Unreadable),
     }
     let mut pattern: Vec<u16> = dir_path.as_os_str().encode_wide().collect();
@@ -1325,7 +1484,7 @@ fn reopen_listed(
     parent: &File,
     _parent_path: &Path,
     name: &std::ffi::OsStr,
-    id: Option<u64>,
+    id: Option<FileId>,
     directory: bool,
 ) -> Result<File, Fail> {
     // `..` and a zero file id are not opened by path. A path reopen follows
@@ -1349,7 +1508,7 @@ fn reopen_listed(
 /// walk passes [`ANCESTOR_DIR_ACCESS`]. The directory that will gain a child
 /// also passes the one write bit that operation needs.
 #[cfg(windows)]
-fn reopen_id(parent: &File, name: &std::ffi::OsStr, id: u64, access: u32) -> Result<File, Fail> {
+fn reopen_id(parent: &File, name: &std::ffi::OsStr, id: FileId, access: u32) -> Result<File, Fail> {
     if name == ".." || name == "." {
         return Err(Fail::Unreadable);
     }
@@ -1359,7 +1518,7 @@ fn reopen_id(parent: &File, name: &std::ffi::OsStr, id: u64, access: u32) -> Res
 }
 
 #[cfg(windows)]
-fn open_id(hint: &File, id: u64, directory: bool) -> io::Result<File> {
+fn open_id(hint: &File, id: FileId, directory: bool) -> io::Result<File> {
     use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
     // Walking a directory does not ask for add or delete-child. Those bits
     // are refused on `C:\` and `C:\Users`. A rename does not use this handle.
@@ -1372,16 +1531,23 @@ fn open_id(hint: &File, id: u64, directory: bool) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn open_id_access(hint: &File, id: u64, access: u32) -> io::Result<File> {
+fn open_id_access(hint: &File, id: FileId, access: u32) -> io::Result<File> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdType, OpenFileById, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_ID_DESCRIPTOR, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        ExtendedFileIdType, OpenFileById, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
+    // The 64-bit `FileId` arm drops the high half. ReFS can reuse that half
+    // across two files, so the open uses the 128-bit extended id.
+    if id.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero file id"));
+    }
     let mut desc: FILE_ID_DESCRIPTOR = unsafe { std::mem::zeroed() };
     desc.dwSize = std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32;
-    desc.Type = FileIdType;
-    desc.Anonymous.FileId = id as i64;
+    desc.Type = ExtendedFileIdType;
+    desc.Anonymous.ExtendedFileId = FILE_ID_128 {
+        Identifier: id.bytes(),
+    };
     // SAFETY: `desc` is initialized and `hint` is an open file on the volume.
     // A valid handle is owned by the `File` below.
     let handle = unsafe {
@@ -1405,7 +1571,7 @@ fn copy_over(
     parent: &File,
     parent_path: &Path,
     name: &std::ffi::OsStr,
-    id: Option<u64>,
+    id: Option<FileId>,
     source: &Path,
     dest: &Path,
 ) -> Result<(), Fail> {
@@ -1477,29 +1643,35 @@ fn rename_handle(
 ///
 /// The name is one component of that handle, not a full path, so a directory
 /// swapped in above the handle is not followed. `expect` is the file index
-/// from the listing. A different index, or a failed id query, refuses the
-/// rename and the handle is dropped. `FILE_OPEN_BY_FILE_ID` is not used:
-/// renaming that handle returns `STATUS_INVALID_PARAMETER`.
+/// from the listing. A different 128-bit id, an all-zero id, or a failed id
+/// query refuses the rename and the handle is dropped. `FILE_OPEN_BY_FILE_ID`
+/// is not used: renaming that handle returns `STATUS_INVALID_PARAMETER`.
 #[cfg(windows)]
 fn reopen_for_rename(
     parent: &File,
     name: &std::ffi::OsStr,
     directory: bool,
-    expect: u64,
+    expect: FileId,
 ) -> Result<File, Fail> {
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
-    // Synchronous I/O needs SYNCHRONIZE. A directory also needs
-    // FILE_DIRECTORY_FILE. Share mode is the one `nt_open_relative` already uses.
+    if expect.is_zero() {
+        return Err(Fail::Unreadable);
+    }
+    // Synchronous I/O needs SYNCHRONIZE. A directory needs FILE_DIRECTORY_FILE.
+    // A file needs FILE_NON_DIRECTORY_FILE so a directory swapped onto the
+    // name is not opened. Share mode is the one `nt_open_relative` already uses.
     let access = DELETE | FILE_READ_ATTRIBUTES | 0x0010_0000;
     let mut options = 0x0020_0000 | 0x20; // OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT
     if directory {
         options |= 1; // FILE_DIRECTORY_FILE
+    } else {
+        options |= 0x40; // FILE_NON_DIRECTORY_FILE
     }
     let file =
         nt_open_relative(parent, name, access, 1, 0, options).map_err(|_| Fail::Unreadable)?;
-    let same = match file_index(&file) {
-        Ok(index) => index == expect,
-        Err(_) => false,
+    let same = match file_id(&file) {
+        Ok(Some(id)) => id == expect,
+        Ok(None) | Err(_) => false,
     };
     if !same {
         drop(file);
@@ -1625,7 +1797,7 @@ fn write_source(source: &Path, dest: &Path, out: &mut File) -> Result<(), Fail> 
 }
 
 /// True when both handles name one file, or when either id cannot be read.
-/// The id is the volume serial plus the 64-bit file index. A zero index is
+/// The id is the volume serial plus the 128-bit file id. An all-zero id is
 /// not an id. The caller reads the bytes before `set_len(0)` in both cases.
 #[cfg(windows)]
 fn same_or_unknown_id(input: &File, out: &File) -> bool {
@@ -1636,19 +1808,33 @@ fn same_or_unknown_id(input: &File, out: &File) -> bool {
 }
 
 #[cfg(windows)]
-fn windows_file_id(file: &File) -> Option<(u32, u64)> {
+fn windows_file_id(file: &File) -> Option<(u64, FileId)> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
-    let mut info = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+    let mut info = FILE_ID_INFO {
+        VolumeSerialNumber: 0,
+        FileId: windows_sys::Win32::Storage::FileSystem::FILE_ID_128 {
+            Identifier: [0; 16],
+        },
+    };
+    // SAFETY: `info` is writable for its own size. The call only writes it.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
     if ok == 0 {
         return None;
     }
-    let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
-    if index == 0 {
-        return None;
-    }
-    Some((info.dwVolumeSerialNumber, index))
+    Some((
+        info.VolumeSerialNumber,
+        FileId::nonzero(info.FileId.Identifier)?,
+    ))
 }
 
 /// What one name under the pin is, without following a link.
@@ -3049,7 +3235,7 @@ fn delete_named(
     dir: &File,
     _dir_path: &Path,
     name: &std::ffi::OsStr,
-    id: Option<u64>,
+    id: Option<FileId>,
 ) -> Result<(), Fail> {
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
     if name == ".." || name == "." {
@@ -3066,7 +3252,7 @@ fn delete_named(
 
 #[cfg(windows)]
 fn entries_of(dir: &File, _dir_path: &Path) -> Result<Vec<(std::ffi::OsString, Listed)>, Fail> {
-    let entries = query_id_both(dir).map_err(|_| Fail::Unreadable)?;
+    let entries = query_id_extd(dir).map_err(|_| Fail::Unreadable)?;
     Ok(entries
         .into_iter()
         .filter(|(name, _)| name != "." && name != "..")
@@ -3194,7 +3380,7 @@ mod rename_tests {
     use super::*;
     use std::ffi::OsStr;
 
-    fn listed_file_id(dir: &File, dir_path: &Path, name: &OsStr) -> u64 {
+    fn listed_file_id(dir: &File, dir_path: &Path, name: &OsStr) -> FileId {
         match lookup(dir, dir_path, name).unwrap() {
             Listed::File { id: Some(id) } => id,
             Listed::File { id: None } | Listed::Dir { .. } | Listed::Link | Listed::Missing => {
@@ -3243,9 +3429,15 @@ mod rename_tests {
         fs::rename(&note, &parked).unwrap();
         fs::rename(&other, &note).unwrap();
         let now = listed_file_id(&src, &src_dir, OsStr::new("note.txt"));
-        // A listed index is never 0. Do not use `id + 1`: the replacement
-        // file can be the next index, and that would be a real match.
-        let bogus = [0u64, 1].into_iter().find(|n| *n != now).unwrap();
+        // Flip one byte of the replacement id. Adding one to a 64-bit index
+        // can land on that replacement, which would be a real match.
+        let mut bogus_bytes = now.bytes();
+        bogus_bytes[0] ^= 0xff;
+        let mut bogus = FileId::raw(bogus_bytes);
+        if bogus == id {
+            bogus_bytes[1] ^= 0xff;
+            bogus = FileId::raw(bogus_bytes);
+        }
         assert!(reopen_for_rename(&src, OsStr::new("note.txt"), false, bogus).is_err());
         assert_eq!(fs::read(&note).unwrap(), b"second");
         if now == id {
@@ -3256,5 +3448,54 @@ mod rename_tests {
         }
         assert!(reopen_for_rename(&src, OsStr::new("note.txt"), false, id).is_err());
         assert_eq!(fs::read(&note).unwrap(), b"second");
+    }
+
+    #[test]
+    fn a_zero_file_id_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir(&src_dir).unwrap();
+        let note = src_dir.join("note.txt");
+        fs::write(&note, b"body").unwrap();
+        let src = open_directory(&src_dir).unwrap();
+        assert!(
+            reopen_for_rename(&src, OsStr::new("note.txt"), false, FileId::raw([0; 16])).is_err()
+        );
+        assert_eq!(fs::read(&note).unwrap(), b"body");
+    }
+
+    #[test]
+    fn an_id_that_differs_only_in_the_high_bytes_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir(&src_dir).unwrap();
+        let note = src_dir.join("note.txt");
+        fs::write(&note, b"body").unwrap();
+        let src = open_directory(&src_dir).unwrap();
+        let id = listed_file_id(&src, &src_dir, OsStr::new("note.txt"));
+        let mut bytes = id.bytes();
+        bytes[15] ^= 0x01;
+        let other = FileId::raw(bytes);
+        assert_eq!(&other.bytes()[..8], &id.bytes()[..8]);
+        assert_ne!(&other.bytes()[8..], &id.bytes()[8..]);
+        assert!(reopen_for_rename(&src, OsStr::new("note.txt"), false, other).is_err());
+        assert_eq!(fs::read(&note).unwrap(), b"body");
+    }
+
+    #[test]
+    fn a_directory_is_not_reopened_as_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let child = src_dir.join("box");
+        fs::create_dir_all(&child).unwrap();
+        let src = open_directory(&src_dir).unwrap();
+        let id = match lookup(&src, &src_dir, OsStr::new("box")).unwrap() {
+            Listed::Dir { id: Some(id) } => id,
+            Listed::Dir { id: None } | Listed::File { .. } | Listed::Link | Listed::Missing => {
+                panic!("not a directory with an id")
+            }
+        };
+        assert!(reopen_for_rename(&src, OsStr::new("box"), false, id).is_err());
+        assert!(child.is_dir());
     }
 }
