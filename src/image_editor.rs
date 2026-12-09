@@ -78,15 +78,26 @@ pub fn apply_image_operation(
     apply_image_operation_inner(source_path, op, save_mode, true)
 }
 
-/// The preview overlay's edit. In-place bytes go through [`crate::nofollow::overwrite`].
-/// A symlink, a junction, or a link anywhere in the output path is refused
-/// before the write. The file-list context menu keeps [`apply_image_operation`].
+/// The preview overlay's edit. A link is previewed read-only, so every
+/// operation (in place, copy, or format conversion) is refused before a write
+/// when `source_path` is a symlink, a junction, or any other link component.
+/// Bytes that do get written go through [`crate::nofollow::overwrite`].
+/// The file-list context menu keeps [`apply_image_operation`].
 pub fn apply_preview_image_operation(
     source_path: &Path,
     op: &ImageEditOp,
     save_mode: SaveTargetMode,
 ) -> Result<PathBuf, String> {
+    if preview_path_is_link(source_path) {
+        return Err(format!("refused a link: {}", source_path.display()));
+    }
     apply_image_operation_inner(source_path, op, save_mode, false)
+}
+
+/// True when the preview path is a name-surrogate reparse point, or the walk
+/// cannot prove that it is not.
+fn preview_path_is_link(path: &Path) -> bool {
+    crate::nofollow::is_name_surrogate(path) || crate::nofollow::contains_link(path)
 }
 
 fn apply_image_operation_inner(
@@ -514,8 +525,8 @@ pub fn render_preview_image_overlay(
                     }
 
                     // A followed read can show a link's target. Do not offer an
-                    // edit that would save back through that link.
-                    if !crate::nofollow::is_name_surrogate(image_path) {
+                    // edit, a copy, or a conversion of that link.
+                    if !preview_path_is_link(image_path) {
                         ui.separator();
 
                         // 1-Click Rotate & Flip Icon Buttons

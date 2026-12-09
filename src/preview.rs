@@ -1474,25 +1474,24 @@ impl QuickLookPreview {
                             .desired_width(120.0)
                             .hint_text(i18n.preview_find()),
                     );
-                    ui.separator();
-                    ui.checkbox(is_editing, i18n.preview_edit());
-                    // A followed read can show a link's target as text. Saving
-                    // that buffer must not write through the link.
-                    if *is_editing
-                        && preview_save_allowed(&entry.path)
-                        && ui.small_button(i18n.preview_save()).clicked()
-                    {
-                        match save_preview_text(&entry.path, editable_buffer.as_bytes(), i18n) {
-                            Ok(()) => {
-                                *text = editable_buffer.clone();
-                                *line_count = text.lines().count();
-                                *word_count = text.split_whitespace().count();
-                                *char_count = text.chars().count();
-                                new_status = Some(i18n.preview_saved().to_string());
-                                disk_modified = true;
-                            }
-                            Err(message) => {
-                                new_status = Some(format!("❌ {message}"));
+                    // A followed read can show a link's target as text. Editing
+                    // and saving that buffer must not be offered for a link.
+                    if preview_save_allowed(&entry.path) {
+                        ui.separator();
+                        ui.checkbox(is_editing, i18n.preview_edit());
+                        if *is_editing && ui.small_button(i18n.preview_save()).clicked() {
+                            match save_preview_text(&entry.path, editable_buffer.as_bytes(), i18n) {
+                                Ok(()) => {
+                                    *text = editable_buffer.clone();
+                                    *line_count = text.lines().count();
+                                    *word_count = text.split_whitespace().count();
+                                    *char_count = text.chars().count();
+                                    new_status = Some(i18n.preview_saved().to_string());
+                                    disk_modified = true;
+                                }
+                                Err(message) => {
+                                    new_status = Some(format!("❌ {message}"));
+                                }
                             }
                         }
                     }
@@ -1501,7 +1500,7 @@ impl QuickLookPreview {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if *is_editing {
+                        if preview_save_allowed(&entry.path) && *is_editing {
                             ui.add(
                                 egui::TextEdit::multiline(editable_buffer)
                                     .code_editor()
@@ -1926,10 +1925,11 @@ fn load_hex_preview(path: &Path) -> PreviewContent {
     }
 }
 
-/// The save control is hidden when the path, or a component of it, is a
-/// symlink or another name-surrogate reparse point.
+/// The save control is hidden when the path is a symlink, a junction, another
+/// name-surrogate reparse point, or a path the walk cannot prove is free of
+/// links. [`save_preview_text`] refuses the same paths before it writes.
 fn preview_save_allowed(path: &Path) -> bool {
-    !crate::nofollow::is_name_surrogate(path)
+    !crate::nofollow::is_name_surrogate(path) && !crate::nofollow::contains_link(path)
 }
 
 /// Write edited preview text.
@@ -2871,6 +2871,46 @@ mod tests {
         rotate_preview_in_place(&plain).unwrap();
         assert_ne!(std::fs::read(&plain).unwrap(), before);
         assert_eq!(image::open(&plain).unwrap().dimensions(), (1, 2));
+
+        let source = tmp.path().join("source.png");
+        write_wide_png(&source);
+        let source_bytes = std::fs::read(&source).unwrap();
+        let copy = rotate_preview_as_copy(&source).unwrap();
+        assert_eq!(copy, tmp.path().join("source_rot90cw.png"));
+        assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+        assert_eq!(image::open(&copy).unwrap().dimensions(), (1, 2));
+    }
+
+    /// A link preview must not create a sibling or a converted file either.
+    fn assert_preview_copy_and_convert_refused(link: &Path, target: &Path, original: &[u8]) {
+        let copy_err = rotate_preview_as_copy(link).unwrap_err();
+        assert!(
+            copy_err.contains("refused"),
+            "saving a copy was not refused: {copy_err}"
+        );
+        let convert_err = convert_preview_png(link).unwrap_err();
+        assert!(
+            convert_err.contains("refused"),
+            "converting the preview was not refused: {convert_err}"
+        );
+        let parent = link.parent().unwrap_or_else(|| Path::new("."));
+        let stem = link.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+        assert!(
+            !parent.join(format!("{stem}_rot90cw.png")).exists(),
+            "a copy was written beside {}",
+            link.display()
+        );
+        assert!(
+            !parent.join(format!("{stem}_converted.png")).exists(),
+            "a converted file was written beside {}",
+            link.display()
+        );
+        assert_eq!(
+            std::fs::read(target).unwrap(),
+            original,
+            "a copy or conversion changed {}",
+            target.display()
+        );
     }
 
     #[cfg(unix)]
@@ -2883,23 +2923,11 @@ mod tests {
         let link = tmp.path().join("link.png");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert_previewed_image_rotate_refused(&link, &real, &original);
+        assert_preview_copy_and_convert_refused(&link, &real, &original);
         assert!(std::fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
             .is_symlink());
-
-        let copy = rotate_preview_as_copy(&link).unwrap();
-        assert_eq!(copy, tmp.path().join("link_rot90cw.png"));
-        assert_eq!(std::fs::read(&real).unwrap(), original);
-        assert!(copy.is_file());
-        assert!(!std::fs::symlink_metadata(&copy)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-
-        let converted = convert_preview_png(&link).unwrap();
-        assert_eq!(converted, tmp.path().join("link_converted.png"));
-        assert_eq!(std::fs::read(&real).unwrap(), original);
 
         let dir = tmp.path().join("real-dir");
         std::fs::create_dir(&dir).unwrap();
@@ -2910,13 +2938,9 @@ mod tests {
         std::os::unix::fs::symlink(&dir, &via).unwrap();
         let through = via.join("pic.png");
         assert_previewed_image_rotate_refused(&through, &pic, &pic_bytes);
-        let copy_err = rotate_preview_as_copy(&through).unwrap_err();
-        assert!(copy_err.contains("refused"), "{copy_err}");
+        assert_preview_copy_and_convert_refused(&through, &pic, &pic_bytes);
         assert!(!dir.join("pic_rot90cw.png").exists());
-        let convert_err = convert_preview_png(&through).unwrap_err();
-        assert!(convert_err.contains("refused"), "{convert_err}");
         assert!(!dir.join("pic_converted.png").exists());
-        assert_eq!(std::fs::read(&pic).unwrap(), pic_bytes);
         assert_eq!(std::fs::read(&real).unwrap(), original);
     }
 
@@ -2932,16 +2956,7 @@ mod tests {
             && crate::nofollow::is_name_surrogate(&link)
         {
             assert_previewed_image_rotate_refused(&link, &real, &original);
-            let copy = rotate_preview_as_copy(&link);
-            assert_eq!(std::fs::read(&real).unwrap(), original);
-            if let Ok(copy) = &copy {
-                assert_ne!(copy, &real);
-            }
-            let converted = convert_preview_png(&link);
-            assert_eq!(std::fs::read(&real).unwrap(), original);
-            if let Ok(converted) = &converted {
-                assert_ne!(converted, &real);
-            }
+            assert_preview_copy_and_convert_refused(&link, &real, &original);
         } else {
             eprintln!("skipped: this environment cannot create a file symlink");
         }
@@ -2957,11 +2972,9 @@ mod tests {
         {
             let through = via.join("pic.png");
             assert_previewed_image_rotate_refused(&through, &pic, &pic_bytes);
-            assert!(rotate_preview_as_copy(&through).is_err());
-            assert!(convert_preview_png(&through).is_err());
+            assert_preview_copy_and_convert_refused(&through, &pic, &pic_bytes);
             assert!(!dir.join("pic_rot90cw.png").exists());
             assert!(!dir.join("pic_converted.png").exists());
-            assert_eq!(std::fs::read(&pic).unwrap(), pic_bytes);
         } else {
             eprintln!("skipped: this environment cannot create a directory symlink");
         }
@@ -2976,11 +2989,9 @@ mod tests {
             Ok(()) if crate::nofollow::is_name_surrogate(&junction) => {
                 let through = junction.join("pic.png");
                 assert_previewed_image_rotate_refused(&through, &secret, &secret_bytes);
-                assert!(rotate_preview_as_copy(&through).is_err());
-                assert!(convert_preview_png(&through).is_err());
+                assert_preview_copy_and_convert_refused(&through, &secret, &secret_bytes);
                 assert!(!junction_target.join("pic_rot90cw.png").exists());
                 assert!(!junction_target.join("pic_converted.png").exists());
-                assert_eq!(std::fs::read(&secret).unwrap(), secret_bytes);
             }
             Ok(()) => eprintln!("skipped: the junction was not a name surrogate"),
             Err(err) if err.raw_os_error() == Some(50) => {
