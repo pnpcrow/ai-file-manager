@@ -267,24 +267,30 @@ impl EmbedModel {
 
 /// Where a content search looks.
 ///
-/// The next PR uses this for a search of every indexed folder. Until then
-/// search looks only in this folder (the open folder and the folders under
-/// it). The value is stored so an older file still loads, and search does
-/// not read it yet. Saved names from the old toggle (`WithChildren`,
-/// `AllIndexed`, and anything else) read as [`SearchScope::ThisFolder`], so
-/// a config file does not fail to load and get replaced by the defaults.
+/// [`SearchScope::ThisFolder`] is the open folder and every folder under it.
+/// [`SearchScope::IndexedFolders`] searches every index whose folder path is
+/// recorded. Saved names from the old toggle (`WithChildren`, `AllIndexed`,
+/// and anything else) read as [`SearchScope::ThisFolder`], so a config file
+/// does not fail to load and an old "all indexed" choice does not start a
+/// search of every folder on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub enum SearchScope {
     #[default]
     ThisFolder,
+    /// Every indexed folder with a recorded path.
+    IndexedFolders,
 }
 
 impl<'de> Deserialize<'de> for SearchScope {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Any JSON value is accepted. A string the current build does not
-        // know (`WithChildren`, `AllIndexed`) must not fail the whole file.
-        serde::de::IgnoredAny::deserialize(deserializer)?;
-        Ok(Self::ThisFolder)
+        // Any JSON value is accepted. A string this build does not treat as
+        // the global scope (`WithChildren`, `AllIndexed`, a number, null)
+        // must not fail the whole file, and must not turn the search global.
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("IndexedFolders") => Self::IndexedFolders,
+            _ => Self::ThisFolder,
+        })
     }
 }
 
@@ -294,8 +300,8 @@ pub struct SearchConfig {
     pub embed_models: Vec<EmbedModel>,
     /// [`EmbedModel::id`] of the picked model; empty when none is picked.
     pub embed_model: String,
-    /// Always [`SearchScope::ThisFolder`]. Kept so an older file that stored
-    /// another name still loads.
+    /// [`SearchScope::ThisFolder`] unless the user picked every indexed folder.
+    /// An older file that stored another name still loads as this folder.
     #[serde(default)]
     pub scope: SearchScope,
     /// Read what the rules could not with the downloaded question reader
@@ -542,6 +548,20 @@ mod tests {
         let saved = serde_json::to_string(&SearchConfig::default()).unwrap();
         let back: SearchConfig = serde_json::from_str(&saved).unwrap();
         assert_eq!(back.scope, SearchScope::ThisFolder);
+        let global = SearchConfig {
+            scope: SearchScope::IndexedFolders,
+            ..SearchConfig::default()
+        };
+        let saved = serde_json::to_string(&global).unwrap();
+        assert!(saved.contains("IndexedFolders"));
+        let back: SearchConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(back.scope, SearchScope::IndexedFolders);
+        let cfg: crate::config::AppConfig =
+            serde_json::from_str(r#"{"search":{"scope":"IndexedFolders"}}"#).unwrap();
+        assert_eq!(cfg.search.scope, SearchScope::IndexedFolders);
+        let cfg: crate::config::AppConfig =
+            serde_json::from_str(r#"{"search":{"scope":"AllIndexed"}}"#).unwrap();
+        assert_eq!(cfg.search.scope, SearchScope::ThisFolder);
     }
 
     /// Vectors are asked only of the server running the picked model: right after a

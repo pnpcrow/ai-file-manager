@@ -5607,10 +5607,14 @@ impl AiCommanderApp {
                 }
             });
             if self.content_search.is_on(tab.id) {
-                match self
-                    .content_search
-                    .panel(ui, tab.id, &tab.current_dir, &i18n)
-                {
+                let scope_before = self.config.search.scope;
+                match self.content_search.panel(
+                    ui,
+                    tab.id,
+                    &tab.current_dir,
+                    &mut self.config.search.scope,
+                    &i18n,
+                ) {
                     Some(crate::search_ui::PanelAction::Reveal(path)) => {
                         deferred_actions.push(DeferredPaneAction::Reveal(win_idx, pane_idx, path))
                     }
@@ -5618,6 +5622,9 @@ impl AiCommanderApp {
                         deferred_actions.push(DeferredPaneAction::OpenAiSettings)
                     }
                     None => {}
+                }
+                if self.config.search.scope != scope_before {
+                    let _ = self.config.save();
                 }
             }
             ui.add_space(6.0);

@@ -76,7 +76,10 @@ impl TextQuery {
 
 pub struct FullText {
     reader: IndexReader,
-    writer: Mutex<IndexWriter>,
+    /// None when the index was opened only to be searched ([`FullText::open_read`]).
+    /// A writer takes the index lock and a memory budget, so a search of another
+    /// folder must not take one while that folder's engine still holds the lock.
+    writer: Option<Mutex<IndexWriter>>,
     f: Fields,
     morph: Option<Morph>,
 }
@@ -137,7 +140,45 @@ impl FullText {
             .map_err(|e: tantivy::TantivyError| e.to_string())?;
         Ok(FullText {
             reader,
-            writer: Mutex::new(writer),
+            writer: Some(Mutex::new(writer)),
+            f,
+            morph,
+        })
+    }
+
+    /// Opens `dir` for search only. Does not create, rebuild, or lock the index
+    /// for writing, so a folder engine that already holds the writer can stay
+    /// open. An index that is missing or was written by another schema is an
+    /// error: this does not delete it.
+    pub fn open_read(dir: &Path, morph: Option<Morph>) -> Result<FullText, String> {
+        let current = fs::read_to_string(dir.join(VERSION_FILE)).ok();
+        let (schema, f) = schema();
+        let index = match current.as_deref().map(str::trim) {
+            Some(v) if v == SCHEMA_VERSION.to_string() => Index::open_in_dir(dir).ok(),
+            _ => None,
+        };
+        let Some(index) = index.filter(|i| i.schema() == schema) else {
+            return Err("the word index cannot be read".into());
+        };
+        index
+            .tokenizers()
+            .register(BIGRAM, TextAnalyzer::from(Bigram));
+        match &morph {
+            Some(m) => index
+                .tokenizers()
+                .register(MORPH, TextAnalyzer::from(m.clone())),
+            None => index
+                .tokenizers()
+                .register(MORPH, TextAnalyzer::from(Nothing)),
+        }
+        let reader = index
+            .reader_builder()
+            .reload_policy(tantivy::ReloadPolicy::Manual)
+            .try_into()
+            .map_err(|e: tantivy::TantivyError| e.to_string())?;
+        Ok(FullText {
+            reader,
+            writer: None,
             f,
             morph,
         })
@@ -147,13 +188,16 @@ impl FullText {
         self.morph.is_some()
     }
 
-    fn writer(&self) -> std::sync::MutexGuard<'_, IndexWriter> {
-        self.writer.lock().unwrap_or_else(|p| p.into_inner())
+    fn writer(&self) -> Result<std::sync::MutexGuard<'_, IndexWriter>, String> {
+        let Some(writer) = &self.writer else {
+            return Err("the word index is read only".into());
+        };
+        Ok(writer.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// Adds or replaces the document for `path`. Takes effect at [`FullText::commit`].
     pub fn upsert(&self, path: &str, name: &str, body: &str) -> Result<(), String> {
-        let w = self.writer();
+        let w = self.writer()?;
         w.delete_term(Term::from_field_text(self.f.path, path));
         let mut doc = TantivyDocument::default();
         doc.add_text(self.f.path, path);
@@ -167,12 +211,13 @@ impl FullText {
     }
 
     pub fn remove(&self, path: &str) {
-        self.writer()
-            .delete_term(Term::from_field_text(self.f.path, path));
+        if let Ok(w) = self.writer() {
+            w.delete_term(Term::from_field_text(self.f.path, path));
+        }
     }
 
     pub fn clear(&self) -> Result<(), String> {
-        self.writer()
+        self.writer()?
             .delete_all_documents()
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -180,7 +225,7 @@ impl FullText {
 
     /// Writes pending changes and makes them visible to searches.
     pub fn commit(&self) -> Result<(), String> {
-        self.writer().commit().map_err(|e| e.to_string())?;
+        self.writer()?.commit().map_err(|e| e.to_string())?;
         self.reader.reload().map_err(|e| e.to_string())
     }
 

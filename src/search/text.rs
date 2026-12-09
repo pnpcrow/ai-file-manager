@@ -760,6 +760,137 @@ impl I18n {
             "Pro Ordner: bis zu 50.000 Dateien, 200.000 Zeichen pro Datei und insgesamt 512 MB Text.",
         ])
     }
+    pub fn cs_scope_label(&self) -> &'static str {
+        self.pick(["범위", "Scope", "範囲", "范围", "Ámbito", "Bereich"])
+    }
+    pub fn cs_scope_folder(&self) -> &'static str {
+        self.pick([
+            "이 폴더",
+            "This folder",
+            "このフォルダー",
+            "此文件夹",
+            "Esta carpeta",
+            "Dieser Ordner",
+        ])
+    }
+    pub fn cs_scope_indexed(&self) -> &'static str {
+        self.pick([
+            "색인한 모든 폴더",
+            "All indexed folders",
+            "索引したすべてのフォルダー",
+            "所有已索引的文件夹",
+            "Todas las carpetas indexadas",
+            "Alle indexierten Ordner",
+        ])
+    }
+    pub fn cs_search_indexed(&self) -> &'static str {
+        self.pick([
+            "색인한 모든 폴더에서 찾기",
+            "Search all indexed folders",
+            "索引したすべてのフォルダーから探す",
+            "在所有已索引的文件夹中查找",
+            "Buscar en todas las carpetas indexadas",
+            "In allen indexierten Ordnern suchen",
+        ])
+    }
+    pub fn cs_cancel(&self) -> &'static str {
+        self.pick([
+            "취소",
+            "Cancel",
+            "キャンセル",
+            "取消",
+            "Cancelar",
+            "Abbrechen",
+        ])
+    }
+    pub fn cs_search_cancelled(&self) -> &'static str {
+        self.pick([
+            "검색을 멈췄습니다",
+            "Search stopped",
+            "検索を止めました",
+            "已停止搜索",
+            "La búsqueda se detuvo",
+            "Die Suche wurde angehalten",
+        ])
+    }
+    /// How many indexed folders were searched for an empty global result.
+    pub fn cs_indexed_looked(&self, n: usize) -> String {
+        match self.lang {
+            crate::config::Language::Korean => format!("색인 {n}개를 찾아봤습니다"),
+            crate::config::Language::English => format!("Looked through {n} indexes"),
+            crate::config::Language::Japanese => format!("索引 {n} 件を調べました"),
+            crate::config::Language::ChineseSimplified => format!("已查看 {n} 个索引"),
+            crate::config::Language::Spanish => format!("Se revisaron {n} índices"),
+            crate::config::Language::German => format!("{n} Indexe wurden angesehen"),
+        }
+    }
+    /// Indexes searched so far, out of the ones that will be searched.
+    pub fn cs_index_progress(&self, done: usize, total: usize) -> String {
+        match self.lang {
+            crate::config::Language::Korean => format!("색인 {done}/{total}"),
+            crate::config::Language::English => format!("Indexes {done}/{total}"),
+            crate::config::Language::Japanese => format!("索引 {done}/{total}"),
+            crate::config::Language::ChineseSimplified => format!("索引 {done}/{total}"),
+            crate::config::Language::Spanish => format!("Índices {done}/{total}"),
+            crate::config::Language::German => format!("Indexe {done}/{total}"),
+        }
+    }
+    /// The indexed folder a result was read from.
+    pub fn cs_hit_source(&self, folder: &str) -> String {
+        match self.lang {
+            crate::config::Language::Korean => format!("출처: {folder}"),
+            crate::config::Language::English => format!("From: {folder}"),
+            crate::config::Language::Japanese => format!("出典: {folder}"),
+            crate::config::Language::ChineseSimplified => format!("来源: {folder}"),
+            crate::config::Language::Spanish => format!("Origen: {folder}"),
+            crate::config::Language::German => format!("Quelle: {folder}"),
+        }
+    }
+    /// Indexes whose folder path was never recorded.
+    pub fn cs_unknown_indexes(&self, n: usize) -> String {
+        match self.lang {
+            crate::config::Language::Korean => {
+                format!("경로를 모르는 색인 {n}개는 그 폴더를 한 번 열면 포함됩니다")
+            }
+            crate::config::Language::English => format!(
+                "{n} indexes have no folder path yet. Open that folder once to include them"
+            ),
+            crate::config::Language::Japanese => format!(
+                "フォルダーが分からない索引が {n} 件あります。そのフォルダーを一度開くと含まれます"
+            ),
+            crate::config::Language::ChineseSimplified => {
+                format!("有 {n} 个索引还不知道文件夹路径。打开一次该文件夹后就会包含")
+            }
+            crate::config::Language::Spanish => format!(
+                "{n} índices no tienen ruta de carpeta. Ábrela una vez para incluirlos"
+            ),
+            crate::config::Language::German => format!(
+                "{n} Indexe haben noch keinen Ordnerpfad. Den Ordner einmal öffnen, dann sind sie dabei"
+            ),
+        }
+    }
+    /// Indexes that were there but could not be opened or searched.
+    pub fn cs_unread_indexes(&self, n: usize) -> String {
+        match self.lang {
+            crate::config::Language::Korean => format!("읽지 못한 색인 {n}개"),
+            crate::config::Language::English => format!("{n} indexes could not be read"),
+            crate::config::Language::Japanese => format!("読めなかった索引が {n} 件あります"),
+            crate::config::Language::ChineseSimplified => format!("有 {n} 个索引未能读取"),
+            crate::config::Language::Spanish => format!("No se pudieron leer {n} índices"),
+            crate::config::Language::German => format!("{n} Indexe konnten nicht gelesen werden"),
+        }
+    }
+    /// The global search thread stopped on a panic.
+    pub fn cs_search_panicked(&self) -> &'static str {
+        self.pick([
+            "검색 중 오류가 나서 멈췄습니다",
+            "The search stopped after an error",
+            "検索中のエラーで止まりました",
+            "搜索因错误而停止",
+            "La búsqueda se detuvo por un error",
+            "Die Suche ist wegen eines Fehlers stehen geblieben",
+        ])
+    }
 }
 
 #[cfg(test)]
@@ -818,7 +949,7 @@ mod tests {
             I18n::cs_dictionary,
             I18n::cs_dictionary_note,
         ];
-        let more: [fn(&I18n) -> &'static str; 31] = [
+        let more: [fn(&I18n) -> &'static str; 38] = [
             I18n::cs_reader_none,
             I18n::cs_reading_question,
             I18n::cs_chip_by_model,
@@ -850,6 +981,13 @@ mod tests {
             I18n::cs_search_again_prompt,
             I18n::cs_search_again_yes,
             I18n::cs_search_again_no,
+            I18n::cs_scope_label,
+            I18n::cs_scope_folder,
+            I18n::cs_scope_indexed,
+            I18n::cs_search_indexed,
+            I18n::cs_cancel,
+            I18n::cs_search_cancelled,
+            I18n::cs_search_panicked,
         ];
         let langs = [
             Language::Korean,
@@ -874,5 +1012,8 @@ mod tests {
         let en = I18n::new(Language::English);
         assert!(en.cs_looked_through(3).contains('3'));
         assert_ne!(ko.cs_looked_through(3), en.cs_looked_through(3));
+        assert_eq!(ko.cs_unread_indexes(2), "읽지 못한 색인 2개");
+        assert_ne!(ko.cs_unread_indexes(2), en.cs_unread_indexes(2));
+        assert_ne!(ko.cs_search_panicked(), en.cs_search_panicked());
     }
 }

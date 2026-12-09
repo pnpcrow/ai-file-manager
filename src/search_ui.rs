@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,8 +15,9 @@ use crate::llm::manifest::Feature;
 use crate::llm::store::Layout;
 use crate::search::chips::{self, DatePreset, Edit, Field, SIZE_PRESETS};
 use crate::search::engine::{self, Answer, Engine, Meaning, Models, Phase, Settings, Status};
+use crate::search::global::{self, GlobalView, SourcedHit};
 use crate::search::kodic;
-use crate::search::models::{EmbedModel, EGEMMA2_ID};
+use crate::search::models::{EmbedModel, SearchScope, EGEMMA2_ID};
 use crate::search::query::{SortKey, KIND_ALIASES};
 use crate::ui_icons::VectorIcon;
 use crate::ui_kit::{self, Tone};
@@ -155,6 +156,18 @@ pub enum PanelAction {
     OpenSettings,
 }
 
+/// One tab's search of every indexed folder. The thread is detached; `cancel`
+/// stops it between indexes, and `stopped` keeps the same question from starting
+/// again after the user pressed cancel.
+struct GlobalJob {
+    id: u64,
+    intent: crate::search::query::SearchIntent,
+    has_vector: bool,
+    stopped: bool,
+    cancel: Arc<AtomicBool>,
+    state: Arc<Mutex<GlobalView>>,
+}
+
 /// The app's content search: an engine per folder in use, a state per tab.
 #[derive(Default)]
 pub struct ContentSearch {
@@ -163,6 +176,14 @@ pub struct ContentSearch {
     next_id: u64,
     want: Want,
     checked: Option<Instant>,
+    /// `<data folder>/search` once an engine has used it. Tests point this at a temp dir.
+    index_root: Option<PathBuf>,
+    /// Held while one read-only index is open, so a global search cannot open two.
+    read_slot: Arc<Mutex<()>>,
+    globals: HashMap<u64, GlobalJob>,
+    /// Engines [`ContentSearch::engine`] and the test helper have started.
+    #[cfg(test)]
+    engines_started: usize,
 }
 
 /// `<data folder>/search`, where every folder's index lives.
@@ -225,6 +246,7 @@ impl ContentSearch {
             return Some(&self.engines[i].1);
         }
         let search_root = search_root()?;
+        self.index_root = Some(search_root.clone());
         while self.engines.len() >= MAX_ENGINES {
             let oldest = (0..self.engines.len())
                 .min_by_key(|i| self.engines[*i].0)
@@ -250,6 +272,10 @@ impl ContentSearch {
             Arc::new(move || ctx.request_repaint()),
         );
         self.engines.push((Instant::now(), e));
+        #[cfg(test)]
+        {
+            self.engines_started += 1;
+        }
         self.engines.last().map(|(_, e)| e)
     }
 
@@ -271,6 +297,7 @@ impl ContentSearch {
     pub fn end_tab(&mut self, tab: u64) {
         let root = self.tabs.get(&tab).map(|t| t.root.clone());
         self.tabs.remove(&tab);
+        self.cancel_global(tab);
         if let Some(root) = root.as_deref() {
             self.forget_tab(tab, root);
         }
@@ -332,6 +359,7 @@ impl ContentSearch {
         if let Some(root) = root.as_deref() {
             self.forget_tab(tab, root);
         }
+        self.cancel_global(tab);
     }
 
     /// The "내용·의미" switch beside the filter box. True when it was switched.
@@ -431,11 +459,16 @@ impl ContentSearch {
     }
 
     /// Status, hints and results under the pane's path bar.
+    ///
+    /// `scope` is the saved search scope. The segmented control and the empty
+    /// result's "search every indexed folder" button write it. The caller saves
+    /// the config when it changes.
     pub fn panel(
         &mut self,
         ui: &mut egui::Ui,
         tab: u64,
         dir: &Path,
+        scope: &mut SearchScope,
         i18n: &I18n,
     ) -> Option<PanelAction> {
         let root = self.tabs.get(&tab)?.root.clone();
@@ -445,6 +478,7 @@ impl ContentSearch {
         let mut edited = false;
         let mut close_search = false;
         let mut use_dir = false;
+        let mut stop_global = false;
         ui_kit::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(format!("📁 {}", root.display())).small());
@@ -470,9 +504,12 @@ impl ContentSearch {
             if close_search {
                 self.end_tab(tab);
             }
+            let global = self.global_view(tab);
+            let stopping = self.global_stopped(tab);
             let mut search_again = false;
             let mut dismiss_again = false;
             if let Some(t) = self.tabs.get_mut(&tab) {
+                scope_row(ui, scope, i18n);
                 if t.ask_again {
                     ui_kit::hint(ui, i18n.cs_search_again_prompt());
                     ui.horizontal(|ui| {
@@ -527,10 +564,23 @@ impl ContentSearch {
                 let mut remove_date = false;
                 if let Some(a) = &t.answer {
                     let looked = status.as_ref().map(|s| s.files).unwrap_or(0);
-                    match results(ui, a, &root, looked, i18n) {
+                    match results(
+                        ui,
+                        a,
+                        &root,
+                        &ResultView {
+                            looked,
+                            scope: *scope,
+                            global: global.as_ref(),
+                            stopping,
+                        },
+                        i18n,
+                    ) {
                         Some(ResultAction::Reveal(path)) => reveal = Some(path),
                         Some(ResultAction::RemoveKind) => remove_kind = true,
                         Some(ResultAction::RemoveDate) => remove_date = true,
+                        Some(ResultAction::SearchIndexed) => *scope = SearchScope::IndexedFolders,
+                        Some(ResultAction::CancelGlobal) => stop_global = true,
                         None => {}
                     }
                 }
@@ -561,11 +611,188 @@ impl ContentSearch {
                 self.dismiss_search_again(tab);
             }
         });
+        if stop_global {
+            self.stop_global(tab);
+        }
         if edited {
             self.search_edited(tab, ui.ctx());
         }
+        if self.tabs.contains_key(&tab) {
+            self.sync_global(tab, ui.ctx(), *scope);
+        }
         action
     }
+
+    fn global_view(&self, tab: u64) -> Option<GlobalView> {
+        self.globals
+            .get(&tab)
+            .map(|job| job.state.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+
+    fn global_stopped(&self, tab: u64) -> bool {
+        self.globals.get(&tab).is_some_and(|job| job.stopped)
+    }
+
+    /// Drops the tab's global search and tells its thread to stop.
+    fn cancel_global(&mut self, tab: u64) {
+        if let Some(job) = self.globals.remove(&tab) {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The user pressed cancel. The partial result stays, and the same answer
+    /// does not start another search.
+    fn stop_global(&mut self, tab: u64) {
+        if let Some(job) = self.globals.get_mut(&tab) {
+            job.stopped = true;
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Starts a background search of every indexed folder for `tab`'s latest
+    /// answer, or leaves the one already running for that answer. Does not open
+    /// an [`Engine`]: each index is read and closed, one at a time.
+    fn sync_global(&mut self, tab: u64, ctx: &egui::Context, scope: SearchScope) {
+        if scope != SearchScope::IndexedFolders {
+            self.cancel_global(tab);
+            return;
+        }
+        let Some(prepared) = self.prepare_global(tab) else {
+            self.cancel_global(tab);
+            return;
+        };
+        if self.globals.get(&tab).is_some_and(|job| {
+            job.id == prepared.id
+                && job.intent == prepared.intent
+                && job.has_vector == prepared.has_vector
+                && (job.stopped || !job.cancel.load(Ordering::SeqCst))
+        }) {
+            return;
+        }
+        self.cancel_global(tab);
+        let Some(search_root) = self.index_root.clone().or_else(search_root) else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(GlobalView::default()));
+        self.globals.insert(
+            tab,
+            GlobalJob {
+                id: prepared.id,
+                intent: prepared.intent.clone(),
+                has_vector: prepared.has_vector,
+                stopped: false,
+                cancel: cancel.clone(),
+                state: state.clone(),
+            },
+        );
+        let slot = Arc::clone(&self.read_slot);
+        let wake_ctx = ctx.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ctx.request_repaint());
+        let model = self.want.model.clone();
+        let dictionary = self.want.dictionary.clone();
+        let spawned = std::thread::Builder::new()
+            .name("aifm-global-search".into())
+            .spawn(move || {
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_global(
+                        &search_root,
+                        &prepared,
+                        model,
+                        dictionary,
+                        &cancel,
+                        &slot,
+                        |view| {
+                            *state.lock().unwrap_or_else(|p| p.into_inner()) = view.clone();
+                            wake();
+                        },
+                    );
+                }))
+                .is_err();
+                if panicked {
+                    note_global_panic(&state);
+                    wake();
+                }
+            })
+            .is_ok();
+        if !spawned {
+            self.globals.remove(&tab);
+        }
+    }
+
+    fn prepare_global(&self, tab: u64) -> Option<PreparedGlobal> {
+        let tab = self.tabs.get(&tab)?;
+        let answer = tab.answer.as_ref()?;
+        Some(PreparedGlobal {
+            id: answer.id,
+            intent: answer.intent.clone(),
+            has_vector: answer.query_vector.is_some(),
+            root: tab.root.clone(),
+            seed: answer.hits.clone(),
+            vector: answer.query_vector.clone(),
+        })
+    }
+}
+
+struct PreparedGlobal {
+    id: u64,
+    intent: crate::search::query::SearchIntent,
+    has_vector: bool,
+    root: PathBuf,
+    seed: Vec<crate::search::index::Hit>,
+    vector: Option<Vec<f32>>,
+}
+
+/// A panic in the search thread still ends the job, and the rows already
+/// published stay. The panel shows [`GlobalView::panicked`].
+fn note_global_panic(state: &Mutex<GlobalView>) {
+    let mut view = state.lock().unwrap_or_else(|p| p.into_inner());
+    view.finished = true;
+    view.panicked = true;
+    view.current = None;
+}
+
+/// The work the background thread and the engine-limit test both run.
+fn run_global(
+    search_root: &Path,
+    prepared: &PreparedGlobal,
+    model: Option<EmbedModel>,
+    dictionary: Option<PathBuf>,
+    cancel: &AtomicBool,
+    slot: &Mutex<()>,
+    publish: impl FnMut(&GlobalView),
+) -> GlobalView {
+    let morph = dictionary
+        .as_deref()
+        .and_then(|d| crate::search::tokenize::Morph::load(d).ok());
+    let (model_key, dim) = match &model {
+        Some(m) => (m.index_key(), m.dim as usize),
+        None => (None, 0),
+    };
+    let vector = prepared
+        .vector
+        .clone()
+        .filter(|v| dim > 0 && v.len() == dim);
+    let query = global::ReadQuery {
+        intent: prepared.intent.clone(),
+        vector,
+        model_key,
+        dim,
+        morph,
+        limit: engine::MAX_HITS,
+    };
+    global::search_catalog(
+        &global::CatalogJob {
+            search_root,
+            current: &prepared.root,
+            seed: &prepared.seed,
+            query: &query,
+            cancel,
+            slot,
+        },
+        publish,
+        || {},
+    )
 }
 
 /// The pane is showing a folder other than the one this search was started in.
@@ -614,7 +841,9 @@ impl ContentSearch {
                 Arc::new(|| {}),
             );
             self.engines.push((Instant::now(), engine));
+            self.engines_started += 1;
         }
+        self.index_root = Some(index.to_path_buf());
         self.next_id += 1;
         let id = self.next_id;
         self.engines
@@ -647,6 +876,33 @@ impl ContentSearch {
     /// Whether `tab` still has a search entry.
     pub(crate) fn keeps_tab(&self, tab: u64) -> bool {
         self.tabs.contains_key(&tab)
+    }
+
+    pub(crate) fn engine_count(&self) -> usize {
+        self.engines.len()
+    }
+
+    /// Engines started since this search was created. A global search must not
+    /// change it: those indexes are opened read-only and closed.
+    pub(crate) fn engines_started(&self) -> usize {
+        self.engines_started
+    }
+
+    /// Runs the global search on this thread. The same function the background
+    /// thread calls, so a test can see that it does not start an engine.
+    pub(crate) fn run_global_blocking(&mut self, tab: u64) -> Option<GlobalView> {
+        let prepared = self.prepare_global(tab)?;
+        let search_root = self.index_root.clone().or_else(search_root)?;
+        let cancel = AtomicBool::new(false);
+        Some(run_global(
+            &search_root,
+            &prepared,
+            self.want.model.clone(),
+            self.want.dictionary.clone(),
+            &cancel,
+            &self.read_slot,
+            |_| {},
+        ))
     }
 }
 
@@ -914,11 +1170,38 @@ fn status_lines(ui: &mut egui::Ui, s: &Status, i18n: &I18n) {
     }
 }
 
+/// The scope control above the condition chips. Two choices: this folder
+/// (including the folders under it) and every indexed folder.
+fn scope_row(ui: &mut egui::Ui, scope: &mut SearchScope, i18n: &I18n) {
+    let segments = [
+        ui_kit::Segment {
+            value: SearchScope::ThisFolder,
+            label: i18n.cs_scope_folder(),
+            disabled_why: None,
+        },
+        ui_kit::Segment {
+            value: SearchScope::IndexedFolders,
+            label: i18n.cs_scope_indexed(),
+            disabled_why: None,
+        },
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui_kit::hint(ui, i18n.cs_scope_label());
+        if let Some(next) = ui_kit::segmented(ui, scope, &segments) {
+            *scope = next;
+        }
+    });
+}
+
 /// What a click in the result list asked for.
 enum ResultAction {
     Reveal(PathBuf),
     RemoveKind,
     RemoveDate,
+    /// The empty "this folder" result asked to search every indexed folder.
+    SearchIndexed,
+    /// Stop the global search that is still running.
+    CancelGlobal,
 }
 
 /// A hit in this folder or in a folder under it. 「이 폴더」 means that whole tree.
@@ -926,18 +1209,30 @@ fn hit_in_this_folder(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
 }
 
+/// What [`results`] draws besides the answer itself.
+struct ResultView<'a> {
+    looked: usize,
+    scope: SearchScope,
+    global: Option<&'a GlobalView>,
+    stopping: bool,
+}
+
 /// The answer's files; the one clicked, or an empty-state button.
 fn results(
     ui: &mut egui::Ui,
     a: &Answer,
     root: &Path,
-    looked: usize,
+    view: &ResultView<'_>,
     i18n: &I18n,
 ) -> Option<ResultAction> {
+    if view.scope == SearchScope::IndexedFolders {
+        return global_results(ui, a, view.global, view.stopping, i18n);
+    }
     let visible: Vec<_> = a
         .hits
         .iter()
         .filter(|hit| hit_in_this_folder(&hit.path, root))
+        .filter(|hit| !crate::search::index::reaches_through_link(root, &hit.path))
         .collect();
     ui.horizontal_wrapped(|ui| {
         ui_kit::hint(
@@ -970,7 +1265,7 @@ fn results(
             });
             ui.add_space(6.0);
             ui.label(egui::RichText::new(i18n.cs_no_results()).strong());
-            ui_kit::hint(ui, i18n.cs_looked_through(looked));
+            ui_kit::hint(ui, i18n.cs_looked_through(view.looked));
             ui_kit::hint(ui, i18n.cs_no_results_detail());
             ui.add_space(8.0);
             let has_kind = !a.intent.extensions.is_empty();
@@ -987,6 +1282,9 @@ fn results(
                     .clicked()
                 {
                     action = Some(ResultAction::RemoveDate);
+                }
+                if ui_kit::primary_button(ui, true, i18n.cs_search_indexed()).clicked() {
+                    action = Some(ResultAction::SearchIndexed);
                 }
             });
         });
@@ -1018,6 +1316,129 @@ fn results(
             }
         });
     picked.map(ResultAction::Reveal)
+}
+
+/// Results from every indexed folder, plus progress, cancel, and the count of
+/// indexes whose folder path is not known yet.
+fn global_results(
+    ui: &mut egui::Ui,
+    a: &Answer,
+    global: Option<&GlobalView>,
+    stopping: bool,
+    i18n: &I18n,
+) -> Option<ResultAction> {
+    let mut action = None;
+    let mut view = global.cloned().unwrap_or_default();
+    // A link can appear after the search. Drop those rows again, including
+    // when the source folder itself is now a link.
+    view.hits
+        .retain(|row| !crate::search::index::global_hit_excluded(&row.source, &row.hit.path));
+    let running = !view.finished && !stopping;
+    ui.horizontal_wrapped(|ui| {
+        ui_kit::hint(
+            ui,
+            format!(
+                "{} {} · {} ms",
+                i18n.cs_results(),
+                view.hits.len(),
+                a.took.as_millis()
+            ),
+        );
+        if running {
+            ui.add(egui::Spinner::new());
+            let mut progress = i18n.cs_index_progress(view.done, view.total);
+            if let Some(folder) = view.current.as_ref() {
+                progress = format!("{progress} · {}", folder.display());
+            }
+            ui_kit::hint(ui, progress);
+            if ui.small_button(i18n.cs_cancel()).clicked() {
+                action = Some(ResultAction::CancelGlobal);
+            }
+        }
+        if let Meaning::Failed(_) = a.meaning {
+            ui_kit::toned(ui, i18n.cs_model_failed(), Tone::Warning);
+        }
+    });
+    if stopping || view.cancelled {
+        ui_kit::hint(ui, i18n.cs_search_cancelled());
+    }
+    if view.unknown > 0 {
+        ui_kit::hint(ui, i18n.cs_unknown_indexes(view.unknown));
+    }
+    if view.unread > 0 {
+        ui_kit::hint(ui, i18n.cs_unread_indexes(view.unread));
+    }
+    if view.panicked {
+        ui_kit::toned(ui, i18n.cs_search_panicked(), Tone::Danger);
+    }
+    if view.hits.is_empty() {
+        if running {
+            return action;
+        }
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| {
+            let p = ui_kit::Palette::of(ui);
+            ui.horizontal(|ui| {
+                crate::ui_icons::icon(ui, VectorIcon::Search, 28.0, p.text_3);
+                ui.label(egui::RichText::new("×").size(22.0).color(p.text_3));
+            });
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(i18n.cs_no_results()).strong());
+            ui_kit::hint(ui, i18n.cs_indexed_looked(view.total));
+            ui_kit::hint(ui, i18n.cs_no_results_detail());
+        });
+        return action;
+    }
+    let picked = hit_rows(ui, a.id, &view.hits, true, i18n);
+    if let Some(path) = picked {
+        action = Some(ResultAction::Reveal(path));
+    }
+    action
+}
+
+/// One row per hit. `show_source` adds the indexed folder the hit was read from.
+fn hit_rows(
+    ui: &mut egui::Ui,
+    answer_id: u64,
+    hits: &[SourcedHit],
+    show_source: bool,
+    i18n: &I18n,
+) -> Option<PathBuf> {
+    let mut picked = None;
+    egui::ScrollArea::vertical()
+        .id_salt(("aifm-content-results", answer_id))
+        .max_height(220.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for row in hits {
+                if crate::search::index::global_hit_excluded(&row.source, &row.hit.path) {
+                    continue;
+                }
+                let hit = &row.hit;
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        if hit.by_words {
+                            ui_kit::chip(ui, i18n.cs_by_words(), Tone::Neutral);
+                        }
+                        if hit.by_meaning {
+                            ui_kit::chip(ui, i18n.cs_by_meaning(), Tone::Accent);
+                        }
+                        let rel = hit.path.strip_prefix(&row.source).unwrap_or(&hit.path);
+                        if ui
+                            .selectable_label(false, rel.display().to_string())
+                            .on_hover_text(i18n.cs_reveal_tip())
+                            .clicked()
+                        {
+                            picked = Some(hit.path.clone());
+                        }
+                    });
+                    if show_source {
+                        ui_kit::hint(ui, i18n.cs_hit_source(&row.source.display().to_string()));
+                    }
+                });
+            }
+        });
+    picked
 }
 
 /// A dictionary download or removal running on its own thread.
@@ -1593,6 +2014,7 @@ mod tests {
             by_model: Default::default(),
             reading: true,
             took: Duration::ZERO,
+            query_vector: None,
         }
     }
 
@@ -1977,7 +2399,8 @@ mod tests {
         };
         let out = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = cs.panel(ui, 8, dir, i18n);
+                let mut scope = crate::search::models::SearchScope::ThisFolder;
+                let _ = cs.panel(ui, 8, dir, &mut scope, i18n);
             });
         });
         let update = out
@@ -2263,5 +2686,117 @@ mod tests {
             1,
             "turning search on read the question again"
         );
+    }
+
+    /// Three engines are already open. Searching every indexed folder reads the
+    /// other indexes without starting another engine.
+    #[test]
+    fn a_global_search_does_not_open_another_engine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let search = tmp.path().join("search");
+        let mut roots = Vec::new();
+        for name in ["a", "b", "c", "d"] {
+            let root = tmp.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("note.txt"), format!("marker {name}")).unwrap();
+            let dir = crate::search::index::folder_dir(&search, &root);
+            let mut ix = crate::search::index::FolderIndex::open(&root, &dir, None).unwrap();
+            let changes = ix.scan();
+            for rel in changes.removed.iter().chain(&changes.changed) {
+                ix.update(rel).unwrap();
+            }
+            ix.commit().unwrap();
+            roots.push(root);
+        }
+        let mut cs = ContentSearch::default();
+        for root in roots.iter().take(3) {
+            cs.start_search_for_test(1, root, &search);
+        }
+        assert_eq!(cs.engine_count(), 3);
+        let started = cs.engines_started();
+        assert_eq!(started, 3);
+        let current = roots[2].clone();
+        let ix = crate::search::index::FolderIndex::open_read(
+            &current,
+            &crate::search::index::folder_dir(&search, &current),
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        let intent = crate::search::query::parse("marker", crate::search::query::today());
+        let hits = ix.search(&intent, None, 50).unwrap();
+        cs.tabs.insert(
+            4,
+            TabSearch {
+                on: true,
+                question: "marker".into(),
+                root: current,
+                current: Some(9),
+                searching: false,
+                answer: Some(Answer {
+                    id: 9,
+                    question: "marker".into(),
+                    intent,
+                    hits,
+                    meaning: Meaning::Off,
+                    by_model: Default::default(),
+                    reading: false,
+                    took: Duration::ZERO,
+                    query_vector: None,
+                }),
+                editing: None,
+                word: String::new(),
+                ask_again: false,
+            },
+        );
+        let view = cs.run_global_blocking(4).expect("the global search ran");
+        assert_eq!(cs.engine_count(), MAX_ENGINES);
+        assert!(cs.engine_count() <= MAX_ENGINES);
+        assert_eq!(
+            cs.engines_started(),
+            started,
+            "a global search started an engine"
+        );
+        assert!(view.finished);
+        assert!(!view.cancelled);
+        assert_eq!(view.opened, 3, "the current folder was opened again");
+        assert_eq!(view.hits.len(), 4, "{:?}", view.hits);
+        let mut sources: Vec<_> = view.hits.iter().map(|h| h.source.clone()).collect();
+        sources.sort();
+        let mut expected = roots.clone();
+        expected.sort();
+        assert_eq!(sources, expected);
+    }
+
+    /// A panic in the search thread marks the job finished instead of leaving
+    /// it running with no result.
+    #[test]
+    fn a_panicking_search_thread_finishes_the_view() {
+        let state = Arc::new(Mutex::new(GlobalView {
+            done: 1,
+            hits: Vec::new(),
+            finished: false,
+            ..GlobalView::default()
+        }));
+        let state2 = Arc::clone(&state);
+        let handle = std::thread::Builder::new()
+            .name("aifm-global-search".into())
+            .spawn(move || {
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    panic!("search");
+                }))
+                .is_err();
+                if panicked {
+                    note_global_panic(&state2);
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
+        let view = state.lock().unwrap();
+        assert!(view.finished);
+        assert!(view.panicked);
+        assert!(view.current.is_none());
+        assert_eq!(view.done, 1, "rows already published were wiped");
     }
 }
