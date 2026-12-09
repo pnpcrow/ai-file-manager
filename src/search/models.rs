@@ -265,10 +265,14 @@ impl EmbedModel {
     }
 }
 
-/// Where a content search looks. There is one scope: the open folder and
-/// every folder under it. Saved names from the old toggle (`WithChildren`,
-/// `AllIndexed`, and anything else) read as this, so a config file does not
-/// fail to load and get replaced by the defaults.
+/// Where a content search looks.
+///
+/// The next PR uses this for a search of every indexed folder. Until then
+/// search looks only in this folder (the open folder and the folders under
+/// it). The value is stored so an older file still loads, and search does
+/// not read it yet. Saved names from the old toggle (`WithChildren`,
+/// `AllIndexed`, and anything else) read as [`SearchScope::ThisFolder`], so
+/// a config file does not fail to load and get replaced by the defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub enum SearchScope {
     #[default]

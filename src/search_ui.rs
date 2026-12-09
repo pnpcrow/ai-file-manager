@@ -526,7 +526,8 @@ impl ContentSearch {
                 let mut remove_kind = false;
                 let mut remove_date = false;
                 if let Some(a) = &t.answer {
-                    match results(ui, a, &root, i18n) {
+                    let looked = status.as_ref().map(|s| s.files).unwrap_or(0);
+                    match results(ui, a, &root, looked, i18n) {
                         Some(ResultAction::Reveal(path)) => reveal = Some(path),
                         Some(ResultAction::RemoveKind) => remove_kind = true,
                         Some(ResultAction::RemoveDate) => remove_date = true,
@@ -926,7 +927,13 @@ fn hit_in_this_folder(path: &Path, root: &Path) -> bool {
 }
 
 /// The answer's files; the one clicked, or an empty-state button.
-fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<ResultAction> {
+fn results(
+    ui: &mut egui::Ui,
+    a: &Answer,
+    root: &Path,
+    looked: usize,
+    i18n: &I18n,
+) -> Option<ResultAction> {
     let visible: Vec<_> = a
         .hits
         .iter()
@@ -963,6 +970,7 @@ fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<Re
             });
             ui.add_space(6.0);
             ui.label(egui::RichText::new(i18n.cs_no_results()).strong());
+            ui_kit::hint(ui, i18n.cs_looked_through(looked));
             ui_kit::hint(ui, i18n.cs_no_results_detail());
             ui.add_space(8.0);
             let has_kind = !a.intent.extensions.is_empty();
@@ -1372,6 +1380,32 @@ mod tests {
         assert!(hit_in_this_folder(Path::new("/docs/a.txt"), root));
         assert!(hit_in_this_folder(Path::new("/docs/sub/a.txt"), root));
         assert!(!hit_in_this_folder(Path::new("/other/a.txt"), root));
+        assert!(!hit_in_this_folder(Path::new("/docs-extra/a.txt"), root));
+    }
+
+    /// `C:\a` does not contain `C:\ab`, and a trailing separator agrees.
+    #[test]
+    fn a_shorter_folder_name_is_not_a_prefix_and_a_trailing_separator_agrees() {
+        let root = PathBuf::from("C:").join("a");
+        let under = root.join("file.txt");
+        let neighbor = PathBuf::from("C:").join("ab").join("file.txt");
+        assert!(hit_in_this_folder(&under, &root));
+        assert!(
+            !hit_in_this_folder(&neighbor, &root),
+            "C:\\a must not match C:\\ab"
+        );
+        let mut trailing = root.clone().into_os_string();
+        trailing.push(std::path::MAIN_SEPARATOR_STR);
+        let trailing = PathBuf::from(trailing);
+        assert_eq!(
+            hit_in_this_folder(&under, &root),
+            hit_in_this_folder(&under, &trailing),
+            "a trailing separator changed whether the file is in the folder"
+        );
+        assert_eq!(
+            hit_in_this_folder(&neighbor, &root),
+            hit_in_this_folder(&neighbor, &trailing)
+        );
     }
 
     #[test]

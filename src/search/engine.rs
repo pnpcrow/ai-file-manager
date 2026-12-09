@@ -1324,9 +1324,13 @@ impl Worker {
                     if ix.skipped(&rel) || ix.is_current(&rel) {
                         continue;
                     }
+                    // `linked_dir` is the check scan, start_update, and embed_file
+                    // use. Every directory reparse point stays out of the walk.
+                    if linked_dir(&p) {
+                        continue;
+                    }
                     // Not `is_dir`: that follows a link out of the folder.
-                    // A directory symlink or junction is not walked.
-                    if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) && !linked_dir(&p) {
+                    if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
                         // A folder moved in: its files.
                         for e in walkdir::WalkDir::new(&p)
                             .follow_links(false)

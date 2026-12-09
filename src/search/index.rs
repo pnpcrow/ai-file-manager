@@ -52,9 +52,26 @@ const SKIPPED_DIRS: &[&str] = &["node_modules", "$RECYCLE.BIN", "System Volume I
 /// Turns texts into vectors, one per text.
 pub type Embed<'a> = dyn FnMut(&[String]) -> Result<Vec<Vec<f32>>, String> + 'a;
 
-/// A directory symlink or, on Windows, a junction or another directory
-/// reparse point. Indexing and a search walk do not descend into it. A link
-/// to a file is not one of these, so that link stays as it was.
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT`.
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// A directory reparse point is left out of a search walk, whatever its tag.
+///
+/// `attributes` is the Windows file-attribute mask and `tag` is the reparse
+/// tag. OneDrive (`IO_REPARSE_TAG_CLOUD`) and dedup are not name surrogates,
+/// and a directory with the reparse attribute is still excluded. A file
+/// reparse point is not a directory, so this is false for it.
+pub fn directory_reparse_excluded(is_dir: bool, attributes: u32, tag: u32) -> bool {
+    let _ = tag;
+    is_dir && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// A directory the search walk does not enter: a directory symlink, or on
+/// Windows any directory reparse point (junction, OneDrive, dedup, and the
+/// rest). A link to a file is not one of these, so that link stays as it was.
+///
+/// [`FolderIndex::scan`], [`FolderIndex::start_update`], [`FolderIndex::embed_file`],
+/// and [`super::engine`] `Cmd::Changed` all use this.
 pub fn linked_dir(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
@@ -62,11 +79,9 @@ pub fn linked_dir(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        // `FILE_ATTRIBUTE_REPARSE_POINT`. A junction is also `is_symlink`.
-        // A directory reparse point that still looks like a directory is
-        // skipped here too.
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        // The tag is not read. `directory_reparse_excluded` ignores it, so
+        // every directory reparse point is skipped.
+        if directory_reparse_excluded(meta.is_dir(), meta.file_attributes(), 0) {
             return true;
         }
     }
@@ -347,8 +362,8 @@ impl FolderIndex {
     /// relative to the one before without following a link, and the file itself
     /// opened without following a link and without waiting on a pipe: a folder on
     /// the way swapped for a link at any moment cannot lead the open elsewhere. On
-    /// Windows the file opened is checked to be a plain file, but a folder swapped
-    /// for a link after [`Self::update`] checked it is not caught (a known limit).
+    /// Windows [`crate::nofollow::open_read`] refuses a name-surrogate link, and
+    /// [`Self::through_link`] refuses a parent that [`linked_dir`] would skip.
     #[cfg(unix)]
     fn open_inside(&self, rel: &str) -> Result<fs::File, extract::ExtractError> {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -408,7 +423,16 @@ impl FolderIndex {
 
     #[cfg(not(unix))]
     fn open_inside(&self, rel: &str) -> Result<fs::File, extract::ExtractError> {
-        let file = fs::File::open(self.full(rel)).map_err(|e| extract::io_error(&e))?;
+        if self.through_link(rel) {
+            return Err(extract::ExtractError::Io("refused a link".into()));
+        }
+        let file = match crate::nofollow::open_read(&self.full(rel)) {
+            Ok(file) => file,
+            Err(crate::nofollow::OpenError::Link(_)) => {
+                return Err(extract::ExtractError::Io("refused a link".into()));
+            }
+            Err(crate::nofollow::OpenError::Io(e)) => return Err(extract::io_error(&e)),
+        };
         if !file
             .metadata()
             .map_err(|e| extract::io_error(&e))?
@@ -475,15 +499,17 @@ impl FolderIndex {
             || self.full(rel).starts_with(&self.dir)
     }
 
-    /// Whether `rel` is reached through a link (or a folder no longer there): a
-    /// linked folder can point anywhere, so search never reads through one.
+    /// Whether `rel` is reached through a directory reparse point, or through a
+    /// folder that is no longer there. [`linked_dir`] is the same check a full
+    /// scan and a changed-path walk use, so an update cannot index a file the
+    /// scan would skip.
     pub fn through_link(&self, rel: &str) -> bool {
         let mut p = self.root.clone();
         let mut parts: Vec<&str> = rel.split('/').collect();
         parts.pop();
         parts.into_iter().any(|part| {
             p.push(part);
-            !fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir())
+            linked_dir(&p) || !fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir())
         })
     }
 
@@ -1974,54 +2000,49 @@ mod tests {
     }
 
     /// A directory symlink on Unix. On Windows, a directory symlink or a
-    /// junction. Failure prints `SKIP` and is not a pass of the traversal:
-    /// the caller returns before any assertion.
-    fn dir_link(target: &Path, link: &Path) -> Result<(), ()> {
+    /// junction. Creating one must succeed: a failure is a failure, not a pass.
+    /// The tests that call this are ignored on Windows, where the privilege
+    /// may be missing, so that ignore is not counted as a pass either.
+    fn dir_link(target: &Path, link: &Path) {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(target, link).expect("directory symlink in tempdir");
-            Ok(())
         }
         #[cfg(windows)]
         {
-            if std::os::windows::fs::symlink_dir(target, link).is_ok()
-                && fs::symlink_metadata(link).is_ok()
-            {
-                return Ok(());
+            let made = std::os::windows::fs::symlink_dir(target, link).is_ok()
+                && fs::symlink_metadata(link).is_ok();
+            if !made {
+                let _ = fs::remove_file(link);
+                let script = format!("mklink /J \"{}\" \"{}\"", link.display(), target.display());
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", &script])
+                    .status();
+                assert!(
+                    status.is_ok_and(|s| s.success()) && fs::symlink_metadata(link).is_ok(),
+                    "cannot create a directory symlink or junction at {}",
+                    link.display()
+                );
             }
-            let _ = fs::remove_file(link);
-            let script = format!("mklink /J \"{}\" \"{}\"", link.display(), target.display());
-            let status = std::process::Command::new("cmd")
-                .args(["/C", &script])
-                .status();
-            if status.is_ok_and(|s| s.success()) && fs::symlink_metadata(link).is_ok() {
-                return Ok(());
-            }
-            eprintln!(
-                "SKIP: this environment cannot create a directory symlink or junction at {}; the traversal check did not run and is not a pass",
-                link.display()
-            );
-            Err(())
         }
         #[cfg(not(any(unix, windows)))]
         {
-            eprintln!(
-                "SKIP: this platform has no directory symlink or junction ({}); the traversal check did not run and is not a pass",
-                link.display()
-            );
-            Err(())
+            let _ = (target, link);
+            panic!("this platform has no directory symlink or junction");
         }
     }
 
     /// A link to a parent finishes the walk. The files are found once, not
     /// again through the link.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "creating a directory symlink or junction needs a privilege this environment may not have"
+    )]
     fn a_symlink_to_a_parent_finishes_and_does_not_duplicate() {
         let t = setup(&[("a.txt", "zebramarker"), ("sub/b.txt", "quokkafile")]);
         let link = t.root.join("sub/up");
-        if dir_link(&t.root, &link).is_err() {
-            return;
-        }
+        dir_link(&t.root, &link);
         assert!(
             linked_dir(&link),
             "the parent link was not a directory link"
@@ -2038,15 +2059,17 @@ mod tests {
 
     /// A file that exists only in the link's target is not a search result.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "creating a directory symlink or junction needs a privilege this environment may not have"
+    )]
     fn a_file_only_in_the_link_target_is_not_a_result() {
         let t = setup(&[("a.txt", "keptmarker")]);
         let outside = t._tmp.path().join("outside");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("only.txt"), "zebrasecret").unwrap();
         let link = t.root.join("link");
-        if dir_link(&outside, &link).is_err() {
-            return;
-        }
+        dir_link(&outside, &link);
         assert!(linked_dir(&link));
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
         index_all(&mut ix);
@@ -2057,6 +2080,66 @@ mod tests {
         assert_eq!(find(&ix, "keptmarker"), ["a.txt"]);
         assert!(ix.entry("link/only.txt").is_none());
         assert_eq!(ix.scan(), Changes::default());
+    }
+
+    /// An individual update of a file under a link directory does not enter
+    /// the index, the same as a full scan.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "creating a directory symlink or junction needs a privilege this environment may not have"
+    )]
+    fn an_update_of_a_file_under_a_link_is_not_indexed() {
+        let t = setup(&[("a.txt", "keptmarker")]);
+        let outside = t._tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("only.txt"), "zebrasecret").unwrap();
+        let link = t.root.join("link");
+        dir_link(&outside, &link);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        assert!(
+            ix.entry("link/only.txt").is_none(),
+            "scan indexed a file under the link"
+        );
+        ix.update("link/only.txt").unwrap();
+        ix.commit().unwrap();
+        assert!(
+            ix.entry("link/only.txt").is_none(),
+            "an update indexed a file under the link"
+        );
+        assert!(find(&ix, "zebrasecret").is_empty());
+        assert_eq!(ix.scan(), Changes::default());
+        let m = model(16);
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.embed_file("link/only.txt", &m, &mut fake), Ok(0));
+        assert_eq!(ix.vector_count(), 0);
+    }
+
+    /// The Windows attribute check: a directory with the reparse attribute is
+    /// excluded for every tag, including tags that are not name surrogates.
+    /// A real reparse point is not created; the pure function takes the
+    /// attribute and the tag.
+    #[test]
+    fn a_directory_reparse_point_is_excluded_whatever_the_tag() {
+        const SYMLINK: u32 = 0xA000_000C;
+        const MOUNT_POINT: u32 = 0xA000_0003;
+        const CLOUD: u32 = 0x9000_001A;
+        const DEDUP: u32 = 0x8000_0013;
+        for tag in [SYMLINK, MOUNT_POINT, CLOUD, DEDUP, 0] {
+            assert!(
+                directory_reparse_excluded(true, FILE_ATTRIBUTE_REPARSE_POINT, tag),
+                "tag {tag:#x} was kept"
+            );
+            assert!(
+                !directory_reparse_excluded(false, FILE_ATTRIBUTE_REPARSE_POINT, tag),
+                "a file reparse point was treated as a directory"
+            );
+            assert!(
+                !directory_reparse_excluded(true, 0, tag),
+                "a directory without the reparse attribute was excluded"
+            );
+        }
     }
 
     #[cfg(unix)]

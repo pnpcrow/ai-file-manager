@@ -5277,6 +5277,7 @@ impl AiCommanderApp {
             let mut activate_this_pane = false;
 
             ui.horizontal_wrapped(|ui| {
+                ui.set_min_height(crate::explorer_ui::TAB_STRIP_HEIGHT);
                 let pane = &mut self.window_mgr.windows[win_idx].panes[pane_idx];
                 let num_tabs = pane.tabs.len();
                 for (t_idx, tab) in pane.tabs.iter_mut().enumerate() {
@@ -6977,7 +6978,7 @@ impl AiCommanderApp {
                             let cancel = ui.add(
                                 egui::Button::new(i18n.common_cancel())
                                     .rounding(7.0)
-                                    .min_size(egui::vec2(0.0, 26.0)),
+                                    .min_size(egui::vec2(0.0, crate::ui_kit::CLICK_MIN_HEIGHT)),
                             );
                             if cancel.clicked() {
                                 choice = Some(RestoreChoice::Cancel);
@@ -6985,7 +6986,7 @@ impl AiCommanderApp {
                             let skip = ui.add(
                                 egui::Button::new(i18n.trash_skip())
                                     .rounding(7.0)
-                                    .min_size(egui::vec2(0.0, 26.0)),
+                                    .min_size(egui::vec2(0.0, crate::ui_kit::CLICK_MIN_HEIGHT)),
                             );
                             if skip.clicked() {
                                 choice = Some(RestoreChoice::Skip);
@@ -6993,7 +6994,7 @@ impl AiCommanderApp {
                             let replace = ui.add(
                                 egui::Button::new(i18n.trash_replace())
                                     .rounding(7.0)
-                                    .min_size(egui::vec2(0.0, 26.0)),
+                                    .min_size(egui::vec2(0.0, crate::ui_kit::CLICK_MIN_HEIGHT)),
                             );
                             crate::ui_kit::focus_by_default(&replace, "trash_restore");
                             if replace.clicked() {
@@ -8401,57 +8402,69 @@ fn draw_delete_buttons(
     let order = crate::design::button_order(desktop);
     let default = crate::design::default_button(prompt, desktop);
     let mut choice = None;
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        for button in order.into_iter().rev() {
-            let confirm = button == DialogButton::Confirm;
-            let is_default = matches!(
-                (button, default),
-                (DialogButton::Confirm, DefaultButton::Confirm)
-                    | (DialogButton::Cancel, DefaultButton::Cancel)
-            );
-            let label = if confirm {
-                match (prompt, desktop) {
-                    (DeletePrompt::Trash, crate::design::Desktop::Kde) => i18n.dlg_trash_go_kde(),
-                    (DeletePrompt::Trash, _) => i18n.dlg_trash_go(),
-                    (DeletePrompt::Permanent, _) => i18n.dlg_permanent_go(),
+    // Left to right in `button_order`, so Tab follows the visual order.
+    // A right-to-left row with the order reversed made Confirm the last
+    // widget on Windows and KDE, and Tab never reached Cancel.
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 0.0),
+        egui::Layout::top_down(egui::Align::Max),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for button in order {
+                    let confirm = button == DialogButton::Confirm;
+                    let is_default = matches!(
+                        (button, default),
+                        (DialogButton::Confirm, DefaultButton::Confirm)
+                            | (DialogButton::Cancel, DefaultButton::Cancel)
+                    );
+                    let label = if confirm {
+                        match (prompt, desktop) {
+                            (DeletePrompt::Trash, crate::design::Desktop::Kde) => {
+                                i18n.dlg_trash_go_kde()
+                            }
+                            (DeletePrompt::Trash, _) => i18n.dlg_trash_go(),
+                            (DeletePrompt::Permanent, _) => i18n.dlg_permanent_go(),
+                        }
+                    } else {
+                        i18n.dlg_cancel()
+                    };
+                    let mut text = egui::RichText::new(label);
+                    if is_default {
+                        text = text.strong();
+                    }
+                    let mut widget = if confirm {
+                        let fill = if prompt == DeletePrompt::Permanent {
+                            p.danger_fill
+                        } else {
+                            p.accent_fill
+                        };
+                        text = text.color(p.on_accent);
+                        egui::Button::new(text).fill(fill)
+                    } else {
+                        egui::Button::new(text)
+                    }
+                    .rounding(7.0)
+                    .min_size(egui::vec2(0.0, crate::ui_kit::CLICK_MIN_HEIGHT));
+                    if is_default {
+                        widget = widget.stroke(egui::Stroke::new(2.0, p.accent));
+                    }
+                    let response =
+                        crate::ui_kit::named(ui.add(widget), egui::WidgetType::Button, label, None);
+                    if is_default {
+                        crate::ui_kit::focus_by_default(&response, "file_delete");
+                    }
+                    if response.clicked() {
+                        choice = Some(if confirm {
+                            DialogChoice::Confirm
+                        } else {
+                            DialogChoice::Cancel
+                        });
+                    }
                 }
-            } else {
-                i18n.dlg_cancel()
-            };
-            let mut text = egui::RichText::new(label);
-            if is_default {
-                text = text.strong();
-            }
-            let mut widget = if confirm {
-                let fill = if prompt == DeletePrompt::Permanent {
-                    p.danger_fill
-                } else {
-                    p.accent_fill
-                };
-                text = text.color(p.on_accent);
-                egui::Button::new(text).fill(fill)
-            } else {
-                egui::Button::new(text)
-            }
-            .rounding(7.0)
-            .min_size(egui::vec2(0.0, 28.0));
-            if is_default {
-                widget = widget.stroke(egui::Stroke::new(2.0, p.accent));
-            }
-            let response =
-                crate::ui_kit::named(ui.add(widget), egui::WidgetType::Button, label, None);
-            if is_default {
-                crate::ui_kit::focus_by_default(&response, "file_delete");
-            }
-            if response.clicked() {
-                choice = Some(if confirm {
-                    DialogChoice::Confirm
-                } else {
-                    DialogChoice::Cancel
-                });
-            }
-        }
-    });
+            });
+        },
+    );
     choice
 }
 
@@ -8473,7 +8486,7 @@ fn dialog_buttons(
             ui.add(
                 egui::Button::new(cancel)
                     .rounding(7.0)
-                    .min_size(egui::vec2(0.0, 26.0)),
+                    .min_size(egui::vec2(0.0, crate::ui_kit::CLICK_MIN_HEIGHT)),
             )
         };
         let make_main = |ui: &mut egui::Ui| {
@@ -8483,14 +8496,14 @@ fn dialog_buttons(
                     egui::Button::new(egui::RichText::new(confirm).color(egui::Color32::WHITE))
                         .fill(p.danger)
                         .rounding(7.0)
-                        .min_size(egui::vec2(0.0, 26.0)),
+                        .min_size(egui::vec2(0.0, crate::ui_kit::CLICK_MIN_HEIGHT)),
                 )
             } else if danger_in.is_some() {
                 ui.add_enabled(
                     enabled,
                     egui::Button::new(confirm)
                         .rounding(7.0)
-                        .min_size(egui::vec2(0.0, 26.0)),
+                        .min_size(egui::vec2(0.0, crate::ui_kit::CLICK_MIN_HEIGHT)),
                 )
             } else {
                 crate::ui_kit::primary_button(ui, enabled, confirm)
@@ -10503,7 +10516,8 @@ mod modal_focus_tests {
         }
     }
 
-    /// The delete dialog opens on 예, so Enter deletes. Escape still closes it.
+    /// Permanent delete has no default button, so Enter leaves the file.
+    /// Escape still closes the dialog.
     #[test]
     fn enter_confirms_the_delete_dialog_and_escape_closes_it() {
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
@@ -10550,7 +10564,8 @@ mod modal_focus_tests {
         ));
     }
 
-    /// 예 is focused when the delete dialog opens. Enter or Space on it deletes.
+    /// 휴지통으로 보내기 is focused when the trash dialog opens.
+    /// Enter or Space on it sends the file to the trash.
     #[test]
     fn tab_then_enter_or_space_deletes() {
         use egui::Key::{Enter, Space};
@@ -10670,45 +10685,136 @@ mod modal_focus_tests {
         ctx.viewport(|vp| vp.prev_pass.widgets.info(id).and_then(|i| i.label.clone()))
     }
 
-    /// The delete dialog opens with 예 focused. Tab reaches 아니요 and comes back.
-    /// Enter or Space on 예 deletes.
+    /// The trash dialog opens with 휴지통으로 보내기 focused. Tab leaves that
+    /// button and reaches 취소. Focusing the modal anchor does not snap back
+    /// onto the trash button, which is what trapped Tab when that button was last.
     #[test]
     fn the_delete_dialog_opens_with_yes_focused() {
-        use egui::Key::{Enter, Space, Tab};
-        for press in [Enter, Space] {
-            let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
-            app.ai_settings.open = false;
-            let file = tmp.path().join("files").join("a.txt");
-            app.window_mgr.windows[0]
-                .active_pane_mut()
-                .active_tab_mut()
-                .marked_paths
-                .insert(file.clone());
-            let mut dialog = super::selection_delete_dialog(&app, vec![file.clone()]);
-            if let super::ModalDialog::ConfirmDelete { prompt, .. } = &mut dialog {
-                *prompt = crate::design::DeletePrompt::Trash;
+        use egui::Key::Tab;
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let file = tmp.path().join("files").join("a.txt");
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .marked_paths
+            .insert(file.clone());
+        let mut dialog = super::selection_delete_dialog(&app, vec![file.clone()]);
+        if let super::ModalDialog::ConfirmDelete { prompt, .. } = &mut dialog {
+            *prompt = crate::design::DeletePrompt::Trash;
+        }
+        app.modal = dialog;
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let trash = i18n.dlg_trash_go().to_string();
+        let cancel = i18n.dlg_cancel().to_string();
+        assert_eq!(focused_label(&ctx), Some(trash.clone()));
+        run(&mut app, &ctx, &[Tab]);
+        assert_ne!(
+            focused_label(&ctx),
+            Some(trash.clone()),
+            "Tab stayed on 휴지통으로 보내기"
+        );
+        let mut saw_cancel = focused_label(&ctx) == Some(cancel.clone());
+        for _ in 0..4 {
+            if saw_cancel {
+                break;
             }
-            app.modal = dialog;
-            let ctx = egui::Context::default();
-            run(&mut app, &ctx, &[]);
-            run(&mut app, &ctx, &[]);
-            let yes = crate::i18n::I18n::new(app.config.language)
-                .dlg_trash_go()
+            run(&mut app, &ctx, &[Tab]);
+            saw_cancel = focused_label(&ctx) == Some(cancel.clone());
+        }
+        assert!(saw_cancel, "Tab never reached 취소");
+        let anchor = crate::ui_kit::modal_focus_anchor("file_delete");
+        ctx.memory_mut(|m| m.request_focus(anchor));
+        run(&mut app, &ctx, &[]);
+        assert_ne!(
+            focused_label(&ctx),
+            Some(trash),
+            "the anchor snapped focus back onto 휴지통으로 보내기"
+        );
+    }
+
+    /// Initial focus and one Tab, for the Windows, KDE, and GNOME button orders.
+    /// Linux runs the Windows order through `delete_desktop_override`.
+    #[test]
+    fn tab_moves_between_delete_buttons_on_windows_kde_and_gnome() {
+        use crate::design::{DeletePrompt, Desktop};
+        use egui::Key::Tab;
+        for desktop in [Desktop::Windows, Desktop::Kde, Desktop::Gnome] {
+            for prompt in [DeletePrompt::Trash, DeletePrompt::Permanent] {
+                let (tmp, mut app) =
+                    app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+                app.ai_settings.open = false;
+                app.delete_desktop_override = Some(desktop);
+                let file = tmp.path().join("files").join("a.txt");
+                app.window_mgr.windows[0]
+                    .active_pane_mut()
+                    .active_tab_mut()
+                    .marked_paths
+                    .insert(file.clone());
+                let mut dialog = super::selection_delete_dialog(&app, vec![file]);
+                if let super::ModalDialog::ConfirmDelete { prompt: slot, .. } = &mut dialog {
+                    *slot = prompt;
+                }
+                app.modal = dialog;
+                let ctx = egui::Context::default();
+                run(&mut app, &ctx, &[]);
+                run(&mut app, &ctx, &[]);
+                let i18n = crate::i18n::I18n::new(app.config.language);
+                let confirm = match (prompt, desktop) {
+                    (DeletePrompt::Trash, Desktop::Kde) => i18n.dlg_trash_go_kde(),
+                    (DeletePrompt::Trash, _) => i18n.dlg_trash_go(),
+                    (DeletePrompt::Permanent, _) => i18n.dlg_permanent_go(),
+                }
                 .to_string();
-            assert_eq!(focused_label(&ctx), Some(yes.clone()));
-            run(&mut app, &ctx, &[Tab]);
-            assert_ne!(focused_label(&ctx), Some(yes.clone()));
-            run(&mut app, &ctx, &[Tab]);
-            run(&mut app, &ctx, &[]);
-            assert_eq!(focused_label(&ctx), Some(yes.clone()));
-            let anchor = crate::ui_kit::modal_focus_anchor("file_delete");
-            ctx.memory_mut(|m| m.request_focus(anchor));
-            run(&mut app, &ctx, &[]);
-            assert_eq!(focused_label(&ctx), Some(yes));
-            run(&mut app, &ctx, &[press]);
-            run(&mut app, &ctx, &[]);
-            assert!(matches!(app.modal, super::ModalDialog::None), "{press:?}");
-            assert!(!file.exists(), "{press:?} on 예 left the file");
+                let cancel = i18n.dlg_cancel().to_string();
+                let start = focused_label(&ctx);
+                match (prompt, desktop) {
+                    (DeletePrompt::Trash, _) => {
+                        assert_eq!(
+                            start.as_deref(),
+                            Some(confirm.as_str()),
+                            "{desktop:?} trash"
+                        );
+                    }
+                    (DeletePrompt::Permanent, Desktop::Kde) => {
+                        assert_eq!(
+                            start.as_deref(),
+                            Some(cancel.as_str()),
+                            "KDE permanent delete starts on 취소"
+                        );
+                    }
+                    (DeletePrompt::Permanent, _) => {
+                        assert_ne!(
+                            start.as_deref(),
+                            Some(confirm.as_str()),
+                            "{desktop:?} permanent delete must not start on 영구 삭제"
+                        );
+                    }
+                }
+                run(&mut app, &ctx, &[Tab]);
+                let next = focused_label(&ctx);
+                assert_ne!(next, start, "{desktop:?} {prompt:?}: Tab did not move");
+                let other = if start.as_deref() == Some(confirm.as_str()) {
+                    cancel.clone()
+                } else {
+                    confirm.clone()
+                };
+                let mut saw_other = next.as_deref() == Some(other.as_str());
+                for _ in 0..4 {
+                    if saw_other {
+                        break;
+                    }
+                    run(&mut app, &ctx, &[Tab]);
+                    saw_other = focused_label(&ctx).as_deref() == Some(other.as_str());
+                }
+                assert!(
+                    saw_other,
+                    "{desktop:?} {prompt:?}: Tab never reached {other}"
+                );
+            }
         }
     }
 

@@ -354,6 +354,10 @@ pub fn toned(ui: &mut egui::Ui, text: impl Into<String>, tone: Tone) -> egui::Re
     ui.label(RichText::new(text.into()).small().color(fg))
 }
 
+/// Smallest height of a dialog button. Delete, restore, and the primary
+/// action share this one click target.
+pub const CLICK_MIN_HEIGHT: f32 = 28.0;
+
 /// The filled accent button (the main action of a screen).
 pub fn primary_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
     let p = Palette::of(ui);
@@ -362,7 +366,7 @@ pub fn primary_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Res
         egui::Button::new(RichText::new(text).color(p.on_accent))
             .fill(p.accent_fill)
             .rounding(7.0)
-            .min_size(egui::vec2(0.0, 26.0)),
+            .min_size(egui::vec2(0.0, CLICK_MIN_HEIGHT)),
     )
 }
 
@@ -546,14 +550,26 @@ pub fn describe(response: &egui::Response, text: &str) {
     });
 }
 
-/// Gives `button` the keyboard focus while the [`modal`] `modal_id` has no focused
-/// widget of its own (it has just opened, or Tab left its last widget), so that a
-/// dialog that destroys something opens with its safe answer focused.
+/// Gives `button` the keyboard focus once, when [`modal`] `modal_id` opens
+/// and nothing inside it is focused yet, so a dialog opens on its safe answer.
+///
+/// The focused widget clears the focus while it handles Tab, before this
+/// runs. Taking the focus back on later frames traps Tab on this button when
+/// it is the last one. The flag lasts while the dialog is drawn and is
+/// forgotten when it closes, so the next open focuses the safe answer again.
+/// A dialog that starts on the modal anchor (a permanent delete with no
+/// default, then a Close row) still takes that anchor once.
 pub fn focus_by_default(button: &egui::Response, modal_id: &str) {
-    let focused = button.ctx.memory(|m| m.focused());
-    if focused.is_none() || focused == Some(modal_focus_anchor(modal_id)) {
+    let given = egui::Id::new((modal_id, "default_focus_given"));
+    let already = button
+        .ctx
+        .data(|data| data.get_temp::<bool>(given).unwrap_or(false));
+    let focused = button.ctx.memory(|memory| memory.focused());
+    let anchor = modal_focus_anchor(modal_id);
+    if !already && (focused.is_none() || focused == Some(anchor)) {
         button.request_focus();
     }
+    button.ctx.data_mut(|data| data.insert_temp(given, true));
 }
 
 /// The layer a [`modal`] with this `id` is drawn on.

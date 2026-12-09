@@ -18,11 +18,13 @@ pub const PREVIEW_WIDTH: f32 = 340.0;
 pub const PREVIEW_MIN_WIDTH: f32 = 280.0;
 /// The narrowest the file list gets beside the preview and AI panels.
 pub const LIST_MIN_WIDTH: f32 = 360.0;
-/// `tokens.css` size/titlebar, toolbar, status and row.
+/// `tokens.css` size/titlebar, size/tabs, size/toolbar, size/status, size/row.
 pub const TITLE_BAR_HEIGHT: f32 = 40.0;
+pub const TAB_STRIP_HEIGHT: f32 = 36.0;
 pub const TOOLBAR_HEIGHT: f32 = 48.0;
 pub const STATUS_BAR_HEIGHT: f32 = 28.0;
 pub const FILE_ROW_HEIGHT: f32 = 32.0;
+/// Sidebar row from the design (30). It is not one of the chrome tokens above.
 pub const NAV_ROW: f32 = 30.0;
 pub const HEADER_ROW: f32 = 28.0;
 pub const ICON: f32 = 16.0;
