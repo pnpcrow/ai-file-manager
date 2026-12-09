@@ -6,6 +6,7 @@ pub mod engine;
 pub mod extract;
 pub mod fulltext;
 pub mod fuse;
+pub mod global;
 pub mod index;
 pub mod intent;
 pub mod kodic;

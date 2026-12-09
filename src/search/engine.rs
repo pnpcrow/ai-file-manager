@@ -329,6 +329,9 @@ pub struct Answer {
     /// The question reader is being asked; an answer with the same id follows.
     pub reading: bool,
     pub took: Duration,
+    /// The question vector used for `hits`, when meaning search ran.
+    /// A search of every indexed folder reuses it instead of asking the model again.
+    pub query_vector: Option<Vec<f32>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1784,6 +1787,7 @@ impl Worker {
             by_model,
             reading,
             took: started.elapsed(),
+            query_vector: vector,
         }
     }
 }
