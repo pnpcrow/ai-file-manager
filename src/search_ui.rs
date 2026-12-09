@@ -668,7 +668,23 @@ fn conditions(
                 edit = Some(Edit::Remove(c.field));
             }
         }
-        if ui.small_button(i18n.cs_add_condition()).clicked() {
+        let add = ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new(i18n.cs_add_condition())
+                        .small()
+                        .color(ui_kit::Palette::of(ui).text_2),
+                )
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    ui_kit::Palette::of(ui).border_strong,
+                ))
+                .fill(egui::Color32::TRANSPARENT)
+                .rounding(10.0),
+            )
+            .on_hover_text(i18n.cs_add_condition());
+        // egui 0.29 has no dashed stroke, so the outline is a solid 1px line.
+        if add.clicked() {
             *editing = (*editing != Some(Pick::Add)).then_some(Pick::Add);
         }
     });
@@ -702,7 +718,7 @@ fn condition_chip(ui: &mut egui::Ui, text: String, by_model: bool, i18n: &I18n) 
     };
     let (fg, bg) = ui_kit::Palette::of(ui).tone(tone);
     let (text, tip) = if by_model {
-        (format!("AI · {text}"), i18n.cs_chip_by_model())
+        (format!("✦ {text}"), i18n.cs_chip_by_model())
     } else {
         (text, i18n.cs_chip_edit())
     };
@@ -893,7 +909,11 @@ fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<Pa
         }
     });
     if a.hits.is_empty() {
-        ui_kit::hint(ui, i18n.cs_no_results());
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| {
+            ui.label(egui::RichText::new(i18n.cs_no_results()).strong());
+            ui_kit::hint(ui, i18n.cs_no_results_detail());
+        });
         return None;
     }
     let mut picked = None;

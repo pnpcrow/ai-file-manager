@@ -13,7 +13,7 @@
 | `compare/compare-v1.2-v1.2.1-sidebar.png` | v1.2 → v1.2.1 사이드바 개수 제거 비교 |
 | `compare/delete-dialogs-overview.png` | 휴지통·영구 삭제 대화상자 두 종류 한눈에 보기 |
 | `icons-sheet-light@2x.png`, `icons-sheet-dark@2x.png` | 디자인 아이콘 모음(Light·Dark) |
-| `app-icon/` | 디자인의 새 앱 아이콘(16·20·24px 단순화판 포함, `app_icon.ico`). 저장소 `assets/icon/`·`assets/app_icon.ico`와 그림이 다르다. 바꿀지는 결정 필요 |
+| `app-icon/` | 디자인의 새 앱 아이콘(16·20·24px 단순화판 포함, `app_icon.ico`). 같은 그림을 `assets/icon/`·`assets/app_icon.png`·`assets/app_icon.ico`에 넣었다 |
 
 ## 뺀 것
 - 중간 라운드 `rounds/`(r0·r1), `.figcraft` 원본, v1↔v1.1·v1.1↔v1.2 비교 시트, `@2x` 화면(12MB)

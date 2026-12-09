@@ -193,6 +193,16 @@ impl I18n {
             "Keine Dateien gefunden",
         ])
     }
+    pub fn cs_no_results_detail(&self) -> &'static str {
+        self.pick([
+            "조건에 맞는 파일이 없습니다. 조건을 빼거나 검색어를 바꿔 보세요.",
+            "Nothing matched. Remove a condition, or change the words.",
+            "条件に合うファイルはありません。条件を外すか、言葉を変えてください。",
+            "没有符合条件的文件。去掉条件或改一下搜索词。",
+            "Ningún archivo coincide. Quita una condición o cambia las palabras.",
+            "Nichts passt. Eine Bedingung entfernen oder die Wörter ändern.",
+        ])
+    }
     pub fn cs_results(&self) -> &'static str {
         self.pick([
             "결과",

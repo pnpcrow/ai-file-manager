@@ -186,6 +186,18 @@ impl AiSettingsWindow {
                         self.unsaved |= self.features_ui(&mut cols[0], cfg, hub, lang);
                         self.unsaved |= self.connections_ui(&mut cols[1], cfg, health, lang);
                     });
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.heading(i18n.pick([
+                        "로컬 AI 모델",
+                        "Local AI models",
+                        "ローカル AI モデル",
+                        "本地 AI 模型",
+                        "Modelos de AI locales",
+                        "Lokale AI-Modelle",
+                    ]));
+                    ui.add_space(6.0);
+                    hub.render(ui, ctx, &i18n, &mut cfg.ai, &mut cfg.search);
                 });
             ui.add_space(8.0);
             ui.separator();

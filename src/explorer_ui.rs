@@ -18,6 +18,11 @@ pub const PREVIEW_WIDTH: f32 = 340.0;
 pub const PREVIEW_MIN_WIDTH: f32 = 280.0;
 /// The narrowest the file list gets beside the preview and AI panels.
 pub const LIST_MIN_WIDTH: f32 = 360.0;
+/// `tokens.css` size/titlebar, toolbar, status and row.
+pub const TITLE_BAR_HEIGHT: f32 = 40.0;
+pub const TOOLBAR_HEIGHT: f32 = 48.0;
+pub const STATUS_BAR_HEIGHT: f32 = 28.0;
+pub const FILE_ROW_HEIGHT: f32 = 32.0;
 pub const NAV_ROW: f32 = 30.0;
 pub const HEADER_ROW: f32 = 28.0;
 pub const ICON: f32 = 16.0;
@@ -446,6 +451,14 @@ pub fn file_row(
     };
     if let Some(fill) = fill {
         painter.rect_filled(rect.shrink2(Vec2::new(0.0, 1.0)), 6.0, fill);
+    }
+    // A selected row carries a 3px accent bar on the left (design v1.2.1).
+    if row.marked {
+        painter.rect_filled(
+            Rect::from_min_size(rect.left_top(), Vec2::new(3.0, rect.height())),
+            0.0,
+            p.accent,
+        );
     }
     // The focus ring stays visible when Ctrl+arrow leaves the selection behind,
     // and shows which selected row has the cursor.

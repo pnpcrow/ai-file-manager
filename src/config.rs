@@ -932,6 +932,22 @@ pub struct DesignTokens {
     pub warning_soft: Option<[u8; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub danger_soft: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_fill: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_accent: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub success_text: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning_text: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub danger_fill: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub danger_text: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<[u8; 3]>,
 }
 
 /// Name of [`ThemeColors::default_light`].
@@ -964,7 +980,7 @@ impl ThemeColors {
             warning: [0xB7, 0x79, 0x1F],
             danger: [0xCD, 0x3B, 0x3F],
             font_size: 13.0,
-            row_height: 30.0,
+            row_height: crate::explorer_ui::FILE_ROW_HEIGHT,
             icon_scale: 1.0,
             corner_radius: 7.0,
             item_spacing: 6.0,
@@ -972,12 +988,20 @@ impl ThemeColors {
                 bg_sidebar: Some([0xF1, 0xF1, 0xF3]),
                 bg_elevated: Some([0xFF, 0xFF, 0xFF]),
                 border_strong: Some([0xD2, 0xD4, 0xDA]),
-                text_tertiary: Some([0x8B, 0x90, 0x99]),
+                text_tertiary: Some([0x66, 0x6B, 0x74]),
                 accent_soft: Some([0xEC, 0xEE, 0xFC]),
                 accent_text: Some([0x44, 0x50, 0xB8]),
                 success_soft: Some([0xE5, 0xF4, 0xEC]),
                 warning_soft: Some([0xFB, 0xF1, 0xDF]),
                 danger_soft: Some([0xFB, 0xE9, 0xE9]),
+                accent_fill: Some([0x5E, 0x6A, 0xD2]),
+                on_accent: Some([0xFF, 0xFF, 0xFF]),
+                success_text: Some([0x22, 0x7A, 0x4D]),
+                warning_text: Some([0x8A, 0x5A, 0x12]),
+                danger_fill: Some([0xC0, 0x29, 0x2E]),
+                danger_text: Some([0xB4, 0x2F, 0x33]),
+                highlight: Some([0xFF, 0xF1, 0xB8]),
+                caption: Some([0x1B, 0x1C, 0x1F]),
             },
         }
     }
@@ -990,31 +1014,38 @@ impl ThemeColors {
             bg_primary: [0x0F, 0x10, 0x11],
             bg_secondary: [0x1B, 0x1C, 0x1F],
             bg_panel: [0x17, 0x18, 0x1A],
-            bg_selected: [0x26, 0x2A, 0x45],
+            bg_selected: [0x2D, 0x32, 0x54],
             bg_hover: [0x22, 0x23, 0x27],
             text_primary: [0xE6, 0xE7, 0xE9],
             text_secondary: [0xA0, 0xA4, 0xAC],
             accent: [0x6C, 0x76, 0xE0],
-            border: [0x25, 0x27, 0x2B],
+            border: [0x26, 0x28, 0x2C],
             success: [0x4C, 0xB7, 0x82],
             warning: [0xE2, 0xA3, 0x3B],
             danger: [0xE5, 0x48, 0x4D],
             font_size: 13.0,
-            row_height: 30.0,
+            row_height: crate::explorer_ui::FILE_ROW_HEIGHT,
             icon_scale: 1.0,
             corner_radius: 7.0,
             item_spacing: 6.0,
             tokens: DesignTokens {
                 bg_sidebar: Some([0x13, 0x14, 0x16]),
-                bg_elevated: Some([0x1D, 0x1E, 0x21]),
+                bg_elevated: Some([0x1F, 0x20, 0x23]),
                 border_strong: Some([0x34, 0x36, 0x3C]),
-                // The notes' #6D727B reads too faint in egui; they suggest #767B84.
-                text_tertiary: Some([0x76, 0x7B, 0x84]),
+                text_tertiary: Some([0x87, 0x8C, 0x95]),
                 accent_soft: Some([0x23, 0x26, 0x4A]),
                 accent_text: Some([0xA7, 0xAE, 0xF5]),
                 success_soft: Some([0x16, 0x29, 0x1F]),
                 warning_soft: Some([0x2C, 0x23, 0x14]),
                 danger_soft: Some([0x2D, 0x17, 0x18]),
+                accent_fill: Some([0x5A, 0x64, 0xD8]),
+                on_accent: Some([0xFF, 0xFF, 0xFF]),
+                success_text: Some([0x6F, 0xCB, 0x9C]),
+                warning_text: Some([0xE9, 0xB3, 0x5A]),
+                danger_fill: Some([0xC7, 0x3A, 0x3F]),
+                danger_text: Some([0xFF, 0x8A, 0x8D]),
+                highlight: Some([0x4A, 0x3D, 0x12]),
+                caption: Some([0xE6, 0xE7, 0xE9]),
             },
         }
     }
