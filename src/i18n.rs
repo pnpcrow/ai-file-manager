@@ -1517,12 +1517,12 @@ impl I18n {
 
     pub fn dlg_more_items(&self, n: usize) -> String {
         match self.lang {
-            Language::Korean => format!("외 {n}개"),
-            Language::English => format!("{n} more"),
-            Language::Japanese => format!("ほか {n} 件"),
-            Language::ChineseSimplified => format!("另有 {n} 项"),
-            Language::Spanish => format!("{n} más"),
-            Language::German => format!("{n} weitere"),
+            Language::Korean => format!("외 {n}개 (… 등)"),
+            Language::English => format!("{n} more (…)"),
+            Language::Japanese => format!("ほか {n} 件 (…)"),
+            Language::ChineseSimplified => format!("另有 {n} 项 (…)"),
+            Language::Spanish => format!("{n} más (…)"),
+            Language::German => format!("{n} weitere (…)"),
         }
     }
 

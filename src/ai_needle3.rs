@@ -341,6 +341,38 @@ impl ConflictDecision {
     }
 }
 
+/// Which side is newer. `clock_text` writes `%Y-%m-%d %H:%M:%S`, so the
+/// strings sort. `-` is unknown and is not marked.
+fn conflict_source_is_newer(source_modified: &str, dest_modified: &str) -> Option<bool> {
+    if source_modified == "-" || dest_modified == "-" || source_modified == dest_modified {
+        None
+    } else {
+        Some(source_modified > dest_modified)
+    }
+}
+
+#[cfg(test)]
+mod conflict_time_tests {
+    use super::conflict_source_is_newer;
+
+    #[test]
+    fn the_newer_card_follows_the_clock_string() {
+        assert_eq!(
+            conflict_source_is_newer("2024-02-01 00:00:00", "2024-01-01 00:00:00"),
+            Some(true)
+        );
+        assert_eq!(
+            conflict_source_is_newer("2024-01-01 00:00:00", "2024-02-01 00:00:00"),
+            Some(false)
+        );
+        assert_eq!(conflict_source_is_newer("-", "2024-01-01 00:00:00"), None);
+        assert_eq!(
+            conflict_source_is_newer("2024-01-01 00:00:00", "2024-01-01 00:00:00"),
+            None
+        );
+    }
+}
+
 /// Where a conflict row came from.
 ///
 /// A scan and a copy or move are one value. A row cannot be both, and a copy
@@ -5135,103 +5167,122 @@ impl Needle3Engine {
                             );
                         });
 
-                        let side = |title: &str,
-                                    name: &str,
-                                    size: u64,
-                                    created: &str,
-                                    modified: &str| {
-                            format!(
-                                "{title}: {name}  {} {}  {} {}  {} {}",
-                                i18n.pick(["크기", "Size", "サイズ", "大小", "Tamaño", "Größe"]),
-                                format_bytes(size),
+                        let size_label =
+                            i18n.pick(["크기", "Size", "サイズ", "大小", "Tamaño", "Größe"]);
+                        let created_label = i18n.pick([
+                            "만든 날짜",
+                            "Date created",
+                            "作成日",
+                            "创建日期",
+                            "Fecha de creación",
+                            "Erstellt",
+                        ]);
+                        let modified_label = i18n.pick([
+                            "수정한 날짜",
+                            "Date modified",
+                            "更新日",
+                            "修改日期",
+                            "Fecha de modificación",
+                            "Geändert",
+                        ]);
+                        let newer_label = i18n.pick([
+                            "더 최신",
+                            "Newer",
+                            "より新しい",
+                            "较新",
+                            "Más reciente",
+                            "Neuer",
+                        ]);
+                        let source_newer =
+                            conflict_source_is_newer(&item.source_modified, &item.dest_modified);
+                        let p = crate::ui_kit::Palette::of(ui);
+                        let cards = [
+                            (
                                 i18n.pick([
-                                    "만든 날짜",
-                                    "Date created",
-                                    "作成日",
-                                    "创建日期",
-                                    "Fecha de creación",
-                                    "Erstellt",
+                                    "새 파일",
+                                    "New file",
+                                    "新しいファイル",
+                                    "新文件",
+                                    "Archivo nuevo",
+                                    "Neue Datei",
                                 ]),
-                                created,
+                                item.source_size,
+                                item.source_created.as_str(),
+                                item.source_modified.as_str(),
+                                source_newer == Some(true),
+                            ),
+                            (
                                 i18n.pick([
-                                    "수정한 날짜",
-                                    "Date modified",
-                                    "更新日",
-                                    "修改日期",
-                                    "Fecha de modificación",
-                                    "Geändert",
+                                    "기존 파일",
+                                    "Existing file",
+                                    "既存のファイル",
+                                    "现有文件",
+                                    "Archivo existente",
+                                    "Vorhandene Datei",
                                 ]),
-                                modified
-                            )
-                        };
-                        ui.label(side(
-                            i18n.pick([
-                                "새 파일",
-                                "New file",
-                                "新しいファイル",
-                                "新文件",
-                                "Archivo nuevo",
-                                "Neue Datei",
-                            ]),
-                            &item.file_name,
-                            item.source_size,
-                            &item.source_created,
-                            &item.source_modified,
-                        ));
-                        ui.label(side(
-                            i18n.pick([
-                                "기존 파일",
-                                "Existing file",
-                                "既存のファイル",
-                                "现有文件",
-                                "Archivo existente",
-                                "Vorhandene Datei",
-                            ]),
-                            &item.file_name,
-                            item.dest_size,
-                            &item.dest_created,
-                            &item.dest_modified,
-                        ));
-
-                        ui.colored_label(
-                            crate::ui_kit::Palette::of(ui).accent_text,
-                            &item.explanation,
-                        );
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(i18n.pick([
-                                "결정 선택:",
-                                "Decision:",
-                                "決定:",
-                                "决定:",
-                                "Decisión:",
-                                "Entscheidung:",
-                            ]));
-                            for dec in [
-                                ConflictDecision::Skip,
-                                ConflictDecision::OverwriteWithSource,
-                                ConflictDecision::KeepBothWithSuffix,
-                            ] {
-                                let is_rec = dec == item.recommended_decision;
-                                let text = if is_rec {
-                                    format!(
-                                        "{}{}",
-                                        dec.name(i18n),
-                                        i18n.pick([
-                                            " (추천)",
-                                            " (recommended)",
-                                            " (おすすめ)",
-                                            " (推荐)",
-                                            " (recomendado)",
-                                            " (empfohlen)"
-                                        ])
-                                    )
-                                } else {
-                                    dec.name(i18n).to_string()
-                                };
-                                ui.radio_value(&mut item.chosen_decision, dec, text);
+                                item.dest_size,
+                                item.dest_created.as_str(),
+                                item.dest_modified.as_str(),
+                                source_newer == Some(false),
+                            ),
+                        ];
+                        ui.horizontal(|ui| {
+                            let width = ((ui.available_width() - 8.0) / 2.0).max(80.0);
+                            for (nth, (title, size, created, modified, newer)) in
+                                cards.into_iter().enumerate()
+                            {
+                                if nth == 1 {
+                                    ui.add_space(8.0);
+                                }
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(width, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        egui::Frame::none()
+                                            .fill(p.bg_subtle)
+                                            .rounding(8.0)
+                                            .inner_margin(egui::Margin::same(8.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.strong(title);
+                                                    if newer {
+                                                        ui.label(
+                                                            egui::RichText::new(newer_label)
+                                                                .small()
+                                                                .color(p.accent_text),
+                                                        );
+                                                    }
+                                                });
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{size_label} {}",
+                                                        format_bytes(size)
+                                                    ))
+                                                    .small()
+                                                    .color(p.text_2),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{created_label} {created}"
+                                                    ))
+                                                    .small()
+                                                    .color(p.text_2),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{modified_label} {modified}"
+                                                    ))
+                                                    .small()
+                                                    .color(p.text_2),
+                                                );
+                                            });
+                                    },
+                                );
                             }
                         });
+
+                        ui.colored_label(p.accent_text, &item.explanation);
+
                         ui.horizontal_wrapped(|ui| {
                             let choices = [
                                 (
@@ -5269,7 +5320,18 @@ impl Needle3Engine {
                                 ),
                             ];
                             for (dec, label) in choices {
-                                if ui.button(label).clicked() {
+                                let on = item.chosen_decision == dec;
+                                let text = if on {
+                                    egui::RichText::new(label).color(p.on_accent).strong()
+                                } else {
+                                    egui::RichText::new(label).color(p.text)
+                                };
+                                let button = egui::Button::new(text).fill(if on {
+                                    p.accent_fill
+                                } else {
+                                    p.bg_elevated
+                                });
+                                if ui.add(button).clicked() {
                                     item.chosen_decision = dec;
                                     if apply_rest {
                                         broadcast = Some((idx, dec));

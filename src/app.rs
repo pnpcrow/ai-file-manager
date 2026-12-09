@@ -428,6 +428,13 @@ enum DeferredPaneAction {
     OpenAiSettings,
 }
 
+/// The delete sentence pinned on one window's status bar.
+#[derive(Clone, PartialEq, Eq)]
+struct DeleteNotice {
+    dir: PathBuf,
+    text: String,
+}
+
 /// A non-root window's terminal dock.
 ///
 /// The height belongs to this window. The root dock keeps using
@@ -599,11 +606,9 @@ pub struct AiCommanderApp {
     /// Yes deletes a path only when this id is still that file. A volume that
     /// gives no id, and a path with no stamp, are not deleted.
     confirm_ids: Vec<(PathBuf, Option<crate::fs_engine::EntryStamp>)>,
-    /// Replaces the status-bar counts until the folder changes or another
-    /// status is written. `None` keeps the item and selection counts.
-    delete_notice: Option<String>,
-    /// Folder the notice belongs to. A different folder clears it.
-    delete_notice_dir: Option<PathBuf>,
+    /// The delete sentence on each window's status bar. Drawing another
+    /// window does not clear a window that still shows the same folder.
+    delete_notices: HashMap<usize, DeleteNotice>,
     /// Tests that want to see the trash question set this. Otherwise a trash
     /// question is accepted at once, so older tests still see the file gone.
     #[cfg(test)]
@@ -966,8 +971,7 @@ impl AiCommanderApp {
             no_bin_delete: false,
             pending_trash: Vec::new(),
             confirm_ids: Vec::new(),
-            delete_notice: None,
-            delete_notice_dir: None,
+            delete_notices: HashMap::new(),
             #[cfg(test)]
             hold_delete_prompt: false,
             #[cfg(test)]
@@ -2300,40 +2304,48 @@ impl AiCommanderApp {
     }
 
     fn pin_delete_notice(&mut self, window_id: usize, text: String) {
-        let dir = self
+        let Some(dir) = self
             .window_mgr
             .windows
             .iter()
             .find(|window| window.window_id == window_id)
-            .map(|window| window.active_pane().active_tab().current_dir.clone());
-        self.delete_notice = Some(text);
-        self.delete_notice_dir = dir;
-    }
-
-    fn clear_delete_notice(&mut self) {
-        self.delete_notice = None;
-        self.delete_notice_dir = None;
-    }
-
-    /// Drops the notice when the folder changed or the status line moved on.
-    /// A folder change that still shows the notice clears that status too,
-    /// so the counts come back.
-    fn sync_delete_notice(&mut self, win_idx: usize) {
-        let Some(notice) = self.delete_notice.clone() else {
+            .map(|window| window.active_pane().active_tab().current_dir.clone())
+        else {
             return;
         };
-        let dir = self
-            .window_mgr
-            .windows
-            .get(win_idx)
-            .map(|window| window.active_pane().active_tab().current_dir.clone());
-        let same = dir.as_ref() == self.delete_notice_dir.as_ref();
-        if !crate::design::notice_still_shown(Some(&notice), &self.status_text, same) {
-            if !same && self.status_text == notice {
+        self.delete_notices
+            .insert(window_id, DeleteNotice { dir, text });
+    }
+
+    fn clear_delete_notice(&mut self, window_id: usize) {
+        self.delete_notices.remove(&window_id);
+    }
+
+    /// Drops this window's notice when its folder changed or the status line
+    /// moved on. Another window's folder is not this window's folder.
+    fn sync_delete_notice(&mut self, win_idx: usize) {
+        let Some(window) = self.window_mgr.windows.get(win_idx) else {
+            return;
+        };
+        let id = window.window_id;
+        let Some(notice) = self.delete_notices.get(&id).cloned() else {
+            return;
+        };
+        let dir = window.active_pane().active_tab().current_dir.clone();
+        let same = notice.dir == dir;
+        if !crate::design::notice_still_shown(Some(&notice.text), &self.status_text, same) {
+            if !same && self.status_text == notice.text {
                 self.status_text.clear();
             }
-            self.clear_delete_notice();
+            self.delete_notices.remove(&id);
         }
+    }
+
+    fn delete_notice_line(&self, win_idx: usize) -> Option<String> {
+        let id = self.window_mgr.windows.get(win_idx)?.window_id;
+        self.delete_notices
+            .get(&id)
+            .map(|notice| notice.text.clone())
     }
 
     /// Sends the open trash question. A volume that then refuses the trash
@@ -2351,7 +2363,7 @@ impl AiCommanderApp {
         let reach = self.delete_targets(targets, source, window_id, pane, tab_id);
         let DeleteTargets::Paths(paths) = reach else {
             self.status_text = delete_sentence(&i18n, delete_question(&reach));
-            self.clear_delete_notice();
+            self.clear_delete_notice(window_id);
             self.confirm_ids.clear();
             self.modal = ModalDialog::None;
             return true;
@@ -2362,7 +2374,7 @@ impl AiCommanderApp {
             .collect();
         if present.is_empty() {
             self.status_text = i18n.delete_already_gone().to_string();
-            self.clear_delete_notice();
+            self.clear_delete_notice(window_id);
             self.confirm_ids.clear();
             self.modal = ModalDialog::None;
             return true;
@@ -2377,7 +2389,7 @@ impl AiCommanderApp {
             if !text.is_empty() {
                 self.status_text = text;
             }
-            self.clear_delete_notice();
+            self.clear_delete_notice(window_id);
             self.open_confirm_delete(
                 no_bin,
                 source,
@@ -2392,7 +2404,7 @@ impl AiCommanderApp {
         if clean {
             self.pin_delete_notice(window_id, text);
         } else {
-            self.clear_delete_notice();
+            self.clear_delete_notice(window_id);
         }
         self.confirm_ids.clear();
         self.no_bin_delete = false;
@@ -2401,15 +2413,15 @@ impl AiCommanderApp {
         true
     }
 
-    /// The trash or permanent question. The legacy sentence stays on the
-    /// permanent dialog so the older tests can still read it.
+    /// The trash or permanent question. Title and subtitle, then the names,
+    /// then the red warning immediately above the buttons.
     fn draw_delete_offer(
         &self,
         ui: &mut egui::Ui,
         i18n: &I18n,
         targets: &[PathBuf],
         missing_flags: &[bool],
-        legacy_question: &str,
+        subtitle: Option<&str>,
         prompt: crate::design::DeletePrompt,
     ) -> Option<DialogChoice> {
         use crate::design::DeletePrompt;
@@ -2450,8 +2462,20 @@ impl AiCommanderApp {
             let color = if permanent { p.danger_text } else { p.text };
             ui.label(egui::RichText::new(title).strong().size(16.0).color(color));
         });
+        if let Some(subtitle) = subtitle {
+            ui.add_space(4.0);
+            crate::ui_kit::hint(ui, subtitle);
+        }
+        if !permanent {
+            ui.horizontal(|ui| {
+                crate::ui_icons::icon(ui, VectorIcon::Undo, 14.0, p.text_2);
+                crate::ui_kit::hint(ui, i18n.dlg_trash_hint());
+            });
+        }
+        ui.add_space(6.0);
+        draw_delete_targets(ui, i18n, targets, missing_flags);
         if permanent {
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             egui::Frame::none()
                 .fill(p.danger_soft)
                 .rounding(6.0)
@@ -2463,15 +2487,7 @@ impl AiCommanderApp {
                             .color(p.danger_text),
                     );
                 });
-            ui.label(legacy_question);
-        } else {
-            ui.horizontal(|ui| {
-                crate::ui_icons::icon(ui, VectorIcon::Undo, 14.0, p.text_2);
-                crate::ui_kit::hint(ui, i18n.dlg_trash_hint());
-            });
         }
-        ui.add_space(6.0);
-        draw_delete_targets(ui, i18n, targets, missing_flags);
         ui.add_space(10.0);
         draw_delete_buttons(ui, i18n, prompt, self.delete_desktop())
     }
@@ -4735,7 +4751,7 @@ impl AiCommanderApp {
             ui.horizontal(|ui| {
                 ui.set_min_height(crate::explorer_ui::STATUS_BAR_HEIGHT);
                 self.sync_delete_notice(win_idx);
-                let notice = self.delete_notice.clone();
+                let notice = self.delete_notice_line(win_idx);
                 if let Some(line) = notice {
                     ui.label(egui::RichText::new(line).small().color(p.text));
                 } else {
@@ -5714,6 +5730,37 @@ impl AiCommanderApp {
                             "Neuen Ordner anlegen oder einfügen",
                         ]),
                     );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(i18n.dlg_new_folder()).clicked() {
+                            deferred_actions.push(DeferredPaneAction::CreateFolder {
+                                parent: current_dir_clone.clone(),
+                            });
+                        }
+                        let can_paste = file_clipboard::files()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|files| !files.paths.is_empty());
+                        if ui
+                            .add_enabled(
+                                can_paste,
+                                egui::Button::new(i18n.pick([
+                                    "붙여넣기",
+                                    "Paste",
+                                    "貼り付け",
+                                    "粘贴",
+                                    "Pegar",
+                                    "Einfügen",
+                                ])),
+                            )
+                            .clicked()
+                        {
+                            deferred_actions.push(DeferredPaneAction::PasteInto {
+                                dest: current_dir_clone.clone(),
+                                opener: opener_id,
+                            });
+                        }
+                    });
                 });
             }
             let list_shown =
@@ -6748,14 +6795,11 @@ impl AiCommanderApp {
                             false,
                         );
                     }
-                    self.draw_delete_offer(
-                        ui,
-                        &i18n,
-                        &targets,
-                        &missing_flags,
-                        question.as_str(),
-                        prompt,
-                    )
+                    // The old "delete n items permanently?" line is gone. A
+                    // volume with no trash, and a list that is already gone,
+                    // still say so under the title.
+                    let subtitle = (self.no_bin_delete || !asking).then_some(question.as_str());
+                    self.draw_delete_offer(ui, &i18n, &targets, &missing_flags, subtitle, prompt)
                 });
                 match shown.inner.flatten() {
                     Some(DialogChoice::Confirm) if prompt == crate::design::DeletePrompt::Trash => {
@@ -6833,7 +6877,7 @@ impl AiCommanderApp {
                                 if deleted > 0 && failed == 0 && skipped == 0 && extra.is_empty() {
                                     self.pin_delete_notice(window_id, self.status_text.clone());
                                 } else {
-                                    self.clear_delete_notice();
+                                    self.clear_delete_notice(window_id);
                                 }
                             }
                         }
@@ -8269,6 +8313,20 @@ fn original_leaf(path: &Path) -> String {
 /// Cancel is made first, so it is the first Tab stop. `focus_confirm` puts the
 /// keyboard on the main button when the dialog opens, so Enter confirms.
 /// A delete dialog uses that. Other dialogs still open on Cancel.
+fn delete_card_names(targets: &[PathBuf]) -> (Vec<String>, Option<usize>) {
+    let names = targets
+        .iter()
+        .take(3)
+        .map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        })
+        .collect();
+    let rest = targets.len().saturating_sub(3);
+    (names, (rest > 0).then_some(rest))
+}
+
 fn draw_delete_targets(
     ui: &mut egui::Ui,
     i18n: &I18n,
@@ -8298,28 +8356,16 @@ fn draw_delete_targets(
                 .color(p.text_2),
         );
     }
+    let (names, rest) = delete_card_names(targets);
     crate::ui_kit::card(ui, |ui| {
-        let shown = targets.len().min(10);
-        for (path, missing) in targets.iter().take(shown).zip(missing_flags) {
+        for ((path, name), missing) in targets.iter().zip(names).zip(missing_flags) {
             ui.horizontal(|ui| {
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
                 let size = std::fs::metadata(path)
                     .ok()
                     .filter(|meta| meta.is_file())
                     .map(|meta| format_bytes(meta.len()))
                     .unwrap_or_default();
-                ui.label(
-                    egui::RichText::new(path.to_string_lossy())
-                        .monospace()
-                        .small()
-                        .color(p.text_2),
-                );
-                if !name.is_empty() && name != path.to_string_lossy() {
-                    ui.label(egui::RichText::new(name).small().color(p.text));
-                }
+                ui.label(egui::RichText::new(name).small().color(p.text));
                 if !size.is_empty() {
                     ui.label(egui::RichText::new(size).small().color(p.text_3));
                 }
@@ -8332,13 +8378,8 @@ fn draw_delete_targets(
                 }
             });
         }
-        if targets.len() > 3 {
-            crate::ui_kit::hint(ui, i18n.dlg_more_items(targets.len() - 3));
-        }
-        if targets.len() > 10 {
-            let hidden = targets.len() - 10;
-            let missing = missing_flags.iter().skip(10).filter(|flag| **flag).count();
-            crate::ui_kit::hint(ui, i18n.delete_hidden_rest(hidden, missing));
+        if let Some(rest) = rest {
+            crate::ui_kit::hint(ui, i18n.dlg_more_items(rest));
         }
     });
 }
@@ -15735,10 +15776,16 @@ mod range_selection_tests {
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
         assert!(
-            asked
-                .iter()
-                .any(|text| text == &i18n.dlg_delete_question(1)),
-            "the question still counted a.txt, which is already gone: {asked:?}"
+            asked.iter().any(|text| text == i18n.dlg_permanent_title()),
+            "the permanent question was not shown: {asked:?}"
+        );
+        assert!(
+            asked.iter().any(|text| text == "a.txt"),
+            "the missing name left the card: {asked:?}"
+        );
+        assert!(
+            asked.iter().any(|text| text == "b.txt"),
+            "the file that is still there left the card: {asked:?}"
         );
         confirm_delete(&mut app, &ctx);
         assert!(!kept.exists(), "b.txt was not deleted");
@@ -15787,10 +15834,8 @@ mod range_selection_tests {
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
         assert!(
-            asked
-                .iter()
-                .any(|text| text == &i18n.dlg_delete_question(1)),
-            "the question did not count the listed file: {asked:?}"
+            asked.iter().any(|text| text == i18n.dlg_permanent_title()),
+            "the permanent question did not open for the listed file: {asked:?}"
         );
         assert!(
             !asked
@@ -15823,10 +15868,8 @@ mod range_selection_tests {
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
         assert!(
-            asked
-                .iter()
-                .any(|text| text == &i18n.dlg_delete_question(1)),
-            "the link was left out of the question: {asked:?}"
+            asked.iter().any(|text| text == i18n.dlg_permanent_title()),
+            "the permanent question did not open for the link: {asked:?}"
         );
         confirm_delete(&mut app, &ctx);
         assert!(
@@ -15858,10 +15901,8 @@ mod range_selection_tests {
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
         assert!(
-            asked
-                .iter()
-                .any(|text| text == &i18n.dlg_delete_question(1)),
-            "the dangling link was not counted: {asked:?}"
+            asked.iter().any(|text| text == i18n.dlg_permanent_title()),
+            "the permanent question did not open for the dangling link: {asked:?}"
         );
         assert!(
             !asked
@@ -15923,10 +15964,8 @@ mod range_selection_tests {
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
         assert!(
-            asked
-                .iter()
-                .any(|text| text == &i18n.dlg_delete_question(1)),
-            "a case-only spelling left the question: {asked:?}"
+            asked.iter().any(|text| text == i18n.dlg_permanent_title()),
+            "a case-only spelling did not open the permanent question: {asked:?}"
         );
         confirm_delete(&mut app, &ctx);
         assert!(!file.exists(), "the listed file was not deleted");
@@ -17927,8 +17966,8 @@ mod range_selection_tests {
         }
     }
 
-    /// A path that is already gone stays on the card, marked apart from the
-    /// paths that are still there.
+    /// A name that is already gone stays on the card, marked apart from the
+    /// names that are still there. The card shows names, not full paths.
     #[test]
     fn a_missing_file_is_marked_on_the_delete_card() {
         let (tmp, mut app) = sample(PaneOrientation::SinglePane);
@@ -17942,33 +17981,66 @@ mod range_selection_tests {
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
         let marker = i18n.delete_already_missing();
-        let gone_label = gone.to_string_lossy().into_owned();
-        let kept_label = kept.to_string_lossy().into_owned();
         assert_eq!(
             asked.iter().filter(|text| text.as_str() == marker).count(),
             1,
-            "the missing path should be marked once: {asked:?}"
+            "the missing name should be marked once: {asked:?}"
         );
         assert!(
-            asked.iter().any(|text| text == &gone_label),
-            "the missing path was dropped from the card: {asked:?}"
+            asked.iter().any(|text| text == "a.txt"),
+            "the missing name was dropped from the card: {asked:?}"
         );
         assert!(
-            asked.iter().any(|text| text == &kept_label),
+            asked.iter().any(|text| text == "b.txt"),
             "the file that is still there is not on the card: {asked:?}"
         );
         assert!(
             asked
                 .iter()
-                .any(|text| text == &i18n.dlg_delete_question(1)),
-            "a file that is still there was left out of the count: {asked:?}"
+                .all(|text| text != &gone.to_string_lossy() && text != &kept.to_string_lossy()),
+            "the card drew a full path: {asked:?}"
+        );
+        assert!(
+            asked.iter().any(|text| text == i18n.dlg_permanent_title()),
+            "the permanent question was not shown: {asked:?}"
         );
     }
 
-    /// The card draws ten paths. The overflow line names how many of the rest
-    /// are already gone, and stays the plain count when none of them are.
+    /// Five names are three lines plus 「외 2개」. A longer list still draws
+    /// only those three names, and a missing name past them is not its own row.
     #[test]
-    fn the_overflow_line_counts_hidden_paths_that_are_already_gone() {
+    fn the_delete_card_shows_three_names_and_counts_the_rest() {
+        let (_tmp, mut app) = many(5);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        tab_mut(&mut app, 0, 0).select_all_files();
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
+        let targets = match &app.modal {
+            ModalDialog::ConfirmDelete { targets, .. } => targets.clone(),
+            other => panic!("delete dialog did not open: {other:?}"),
+        };
+        assert_eq!(targets.len(), 5, "{targets:?}");
+        let (names, rest) = super::delete_card_names(&targets);
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert_eq!(rest, Some(2));
+        for (name, path) in names.iter().zip(targets.iter()) {
+            assert_eq!(name, path.file_name().unwrap().to_str().unwrap());
+            assert!(!name.contains('/'), "{name}");
+        }
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked.iter().any(|text| text == &i18n.dlg_more_items(2)),
+            "five names did not collapse to three plus the rest: {asked:?}"
+        );
+        for path in &targets {
+            let full = path.to_string_lossy().into_owned();
+            assert!(
+                asked.iter().all(|text| text != &full),
+                "the card drew a full path: {full}"
+            );
+        }
+
         let (_tmp, mut app) = many(15);
         let ctx = egui::Context::default();
         warm(&mut app, &ctx);
@@ -17978,37 +18050,29 @@ mod range_selection_tests {
             ModalDialog::ConfirmDelete { targets, .. } => targets.clone(),
             other => panic!("delete dialog did not open: {other:?}"),
         };
-        assert!(
-            targets.len() > 10,
-            "the card has no hidden tail: {}",
-            targets.len()
-        );
-        let i18n = crate::i18n::I18n::new(app.config.language);
-        let hidden = targets.len() - 10;
-        let plain = shown_text(&mut app, &ctx);
-        assert!(
-            plain
-                .iter()
-                .any(|text| text == &i18n.delete_hidden_rest(hidden, 0)),
-            "the overflow line changed while every hidden path is still there: {plain:?}"
-        );
+        assert!(targets.len() > 3, "{}", targets.len());
+        let (names, rest) = super::delete_card_names(&targets);
+        assert_eq!(names.len(), 3);
+        assert_eq!(rest, Some(targets.len() - 3));
         let shown_missing = targets[0].clone();
-        let hidden_missing: Vec<_> = targets.iter().skip(10).take(2).cloned().collect();
+        let hidden_missing: Vec<_> = targets.iter().skip(3).take(2).cloned().collect();
         std::fs::remove_file(&shown_missing).unwrap();
         for path in &hidden_missing {
             std::fs::remove_file(path).unwrap();
         }
         let asked = shown_text(&mut app, &ctx);
-        let line = i18n.delete_hidden_rest(hidden, hidden_missing.len());
         assert!(
-            asked.iter().any(|text| text == &line),
-            "hidden missing paths were left off the overflow line: {asked:?}"
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_more_items(targets.len() - 3)),
+            "the rest count left the card: {asked:?}"
         );
         assert!(
-            !asked
+            asked
                 .iter()
-                .any(|text| text == &i18n.delete_hidden_rest(hidden, 0)),
-            "the overflow line ignored the hidden missing paths: {asked:?}"
+                .all(|text| text
+                    != &i18n.delete_hidden_rest(targets.len() - 3, hidden_missing.len())),
+            "the card still drew the old hidden-path line: {asked:?}"
         );
         assert_eq!(
             asked
@@ -18016,32 +18080,23 @@ mod range_selection_tests {
                 .filter(|text| text.as_str() == i18n.delete_already_missing())
                 .count(),
             1,
-            "a hidden path was marked on its own row: {asked:?}"
+            "a hidden name was marked on its own row: {asked:?}"
         );
-        let shown_label = shown_missing.to_string_lossy().into_owned();
+        let shown_name = shown_missing
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert!(
-            asked.iter().any(|text| text == &shown_label),
-            "the drawn missing path left the card: {asked:?}"
+            asked.iter().any(|text| text == &shown_name),
+            "the drawn missing name left the card: {asked:?}"
         );
-        for path in targets.iter().take(10) {
-            let label = path.to_string_lossy().into_owned();
+        for path in targets.iter().skip(3) {
+            let full = path.to_string_lossy().into_owned();
             assert!(
-                asked.iter().any(|text| text == &label),
-                "a drawn path left the card: {label}"
+                asked.iter().all(|text| text != &full),
+                "a hidden path was drawn on the card: {full}"
             );
-        }
-        for path in targets.iter().skip(10) {
-            let label = path.to_string_lossy().into_owned();
-            assert!(
-                asked.iter().all(|text| text != &label),
-                "a hidden path was drawn on the card: {label}"
-            );
-        }
-        match &app.modal {
-            ModalDialog::ConfirmDelete { targets: now, .. } => {
-                assert_eq!(now, &targets, "the card reordered the paths");
-            }
-            other => panic!("the delete dialog closed: {other:?}"),
         }
     }
 
@@ -18316,10 +18371,8 @@ mod range_selection_tests {
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
         assert!(
-            asked
-                .iter()
-                .any(|text| text == &i18n.dlg_delete_question(2)),
-            "the question changed before the delete was attempted: {asked:?}"
+            asked.iter().any(|text| text == &i18n.dlg_items_summary(2)),
+            "the list changed before the delete was attempted: {asked:?}"
         );
         confirm_delete(&mut app, &ctx);
         assert_eq!(app.status_text, i18n.status_delete_failed(2));
@@ -18355,10 +18408,8 @@ mod range_selection_tests {
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
         assert!(
-            asked
-                .iter()
-                .any(|text| text == &i18n.dlg_delete_question(2)),
-            "the question did not count both paths: {asked:?}"
+            asked.iter().any(|text| text == &i18n.dlg_items_summary(2)),
+            "the list did not count both paths: {asked:?}"
         );
         confirm_delete(&mut app, &ctx);
         assert_eq!(app.status_text, i18n.status_delete_partial(1, 1));
@@ -18543,10 +18594,13 @@ mod range_selection_tests {
         assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
-        let permanent = i18n.dlg_delete_question(1);
         assert!(
-            asked.iter().any(|text| text == &permanent),
+            asked.iter().any(|text| text == i18n.dlg_permanent_title()),
             "the question is not the permanent-delete one: {asked:?}"
+        );
+        assert!(
+            asked.iter().any(|text| text == i18n.dlg_permanent_banner()),
+            "the warning banner is not above the buttons: {asked:?}"
         );
         assert!(
             asked
@@ -18563,6 +18617,128 @@ mod range_selection_tests {
             app.status_text,
             i18n.status_nothing_to_undo(),
             "empty Ctrl+Z should name the trash, rename, and organize"
+        );
+    }
+
+    /// With the trash question held open, Delete does not move the file until
+    /// confirm. Shift+Delete has no default button, so Enter does not delete.
+    #[test]
+    fn delete_holds_the_file_until_confirm_and_shift_delete_ignores_enter() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        app.hold_delete_prompt = true;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(file.exists(), "Delete trashed the file before confirm");
+        match &app.modal {
+            ModalDialog::ConfirmDelete { prompt, .. } => {
+                assert_eq!(*prompt, crate::design::DeletePrompt::Trash);
+            }
+            other => panic!("Delete did not open the trash question: {other:?}"),
+        }
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Escape),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(file.exists());
+        assert!(matches!(app.modal, ModalDialog::None));
+        run(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
+        assert!(
+            file.exists(),
+            "Shift+Delete removed the file before confirm"
+        );
+        match &app.modal {
+            ModalDialog::ConfirmDelete { prompt, .. } => {
+                assert_eq!(*prompt, crate::design::DeletePrompt::Permanent);
+            }
+            other => panic!("Shift+Delete did not open the permanent question: {other:?}"),
+        }
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Enter),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(
+            file.exists(),
+            "Enter deleted a Shift+Delete question that has no default button"
+        );
+        assert!(
+            matches!(
+                app.modal,
+                ModalDialog::ConfirmDelete {
+                    prompt: crate::design::DeletePrompt::Permanent,
+                    ..
+                }
+            ),
+            "Enter closed the Shift+Delete question: {:?}",
+            app.modal
+        );
+    }
+
+    /// A second window on another folder does not clear the first window's
+    /// delete line. Leaving that first folder does.
+    #[test]
+    fn a_delete_notice_stays_while_another_window_shows_another_folder() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        app.hold_delete_prompt = true;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        confirm_delete(&mut app, &ctx);
+        let id0 = app.window_mgr.windows[0].window_id;
+        let notice = app
+            .delete_notices
+            .get(&id0)
+            .expect("the delete line was not kept")
+            .text
+            .clone();
+        assert_eq!(app.status_text, notice);
+        let idx1 = app.open_window(0, Some(other.clone()));
+        let id1 = app.window_mgr.windows[idx1].window_id;
+        app.sync_delete_notice(idx1);
+        assert_eq!(
+            app.delete_notices.get(&id0).map(|n| n.text.as_str()),
+            Some(notice.as_str()),
+            "the other window cleared the first window's delete line"
+        );
+        assert!(
+            !app.delete_notices.contains_key(&id1),
+            "the other window showed the first window's delete line"
+        );
+        run(&mut app, &ctx);
+        assert_eq!(
+            app.delete_notices.get(&id0).map(|n| n.text.clone()),
+            Some(notice.clone())
+        );
+        tab_mut(&mut app, 0, 0).navigate_to(other, false);
+        run(&mut app, &ctx);
+        assert!(
+            !app.delete_notices.contains_key(&id0),
+            "leaving the folder kept the delete line"
         );
     }
 
@@ -18591,10 +18767,9 @@ mod range_selection_tests {
         assert!(file.exists(), "Shift+F8 removed the file before confirm");
         assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
         let asked = shown_text(&mut app, &ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
         assert!(
-            asked
-                .iter()
-                .any(|text| text.contains("영구적으로 삭제하시겠습니까")),
+            asked.iter().any(|text| text == i18n.dlg_permanent_title()),
             "Shift+F8 did not ask to delete permanently: {asked:?}"
         );
     }
@@ -20937,9 +21112,13 @@ mod range_selection_tests {
         assert!(shown.contains("수정한 날짜"), "{shown}");
         assert!(shown.contains("9 B"), "{shown}");
         assert!(shown.contains("clash.txt"), "{shown}");
-        assert!(shown.contains("⏭ 건너뛰기"), "{shown}");
-        assert!(shown.contains("새 파일로 덮어쓰기"), "{shown}");
-        assert!(shown.contains("둘 다 남기기"), "{shown}");
+        assert!(shown.contains("바꾸기"), "{shown}");
+        assert!(shown.contains("둘 다 유지"), "{shown}");
+        assert!(shown.contains("건너뛰기"), "{shown}");
+        assert!(
+            !shown.contains("결정 선택"),
+            "the old radio row is still shown: {shown}"
+        );
         press(
             &mut app,
             &ctx,

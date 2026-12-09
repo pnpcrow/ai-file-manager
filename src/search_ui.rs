@@ -18,6 +18,7 @@ use crate::search::engine::{self, Answer, Engine, Meaning, Models, Phase, Settin
 use crate::search::kodic;
 use crate::search::models::{EmbedModel, EGEMMA2_ID};
 use crate::search::query::{SortKey, KIND_ALIASES};
+use crate::ui_icons::VectorIcon;
 use crate::ui_kit::{self, Tone};
 
 /// Folders kept indexed at once; the one used least recently is closed first.
@@ -110,6 +111,19 @@ impl Models for NoModels {
     }
 }
 
+/// Where the open answer is shown from. The index itself is still one folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SearchScope {
+    /// Files whose parent is the folder the search was started in.
+    #[default]
+    ThisFolder,
+    /// The whole tree under that folder. This is what the index scanned.
+    WithChildren,
+    /// Shown as a choice. A search still reads this folder's index: each
+    /// index is one folder, and an answer is not merged across engines.
+    AllIndexed,
+}
+
 /// One tab's search.
 #[derive(Default)]
 pub struct TabSearch {
@@ -132,6 +146,8 @@ pub struct TabSearch {
     /// run that question in the new folder. Nothing is searched until the user
     /// says yes.
     ask_again: bool,
+    /// Which of this folder's hits to show. Default is this folder only.
+    scope: SearchScope,
 }
 
 /// A kind of condition to set by hand.
@@ -498,7 +514,9 @@ impl ContentSearch {
                     });
                 }
                 if let Some(a) = &mut t.answer {
-                    if let Some(edit) = conditions(ui, a, &mut t.editing, &mut t.word, i18n) {
+                    if let Some(edit) =
+                        conditions(ui, a, &mut t.editing, &mut t.word, &mut t.scope, i18n)
+                    {
                         chips::apply(
                             &mut a.intent,
                             &mut a.by_model,
@@ -521,10 +539,41 @@ impl ContentSearch {
                         ui_kit::hint(ui, i18n.cs_reading_question());
                     });
                 }
+                let mut reveal = None;
+                let mut remove_kind = false;
+                let mut remove_date = false;
+                let mut next_scope = None;
                 if let Some(a) = &t.answer {
-                    if let Some(path) = results(ui, a, &root, i18n) {
-                        action = Some(PanelAction::Reveal(path));
+                    match results(ui, a, &root, t.scope, i18n) {
+                        Some(ResultAction::Reveal(path)) => reveal = Some(path),
+                        Some(ResultAction::RemoveKind) => remove_kind = true,
+                        Some(ResultAction::RemoveDate) => remove_date = true,
+                        Some(ResultAction::SetScope(scope)) => next_scope = Some(scope),
+                        None => {}
                     }
+                }
+                if remove_kind || remove_date {
+                    if let Some(a) = &mut t.answer {
+                        let edit = if remove_kind {
+                            Edit::Remove(Field::Kind)
+                        } else {
+                            Edit::Remove(Field::Date)
+                        };
+                        chips::apply(
+                            &mut a.intent,
+                            &mut a.by_model,
+                            edit,
+                            crate::search::query::today(),
+                        );
+                        a.reading = false;
+                        edited = true;
+                    }
+                }
+                if let Some(scope) = next_scope {
+                    t.scope = scope;
+                }
+                if let Some(path) = reveal {
+                    action = Some(PanelAction::Reveal(path));
                 }
             }
             if search_again {
@@ -607,6 +656,7 @@ impl ContentSearch {
                 editing: None,
                 word: String::new(),
                 ask_again: false,
+                scope: SearchScope::ThisFolder,
             },
         );
     }
@@ -628,10 +678,31 @@ fn conditions(
     a: &Answer,
     editing: &mut Option<Pick>,
     word: &mut String,
+    scope: &mut SearchScope,
     i18n: &I18n,
 ) -> Option<Edit> {
     let mut edit = None;
+    let segments = [
+        ui_kit::Segment {
+            value: SearchScope::ThisFolder,
+            label: i18n.cs_scope_folder(),
+            disabled_why: None,
+        },
+        ui_kit::Segment {
+            value: SearchScope::WithChildren,
+            label: i18n.cs_scope_children(),
+            disabled_why: None,
+        },
+        ui_kit::Segment {
+            value: SearchScope::AllIndexed,
+            label: i18n.cs_scope_indexed(),
+            disabled_why: None,
+        },
+    ];
     ui.horizontal_wrapped(|ui| {
+        if let Some(next) = ui_kit::segmented(ui, scope, &segments) {
+            *scope = next;
+        }
         for c in chips::chips(&a.intent, a.by_model) {
             let i = &a.intent;
             let (text, pick) = match c.field {
@@ -688,6 +759,9 @@ fn conditions(
             *editing = (*editing != Some(Pick::Add)).then_some(Pick::Add);
         }
     });
+    if *scope == SearchScope::AllIndexed {
+        ui_kit::hint(ui, i18n.cs_scope_one_index());
+    }
     if let Some(pick) = *editing {
         ui.horizontal_wrapped(|ui| {
             if let Some(e) = editor(ui, pick, editing, word, i18n) {
@@ -886,15 +960,43 @@ fn status_lines(ui: &mut egui::Ui, s: &Status, i18n: &I18n) {
     }
 }
 
-/// The answer's files; the one clicked.
-fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<PathBuf> {
+/// What a click in the result list asked for.
+enum ResultAction {
+    Reveal(PathBuf),
+    RemoveKind,
+    RemoveDate,
+    SetScope(SearchScope),
+}
+
+/// A hit in this folder, or anywhere under it. `AllIndexed` still uses this
+/// folder's index: see [`SearchScope::AllIndexed`].
+fn hit_in_scope(path: &Path, root: &Path, scope: SearchScope) -> bool {
+    match scope {
+        SearchScope::ThisFolder => path.parent() == Some(root),
+        SearchScope::WithChildren | SearchScope::AllIndexed => true,
+    }
+}
+
+/// The answer's files; the one clicked, or an empty-state button.
+fn results(
+    ui: &mut egui::Ui,
+    a: &Answer,
+    root: &Path,
+    scope: SearchScope,
+    i18n: &I18n,
+) -> Option<ResultAction> {
+    let visible: Vec<_> = a
+        .hits
+        .iter()
+        .filter(|hit| hit_in_scope(&hit.path, root, scope))
+        .collect();
     ui.horizontal_wrapped(|ui| {
         ui_kit::hint(
             ui,
             format!(
                 "{} {} · {} ms",
                 i18n.cs_results(),
-                a.hits.len(),
+                visible.len(),
                 a.took.as_millis()
             ),
         );
@@ -908,13 +1010,40 @@ fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<Pa
             ui_kit::hint(ui, i18n.cs_model_read());
         }
     });
-    if a.hits.is_empty() {
+    if visible.is_empty() {
         ui.add_space(16.0);
+        let mut action = None;
         ui.vertical_centered(|ui| {
+            let p = ui_kit::Palette::of(ui);
+            ui.horizontal(|ui| {
+                crate::ui_icons::icon(ui, VectorIcon::Search, 28.0, p.text_3);
+                ui.label(egui::RichText::new("×").size(22.0).color(p.text_3));
+            });
+            ui.add_space(6.0);
             ui.label(egui::RichText::new(i18n.cs_no_results()).strong());
             ui_kit::hint(ui, i18n.cs_no_results_detail());
+            ui.add_space(8.0);
+            let has_kind = !a.intent.extensions.is_empty();
+            let has_date = a.intent.modified.is_some();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(has_kind, egui::Button::new(i18n.cs_drop_kind()))
+                    .clicked()
+                {
+                    action = Some(ResultAction::RemoveKind);
+                }
+                if ui
+                    .add_enabled(has_date, egui::Button::new(i18n.cs_drop_date()))
+                    .clicked()
+                {
+                    action = Some(ResultAction::RemoveDate);
+                }
+                if ui.button(i18n.cs_search_indexed()).clicked() {
+                    action = Some(ResultAction::SetScope(SearchScope::AllIndexed));
+                }
+            });
         });
-        return None;
+        return action;
     }
     let mut picked = None;
     egui::ScrollArea::vertical()
@@ -922,7 +1051,7 @@ fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<Pa
         .max_height(220.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            for hit in &a.hits {
+            for hit in visible {
                 ui.horizontal(|ui| {
                     if hit.by_words {
                         ui_kit::chip(ui, i18n.cs_by_words(), Tone::Neutral);
@@ -941,7 +1070,7 @@ fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<Pa
                 });
             }
         });
-    picked
+    picked.map(ResultAction::Reveal)
 }
 
 /// A dictionary download or removal running on its own thread.
@@ -1299,6 +1428,31 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn this_folder_hides_a_hit_in_a_subfolder() {
+        let root = Path::new("/docs");
+        assert!(hit_in_scope(
+            Path::new("/docs/a.txt"),
+            root,
+            SearchScope::ThisFolder
+        ));
+        assert!(!hit_in_scope(
+            Path::new("/docs/sub/a.txt"),
+            root,
+            SearchScope::ThisFolder
+        ));
+        assert!(hit_in_scope(
+            Path::new("/docs/sub/a.txt"),
+            root,
+            SearchScope::WithChildren
+        ));
+        assert!(hit_in_scope(
+            Path::new("/docs/sub/a.txt"),
+            root,
+            SearchScope::AllIndexed
+        ));
+    }
+
+    #[test]
     fn own_models_get_unique_ids_from_their_names() {
         let mut models = crate::search::models::builtin_models();
         assert_eq!(own_id(" My Model ", &models), "own-my-model");
@@ -1533,6 +1687,7 @@ mod tests {
                 editing: Some(Pick::Sort),
                 word: "말고".into(),
                 ask_again: false,
+                scope: SearchScope::ThisFolder,
             },
         );
         cs.end_tab(7);
@@ -1584,6 +1739,7 @@ mod tests {
                 editing: Some(Pick::Add),
                 word: "말고".into(),
                 ask_again: false,
+                scope: SearchScope::ThisFolder,
             },
         );
         cs.use_folder(8, &other);
@@ -1630,6 +1786,7 @@ mod tests {
                 editing: Some(Pick::Sort),
                 word: "말고".into(),
                 ask_again: false,
+                scope: SearchScope::ThisFolder,
             },
         );
         cs.tabs.insert(

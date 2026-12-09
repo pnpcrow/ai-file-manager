@@ -203,6 +203,76 @@ impl I18n {
             "Nichts passt. Eine Bedingung entfernen oder die Wörter ändern.",
         ])
     }
+    pub fn cs_scope_folder(&self) -> &'static str {
+        self.pick([
+            "이 폴더",
+            "This folder",
+            "このフォルダー",
+            "此文件夹",
+            "Esta carpeta",
+            "Dieser Ordner",
+        ])
+    }
+    pub fn cs_scope_children(&self) -> &'static str {
+        self.pick([
+            "하위 폴더 포함",
+            "Include subfolders",
+            "下位フォルダーを含む",
+            "包含子文件夹",
+            "Incluir subcarpetas",
+            "Unterordner einschließen",
+        ])
+    }
+    pub fn cs_scope_indexed(&self) -> &'static str {
+        self.pick([
+            "색인한 모든 폴더",
+            "All indexed folders",
+            "索引したすべてのフォルダー",
+            "所有已索引的文件夹",
+            "Todas las carpetas indexadas",
+            "Alle indexierten Ordner",
+        ])
+    }
+    pub fn cs_scope_one_index(&self) -> &'static str {
+        self.pick([
+            "색인은 폴더마다 따로라, 이 폴더의 색인만 찾습니다.",
+            "Each folder has its own index, so this searches only this folder's index.",
+            "索引はフォルダーごとなので、このフォルダーの索引だけを検索します。",
+            "每个文件夹各有索引，所以这里只搜索此文件夹的索引。",
+            "Cada carpeta tiene su índice, así que esto busca solo el de esta carpeta.",
+            "Jeder Ordner hat einen eigenen Index, daher wird nur dieser Index durchsucht.",
+        ])
+    }
+    pub fn cs_drop_kind(&self) -> &'static str {
+        self.pick([
+            "종류 조건 빼기",
+            "Remove the kind",
+            "種類の条件を外す",
+            "去掉类型条件",
+            "Quitar el tipo",
+            "Art entfernen",
+        ])
+    }
+    pub fn cs_drop_date(&self) -> &'static str {
+        self.pick([
+            "날짜 조건 빼기",
+            "Remove the date",
+            "日付の条件を外す",
+            "去掉日期条件",
+            "Quitar la fecha",
+            "Datum entfernen",
+        ])
+    }
+    pub fn cs_search_indexed(&self) -> &'static str {
+        self.pick([
+            "색인한 모든 폴더에서 찾기",
+            "Search all indexed folders",
+            "索引したすべてのフォルダーから探す",
+            "在所有已索引的文件夹中查找",
+            "Buscar en todas las carpetas indexadas",
+            "In allen indexierten Ordnern suchen",
+        ])
+    }
     pub fn cs_results(&self) -> &'static str {
         self.pick([
             "결과",
