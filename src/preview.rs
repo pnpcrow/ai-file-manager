@@ -2799,6 +2799,197 @@ mod tests {
         assert_eq!(std::fs::read(&plain).unwrap(), b"saved-body");
     }
 
+    /// A 2×1 PNG. A clockwise quarter-turn makes it 1×2, so a real save is visible.
+    fn write_wide_png(path: &Path) {
+        let mut img = image::RgbaImage::new(2, 1);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(1, 0, image::Rgba([0, 0, 255, 255]));
+        img.save(path).unwrap();
+    }
+
+    fn rotate_preview_in_place(path: &Path) -> Result<PathBuf, String> {
+        crate::image_editor::apply_preview_image_operation(
+            path,
+            &crate::image_editor::ImageEditOp::Rotate90Cw,
+            crate::image_editor::SaveTargetMode::OverwriteInPlace,
+        )
+    }
+
+    fn rotate_preview_as_copy(path: &Path) -> Result<PathBuf, String> {
+        crate::image_editor::apply_preview_image_operation(
+            path,
+            &crate::image_editor::ImageEditOp::Rotate90Cw,
+            crate::image_editor::SaveTargetMode::SaveAsCopy,
+        )
+    }
+
+    fn convert_preview_png(path: &Path) -> Result<PathBuf, String> {
+        crate::image_editor::apply_preview_image_operation(
+            path,
+            &crate::image_editor::ImageEditOp::ConvertFormat("png".into()),
+            crate::image_editor::SaveTargetMode::SaveAsCopy,
+        )
+    }
+
+    /// The overlay would have called this after a link decoded as an image.
+    fn assert_previewed_image_rotate_refused(link: &Path, target: &Path, original: &[u8]) {
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &entry(link), true);
+        assert!(
+            matches!(preview.content, PreviewContent::Image { .. }),
+            "the link was not shown as an image: {:?}",
+            preview.content
+        );
+        let err = rotate_preview_in_place(link).unwrap_err();
+        assert!(
+            err.contains("refused"),
+            "rotating the preview was not refused: {err}"
+        );
+        assert_eq!(
+            std::fs::read(target).unwrap(),
+            original,
+            "rotating the preview changed {}",
+            target.display()
+        );
+    }
+
+    #[test]
+    fn a_plain_image_rotate_still_saves_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain.png");
+        write_wide_png(&plain);
+        let before = std::fs::read(&plain).unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &entry(&plain), true);
+        assert!(
+            matches!(preview.content, PreviewContent::Image { .. }),
+            "the plain png was not an image: {:?}",
+            preview.content
+        );
+        rotate_preview_in_place(&plain).unwrap();
+        assert_ne!(std::fs::read(&plain).unwrap(), before);
+        assert_eq!(image::open(&plain).unwrap().dimensions(), (1, 2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotating_a_previewed_image_link_leaves_the_target_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.png");
+        write_wide_png(&real);
+        let original = std::fs::read(&real).unwrap();
+        let link = tmp.path().join("link.png");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_previewed_image_rotate_refused(&link, &real, &original);
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let copy = rotate_preview_as_copy(&link).unwrap();
+        assert_eq!(copy, tmp.path().join("link_rot90cw.png"));
+        assert_eq!(std::fs::read(&real).unwrap(), original);
+        assert!(copy.is_file());
+        assert!(!std::fs::symlink_metadata(&copy)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let converted = convert_preview_png(&link).unwrap();
+        assert_eq!(converted, tmp.path().join("link_converted.png"));
+        assert_eq!(std::fs::read(&real).unwrap(), original);
+
+        let dir = tmp.path().join("real-dir");
+        std::fs::create_dir(&dir).unwrap();
+        let pic = dir.join("pic.png");
+        write_wide_png(&pic);
+        let pic_bytes = std::fs::read(&pic).unwrap();
+        let via = tmp.path().join("via");
+        std::os::unix::fs::symlink(&dir, &via).unwrap();
+        let through = via.join("pic.png");
+        assert_previewed_image_rotate_refused(&through, &pic, &pic_bytes);
+        let copy_err = rotate_preview_as_copy(&through).unwrap_err();
+        assert!(copy_err.contains("refused"), "{copy_err}");
+        assert!(!dir.join("pic_rot90cw.png").exists());
+        let convert_err = convert_preview_png(&through).unwrap_err();
+        assert!(convert_err.contains("refused"), "{convert_err}");
+        assert!(!dir.join("pic_converted.png").exists());
+        assert_eq!(std::fs::read(&pic).unwrap(), pic_bytes);
+        assert_eq!(std::fs::read(&real).unwrap(), original);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rotating_a_previewed_image_link_or_junction_leaves_the_target_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.png");
+        write_wide_png(&real);
+        let original = std::fs::read(&real).unwrap();
+        let link = tmp.path().join("link.png");
+        if std::os::windows::fs::symlink_file(&real, &link).is_ok()
+            && crate::nofollow::is_name_surrogate(&link)
+        {
+            assert_previewed_image_rotate_refused(&link, &real, &original);
+            let copy = rotate_preview_as_copy(&link);
+            assert_eq!(std::fs::read(&real).unwrap(), original);
+            if let Ok(copy) = &copy {
+                assert_ne!(copy, &real);
+            }
+            let converted = convert_preview_png(&link);
+            assert_eq!(std::fs::read(&real).unwrap(), original);
+            if let Ok(converted) = &converted {
+                assert_ne!(converted, &real);
+            }
+        } else {
+            eprintln!("skipped: this environment cannot create a file symlink");
+        }
+
+        let dir = tmp.path().join("real-dir");
+        std::fs::create_dir(&dir).unwrap();
+        let pic = dir.join("pic.png");
+        write_wide_png(&pic);
+        let pic_bytes = std::fs::read(&pic).unwrap();
+        let via = tmp.path().join("via");
+        if std::os::windows::fs::symlink_dir(&dir, &via).is_ok()
+            && crate::nofollow::is_name_surrogate(&via)
+        {
+            let through = via.join("pic.png");
+            assert_previewed_image_rotate_refused(&through, &pic, &pic_bytes);
+            assert!(rotate_preview_as_copy(&through).is_err());
+            assert!(convert_preview_png(&through).is_err());
+            assert!(!dir.join("pic_rot90cw.png").exists());
+            assert!(!dir.join("pic_converted.png").exists());
+            assert_eq!(std::fs::read(&pic).unwrap(), pic_bytes);
+        } else {
+            eprintln!("skipped: this environment cannot create a directory symlink");
+        }
+
+        let junction_target = tmp.path().join("junction-target");
+        std::fs::create_dir(&junction_target).unwrap();
+        let secret = junction_target.join("pic.png");
+        write_wide_png(&secret);
+        let secret_bytes = std::fs::read(&secret).unwrap();
+        let junction = tmp.path().join("junction");
+        match create_junction(&junction, &junction_target) {
+            Ok(()) if crate::nofollow::is_name_surrogate(&junction) => {
+                let through = junction.join("pic.png");
+                assert_previewed_image_rotate_refused(&through, &secret, &secret_bytes);
+                assert!(rotate_preview_as_copy(&through).is_err());
+                assert!(convert_preview_png(&through).is_err());
+                assert!(!junction_target.join("pic_rot90cw.png").exists());
+                assert!(!junction_target.join("pic_converted.png").exists());
+                assert_eq!(std::fs::read(&secret).unwrap(), secret_bytes);
+            }
+            Ok(()) => eprintln!("skipped: the junction was not a name surrogate"),
+            Err(err) if err.raw_os_error() == Some(50) => {
+                eprintln!("skipped: this environment cannot create a junction");
+            }
+            Err(err) => panic!("junction: {err}"),
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn saving_a_previewed_symlink_is_refused_and_the_target_is_unchanged() {
