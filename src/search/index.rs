@@ -52,6 +52,35 @@ const SKIPPED_DIRS: &[&str] = &["node_modules", "$RECYCLE.BIN", "System Volume I
 /// Turns texts into vectors, one per text.
 pub type Embed<'a> = dyn FnMut(&[String]) -> Result<Vec<Vec<f32>>, String> + 'a;
 
+/// A directory symlink or, on Windows, a junction or another directory
+/// reparse point. Indexing and a search walk do not descend into it. A link
+/// to a file is not one of these, so that link stays as it was.
+pub fn linked_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // `FILE_ATTRIBUTE_REPARSE_POINT`. A junction is also `is_symlink`.
+        // A directory reparse point that still looks like a directory is
+        // skipped here too.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    // Stat the target once to tell a directory link from a file link.
+    // A loop, or a target that cannot be stated, is not entered.
+    match fs::metadata(path) {
+        Ok(target) => target.is_dir(),
+        Err(_) => true,
+    }
+}
+
 /// Where the index of `root` lives inside `search_root` (`<data folder>/search`).
 pub fn folder_dir(search_root: &Path, root: &Path) -> PathBuf {
     // The path's own bytes: two names that differ only in bytes that are not UTF-8
@@ -471,6 +500,9 @@ impl FolderIndex {
             .sort_by_file_name()
             .into_iter()
             .filter_entry(|e| {
+                if e.depth() > 0 && linked_dir(e.path()) {
+                    return false;
+                }
                 e.depth() == 0 || self.rel(e.path()).is_some_and(|r| !self.skipped(&r))
             });
         for e in walk.flatten() {
@@ -1938,6 +1970,92 @@ mod tests {
         assert_eq!(ix.scan().changed, ["b.pdf"], "read again");
         index_all(&mut ix);
         assert_eq!(find(&ix, "zebrabudget"), ["b.pdf"]);
+        assert_eq!(ix.scan(), Changes::default());
+    }
+
+    /// A directory symlink on Unix. On Windows, a directory symlink or a
+    /// junction. Failure prints `SKIP` and is not a pass of the traversal:
+    /// the caller returns before any assertion.
+    fn dir_link(target: &Path, link: &Path) -> Result<(), ()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).expect("directory symlink in tempdir");
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_ok()
+                && fs::symlink_metadata(link).is_ok()
+            {
+                return Ok(());
+            }
+            let _ = fs::remove_file(link);
+            let script = format!("mklink /J \"{}\" \"{}\"", link.display(), target.display());
+            let status = std::process::Command::new("cmd")
+                .args(["/C", &script])
+                .status();
+            if status.is_ok_and(|s| s.success()) && fs::symlink_metadata(link).is_ok() {
+                return Ok(());
+            }
+            eprintln!(
+                "SKIP: this environment cannot create a directory symlink or junction at {}; the traversal check did not run and is not a pass",
+                link.display()
+            );
+            Err(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            eprintln!(
+                "SKIP: this platform has no directory symlink or junction ({}); the traversal check did not run and is not a pass",
+                link.display()
+            );
+            Err(())
+        }
+    }
+
+    /// A link to a parent finishes the walk. The files are found once, not
+    /// again through the link.
+    #[test]
+    fn a_symlink_to_a_parent_finishes_and_does_not_duplicate() {
+        let t = setup(&[("a.txt", "zebramarker"), ("sub/b.txt", "quokkafile")]);
+        let link = t.root.join("sub/up");
+        if dir_link(&t.root, &link).is_err() {
+            return;
+        }
+        assert!(
+            linked_dir(&link),
+            "the parent link was not a directory link"
+        );
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        assert_eq!(find(&ix, "zebramarker"), ["a.txt"]);
+        assert_eq!(find(&ix, "quokkafile"), ["b.txt"]);
+        assert!(ix.entry("sub/up/a.txt").is_none(), "the link was followed");
+        assert!(ix.entry("sub/up/sub/b.txt").is_none(), "the link looped");
+        assert_eq!(ix.state.files.len(), 2);
+        assert_eq!(ix.scan(), Changes::default());
+    }
+
+    /// A file that exists only in the link's target is not a search result.
+    #[test]
+    fn a_file_only_in_the_link_target_is_not_a_result() {
+        let t = setup(&[("a.txt", "keptmarker")]);
+        let outside = t._tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("only.txt"), "zebrasecret").unwrap();
+        let link = t.root.join("link");
+        if dir_link(&outside, &link).is_err() {
+            return;
+        }
+        assert!(linked_dir(&link));
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        assert!(
+            find(&ix, "zebrasecret").is_empty(),
+            "a file only behind the link was a result"
+        );
+        assert_eq!(find(&ix, "keptmarker"), ["a.txt"]);
+        assert!(ix.entry("link/only.txt").is_none());
         assert_eq!(ix.scan(), Changes::default());
     }
 

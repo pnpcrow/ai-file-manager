@@ -111,20 +111,6 @@ impl Models for NoModels {
     }
 }
 
-/// Where the open answer is shown from. The index itself is still one folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum SearchScope {
-    /// Files whose parent is the folder the search was started in.
-    ThisFolder,
-    /// The whole tree under that folder. This is what the index scanned,
-    /// and the default, so a search still shows hits in subfolders.
-    #[default]
-    WithChildren,
-    /// Shown as a choice. A search still reads this folder's index: each
-    /// index is one folder, and an answer is not merged across engines.
-    AllIndexed,
-}
-
 /// One tab's search.
 #[derive(Default)]
 pub struct TabSearch {
@@ -147,8 +133,6 @@ pub struct TabSearch {
     /// run that question in the new folder. Nothing is searched until the user
     /// says yes.
     ask_again: bool,
-    /// Which of this folder's hits to show. Default includes subfolders.
-    scope: SearchScope,
 }
 
 /// A kind of condition to set by hand.
@@ -515,9 +499,7 @@ impl ContentSearch {
                     });
                 }
                 if let Some(a) = &mut t.answer {
-                    if let Some(edit) =
-                        conditions(ui, a, &mut t.editing, &mut t.word, &mut t.scope, i18n)
-                    {
+                    if let Some(edit) = conditions(ui, a, &mut t.editing, &mut t.word, i18n) {
                         chips::apply(
                             &mut a.intent,
                             &mut a.by_model,
@@ -543,13 +525,11 @@ impl ContentSearch {
                 let mut reveal = None;
                 let mut remove_kind = false;
                 let mut remove_date = false;
-                let mut next_scope = None;
                 if let Some(a) = &t.answer {
-                    match results(ui, a, &root, t.scope, i18n) {
+                    match results(ui, a, &root, i18n) {
                         Some(ResultAction::Reveal(path)) => reveal = Some(path),
                         Some(ResultAction::RemoveKind) => remove_kind = true,
                         Some(ResultAction::RemoveDate) => remove_date = true,
-                        Some(ResultAction::SetScope(scope)) => next_scope = Some(scope),
                         None => {}
                     }
                 }
@@ -569,9 +549,6 @@ impl ContentSearch {
                         a.reading = false;
                         edited = true;
                     }
-                }
-                if let Some(scope) = next_scope {
-                    t.scope = scope;
                 }
                 if let Some(path) = reveal {
                     action = Some(PanelAction::Reveal(path));
@@ -657,7 +634,6 @@ impl ContentSearch {
                 editing: None,
                 word: String::new(),
                 ask_again: false,
-                scope: SearchScope::WithChildren,
             },
         );
     }
@@ -679,31 +655,10 @@ fn conditions(
     a: &Answer,
     editing: &mut Option<Pick>,
     word: &mut String,
-    scope: &mut SearchScope,
     i18n: &I18n,
 ) -> Option<Edit> {
     let mut edit = None;
-    let segments = [
-        ui_kit::Segment {
-            value: SearchScope::ThisFolder,
-            label: i18n.cs_scope_folder(),
-            disabled_why: None,
-        },
-        ui_kit::Segment {
-            value: SearchScope::WithChildren,
-            label: i18n.cs_scope_children(),
-            disabled_why: None,
-        },
-        ui_kit::Segment {
-            value: SearchScope::AllIndexed,
-            label: i18n.cs_scope_indexed(),
-            disabled_why: None,
-        },
-    ];
     ui.horizontal_wrapped(|ui| {
-        if let Some(next) = ui_kit::segmented(ui, scope, &segments) {
-            *scope = next;
-        }
         for c in chips::chips(&a.intent, a.by_model) {
             let i = &a.intent;
             let (text, pick) = match c.field {
@@ -760,9 +715,6 @@ fn conditions(
             *editing = (*editing != Some(Pick::Add)).then_some(Pick::Add);
         }
     });
-    if *scope == SearchScope::AllIndexed {
-        ui_kit::hint(ui, i18n.cs_scope_one_index());
-    }
     if let Some(pick) = *editing {
         ui.horizontal_wrapped(|ui| {
             if let Some(e) = editor(ui, pick, editing, word, i18n) {
@@ -966,30 +918,19 @@ enum ResultAction {
     Reveal(PathBuf),
     RemoveKind,
     RemoveDate,
-    SetScope(SearchScope),
 }
 
-/// A hit in this folder, or anywhere under it. `AllIndexed` still uses this
-/// folder's index: see [`SearchScope::AllIndexed`].
-fn hit_in_scope(path: &Path, root: &Path, scope: SearchScope) -> bool {
-    match scope {
-        SearchScope::ThisFolder => path.parent() == Some(root),
-        SearchScope::WithChildren | SearchScope::AllIndexed => true,
-    }
+/// A hit in this folder or in a folder under it. 「이 폴더」 means that whole tree.
+fn hit_in_this_folder(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
 }
 
 /// The answer's files; the one clicked, or an empty-state button.
-fn results(
-    ui: &mut egui::Ui,
-    a: &Answer,
-    root: &Path,
-    scope: SearchScope,
-    i18n: &I18n,
-) -> Option<ResultAction> {
+fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<ResultAction> {
     let visible: Vec<_> = a
         .hits
         .iter()
-        .filter(|hit| hit_in_scope(&hit.path, root, scope))
+        .filter(|hit| hit_in_this_folder(&hit.path, root))
         .collect();
     ui.horizontal_wrapped(|ui| {
         ui_kit::hint(
@@ -1038,9 +979,6 @@ fn results(
                     .clicked()
                 {
                     action = Some(ResultAction::RemoveDate);
-                }
-                if ui.button(i18n.cs_search_indexed()).clicked() {
-                    action = Some(ResultAction::SetScope(SearchScope::AllIndexed));
                 }
             });
         });
@@ -1429,28 +1367,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn this_folder_hides_a_hit_in_a_subfolder() {
+    fn this_folder_includes_a_hit_in_a_subfolder() {
         let root = Path::new("/docs");
-        assert!(hit_in_scope(
-            Path::new("/docs/a.txt"),
-            root,
-            SearchScope::ThisFolder
-        ));
-        assert!(!hit_in_scope(
-            Path::new("/docs/sub/a.txt"),
-            root,
-            SearchScope::ThisFolder
-        ));
-        assert!(hit_in_scope(
-            Path::new("/docs/sub/a.txt"),
-            root,
-            SearchScope::WithChildren
-        ));
-        assert!(hit_in_scope(
-            Path::new("/docs/sub/a.txt"),
-            root,
-            SearchScope::AllIndexed
-        ));
+        assert!(hit_in_this_folder(Path::new("/docs/a.txt"), root));
+        assert!(hit_in_this_folder(Path::new("/docs/sub/a.txt"), root));
+        assert!(!hit_in_this_folder(Path::new("/other/a.txt"), root));
     }
 
     #[test]
@@ -1688,7 +1609,6 @@ mod tests {
                 editing: Some(Pick::Sort),
                 word: "말고".into(),
                 ask_again: false,
-                scope: SearchScope::WithChildren,
             },
         );
         cs.end_tab(7);
@@ -1740,7 +1660,6 @@ mod tests {
                 editing: Some(Pick::Add),
                 word: "말고".into(),
                 ask_again: false,
-                scope: SearchScope::WithChildren,
             },
         );
         cs.use_folder(8, &other);
@@ -1787,7 +1706,6 @@ mod tests {
                 editing: Some(Pick::Sort),
                 word: "말고".into(),
                 ask_again: false,
-                scope: SearchScope::WithChildren,
             },
         );
         cs.tabs.insert(

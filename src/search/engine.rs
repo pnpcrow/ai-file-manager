@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::extract::ExtractError;
-use super::index::{FolderIndex, Hit, PendingRead, Update};
+use super::index::{linked_dir, FolderIndex, Hit, PendingRead, Update};
 use super::models::{EmbedModel, MODEL_CHANGING};
 use super::query::{parse, today};
 use super::tokenize::Morph;
@@ -1325,12 +1325,14 @@ impl Worker {
                         continue;
                     }
                     // Not `is_dir`: that follows a link out of the folder.
-                    if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+                    // A directory symlink or junction is not walked.
+                    if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) && !linked_dir(&p) {
                         // A folder moved in: its files.
                         for e in walkdir::WalkDir::new(&p)
                             .follow_links(false)
                             .follow_root_links(false)
                             .into_iter()
+                            .filter_entry(|e| e.depth() == 0 || !linked_dir(e.path()))
                             .flatten()
                             .filter(|e| e.file_type().is_file())
                         {
