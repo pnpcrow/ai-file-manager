@@ -869,6 +869,28 @@ impl I18n {
             ),
         }
     }
+    /// Indexes that were there but could not be opened or searched.
+    pub fn cs_unread_indexes(&self, n: usize) -> String {
+        match self.lang {
+            crate::config::Language::Korean => format!("읽지 못한 색인 {n}개"),
+            crate::config::Language::English => format!("{n} indexes could not be read"),
+            crate::config::Language::Japanese => format!("読めなかった索引が {n} 件あります"),
+            crate::config::Language::ChineseSimplified => format!("有 {n} 个索引未能读取"),
+            crate::config::Language::Spanish => format!("No se pudieron leer {n} índices"),
+            crate::config::Language::German => format!("{n} Indexe konnten nicht gelesen werden"),
+        }
+    }
+    /// The global search thread stopped on a panic.
+    pub fn cs_search_panicked(&self) -> &'static str {
+        self.pick([
+            "검색 중 오류가 나서 멈췄습니다",
+            "The search stopped after an error",
+            "検索中のエラーで止まりました",
+            "搜索因错误而停止",
+            "La búsqueda se detuvo por un error",
+            "Die Suche ist wegen eines Fehlers stehen geblieben",
+        ])
+    }
 }
 
 #[cfg(test)]
@@ -927,7 +949,7 @@ mod tests {
             I18n::cs_dictionary,
             I18n::cs_dictionary_note,
         ];
-        let more: [fn(&I18n) -> &'static str; 37] = [
+        let more: [fn(&I18n) -> &'static str; 38] = [
             I18n::cs_reader_none,
             I18n::cs_reading_question,
             I18n::cs_chip_by_model,
@@ -965,6 +987,7 @@ mod tests {
             I18n::cs_search_indexed,
             I18n::cs_cancel,
             I18n::cs_search_cancelled,
+            I18n::cs_search_panicked,
         ];
         let langs = [
             Language::Korean,
@@ -989,5 +1012,8 @@ mod tests {
         let en = I18n::new(Language::English);
         assert!(en.cs_looked_through(3).contains('3'));
         assert_ne!(ko.cs_looked_through(3), en.cs_looked_through(3));
+        assert_eq!(ko.cs_unread_indexes(2), "읽지 못한 색인 2개");
+        assert_ne!(ko.cs_unread_indexes(2), en.cs_unread_indexes(2));
+        assert_ne!(ko.cs_search_panicked(), en.cs_search_panicked());
     }
 }

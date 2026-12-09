@@ -10,7 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,10 @@ pub const TEXT_BUDGET: u64 = 512 * 1024 * 1024;
 pub const EMBED_BATCH: usize = 8;
 /// Candidates taken from each list before fusing.
 const CANDIDATES: usize = 200;
+/// How many scored hits one index may hand to a global merge. The merged list
+/// is cut afterwards, so an index is not trimmed to one page before scores
+/// from the other indexes are known.
+pub const MERGE_POOL: usize = CANDIDATES * 2;
 /// Meaning hits are kept only within this cosine distance of the best one (and above
 /// zero): far below the best they are noise, since every text is a little similar.
 pub const MEANING_BAND: f32 = 0.10;
@@ -46,7 +51,9 @@ const STATE_VERSION: u32 = 1;
 /// The folder this index was built for. Missing on an index from before the path
 /// was stored. A broken file is ignored: the word index and `files.json` stay.
 const ROOT_META: &str = "root.json";
-const ROOT_META_VERSION: u32 = 1;
+/// Version 2 stores a directory id and, on Windows, the path as UTF-16.
+/// Version 1 (path bytes only, no id) is still read.
+const ROOT_META_VERSION: u32 = 2;
 /// A note earlier versions left while reading a PDF or docx; now they are read in a
 /// child process (see [`super::worker`]), so a file that crashes it ends only that.
 const OLD_READING_FILE: &str = "reading.json";
@@ -113,55 +120,118 @@ pub fn folder_dir(search_root: &Path, root: &Path) -> PathBuf {
     search_root.join(index_name(root))
 }
 
+/// Identity of the directory at a path: Unix device and inode, or the Windows
+/// volume serial and file index. A folder deleted and created again at the
+/// same path does not keep this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirId {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// A path stored beside an index, plus the directory id when one was recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexRoot {
+    pub path: PathBuf,
+    pub id: Option<DirId>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct RootMeta {
     version: u32,
-    /// Hex of `Path::as_os_str` encoded bytes, so the path can be checked against
-    /// [`index_name`] before it is trusted.
+    /// Hex of the path. Version 1 is `OsStr::as_encoded_bytes`. Version 2 is
+    /// the same on Unix, and little-endian UTF-16 (`encode_wide`) on Windows,
+    /// so an unpaired surrogate round-trips.
     encoded: String,
+    /// Absent on a version 1 file. Filled in the next time that folder is opened
+    /// for writing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<DirId>,
 }
 
-/// The folder recorded in `dir`, when the file is readable and its path hashes to
-/// `dir`'s name. Anything else (missing, truncated, the wrong version, a path that
-/// belongs to another index) is `None`. This does not write or delete.
-pub fn read_index_root(dir: &Path) -> Option<PathBuf> {
-    let bytes = fs::read(dir.join(ROOT_META)).ok()?;
-    let meta: RootMeta = serde_json::from_slice(&bytes).ok()?;
-    if meta.version != ROOT_META_VERSION {
+/// The last path component is a symlink, or on Windows any reparse point.
+/// `root.json` replaced by a link is one of these. A missing path is not.
+pub fn final_is_link(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The folder recorded in `dir`, when the file is a real file and its path
+/// hashes to `dir`'s name. A link named `root.json` is not followed. Anything
+/// else (missing, truncated, the wrong version, a path that belongs to another
+/// index) is `None`. This does not write or delete.
+pub fn read_index_root(dir: &Path) -> Option<IndexRoot> {
+    let meta_path = dir.join(ROOT_META);
+    if final_is_link(&meta_path) {
         return None;
     }
-    let raw = hex::decode(meta.encoded).ok()?;
-    let path = path_from_encoded(&raw)?;
+    let bytes = fs::read(&meta_path).ok()?;
+    let meta: RootMeta = serde_json::from_slice(&bytes).ok()?;
+    let path = decode_root(meta.version, &meta.encoded)?;
     let name = dir.file_name().and_then(|n| n.to_str())?;
-    (index_name(&path) == name).then_some(path)
+    if index_name(&path) != name {
+        return None;
+    }
+    let id = if meta.version >= 2 { meta.id } else { None };
+    Some(IndexRoot { path, id })
 }
 
 /// Writes `root` into `dir` when `dir` is the index directory of that path.
 /// A path that does not hash to `dir` is left unwritten, so a meta file cannot
-/// point an index at some other folder. The same path already stored is left as
-/// it is. A failure here does not touch `files.json` or the word index.
+/// point an index at some other folder. A `dir` that is itself a directory
+/// link is not written through, and a `root.json` that is a link is not
+/// replaced. The same path and directory id already stored are left as they
+/// are. A failure here does not touch `files.json` or the word index.
 pub fn note_index_root(dir: &Path, root: &Path) -> Result<(), String> {
+    if linked_dir(dir) {
+        return Ok(());
+    }
+    let meta_path = dir.join(ROOT_META);
+    if final_is_link(&meta_path) {
+        return Ok(());
+    }
     let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
         return Ok(());
     };
     if name != index_name(root) {
         return Ok(());
     }
-    if read_index_root(dir).as_deref() == Some(root) {
+    let id = dir_id(root);
+    if read_index_root(dir).is_some_and(|r| r.path == root && r.id == id) {
         return Ok(());
     }
     let meta = RootMeta {
         version: ROOT_META_VERSION,
-        encoded: hex::encode(root.as_os_str().as_encoded_bytes()),
+        encoded: encode_root(root),
+        id,
     };
     let bytes = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
-    write_atomic(&dir.join(ROOT_META), &bytes)
+    write_atomic(&meta_path, &bytes)
 }
 
-/// `bytes` are `OsStr::as_encoded_bytes` of a folder path. A sequence this
-/// process cannot turn back into a path is `None` (the index is then one whose
-/// folder is unknown, not a broken index).
-fn path_from_encoded(bytes: &[u8]) -> Option<PathBuf> {
+fn decode_root(version: u32, encoded: &str) -> Option<PathBuf> {
+    let raw = hex::decode(encoded).ok()?;
+    match version {
+        1 => path_from_v1(&raw),
+        2 => path_from_v2(&raw),
+        _ => None,
+    }
+}
+
+/// Version 1 stored `OsStr::as_encoded_bytes`.
+fn path_from_v1(bytes: &[u8]) -> Option<PathBuf> {
     if bytes.is_empty() || bytes.contains(&0) {
         return None;
     }
@@ -172,18 +242,221 @@ fn path_from_encoded(bytes: &[u8]) -> Option<PathBuf> {
     }
     #[cfg(not(unix))]
     {
-        // Windows encodes Unicode paths as WTF-8, which is UTF-8 for a path
-        // Rust can also spell as a `String`. Anything else stays unknown.
-        let text = String::from_utf8(bytes.to_vec()).ok()?;
-        Some(PathBuf::from(text))
+        let wide = wtf8_to_wide(bytes)?;
+        path_from_wide(&wide)
+    }
+}
+
+/// Version 2 stores the same bytes on Unix, and UTF-16 code units on Windows.
+fn path_from_v2(bytes: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        path_from_v1(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        if bytes.len() % 2 != 0 {
+            return None;
+        }
+        let wide: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        path_from_wide(&wide)
+    }
+}
+
+#[cfg(not(unix))]
+fn path_from_wide(wide: &[u16]) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    if wide.is_empty() || wide.contains(&0) {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(wide)))
+}
+
+fn encode_root(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        hex::encode(path.as_os_str().as_encoded_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut bytes = Vec::new();
+        for unit in path.as_os_str().encode_wide() {
+            bytes.extend(unit.to_le_bytes());
+        }
+        hex::encode(bytes)
+    }
+}
+
+/// WTF-8 to UTF-16, including an unpaired surrogate. UTF-8 is a subset.
+/// `None` when the bytes are not WTF-8.
+#[cfg(any(not(unix), test))]
+fn wtf8_to_wide(bytes: &[u8]) -> Option<Vec<u16>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let (cp, len) = if b < 0x80 {
+            (b as u32, 1)
+        } else if b & 0xE0 == 0xC0 {
+            let b1 = *bytes.get(i + 1)?;
+            if b1 & 0xC0 != 0x80 {
+                return None;
+            }
+            let cp = ((b as u32 & 0x1F) << 6) | (b1 as u32 & 0x3F);
+            if cp < 0x80 {
+                return None;
+            }
+            (cp, 2)
+        } else if b & 0xF0 == 0xE0 {
+            let b1 = *bytes.get(i + 1)?;
+            let b2 = *bytes.get(i + 2)?;
+            if b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 {
+                return None;
+            }
+            let cp = ((b as u32 & 0x0F) << 12) | ((b1 as u32 & 0x3F) << 6) | (b2 as u32 & 0x3F);
+            if !(0x800..=0xFFFF).contains(&cp) {
+                return None;
+            }
+            (cp, 3)
+        } else if b & 0xF8 == 0xF0 {
+            let b1 = *bytes.get(i + 1)?;
+            let b2 = *bytes.get(i + 2)?;
+            let b3 = *bytes.get(i + 3)?;
+            if b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 || b3 & 0xC0 != 0x80 {
+                return None;
+            }
+            let cp = ((b as u32 & 0x07) << 18)
+                | ((b1 as u32 & 0x3F) << 12)
+                | ((b2 as u32 & 0x3F) << 6)
+                | (b3 as u32 & 0x3F);
+            if !(0x1_0000..=0x10_FFFF).contains(&cp) {
+                return None;
+            }
+            (cp, 4)
+        } else {
+            return None;
+        };
+        i += len;
+        if cp <= 0xFFFF {
+            out.push(cp as u16);
+        } else {
+            let u = cp - 0x1_0000;
+            out.push(0xD800 + (u >> 10) as u16);
+            out.push(0xDC00 + (u & 0x3FF) as u16);
+        }
+    }
+    Some(out)
+}
+
+/// Device and inode, or volume serial and file index. `None` when the
+/// platform cannot say, or the path cannot be stated without following a link.
+pub fn dir_id(path: &Path) -> Option<DirId> {
+    dir_id_of(path)
+}
+
+#[cfg(unix)]
+fn dir_id_of(path: &Path) -> Option<DirId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some(DirId {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+/// Volume serial and file index of the final component. `CreateFileW` is
+/// opened with the reparse flag so a link is not followed. Stable
+/// `MetadataExt` does not expose these fields on Rust 1.88.
+#[cfg(windows)]
+fn dir_id_of(path: &Path) -> Option<DirId> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    // SAFETY: `wide` is NUL-terminated and lives until the call returns.
+    // `FILE_FLAG_OPEN_REPARSE_POINT` names this path, not a link target.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: the struct is plain integers. The handle is open and is closed
+    // before this function returns.
+    let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 {
+        return None;
+    }
+    let ino = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some(DirId {
+        dev: u64::from(info.dwVolumeSerialNumber),
+        ino,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn dir_id_of(path: &Path) -> Option<DirId> {
+    let _ = path;
+    None
+}
+
+/// Whether `stored` names a different directory than the one at `path` now.
+/// An old meta file with no id is not a mismatch: only the link check applies
+/// until the next write open fills the id in.
+pub fn dir_replaced(path: &Path, stored: Option<DirId>) -> bool {
+    match (stored, dir_id(path)) {
+        (Some(saved), Some(now)) => saved != now,
+        _ => false,
+    }
+}
+
+/// A directory link, or any directory link above it, is left out of global
+/// search. 「이 폴더」 does not use this: a folder the user opened is still
+/// searched in that scope, even when the folder itself is a link.
+///
+/// This is the only place that decides a root is out of 「색인한 모든 폴더」
+/// because of a link. A root that was a link from the start and a root that
+/// became one later are the same.
+pub fn global_root_excluded(root: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    loop {
+        if linked_dir(&cur) {
+            return true;
+        }
+        if !cur.pop() {
+            return false;
+        }
     }
 }
 
 /// Whether `path` is reached through a directory this search does not enter.
 ///
-/// The folder `root` itself may be a link the user opened. A directory link
-/// under it, or a folder on the way that is no longer there, is the same skip
-/// as [`linked_dir`] on a scan. A path outside `root` is not one of these.
+/// The folder `root` itself may be a link the user opened, and 「이 폴더」
+/// still searches it. A directory link under it, or a folder on the way that
+/// is no longer there, is the same skip as [`linked_dir`] on a scan. A path
+/// outside `root` is not one of these. Global search also rejects `root`
+/// itself via [`global_root_excluded`].
 pub fn reaches_through_link(root: &Path, path: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(root) else {
         return false;
@@ -193,6 +466,55 @@ pub fn reaches_through_link(root: &Path, path: &Path) -> bool {
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
     rel_through_link(root, &parts.join("/"))
+}
+
+/// A hit global search must drop: the source folder is a link or sits under
+/// one, the path leaves that folder, or a directory link lies under it.
+pub fn global_hit_excluded(root: &Path, path: &Path) -> bool {
+    global_root_excluded(root) || !path_stays_under(root, path) || reaches_through_link(root, path)
+}
+
+/// `rel` stays inside `root`: no `.`, `..`, or a root or prefix component,
+/// and the joined path is still under `root`.
+pub fn contained_path(root: &Path, rel: &str) -> Option<PathBuf> {
+    if !rel_is_inside(rel) {
+        return None;
+    }
+    let full = rel
+        .split('/')
+        .fold(root.to_path_buf(), |p, part| p.join(part));
+    path_stays_under(root, &full).then_some(full)
+}
+
+fn rel_is_inside(rel: &str) -> bool {
+    if rel.is_empty() {
+        return false;
+    }
+    if rel
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return false;
+    }
+    Path::new(rel)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// `path` is strictly inside `root`. A `..` left after joining, or a path
+/// [`Path::strip_prefix`] cannot place under `root`, is outside.
+pub fn path_stays_under(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut any = false;
+    for c in rel.components() {
+        if !matches!(c, Component::Normal(_)) {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 /// `rel` uses `/` between parts, as the index stores it. The last part is the
@@ -390,6 +712,8 @@ pub struct Hit {
     pub by_words: bool,
     /// Found by meaning.
     pub by_meaning: bool,
+    /// Higher is a better match. Global search merges on this, then cuts.
+    pub score: f64,
 }
 
 pub struct FolderIndex {
@@ -419,6 +743,10 @@ impl FolderIndex {
     /// Opens (or makes) the index of `root` in `dir`. With a different dictionary
     /// state or reader version than last time, every file is read again.
     pub fn open(root: &Path, dir: &Path, morph: Option<Morph>) -> Result<FolderIndex, String> {
+        // A hash-named symlink would make create and the meta write follow it.
+        if linked_dir(dir) {
+            return Err("index folder is a link".into());
+        }
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let has_morph = morph.is_some();
         let text = FullText::open(&dir.join("fulltext"), morph)?;
@@ -469,7 +797,8 @@ impl FolderIndex {
         model_key: Option<&str>,
         dim: usize,
     ) -> Result<FolderIndex, String> {
-        if !dir.is_dir() {
+        // `is_dir` follows a symlink. A linked index directory is not opened.
+        if linked_dir(dir) || !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
             return Err("no index".into());
         }
         let text = FullText::open_read(&dir.join("fulltext"), morph)?;
@@ -1121,12 +1450,31 @@ impl FolderIndex {
     /// Files matching `intent`, best first, at most `limit`. `query_vector` is the
     /// question's vector from the picked model, for meaning search. Word and meaning
     /// results are fused with RRF (k = 60); an asked-for order then sorts them.
+    /// A relative path that leaves the folder is not a hit.
     pub fn search(
         &self,
         intent: &SearchIntent,
         query_vector: Option<&[f32]>,
         limit: usize,
     ) -> Result<Vec<Hit>, String> {
+        Ok(self
+            .search_stopping(intent, query_vector, limit, &AtomicBool::new(false))?
+            .unwrap_or_default())
+    }
+
+    /// [`Self::search`], but `Ok(None)` when `cancel` is set. Checked before the
+    /// word query, between that and the meaning query, and while the hits are
+    /// built. One tantivy call itself is not interrupted.
+    pub(crate) fn search_stopping(
+        &self,
+        intent: &SearchIntent,
+        query_vector: Option<&[f32]>,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<Hit>>, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let tq = TextQuery {
             terms: intent.keywords.clone(),
             phrases: intent.phrases.clone(),
@@ -1143,6 +1491,9 @@ impl FolderIndex {
                 .take(CANDIDATES)
                 .collect()
         };
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let by_meaning: Vec<String> = match (&self.vectors, query_vector) {
             (Some((_, v)), Some(q)) => {
                 let excluded = self.excluded(intent)?;
@@ -1161,7 +1512,17 @@ impl FolderIndex {
             }
             _ => Vec::new(),
         };
-        let mut order: Vec<String> = if by_words.is_empty() && by_meaning.is_empty() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let file_key = |p: &str| {
+            self.state
+                .files
+                .get(p)
+                .map(|f| (f.mtime, f.size))
+                .unwrap_or_default()
+        };
+        let mut order: Vec<(String, f64)> = if by_words.is_empty() && by_meaning.is_empty() {
             if intent.has_text()
                 || query_vector.is_some()
                 || (!intent.has_filters() && intent.sort.is_none())
@@ -1174,44 +1535,51 @@ impl FolderIndex {
                     .keys()
                     .filter(|k| self.passes(k, intent))
                     .cloned()
+                    .map(|p| {
+                        let score = file_key(&p).0 .0 as f64;
+                        (p, score)
+                    })
                     .collect()
             }
         } else {
-            // Meaning first: it wins ties.
+            // Meaning first: it wins ties. The score is the RRF score.
             fuse::rrf(&[by_meaning.clone(), by_words.clone()])
-                .into_iter()
-                .map(|(p, _)| p)
-                .collect()
         };
         if let Some(sort) = intent.sort {
-            let key = |p: &String| {
-                self.state
-                    .files
-                    .get(p)
-                    .map(|f| (f.mtime, f.size))
-                    .unwrap_or_default()
-            };
             match sort {
-                SortKey::Newest => order.sort_by_key(|p| std::cmp::Reverse(key(p).0)),
-                SortKey::Oldest => order.sort_by_key(|p| key(p).0),
-                SortKey::Largest => order.sort_by_key(|p| std::cmp::Reverse(key(p).1)),
+                SortKey::Newest => order.sort_by(|a, b| file_key(&b.0).0.cmp(&file_key(&a.0).0)),
+                SortKey::Oldest => order.sort_by(|a, b| file_key(&a.0).0.cmp(&file_key(&b.0).0)),
+                SortKey::Largest => order.sort_by(|a, b| file_key(&b.0).1.cmp(&file_key(&a.0).1)),
+            }
+            let n = order.len() as f64;
+            for (i, (_, score)) in order.iter_mut().enumerate() {
+                *score = n - i as f64;
             }
         } else if by_words.is_empty() && by_meaning.is_empty() {
-            let key = |p: &String| self.state.files.get(p).map(|f| f.mtime).unwrap_or_default();
-            order.sort_by_key(|p| std::cmp::Reverse(key(p)));
+            order.sort_by(|a, b| file_key(&b.0).0.cmp(&file_key(&a.0).0));
         }
-        let words: BTreeSet<&String> = by_words.iter().collect();
-        let meaning: BTreeSet<&String> = by_meaning.iter().collect();
-        Ok(order
-            .iter()
-            .filter(|p| !self.through_link(p))
-            .take(limit)
-            .map(|p| Hit {
-                path: self.full(p),
-                by_words: words.contains(p),
-                by_meaning: meaning.contains(p),
-            })
-            .collect())
+        let mut hits = Vec::new();
+        for (n, (p, score)) in order.iter().enumerate() {
+            if n % 32 == 0 && cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            if self.through_link(p) {
+                continue;
+            }
+            let Some(path) = contained_path(&self.root, p) else {
+                continue;
+            };
+            hits.push(Hit {
+                path,
+                by_words: by_words.iter().any(|w| w == p),
+                by_meaning: by_meaning.iter().any(|w| w == p),
+                score: *score,
+            });
+            if hits.len() == limit {
+                break;
+            }
+        }
+        Ok(Some(hits))
     }
 
     /// Files containing a word the question excludes ("…빼고").
@@ -1249,6 +1617,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::{wtf8_to_wide, State, STATE_FILE};
     use crate::search::query::{parse, DateRange};
     use jiff::civil::Date;
 
@@ -2455,7 +2824,10 @@ mod tests {
         let t = setup(&[("a.txt", "zebramarker")]);
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
         index_all(&mut ix);
-        assert_eq!(read_index_root(&t.dir).as_deref(), Some(t.root.as_path()));
+        assert_eq!(
+            read_index_root(&t.dir).as_ref().map(|r| r.path.as_path()),
+            Some(t.root.as_path())
+        );
         let files = fs::read(t.dir.join(STATE_FILE)).unwrap();
         fs::write(t.dir.join("root.json"), b"{not-json").unwrap();
         assert_eq!(read_index_root(&t.dir), None, "broken meta was trusted");
@@ -2467,7 +2839,10 @@ mod tests {
         drop(ix);
         drop(read);
         let ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
-        assert_eq!(read_index_root(&t.dir).as_deref(), Some(t.root.as_path()));
+        assert_eq!(
+            read_index_root(&t.dir).as_ref().map(|r| r.path.as_path()),
+            Some(t.root.as_path())
+        );
         assert_eq!(
             fs::read(t.dir.join(STATE_FILE)).unwrap(),
             files,
@@ -2486,7 +2861,10 @@ mod tests {
         fs::remove_file(t.dir.join("root.json")).unwrap();
         assert_eq!(read_index_root(&t.dir), None);
         let _ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
-        assert_eq!(read_index_root(&t.dir).as_deref(), Some(t.root.as_path()));
+        assert_eq!(
+            read_index_root(&t.dir).as_ref().map(|r| r.path.as_path()),
+            Some(t.root.as_path())
+        );
     }
 
     /// A meta file whose path does not hash to this directory is not this folder.
@@ -2553,5 +2931,203 @@ mod tests {
             ix.entry("sub/hidden.txt").is_some(),
             "search rewrote the file list"
         );
+    }
+
+    /// A `files.json` key that leaves the folder is not a hit. 「이 폴더」 and a
+    /// later global merge both drop it.
+    #[test]
+    fn a_relative_path_that_leaves_the_folder_is_not_a_hit() {
+        use crate::search::query::{SearchIntent, SizeRange};
+        let t = setup(&[("a.txt", "zebramarker")]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        drop(ix);
+        let mut state: State =
+            serde_json::from_slice(&fs::read(t.dir.join(STATE_FILE)).unwrap()).unwrap();
+        let entry = state.files.values().next().unwrap().clone();
+        for key in [
+            "../outside.txt",
+            "foo/../../outside.txt",
+            "./inside.txt",
+            "/etc/passwd",
+            "a/../a.txt",
+        ] {
+            state.files.insert(key.to_string(), entry.clone());
+        }
+        fs::write(t.dir.join(STATE_FILE), serde_json::to_vec(&state).unwrap()).unwrap();
+        let read = FolderIndex::open_read(&t.root, &t.dir, None, None, 0).unwrap();
+        let intent = SearchIntent {
+            size: Some(SizeRange {
+                min: None,
+                max: None,
+            }),
+            ..SearchIntent::default()
+        };
+        let hits = read.search(&intent, None, 50).unwrap();
+        assert!(
+            hits.iter().all(|h| path_stays_under(&t.root, &h.path)),
+            "a path outside the folder was a hit: {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|h| h.path.ends_with("a.txt")),
+            "the real file was dropped"
+        );
+        assert!(contained_path(&t.root, "../outside.txt").is_none());
+        assert!(contained_path(&t.root, "a/../a.txt").is_none());
+        assert!(!path_stays_under(
+            &t.root,
+            &t.root.join("..").join("outside.txt")
+        ));
+    }
+
+    /// Version 1 has no directory id. Opening the folder writes version 2 and the id.
+    #[test]
+    fn an_old_root_file_without_an_id_is_filled_in_on_open() {
+        let t = setup(&[("a.txt", "zebramarker")]);
+        let ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        drop(ix);
+        let v1 = serde_json::json!({
+            "version": 1,
+            "encoded": hex::encode(t.root.as_os_str().as_encoded_bytes()),
+        });
+        fs::write(t.dir.join("root.json"), serde_json::to_vec(&v1).unwrap()).unwrap();
+        let rec = read_index_root(&t.dir).unwrap();
+        assert_eq!(rec.path, t.root);
+        assert!(rec.id.is_none());
+        assert!(!dir_replaced(&t.root, None));
+        let _ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        let rec = read_index_root(&t.dir).unwrap();
+        assert_eq!(rec.path, t.root);
+        assert_eq!(rec.id, dir_id(&t.root));
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(t.dir.join("root.json")).unwrap()).unwrap();
+        assert_eq!(raw["version"], 2);
+    }
+
+    /// The same path after the directory is created again is a different id.
+    #[test]
+    fn a_recreated_folder_does_not_keep_the_old_directory_id() {
+        let t = setup(&[("a.txt", "zebramarker")]);
+        let ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        drop(ix);
+        let saved = read_index_root(&t.dir)
+            .unwrap()
+            .id
+            .expect("an id was stored");
+        fs::remove_dir_all(&t.root).unwrap();
+        fs::create_dir(&t.root).unwrap();
+        let now = dir_id(&t.root).expect("the new folder has an id");
+        // Some filesystems hand the same inode back at once. The skip is on
+        // the stored id, so a reused inode is recorded as a different one.
+        let previous = if now == saved {
+            let previous = DirId {
+                ino: saved.ino.wrapping_add(1),
+                ..saved
+            };
+            let mut meta: serde_json::Value =
+                serde_json::from_slice(&fs::read(t.dir.join("root.json")).unwrap()).unwrap();
+            meta["id"]["ino"] = serde_json::json!(previous.ino);
+            fs::write(t.dir.join("root.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+            previous
+        } else {
+            saved
+        };
+        assert!(dir_replaced(&t.root, Some(previous)));
+        assert!(!dir_replaced(&t.root, None));
+        let _ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert_eq!(read_index_root(&t.dir).unwrap().id, Some(now));
+    }
+
+    #[test]
+    fn wtf8_keeps_an_unpaired_surrogate() {
+        assert_eq!(wtf8_to_wide(&[0xED, 0xA0, 0x80]).unwrap(), vec![0xD800]);
+        assert_eq!(wtf8_to_wide(b"a").unwrap(), vec![u16::from(b'a')]);
+        assert!(wtf8_to_wide(&[0xED, 0xA0]).is_none());
+    }
+
+    /// The hash directory is a symlink. It is not opened, and root.json is not
+    /// created in the link target.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "creating a directory symlink or junction needs a privilege this environment may not have"
+    )]
+    fn a_symlinked_index_directory_is_not_opened_or_written() {
+        let t = setup(&[("a.txt", "zebramarker")]);
+        let outside = t._tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir_all(t.dir.parent().unwrap()).unwrap();
+        dir_link(&outside, &t.dir);
+        assert!(FolderIndex::open(&t.root, &t.dir, None).is_err());
+        assert!(!outside.join("root.json").exists());
+        assert!(!outside.join(STATE_FILE).exists());
+        fs::remove_file(&t.dir).unwrap();
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        drop(ix);
+        let moved = t._tmp.path().join("moved-index");
+        fs::rename(&t.dir, &moved).unwrap();
+        dir_link(&moved, &t.dir);
+        let before = fs::read(moved.join("root.json")).unwrap();
+        assert!(FolderIndex::open_read(&t.root, &t.dir, None, None, 0).is_err());
+        assert!(FolderIndex::open(&t.root, &t.dir, None).is_err());
+        assert_eq!(fs::read(moved.join("root.json")).unwrap(), before);
+        assert!(fs::symlink_metadata(&t.dir)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    /// root.json itself is a symlink. It is not read and not replaced.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "creating a directory symlink or junction needs a privilege this environment may not have"
+    )]
+    fn a_linked_root_meta_file_is_not_read_or_replaced() {
+        let t = setup(&[("a.txt", "zebramarker")]);
+        let ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        drop(ix);
+        let meta = t.dir.join("root.json");
+        let parked = t.dir.join("root-real.json");
+        fs::rename(&meta, &parked).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&parked, &meta).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&parked, &meta).expect("file symlink in tempdir");
+        assert!(final_is_link(&meta));
+        assert_eq!(read_index_root(&t.dir), None, "the link was followed");
+        let before = fs::read(&parked).unwrap();
+        let _ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert!(fs::symlink_metadata(&meta)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&parked).unwrap(), before);
+        assert_eq!(read_index_root(&t.dir), None);
+    }
+
+    /// 「이 폴더」 still searches a folder the user opened when that folder is a
+    /// directory link. Global search is what excludes it.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "creating a directory symlink or junction needs a privilege this environment may not have"
+    )]
+    fn searching_this_folder_still_includes_a_directory_link_that_was_opened() {
+        let t = setup(&[("sub/a.txt", "zebramarker")]);
+        let link = t._tmp.path().join("link");
+        dir_link(&t.root, &link);
+        let dir = folder_dir(&t._tmp.path().join("search-link"), &link);
+        let mut ix = FolderIndex::open(&link, &dir, None).unwrap();
+        index_all(&mut ix);
+        assert_eq!(
+            find(&ix, "zebramarker"),
+            ["a.txt"],
+            "this folder dropped a link the user opened"
+        );
+        assert!(global_root_excluded(&link));
+        assert!(global_root_excluded(&link.join("sub")));
+        assert!(!global_root_excluded(&t.root));
     }
 }

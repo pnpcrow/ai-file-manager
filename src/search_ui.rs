@@ -674,17 +674,7 @@ impl ContentSearch {
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(Mutex::new(GlobalView {
-            done: 0,
-            total: 0,
-            current: None,
-            finished: false,
-            cancelled: false,
-            hits: Vec::new(),
-            unknown: 0,
-            missing: 0,
-            opened: 0,
-        }));
+        let state = Arc::new(Mutex::new(GlobalView::default()));
         self.globals.insert(
             tab,
             GlobalJob {
@@ -704,18 +694,25 @@ impl ContentSearch {
         let spawned = std::thread::Builder::new()
             .name("aifm-global-search".into())
             .spawn(move || {
-                run_global(
-                    &search_root,
-                    &prepared,
-                    model,
-                    dictionary,
-                    &cancel,
-                    &slot,
-                    |view| {
-                        *state.lock().unwrap_or_else(|p| p.into_inner()) = view.clone();
-                        wake();
-                    },
-                );
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_global(
+                        &search_root,
+                        &prepared,
+                        model,
+                        dictionary,
+                        &cancel,
+                        &slot,
+                        |view| {
+                            *state.lock().unwrap_or_else(|p| p.into_inner()) = view.clone();
+                            wake();
+                        },
+                    );
+                }))
+                .is_err();
+                if panicked {
+                    note_global_panic(&state);
+                    wake();
+                }
             })
             .is_ok();
         if !spawned {
@@ -744,6 +741,15 @@ struct PreparedGlobal {
     root: PathBuf,
     seed: Vec<crate::search::index::Hit>,
     vector: Option<Vec<f32>>,
+}
+
+/// A panic in the search thread still ends the job, and the rows already
+/// published stay. The panel shows [`GlobalView::panicked`].
+fn note_global_panic(state: &Mutex<GlobalView>) {
+    let mut view = state.lock().unwrap_or_else(|p| p.into_inner());
+    view.finished = true;
+    view.panicked = true;
+    view.current = None;
 }
 
 /// The work the background thread and the engine-limit test both run.
@@ -1322,17 +1328,11 @@ fn global_results(
     i18n: &I18n,
 ) -> Option<ResultAction> {
     let mut action = None;
-    let view = global.cloned().unwrap_or(GlobalView {
-        done: 0,
-        total: 0,
-        current: None,
-        finished: false,
-        cancelled: false,
-        hits: Vec::new(),
-        unknown: 0,
-        missing: 0,
-        opened: 0,
-    });
+    let mut view = global.cloned().unwrap_or_default();
+    // A link can appear after the search. Drop those rows again, including
+    // when the source folder itself is now a link.
+    view.hits
+        .retain(|row| !crate::search::index::global_hit_excluded(&row.source, &row.hit.path));
     let running = !view.finished && !stopping;
     ui.horizontal_wrapped(|ui| {
         ui_kit::hint(
@@ -1364,6 +1364,12 @@ fn global_results(
     }
     if view.unknown > 0 {
         ui_kit::hint(ui, i18n.cs_unknown_indexes(view.unknown));
+    }
+    if view.unread > 0 {
+        ui_kit::hint(ui, i18n.cs_unread_indexes(view.unread));
+    }
+    if view.panicked {
+        ui_kit::toned(ui, i18n.cs_search_panicked(), Tone::Danger);
     }
     if view.hits.is_empty() {
         if running {
@@ -1405,6 +1411,9 @@ fn hit_rows(
         .auto_shrink([false, true])
         .show(ui, |ui| {
             for row in hits {
+                if crate::search::index::global_hit_excluded(&row.source, &row.hit.path) {
+                    continue;
+                }
                 let hit = &row.hit;
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
@@ -2758,5 +2767,36 @@ mod tests {
         let mut expected = roots.clone();
         expected.sort();
         assert_eq!(sources, expected);
+    }
+
+    /// A panic in the search thread marks the job finished instead of leaving
+    /// it running with no result.
+    #[test]
+    fn a_panicking_search_thread_finishes_the_view() {
+        let state = Arc::new(Mutex::new(GlobalView {
+            done: 1,
+            hits: Vec::new(),
+            finished: false,
+            ..GlobalView::default()
+        }));
+        let state2 = Arc::clone(&state);
+        let handle = std::thread::Builder::new()
+            .name("aifm-global-search".into())
+            .spawn(move || {
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    panic!("search");
+                }))
+                .is_err();
+                if panicked {
+                    note_global_panic(&state2);
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
+        let view = state.lock().unwrap();
+        assert!(view.finished);
+        assert!(view.panicked);
+        assert!(view.current.is_none());
+        assert_eq!(view.done, 1, "rows already published were wiped");
     }
 }
