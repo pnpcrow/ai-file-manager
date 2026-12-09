@@ -72,9 +72,12 @@ pub enum Verify {
     NotChecked,
     /// `WinVerifyTrust` returned success. Revocation was not checked.
     Trusted,
-    /// The embedded signature could not be checked in time, or the provider
-    /// could not treat the block as a signature.
+    /// The embedded signature could not be checked: the remaining budget was
+    /// under a second, the file is over the 16 MiB cap, or the provider could
+    /// not treat the block as a signature.
     Unchecked,
+    /// The PE has no embedded signature, so `WinVerifyTrust` was not called.
+    NoEmbedded,
     /// `WinVerifyTrust` rejected the signature.
     Failed(TrustFail),
 }
@@ -275,6 +278,7 @@ impl Verify {
             Self::NotChecked => ExeLabel::VerifySkip,
             Self::Trusted => ExeLabel::VerifyTrusted,
             Self::Unchecked => ExeLabel::VerifyUnchecked,
+            Self::NoEmbedded => ExeLabel::VerifyNoEmbedded,
             Self::Failed(reason) => reason.label(),
         });
         format!("{head}. {}", i18n.exe_label(ExeLabel::RevokeSkip))
@@ -351,8 +355,8 @@ fn read_path(path: &Path, deadline: Instant, follow: bool) -> Result<ExeMeta, Me
 }
 
 /// PE trust uses the handle `read_path` already opened. A missing embedded
-/// signature is not sent to `WinVerifyTrust`. A deadline that has already
-/// passed becomes `Unchecked` so the parsed PE rows stay on screen.
+/// signature is not sent to `WinVerifyTrust`. A short budget or a file over
+/// the parse cap becomes `Unchecked` so the parsed PE rows stay on screen.
 #[cfg(windows)]
 fn apply_windows_trust(reader: &Reader, path: &Path, meta: &mut ExeMeta) {
     if !matches!(meta.format, Format::Pe32 | Format::Pe32Plus) {
@@ -360,7 +364,7 @@ fn apply_windows_trust(reader: &Reader, path: &Path, meta: &mut ExeMeta) {
     }
     meta.verify = match meta.signature {
         Signature::Present | Signature::Unreadable => wintrust::verdict(reader, path),
-        _ => Verify::Unchecked,
+        _ => Verify::NoEmbedded,
     };
 }
 

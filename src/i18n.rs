@@ -74,6 +74,7 @@ pub enum ExeLabel {
     SigBlock,
     VerifyBuild,
     VerifySkip,
+    VerifyNoEmbedded,
     VerifyTrusted,
     VerifyUnchecked,
     VerifyMismatch,
@@ -491,6 +492,14 @@ impl ExeLabel {
                 "未验证",
                 "Sin comprobar",
                 "Nicht geprüft",
+            ],
+            Self::VerifyNoEmbedded => [
+                "검증 안 함(내장 서명 없음)",
+                "Not checked (no embedded signature)",
+                "未検証（埋め込み署名なし）",
+                "未验证（无内置签名）",
+                "Sin comprobar (sin firma incrustada)",
+                "Nicht geprüft (keine eingebettete Signatur)",
             ],
             Self::VerifyTrusted => [
                 "검증됨",

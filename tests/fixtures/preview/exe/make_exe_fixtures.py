@@ -795,6 +795,8 @@ def main() -> None:
     tampered[2] ^= 0xFF
     write("pe-tampered-signed.exe", bytes(tampered))
     write("pe-broken-cert.exe", pe_image(security_addr=0xFFFFFFF0, security_size=64))
+    # A certificate table header with no PKCS#7 bytes.
+    write("pe-empty-cert.exe", pe_image(version=full_version(), security=win_cert(b"")))
     write("pe-deep-der.exe", pe_image(security=win_cert(deep_der())))
     write("pe-bad-lfanew.exe", pe_image(lfanew=0x00FFFFF0))
     write("pe-huge-sections.exe", pe_image(section_count=200))

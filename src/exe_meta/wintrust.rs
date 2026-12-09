@@ -3,7 +3,8 @@
 //! The worker thread is the only caller. `WTD_UI_NONE` suppresses UI.
 //! `WTD_REVOKE_NONE`, `WTD_REVOCATION_CHECK_NONE`, and
 //! `WTD_CACHE_ONLY_URL_RETRIEVAL` keep the call off the network and skip
-//! revocation. `WTD_SAFER_FLAG` is not set. `WTD_UICONTEXT_EXECUTE` is the
+//! revocation. `WTD_DISABLE_MD2_MD4` keeps an MD2 or MD4 signature from
+//! coming back as verified. `WTD_SAFER_FLAG` is not set. `WTD_UICONTEXT_EXECUTE` is the
 //! default policy context and does not run the file. Catalog signatures are
 //! not queried: the union choice is the file itself.
 
@@ -16,12 +17,15 @@ use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Security::WinTrust::{
     WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO,
-    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE,
-    WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UICONTEXT_EXECUTE, WTD_UI_NONE,
+    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_DISABLE_MD2_MD4, WTD_REVOCATION_CHECK_NONE,
+    WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UICONTEXT_EXECUTE,
+    WTD_UI_NONE,
 };
 
 pub(crate) fn verdict(reader: &Reader, path: &Path) -> Verify {
-    if reader.check().is_err() {
+    // The API itself has no deadline and no size cap. Skip it when the worker
+    // has under a second left or the file is over the 16 MiB parse cap.
+    if !reader.allows_trust_call() {
         return Verify::Unchecked;
     }
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -50,7 +54,7 @@ fn verify_handle(handle: std::os::windows::io::RawHandle, wide_path: &[u16]) -> 
         dwStateAction: WTD_STATEACTION_VERIFY,
         hWVTStateData: HANDLE::default(),
         pwszURLReference: PWSTR::null(),
-        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE | WTD_DISABLE_MD2_MD4,
         dwUIContext: WTD_UICONTEXT_EXECUTE,
         pSignatureSettings: std::ptr::null_mut(),
     };

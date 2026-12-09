@@ -45,7 +45,7 @@ fn assert_pe_not_trusted_here(meta: &ExeMeta) {
     #[cfg(not(windows))]
     assert_eq!(meta.verify, Verify::NotThisBuild);
     #[cfg(windows)]
-    assert!(!matches!(meta.verify, Verify::Trusted));
+    assert_eq!(meta.verify, Verify::NoEmbedded);
 }
 
 fn assert_verify_sentence_for_this_build(verify: &str) {
@@ -53,7 +53,7 @@ fn assert_verify_sentence_for_this_build(verify: &str) {
     assert!(verify.contains("검증 안 함(이 빌드에서는 확인 못 함)"));
     #[cfg(windows)]
     {
-        assert!(verify.starts_with("확인 못 함"));
+        assert!(verify.starts_with("검증 안 함(내장 서명 없음)"));
         assert!(!verify.contains("이 빌드에서는 확인 못 함"));
     }
 }
@@ -638,15 +638,113 @@ fn windows_header_codes_match_the_preview_constants() {
     assert_eq!(trust::CERT_E_REVOKED, CERT_E_REVOKED.0);
 }
 
+#[test]
+fn an_empty_certificate_table_parses_and_stays_unreadable() {
+    let meta = inspect_ok("pe-empty-cert.exe");
+    assert_eq!(meta.format, Format::Pe32Plus);
+    assert_eq!(meta.signature, Signature::Unreadable);
+    assert_eq!(
+        must(&meta, ExeLabel::Signature),
+        "서명 블록 있음, 인증서 읽기 실패"
+    );
+    assert_eq!(must(&meta, ExeLabel::SignatureInfo), "읽지 못함");
+    assert_eq!(must(&meta, ExeLabel::Architecture), "x86-64");
+    assert!(value(&meta, ExeLabel::Signer).is_none());
+    let verify = must(&meta, ExeLabel::Verify);
+    assert!(verify.contains("인증서 폐기 여부는 확인 안 함"));
+    #[cfg(not(windows))]
+    {
+        assert_eq!(meta.verify, Verify::NotThisBuild);
+        assert!(verify.contains("검증 안 함(이 빌드에서는 확인 못 함)"));
+    }
+    #[cfg(windows)]
+    {
+        assert!(!matches!(
+            meta.verify,
+            Verify::Trusted | Verify::NoEmbedded | Verify::NotThisBuild
+        ));
+    }
+}
+
+#[test]
+fn a_missing_embedded_signature_is_worded_apart_from_unchecked() {
+    let heads = [
+        (Language::Korean, "검증 안 함(내장 서명 없음)"),
+        (Language::English, "Not checked (no embedded signature)"),
+        (Language::Japanese, "未検証（埋め込み署名なし）"),
+        (Language::ChineseSimplified, "未验证（无内置签名）"),
+        (Language::Spanish, "Sin comprobar (sin firma incrustada)"),
+        (
+            Language::German,
+            "Nicht geprüft (keine eingebettete Signatur)",
+        ),
+    ];
+    for (lang, head) in heads {
+        let i18n = I18n::new(lang);
+        let text = Verify::NoEmbedded.text(&i18n);
+        assert!(text.starts_with(head), "{lang:?}: {text}");
+        assert!(text.contains(i18n.exe_label(ExeLabel::RevokeSkip)));
+        let unchecked = i18n.exe_label(ExeLabel::VerifyUnchecked);
+        assert!(!text.starts_with(unchecked), "{lang:?}: {text}");
+    }
+}
+
+#[test]
+fn every_fixture_these_tests_name_is_on_disk() {
+    for name in [
+        "pe-unsigned.exe",
+        "pe-missing-fields.exe",
+        "pe-no-version.exe",
+        "pe-signed.exe",
+        "pe-tampered-signed.exe",
+        "pe-broken-cert.exe",
+        "pe-deep-der.exe",
+        "pe-bad-lfanew.exe",
+        "pe-huge-sections.exe",
+        "pe-empty-cert.exe",
+        "truncated.exe",
+        "elf64-linux",
+        "elf32",
+        "elf-be",
+        "elf-hostile",
+        "elf-truncated",
+        "java-class.class",
+        "macho64",
+        "macho-adhoc",
+        "macho-fat",
+        "app.desktop",
+        "appimage2-stub.AppImage",
+        "appimage2-gzip.AppImage",
+        "appimage1-stub.AppImage",
+        "appimage-lzma.AppImage",
+        "appimage-hostile.AppImage",
+        "appimage-empty-sig.AppImage",
+        "appimage-zero-sig.AppImage",
+        "Sample.app",
+        "SampleBinaryPlist.app",
+        "HostilePlist.app",
+        "Doctype.app",
+    ] {
+        assert!(fixture(name).exists(), "{name}");
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_unsigned_pe_is_not_trusted_and_keeps_the_revocation_sentence() {
     let unsigned = inspect_ok("pe-unsigned.exe");
     assert_eq!(unsigned.signature, Signature::NoEmbedded);
-    assert!(!matches!(unsigned.verify, Verify::Trusted));
-    assert!(!matches!(unsigned.verify, Verify::NotThisBuild));
-    for name in ["pe-unsigned.exe", "pe-signed.exe", "pe-empty-cert.exe"] {
-        let meta = inspect_ok(name);
+    assert_eq!(unsigned.verify, Verify::NoEmbedded);
+    let signed = inspect_ok("pe-signed.exe");
+    assert_eq!(signed.signature, Signature::Present);
+    assert!(!matches!(signed.verify, Verify::NoEmbedded));
+    let empty = inspect_ok("pe-empty-cert.exe");
+    assert_eq!(empty.signature, Signature::Unreadable);
+    assert!(!matches!(
+        empty.verify,
+        Verify::Trusted | Verify::NoEmbedded
+    ));
+    for meta in [&unsigned, &signed, &empty] {
         for lang in [
             Language::Korean,
             Language::English,
@@ -659,7 +757,7 @@ fn windows_unsigned_pe_is_not_trusted_and_keeps_the_revocation_sentence() {
             let text = meta.verify.text(&i18n);
             assert!(
                 text.contains(i18n.exe_label(ExeLabel::RevokeSkip)),
-                "{name} {lang:?}: {text}"
+                "{lang:?}: {text}"
             );
         }
     }

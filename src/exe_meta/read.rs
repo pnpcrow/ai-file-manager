@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Bytes one preview may copy into memory, across every range it asks for.
 pub const TOTAL_READ: u64 = 16 * 1024 * 1024;
@@ -26,6 +26,17 @@ pub const DESKTOP_CAP: usize = 256 * 1024;
 
 /// How long one parse may run. The UI thread is not the one that waits.
 pub const TIME_LIMIT_SECS: u64 = 3;
+
+/// `WinVerifyTrust` has no timeout of its own. Call it only when at least
+/// this much of the parse budget is still left.
+const TRUST_MIN_LEFT: Duration = Duration::from_secs(1);
+
+/// Skip the trust API when the file is over the parse cap or the remaining
+/// budget is under [`TRUST_MIN_LEFT`].
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn trust_call_allowed(len: u64, deadline: Instant, now: Instant) -> bool {
+    len <= TOTAL_READ && deadline.saturating_duration_since(now) >= TRUST_MIN_LEFT
+}
 
 /// Displayed text is cut here so a hostile string cannot fill the window.
 pub const VALUE_CHARS: usize = 256;
@@ -100,6 +111,11 @@ impl Reader {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn allows_trust_call(&self) -> bool {
+        trust_call_allowed(self.len, self.deadline, Instant::now())
+    }
+
     /// The descriptor `WinVerifyTrust` should use, so the trust call sees the
     /// same follow decision as the parse.
     #[cfg(windows)]
@@ -148,11 +164,11 @@ impl Reader {
 }
 
 fn open_file(path: &Path, follow: bool) -> Result<File, MetaError> {
-    // A FIFO blocks in `open` until another process writes to it. Reject
-    // anything that is not a regular file before opening, then check again
-    // on the descriptor so a swap between stat and open cannot leave the
-    // worker parked.
-    if !is_regular_file(path, follow) {
+    // A FIFO blocks in `open` until another process writes to it. A Windows
+    // named pipe (`\\.\pipe\` or `\\?\pipe\`) can do the same inside
+    // `File::open`. Reject both before opening, then check the descriptor so
+    // a swap between stat and open cannot leave the worker parked.
+    if is_named_pipe_path(path) || !is_regular_file(path, follow) {
         return Err(MetaError::format());
     }
     let file = open_regular(path, follow)?;
@@ -162,6 +178,23 @@ fn open_file(path: &Path, follow: bool) -> Result<File, MetaError> {
     #[cfg(unix)]
     clear_nonblock(&file)?;
     Ok(file)
+}
+
+/// Win32 named-pipe paths. `File::open` on one of these can wait for a peer.
+/// Other spellings, such as `\Device\NamedPipe\`, are not recognized here.
+fn is_named_pipe_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let mut folded = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let ch = if ch == '/' { '\\' } else { ch };
+        folded.push(ch.to_ascii_lowercase());
+    }
+    const HEADS: [&str; 2] = [r"\\.\pipe", r"\\?\pipe"];
+    HEADS.iter().any(|head| {
+        folded
+            .strip_prefix(head)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+    })
 }
 
 fn is_regular_file(path: &Path, follow: bool) -> bool {
@@ -319,6 +352,47 @@ mod tests {
         assert!(Reader::open(&link, false, deadline).is_err());
         let mut reader = Reader::open(&link, true, deadline).unwrap();
         assert_eq!(reader.prefix(2, 2).unwrap(), b"MZ");
+    }
+
+    #[test]
+    fn trust_call_waits_for_a_second_and_stays_within_the_parse_cap() {
+        let now = Instant::now();
+        assert!(trust_call_allowed(
+            TOTAL_READ,
+            now + Duration::from_secs(1),
+            now
+        ));
+        assert!(trust_call_allowed(0, now + Duration::from_secs(3), now));
+        assert!(!trust_call_allowed(
+            TOTAL_READ + 1,
+            now + Duration::from_secs(3),
+            now
+        ));
+        assert!(!trust_call_allowed(
+            1,
+            now + Duration::from_millis(999),
+            now
+        ));
+        assert!(!trust_call_allowed(1, now, now));
+        assert!(!trust_call_allowed(1, now - Duration::from_secs(1), now));
+    }
+
+    #[test]
+    fn a_named_pipe_path_is_rejected_before_open() {
+        let pipe = std::path::Path::new;
+        assert!(super::is_named_pipe_path(pipe(r"\\.\pipe\blocked")));
+        assert!(super::is_named_pipe_path(pipe(r"\\?\PIPE\blocked")));
+        assert!(super::is_named_pipe_path(pipe("//./pipe/blocked")));
+        assert!(super::is_named_pipe_path(pipe(r"\\.\pipe")));
+        assert!(!super::is_named_pipe_path(pipe(r"\\.\piper\no")));
+        assert!(!super::is_named_pipe_path(pipe(r"C:\Windows\notepad.exe")));
+        assert!(!super::is_named_pipe_path(pipe(
+            r"\\?\UNC\server\share.exe"
+        )));
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(3);
+        assert!(Reader::open(pipe(r"\\.\pipe\exe-meta-absent"), true, deadline).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[cfg(unix)]
