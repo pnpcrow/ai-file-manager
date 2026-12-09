@@ -958,6 +958,11 @@ pub fn preview_pane(
             i18n.exe_label(crate::i18n::ExeLabel::Signature),
             &exe.signature,
         );
+        info_line(
+            ui,
+            i18n.exe_label(crate::i18n::ExeLabel::Verify),
+            &exe.verify,
+        );
     }
     action
 }

@@ -270,6 +270,7 @@ impl Walk<'_> {
             .checked_add(inode.start_block)
             .ok_or_else(MetaError::limit)?;
         for raw in inode.blocks.iter().copied().take(full) {
+            self.reader.check()?;
             if out.len() >= file_size {
                 break;
             }
@@ -288,7 +289,12 @@ impl Walk<'_> {
             let plain = if uncompressed {
                 packed
             } else {
-                decompress(&packed, self.superblock.compression, block_size)?
+                decompress(
+                    &packed,
+                    self.superblock.compression,
+                    block_size,
+                    self.reader,
+                )?
             };
             let room = file_size - out.len();
             out.extend(plain.into_iter().take(room));
@@ -318,7 +324,12 @@ impl Walk<'_> {
             .checked_add((block * 8) as u64)
             .ok_or_else(MetaError::limit)?;
         let loc = ru64(&self.reader.read_at(loc_off, 8, 8)?, 0, self.superblock.be)?;
-        let meta = self.meta_block(self.superblock.base + loc)?;
+        let meta_at = self
+            .superblock
+            .base
+            .checked_add(loc)
+            .ok_or_else(MetaError::limit)?;
+        let meta = self.meta_block(meta_at)?;
         if inner + 16 > meta.len() {
             return Err(MetaError::truncated());
         }
@@ -344,6 +355,7 @@ impl Walk<'_> {
                 &packed,
                 self.superblock.compression,
                 self.superblock.block_size as usize,
+                self.reader,
             )?
         };
         let begin = inode.frag_offset as usize;
@@ -412,7 +424,7 @@ impl Walk<'_> {
         if hdr & 0x8000 != 0 {
             return Ok(packed);
         }
-        decompress(&packed, self.superblock.compression, META_SIZE)
+        decompress(&packed, self.superblock.compression, META_SIZE, self.reader)
     }
 }
 
@@ -578,38 +590,43 @@ fn block_count(file_size: u64, fragment: u32, block_size: u32) -> Result<usize, 
     Ok(count as usize)
 }
 
-fn decompress(packed: &[u8], id: u16, cap: usize) -> Result<Vec<u8>, MetaError> {
+fn decompress(packed: &[u8], id: u16, cap: usize, clock: &Reader) -> Result<Vec<u8>, MetaError> {
     match id {
-        GZIP => inflate(packed, cap),
-        ZSTD => zstd(packed, cap),
-        XZ => xz(packed, cap),
+        GZIP => inflate(packed, cap, clock),
+        ZSTD => zstd(packed, cap, clock),
+        XZ => xz(packed, cap, clock),
         _ => Err(MetaError::unsupported()),
     }
 }
 
-fn inflate(packed: &[u8], cap: usize) -> Result<Vec<u8>, MetaError> {
+fn inflate(packed: &[u8], cap: usize, clock: &Reader) -> Result<Vec<u8>, MetaError> {
     let mut decoder = flate2::read::ZlibDecoder::new(packed);
-    read_capped(&mut decoder, cap)
+    read_capped(&mut decoder, cap, clock)
 }
 
-fn zstd(packed: &[u8], cap: usize) -> Result<Vec<u8>, MetaError> {
+fn zstd(packed: &[u8], cap: usize, clock: &Reader) -> Result<Vec<u8>, MetaError> {
     use std::io::Cursor;
     let mut decoder = ruzstd::decoding::StreamingDecoder::new(Cursor::new(packed))
         .map_err(|_| MetaError::format())?;
-    read_capped(&mut decoder, cap)
+    read_capped(&mut decoder, cap, clock)
 }
 
-fn xz(packed: &[u8], cap: usize) -> Result<Vec<u8>, MetaError> {
+fn xz(packed: &[u8], cap: usize, clock: &Reader) -> Result<Vec<u8>, MetaError> {
     use std::io::Cursor;
     let mut decoder = crate::xz_decode::XzDecoder::open(Cursor::new(packed))
         .map_err(|_| MetaError::unsupported())?;
-    read_capped(&mut decoder, cap)
+    read_capped(&mut decoder, cap, clock)
 }
 
-fn read_capped(reader: &mut impl std::io::Read, cap: usize) -> Result<Vec<u8>, MetaError> {
+fn read_capped(
+    reader: &mut impl std::io::Read,
+    cap: usize,
+    clock: &Reader,
+) -> Result<Vec<u8>, MetaError> {
     let mut out = Vec::new();
     let mut buf = [0u8; 1024];
     loop {
+        clock.check()?;
         let n = reader.read(&mut buf).map_err(|_| MetaError::format())?;
         if n == 0 {
             return Ok(out);

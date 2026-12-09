@@ -199,7 +199,10 @@ pub fn clean(input: &str) -> String {
 }
 
 fn is_bidi(ch: char) -> bool {
-    matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 pub fn clean_bytes(bytes: &[u8]) -> String {
@@ -221,11 +224,28 @@ mod tests {
 
     #[test]
     fn clean_drops_controls_and_cuts_length() {
-        let messy = format!("A\u{0001}B\u{202E}C{}", "가".repeat(300));
+        let messy = format!(
+            "A\u{0001}B\u{202E}C\u{200E}\u{200F}\u{061C}{}",
+            "가".repeat(300)
+        );
         let cleaned = clean(&messy);
         assert!(cleaned.starts_with("ABC가"));
         assert_eq!(cleaned.chars().count(), VALUE_CHARS);
-        assert!(!cleaned.chars().any(|ch| ch.is_control()));
+        assert!(!cleaned.chars().any(|ch| ch.is_control() || is_bidi(ch)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nofollow_open_rejects_a_symlink_and_a_follow_open_reads_the_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.bin");
+        std::fs::write(&real, b"MZ").unwrap();
+        let link = tmp.path().join("link.bin");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        assert!(Reader::open(&link, false, deadline).is_err());
+        let mut reader = Reader::open(&link, true, deadline).unwrap();
+        assert_eq!(reader.prefix(2, 2).unwrap(), b"MZ");
     }
 
     #[test]

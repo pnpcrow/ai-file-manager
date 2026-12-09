@@ -314,6 +314,7 @@ def elf_image(
     interp: str = "/lib64/ld-linux-x86-64.so.2",
     note: bytes = bytes([0x11]) * 20,
     needed: bytes = b"libc.so.6",
+    sig_bytes: bytes | None = None,
 ) -> bytes:
     endian = ">" if be else "<"
     ehsize = 64 if class64 else 52
@@ -346,6 +347,13 @@ def elf_image(
         else:
             dyn += struct.pack(endian + "II", tag, val)
     cursor += len(dyn)
+    sig_payload = b""
+    sig_off = 0
+    if signed:
+        sig_payload = b"\x01SIG" if sig_bytes is None else sig_bytes
+        if sig_payload:
+            sig_off = cursor
+            cursor += len(sig_payload)
     shstr = b""
     shoff = 0
     shnum = 0
@@ -430,15 +438,19 @@ def elf_image(
     if shnum:
         if class64:
             zero = bytes(64)
-            sig = struct.pack(endian + "IIQQQQIIQQ", 1, 1, 0, 0, 0, 0, 0, 0, 1, 0)
+            sig = struct.pack(
+                endian + "IIQQQQIIQQ", 1, 1, 0, 0, sig_off, len(sig_payload), 0, 0, 1, 0
+            )
             link = struct.pack(endian + "IIQQQQIIQQ", 12, 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0)
         else:
             zero = bytes(40)
-            sig = struct.pack(endian + "IIIIIIIIII", 1, 1, 0, 0, 0, 0, 0, 0, 1, 0)
+            sig = struct.pack(
+                endian + "IIIIIIIIII", 1, 1, 0, 0, sig_off, len(sig_payload), 0, 0, 1, 0
+            )
             link = struct.pack(endian + "IIIIIIIIII", 12, 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0)
         sections = zero + sig + link
         assert len(sections) == shentsize * shnum
-    body = bytes(ident) + header + phdrs + interp_b + note_b + strtab + dyn
+    body = bytes(ident) + header + phdrs + interp_b + note_b + strtab + dyn + sig_payload
     if shnum:
         body += shstr + sections
     assert len(body) == elf_end
@@ -807,6 +819,11 @@ def main() -> None:
     write("appimage1-stub.AppImage", elf_image(appimage=1))
     write("appimage-lzma.AppImage", elf_image(appimage=2, signed=True, tail=squash_lzma()))
     write("appimage-hostile.AppImage", elf_image(appimage=2, tail=squash_hostile()))
+    write("appimage-empty-sig.AppImage", elf_image(appimage=2, signed=True, sig_bytes=b""))
+    write(
+        "appimage-zero-sig.AppImage",
+        elf_image(appimage=2, signed=True, sig_bytes=b"\x00\x00\x00\x00"),
+    )
     write("Sample.app/Contents/Info.plist", PLIST_XML.encode())
     write("Sample.app/Contents/MacOS/Sample", cert_macho)
     pairs = [

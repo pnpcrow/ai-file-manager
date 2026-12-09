@@ -20,6 +20,7 @@ use crate::fs_engine::{FileCategory, FileEntry};
 use crate::i18n::{ExeLabel, I18n};
 use read::{Reader, DESKTOP_CAP, TEXT_CAP, TIME_LIMIT_SECS};
 use std::collections::{HashMap, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Instant, UNIX_EPOCH};
@@ -52,6 +53,8 @@ pub enum Signature {
     /// A PE image whose security directory is empty.
     NoEmbedded,
     Present,
+    /// A signature block is present, but the certificate bytes could not be read.
+    Unreadable,
     AdHoc,
     Certificate,
     AppImageBlock,
@@ -198,6 +201,7 @@ impl ExeMeta {
             app_name: self.app_name(i18n.lang),
             version: self.version.clone(),
             signature: self.signature.text(i18n),
+            verify: self.verify.text(i18n),
         }
     }
 }
@@ -220,6 +224,7 @@ impl Signature {
             Self::None => ExeLabel::SigNone,
             Self::NoEmbedded => ExeLabel::SigNoEmbedded,
             Self::Present => ExeLabel::SigPresent,
+            Self::Unreadable => ExeLabel::SigUnreadable,
             Self::AdHoc => ExeLabel::SigAdHoc,
             Self::Certificate => ExeLabel::SigCert,
             Self::AppImageBlock => ExeLabel::SigBlock,
@@ -238,12 +243,13 @@ impl Verify {
     }
 }
 
-/// The three facts the docked pane shows.
+/// The facts the docked pane shows. `verify` is the same sentence Quick Look uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExeBrief {
     pub app_name: Option<String>,
     pub version: Option<String>,
     pub signature: String,
+    pub verify: String,
 }
 
 /// A late result belongs to the file that is still selected.
@@ -283,10 +289,19 @@ pub fn inspect(path: &Path) -> Result<ExeMeta, MetaError> {
 }
 
 pub fn inspect_deadline(path: &Path, deadline: Instant) -> Result<ExeMeta, MetaError> {
-    if path.is_dir() {
+    read_path(path, deadline, true)
+}
+
+fn read_path(path: &Path, deadline: Instant, follow: bool) -> Result<ExeMeta, MetaError> {
+    let dir = if follow {
+        path.is_dir()
+    } else {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+    };
+    if dir {
         return parse_bundle(path, deadline);
     }
-    let mut reader = Reader::open(path, true, deadline)?;
+    let mut reader = Reader::open(path, follow, deadline)?;
     let head = reader.prefix(4096, 4096)?;
     let mut meta = dispatch(&mut reader, path, &head)?;
     if meta.hex_prefix.is_empty() {
@@ -361,7 +376,7 @@ fn parse_bundle(path: &Path, deadline: Instant) -> Result<ExeMeta, MetaError> {
         meta.row(ExeLabel::MainExecutable, exe.clone());
         if let Ok(macos) = real_dir(&contents, "MacOS") {
             if let Ok(exe_path) = real_file(&macos, exe) {
-                match inspect_deadline(&exe_path, deadline) {
+                match read_path(&exe_path, deadline, false) {
                     Ok(inner) => {
                         meta.signature = inner.signature;
                         meta.identifier = inner.identifier.clone();
@@ -432,35 +447,69 @@ struct CacheKey {
     extra_modified: u128,
 }
 
-enum Slot {
-    Pending,
-    Ready(Box<ExeMeta>),
+enum State {
+    Pending {
+        id: u64,
+        started: bool,
+    },
+    Ready {
+        meta: Box<ExeMeta>,
+        stamp: Option<CacheKey>,
+    },
     Failed,
 }
 
+struct Job {
+    id: u64,
+    path: PathBuf,
+}
+
 struct Cache {
-    map: HashMap<CacheKey, Slot>,
-    order: VecDeque<CacheKey>,
+    by_path: HashMap<PathBuf, State>,
+    order: VecDeque<PathBuf>,
+    queue: VecDeque<PathBuf>,
+    running: usize,
+    next_id: u64,
 }
 
 const CACHE_MAX: usize = 32;
+const MAX_WORKERS: usize = 4;
 
 fn cache() -> std::sync::MutexGuard<'static, Cache> {
     static CACHE: std::sync::OnceLock<Mutex<Cache>> = std::sync::OnceLock::new();
     CACHE
         .get_or_init(|| {
             Mutex::new(Cache {
-                map: HashMap::new(),
+                by_path: HashMap::new(),
                 order: VecDeque::new(),
+                queue: VecDeque::new(),
+                running: 0,
+                next_id: 1,
             })
         })
         .lock()
         .unwrap_or_else(|err| err.into_inner())
 }
 
+fn poll_of(state: &State) -> Poll {
+    match state {
+        State::Pending { .. } => Poll::Pending,
+        State::Ready { .. } => Poll::Ready,
+        State::Failed => Poll::Failed,
+    }
+}
+
+fn remembered(path: &Path) -> Option<Poll> {
+    cache().by_path.get(path).map(poll_of)
+}
+
 /// Start a read when `entry` can carry executable metadata, and report whether
-/// it is finished. The docked pane and Quick Look share this cache.
+/// it is finished. The docked pane and Quick Look share this cache. A hit is a
+/// path comparison in memory. The worker records the size and mtime.
 pub fn poll_entry(entry: &FileEntry) -> Poll {
+    if let Some(poll) = remembered(&entry.path) {
+        return poll;
+    }
     if !is_candidate(entry) {
         return Poll::Skip;
     }
@@ -468,70 +517,164 @@ pub fn poll_entry(entry: &FileEntry) -> Poll {
 }
 
 pub fn poll_path(path: &Path) -> Poll {
-    let Some(key) = cache_key(path) else {
-        return Poll::Failed;
-    };
     let mut guard = cache();
-    match guard.map.get(&key) {
-        Some(Slot::Pending) => Poll::Pending,
-        Some(Slot::Ready(_)) => Poll::Ready,
-        Some(Slot::Failed) => Poll::Failed,
-        None => {
-            guard.map.insert(key.clone(), Slot::Pending);
-            guard.order.push_back(key.clone());
-            drop(guard);
-            spawn(path.to_path_buf(), key);
-            Poll::Pending
-        }
+    if let Some(state) = guard.by_path.get(path) {
+        return poll_of(state);
     }
+    drop_unstarted(&mut guard);
+    let id = guard.next_id;
+    guard.next_id = guard.next_id.wrapping_add(1);
+    let owned = path.to_path_buf();
+    guard
+        .by_path
+        .insert(owned.clone(), State::Pending { id, started: false });
+    guard.order.push_back(owned.clone());
+    guard.queue.push_back(owned);
+    let jobs = take_jobs(&mut guard);
+    evict(&mut guard);
+    drop(guard);
+    for job in jobs {
+        spawn_job(job);
+    }
+    Poll::Pending
 }
 
 pub fn cached(path: &Path) -> Option<ExeMeta> {
-    let key = cache_key(path)?;
-    match cache().map.get(&key) {
-        Some(Slot::Ready(meta)) => Some(meta.as_ref().clone()),
+    match cache().by_path.get(path) {
+        Some(State::Ready { meta, stamp }) => {
+            if stamp.as_ref().is_some_and(|key| key.path != path) {
+                return None;
+            }
+            Some(meta.as_ref().clone())
+        }
         _ => None,
     }
 }
 
 pub fn pending(path: &Path) -> bool {
-    let Some(key) = cache_key(path) else {
-        return false;
-    };
-    matches!(cache().map.get(&key), Some(Slot::Pending))
+    matches!(cache().by_path.get(path), Some(State::Pending { .. }))
 }
 
-fn spawn(path: PathBuf, key: CacheKey) {
-    let failed = key.clone();
+#[cfg(test)]
+pub(crate) fn running_workers() -> usize {
+    cache().running
+}
+
+#[cfg(test)]
+pub(crate) fn cached_len(path: &Path) -> Option<u64> {
+    match cache().by_path.get(path) {
+        Some(State::Ready {
+            stamp: Some(key), ..
+        }) => Some(key.len),
+        _ => None,
+    }
+}
+
+fn drop_unstarted(guard: &mut Cache) {
+    let stale: Vec<PathBuf> = guard.queue.drain(..).collect();
+    for path in stale {
+        let unstarted = matches!(
+            guard.by_path.get(&path),
+            Some(State::Pending { started: false, .. })
+        );
+        if unstarted {
+            guard.by_path.remove(&path);
+            guard.order.retain(|item| item != &path);
+        }
+    }
+}
+
+fn take_jobs(guard: &mut Cache) -> Vec<Job> {
+    let mut jobs = Vec::new();
+    while guard.running < MAX_WORKERS {
+        let Some(path) = guard.queue.pop_front() else {
+            break;
+        };
+        let id = match guard.by_path.get(&path) {
+            Some(State::Pending { id, started: false }) => *id,
+            _ => continue,
+        };
+        if let Some(State::Pending { started, .. }) = guard.by_path.get_mut(&path) {
+            *started = true;
+        }
+        guard.running += 1;
+        jobs.push(Job { id, path });
+    }
+    jobs
+}
+
+fn spawn_job(job: Job) {
+    let path = job.path.clone();
+    let id = job.id;
     let built = std::thread::Builder::new()
         .name("exe-meta".into())
         .spawn(move || {
-            let outcome = inspect(&path);
-            let mut guard = cache();
-            guard.map.insert(
-                key,
-                match outcome {
-                    Ok(meta) => Slot::Ready(Box::new(meta)),
-                    Err(_) => Slot::Failed,
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                let stamp = cache_key(&job.path);
+                inspect(&job.path).map(|meta| (meta, stamp))
+            }));
+            let stored = match outcome {
+                Ok(Ok((meta, stamp))) => State::Ready {
+                    meta: Box::new(meta),
+                    stamp,
                 },
-            );
-            evict(&mut guard);
+                _ => State::Failed,
+            };
+            finish(job, stored);
         });
     if built.is_err() {
-        cache().map.insert(failed, Slot::Failed);
+        let mut guard = cache();
+        guard.running = guard.running.saturating_sub(1);
+        let still = matches!(
+            guard.by_path.get(&path),
+            Some(State::Pending { id: slot, .. }) if *slot == id
+        );
+        if still {
+            guard.by_path.insert(path, State::Failed);
+        }
+        let jobs = take_jobs(&mut guard);
+        drop(guard);
+        for job in jobs {
+            spawn_job(job);
+        }
+    }
+}
+
+fn finish(job: Job, stored: State) {
+    let mut guard = cache();
+    guard.running = guard.running.saturating_sub(1);
+    let still = matches!(
+        guard.by_path.get(&job.path),
+        Some(State::Pending { id, .. }) if *id == job.id
+    );
+    if still {
+        guard.by_path.insert(job.path, stored);
+    }
+    evict(&mut guard);
+    let jobs = take_jobs(&mut guard);
+    drop(guard);
+    for job in jobs {
+        spawn_job(job);
     }
 }
 
 fn evict(guard: &mut Cache) {
-    while guard.order.len() > CACHE_MAX {
+    let mut skipped = 0usize;
+    while guard.order.len() > CACHE_MAX && skipped < guard.order.len() {
         let Some(old) = guard.order.pop_front() else {
             break;
         };
-        if matches!(guard.map.get(&old), Some(Slot::Pending)) {
+        if matches!(
+            guard.by_path.get(&old),
+            Some(State::Pending { started: true, .. })
+        ) {
             guard.order.push_back(old);
-            break;
+            skipped += 1;
+            continue;
         }
-        guard.map.remove(&old);
+        guard.by_path.remove(&old);
+        guard.queue.retain(|item| item != &old);
+        skipped = 0;
     }
 }
 
@@ -540,9 +683,9 @@ fn cache_key(path: &Path) -> Option<CacheKey> {
     let modified = stamp(&meta)?;
     let (extra_len, extra_modified) = if meta.is_dir() {
         let plist = path.join("Contents").join("Info.plist");
-        match std::fs::metadata(&plist) {
-            Ok(plist) => (plist.len(), stamp(&plist).unwrap_or(0)),
-            Err(_) => (0, 0),
+        match std::fs::symlink_metadata(&plist) {
+            Ok(plist) if plist.file_type().is_file() => (plist.len(), stamp(&plist).unwrap_or(0)),
+            _ => (0, 0),
         }
     } else {
         (0, 0)

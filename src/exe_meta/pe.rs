@@ -79,9 +79,11 @@ pub fn parse(reader: &mut Reader, head: &[u8]) -> Result<ExeMeta, MetaError> {
     }
     if let Some(dir) = data_dir(&opt, dd_at, dd_count, DIR_SECURITY) {
         if dir.size > 0 {
-            meta.signature = Signature::Present;
-            if let Err(_err) = read_certificate(reader, dir, &mut meta) {
+            if read_certificate(reader, dir, &mut meta).is_err() {
+                meta.signature = Signature::Unreadable;
                 meta.unread(Row::SignatureInfo);
+            } else {
+                meta.signature = Signature::Present;
             }
         }
     }

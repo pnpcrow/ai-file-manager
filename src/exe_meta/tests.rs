@@ -51,6 +51,14 @@ fn inspect_err(name: &str) -> Fail {
 
 #[test]
 fn the_fixture_hashes_match() {
+    assert_eq!(
+        sha256(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
     let sums = std::fs::read_to_string(root().join("SHA256SUMS")).unwrap();
     let mut seen = 0usize;
     for line in sums.lines() {
@@ -128,7 +136,7 @@ fn a_pe_without_resources_still_names_the_machine() {
 fn a_hand_built_certificate_is_named_without_being_verified() {
     let meta = inspect_ok("pe-signed.exe");
     assert_eq!(meta.signature, Signature::Present);
-    assert_eq!(must(&meta, ExeLabel::Signature), "서명 있음");
+    assert_eq!(must(&meta, ExeLabel::Signature), "서명 있음(검증 아님)");
     assert_eq!(must(&meta, ExeLabel::Signer), "CN=Example, O=Test Org");
     assert_eq!(must(&meta, ExeLabel::Issuer), "CN=Example CA, O=Test CA");
     assert_eq!(must(&meta, ExeLabel::Validity), "2020-01-01 ~ 2030-01-01");
@@ -141,11 +149,15 @@ fn a_hand_built_certificate_is_named_without_being_verified() {
 #[test]
 fn a_broken_or_deep_certificate_keeps_the_pe_rows() {
     let broken = inspect_ok("pe-broken-cert.exe");
-    assert_eq!(broken.signature, Signature::Present);
+    assert_eq!(broken.signature, Signature::Unreadable);
+    assert_eq!(
+        must(&broken, ExeLabel::Signature),
+        "서명 블록 있음, 인증서 읽기 실패"
+    );
     assert_eq!(must(&broken, ExeLabel::SignatureInfo), "읽지 못함");
     assert!(value(&broken, ExeLabel::Signer).is_none());
     let deep = inspect_ok("pe-deep-der.exe");
-    assert_eq!(deep.signature, Signature::Present);
+    assert_eq!(deep.signature, Signature::Unreadable);
     assert_eq!(must(&deep, ExeLabel::SignatureInfo), "읽지 못함");
 }
 
@@ -484,9 +496,255 @@ fn the_same_cache_serves_the_docked_brief() {
     let brief = cached(&path).unwrap().brief(&ko());
     assert_eq!(brief.app_name.as_deref(), Some("한글 제품"));
     assert_eq!(brief.version.as_deref(), Some("1.2.3"));
-    assert_eq!(brief.signature, "서명 있음");
+    assert_eq!(brief.signature, "서명 있음(검증 아님)");
+    assert!(brief.verify.contains("인증서 폐기 여부는 확인 안 함"));
+    assert!(brief
+        .verify
+        .contains("검증 안 함(이 빌드에서는 확인 못 함)"));
     let again = cached(&path).unwrap();
     assert_eq!(again.signature, Signature::Present);
+}
+
+#[test]
+fn present_is_worded_as_unverified_in_every_language() {
+    let meta = inspect_ok("pe-signed.exe");
+    let english = I18n::new(Language::English);
+    let german = I18n::new(Language::German);
+    assert_eq!(meta.signature.text(&english), "Signature present");
+    assert_eq!(meta.signature.text(&german), "Signatur vorhanden");
+    for lang in [
+        Language::Korean,
+        Language::English,
+        Language::Japanese,
+        Language::ChineseSimplified,
+        Language::Spanish,
+        Language::German,
+    ] {
+        let i18n = I18n::new(lang);
+        let verify = meta.verify.text(&i18n);
+        assert!(verify.contains(i18n.exe_label(ExeLabel::RevokeSkip)));
+        let brief = meta.brief(&i18n);
+        assert_eq!(brief.verify, verify);
+        assert_eq!(brief.signature, meta.signature.text(&i18n));
+    }
+}
+
+#[test]
+fn an_empty_or_zero_appimage_signature_section_is_not_a_block() {
+    for name in ["appimage-empty-sig.AppImage", "appimage-zero-sig.AppImage"] {
+        let meta = inspect_ok(name);
+        assert_eq!(meta.format, Format::AppImage, "{name}");
+        assert_eq!(meta.signature, Signature::None, "{name}");
+        assert_eq!(must(&meta, ExeLabel::Signature), "서명 없음");
+    }
+}
+
+#[test]
+fn a_wrapping_load_offset_does_not_panic_or_stick_pending() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("overflow.elf");
+    let mut bytes = std::fs::read(fixture("elf64-linux")).unwrap();
+    let phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let at = phoff + 8;
+    bytes[at..at + 8].copy_from_slice(&(u64::MAX - 10).to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    let meta = inspect(&path).expect("a wrapping load offset must not panic");
+    assert_eq!(must(&meta, ExeLabel::Machine), "x86-64");
+    assert!(value(&meta, ExeLabel::Needed).is_none());
+    let entry = FileEntry::from_path(path).unwrap();
+    let mut poll = poll_entry(&entry);
+    for _ in 0..300 {
+        if poll != Poll::Pending {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        poll = poll_entry(&entry);
+    }
+    assert_eq!(poll, Poll::Ready);
+}
+
+#[test]
+fn a_max_fragment_location_is_a_limit_not_a_panic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("frag.AppImage");
+    let bytes = std::fs::read(fixture("appimage2-gzip.AppImage")).unwrap();
+    let squash = bytes
+        .windows(4)
+        .position(|window| window == b"hsqs")
+        .expect("squash");
+    let rel = u64::from_le_bytes(bytes[squash + 80..squash + 88].try_into().unwrap());
+    assert!(rel < u64::MAX - 8);
+    let loc_at = squash + rel as usize;
+    let mut patched = bytes;
+    patched[loc_at..loc_at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    std::fs::write(&path, &patched).unwrap();
+    let meta = inspect(&path).expect("a max fragment location must not panic");
+    assert_eq!(must(&meta, ExeLabel::Machine), "x86-64");
+    assert_eq!(must(&meta, ExeLabel::ArchiveInfo), "읽지 못함");
+    assert_eq!(meta.format, Format::AppImage);
+}
+
+#[test]
+fn an_empty_cms_is_not_ad_hoc_and_a_broken_blob_keeps_the_architecture() {
+    let tmp = tempfile::tempdir().unwrap();
+    let empty = tmp.path().join("empty-cms");
+    std::fs::write(&empty, macho_cms(0, 8)).unwrap();
+    let meta = inspect(&empty).unwrap();
+    assert_eq!(meta.signature, Signature::None);
+    assert_eq!(must(&meta, ExeLabel::Signature), "서명 없음");
+    assert_eq!(must(&meta, ExeLabel::SignatureInfo), "읽지 못함");
+    assert_eq!(must(&meta, ExeLabel::Architecture), "x86-64");
+
+    let broken = tmp.path().join("broken-blob");
+    std::fs::write(&broken, macho_broken_blob()).unwrap();
+    let meta = inspect(&broken).unwrap();
+    assert_eq!(meta.format, Format::MachO);
+    assert_eq!(must(&meta, ExeLabel::Architecture), "x86-64");
+    assert_eq!(must(&meta, ExeLabel::Class), "64-bit");
+    assert_eq!(meta.signature, Signature::None);
+    assert_eq!(must(&meta, ExeLabel::SignatureInfo), "읽지 못함");
+}
+
+#[test]
+fn a_wrapping_macho_command_size_is_truncated() {
+    let err = macho::command_end(usize::MAX - 4, 16).unwrap_err();
+    assert_eq!(err.fail, Fail::Truncated);
+    let err = macho::command_end(usize::MAX - 20, 32).unwrap_err();
+    assert_eq!(err.fail, Fail::Truncated);
+    assert_eq!(macho::command_end(0, 16).unwrap(), 16);
+}
+
+#[test]
+fn a_desktop_name_drops_bidi_isolates_and_marks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("marks.desktop");
+    let name = "A\u{200E}B\u{200F}C\u{061C}D";
+    let body = format!("[Desktop Entry]\nType=Application\nName={name}\nExec=sample\n");
+    std::fs::write(&path, body).unwrap();
+    let meta = inspect(&path).unwrap();
+    assert_eq!(must(&meta, ExeLabel::DesktopName), "ABCD");
+}
+
+#[test]
+fn the_ui_keeps_a_ready_result_after_the_file_is_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("gone.exe");
+    std::fs::copy(fixture("pe-no-version.exe"), &path).unwrap();
+    let entry = FileEntry::from_path(path.clone()).unwrap();
+    let mut poll = poll_entry(&entry);
+    for _ in 0..300 {
+        if poll != Poll::Pending {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        poll = poll_entry(&entry);
+    }
+    assert_eq!(poll, Poll::Ready);
+    let stamped = cached_len(&path).expect("worker stored the length");
+    assert!(stamped > 0);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(poll_path(&path), Poll::Ready);
+    assert!(cached(&path).is_some());
+    assert_eq!(cached_len(&path), Some(stamped));
+}
+
+#[test]
+fn exe_meta_workers_stay_within_the_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for index in 0..8 {
+        let path = tmp.path().join(format!("worker-{index}.exe"));
+        std::fs::copy(fixture("pe-no-version.exe"), &path).unwrap();
+        paths.push(path);
+    }
+    for path in &paths {
+        let _ = poll_path(path);
+        assert!(running_workers() <= 4);
+    }
+    for path in &paths {
+        for _ in 0..400 {
+            if poll_path(path) != Poll::Pending {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let poll = poll_path(path);
+        assert!(
+            matches!(poll, Poll::Ready | Poll::Failed),
+            "{} stayed pending",
+            path.display()
+        );
+    }
+    assert!(running_workers() <= 4);
+}
+
+fn macho_cms(flags: u32, cms_len: usize) -> Vec<u8> {
+    let ident = b"com.example.empty\0";
+    let ident_off = 52usize;
+    let cd_len = ident_off + ident.len();
+    let mut cd = Vec::new();
+    cd.extend_from_slice(&0xfade_0c02u32.to_be_bytes());
+    cd.extend_from_slice(&(cd_len as u32).to_be_bytes());
+    cd.extend_from_slice(&0x2_0400u32.to_be_bytes());
+    cd.extend_from_slice(&flags.to_be_bytes());
+    cd.extend_from_slice(&(cd_len as u32).to_be_bytes());
+    cd.extend_from_slice(&(ident_off as u32).to_be_bytes());
+    cd.extend_from_slice(&0u32.to_be_bytes());
+    cd.extend_from_slice(&0u32.to_be_bytes());
+    cd.extend_from_slice(&0u32.to_be_bytes());
+    cd.extend_from_slice(&[32, 2, 0, 12]);
+    cd.extend_from_slice(&0u32.to_be_bytes());
+    cd.extend_from_slice(&0u32.to_be_bytes());
+    cd.extend_from_slice(&(cd_len as u32).to_be_bytes());
+    cd.extend_from_slice(ident);
+    assert_eq!(cd.len(), cd_len);
+    let mut cms = Vec::new();
+    cms.extend_from_slice(&0xfade_0b01u32.to_be_bytes());
+    cms.extend_from_slice(&(cms_len as u32).to_be_bytes());
+    cms.resize(cms_len, 0);
+    let cd_at = 12 + 16;
+    let cms_at = cd_at + cd.len();
+    let mut index = Vec::new();
+    index.extend_from_slice(&0u32.to_be_bytes());
+    index.extend_from_slice(&(cd_at as u32).to_be_bytes());
+    index.extend_from_slice(&0x1_0000u32.to_be_bytes());
+    index.extend_from_slice(&(cms_at as u32).to_be_bytes());
+    let super_len = cms_at + cms.len();
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&0xfade_0cc0u32.to_be_bytes());
+    blob.extend_from_slice(&(super_len as u32).to_be_bytes());
+    blob.extend_from_slice(&2u32.to_be_bytes());
+    blob.extend_from_slice(&index);
+    blob.extend_from_slice(&cd);
+    blob.extend_from_slice(&cms);
+    let dataoff = 32 + 16;
+    let mut cmd = Vec::new();
+    for value in [0x1du32, 16, dataoff as u32, blob.len() as u32] {
+        cmd.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut header = Vec::new();
+    for value in [0xFEED_FACFu32, 0x0100_0007, 0, 2, 1, 16, 0, 0] {
+        header.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut out = header;
+    out.extend_from_slice(&cmd);
+    out.extend_from_slice(&blob);
+    out
+}
+
+fn macho_broken_blob() -> Vec<u8> {
+    let mut header = Vec::new();
+    for value in [0xFEED_FACFu32, 0x0100_0007, 0, 2, 1, 16, 0, 0] {
+        header.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut cmd = Vec::new();
+    for value in [0x1du32, 16, 48, 16] {
+        cmd.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut out = header;
+    out.extend_from_slice(&cmd);
+    out.extend_from_slice(&[0u8; 16]);
+    out
 }
 
 #[test]
@@ -501,17 +759,94 @@ fn caps_match_the_plan() {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), bytes).unwrap();
-    let output = std::process::Command::new("sha256sum")
-        .arg(tmp.path())
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_string()
+    sha256_bytes(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn sha256_bytes(message: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (message.len() as u64).wrapping_mul(8);
+    let mut data = message.to_vec();
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in data.chunks_exact(64) {
+        let mut words = [0u32; 64];
+        for (index, lane) in words.iter_mut().take(16).enumerate() {
+            let start = index * 4;
+            *lane = u32::from_be_bytes(chunk[start..start + 4].try_into().unwrap());
+        }
+        for index in 16..64 {
+            let s0 = words[index - 15].rotate_right(7)
+                ^ words[index - 15].rotate_right(18)
+                ^ (words[index - 15] >> 3);
+            let s1 = words[index - 2].rotate_right(17)
+                ^ words[index - 2].rotate_right(19)
+                ^ (words[index - 2] >> 10);
+            words[index] = words[index - 16]
+                .wrapping_add(s0)
+                .wrapping_add(words[index - 7])
+                .wrapping_add(s1);
+        }
+        let mut a = state[0];
+        let mut b = state[1];
+        let mut c = state[2];
+        let mut d = state[3];
+        let mut e = state[4];
+        let mut f = state[5];
+        let mut g = state[6];
+        let mut h = state[7];
+        for index in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choose = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(choose)
+                .wrapping_add(K[index])
+                .wrapping_add(words[index]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(majority);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+    let mut out = [0u8; 32];
+    for (index, word) in state.iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }

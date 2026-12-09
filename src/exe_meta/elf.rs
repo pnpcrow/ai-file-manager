@@ -284,8 +284,8 @@ fn needed_names(reader: &mut Reader, header: &Header, phdrs: &[Phdr]) -> Option<
     let load = phdrs.iter().find(|phdr| {
         phdr.kind == 1 && vaddr >= phdr.vaddr && vaddr.saturating_sub(phdr.vaddr) < phdr.filesz
     })?;
-    let delta = vaddr - load.vaddr;
-    let off = load.offset + delta;
+    let delta = vaddr.checked_sub(load.vaddr)?;
+    let off = load.offset.checked_add(delta)?;
     let bytes = reader.read_at(off, size as usize, 256 * 1024).ok()?;
     let mut names = Vec::new();
     for need in needs.into_iter().take(MAX_NEEDED) {
@@ -406,12 +406,34 @@ fn signature_sections(
     for index in 0..count {
         let name_off = ru32(&table, index * entsize, header.be)? as usize;
         let name = read::c_string(strings.get(name_off..).unwrap_or(&[]));
-        if appimage && (name == ".sha256_sig" || name == ".sig_key") {
+        let named = name == ".sha256_sig" || name == ".sig_key";
+        if appimage && named && section_has_bytes(reader, &table, index, entsize, header) {
             signed = true;
         }
         let _ = meta;
     }
     Ok(signed)
+}
+
+/// A named signature section counts only when it holds a non-zero byte.
+/// An empty section, or one filled with zeros, is not a signature block.
+fn section_has_bytes(
+    reader: &mut Reader,
+    table: &[u8],
+    index: usize,
+    entsize: usize,
+    header: &Header,
+) -> bool {
+    let Ok((off, size)) = section_loc(table, index, entsize, header) else {
+        return false;
+    };
+    if size == 0 || size > 64 * 1024 {
+        return false;
+    }
+    let Ok(body) = reader.read_at(off, size as usize, 64 * 1024) else {
+        return false;
+    };
+    body.iter().any(|byte| *byte != 0)
 }
 
 fn section_loc(

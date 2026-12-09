@@ -125,6 +125,16 @@ fn mach_at(reader: &mut Reader, base: u64) -> Result<Mach, MetaError> {
     })
 }
 
+/// The next command offset. A wrapping `at + cmdsize` on 32-bit is truncated.
+pub(crate) fn command_end(at: usize, cmdsize: usize) -> Result<usize, MetaError> {
+    at.checked_add(8).ok_or_else(MetaError::truncated)?;
+    let next = at.checked_add(cmdsize).ok_or_else(MetaError::truncated)?;
+    if cmdsize < 8 {
+        return Err(MetaError::truncated());
+    }
+    Ok(next)
+}
+
 fn apply_signature(
     reader: &mut Reader,
     base: u64,
@@ -135,23 +145,39 @@ fn apply_signature(
     if bytes == 0 {
         return Ok(());
     }
-    let cmds = reader.read_at(base + mach.header as u64, bytes, TABLE_CAP)?;
+    let cmds_at = base
+        .checked_add(mach.header as u64)
+        .ok_or_else(MetaError::limit)?;
+    let cmds = reader.read_at(cmds_at, bytes, TABLE_CAP)?;
     let mut at = 0usize;
     let mut seen = 0usize;
-    while at + 8 <= cmds.len() && seen < mach.ncmds as usize {
+    while seen < mach.ncmds as usize {
+        let header_end = at.checked_add(8).ok_or_else(MetaError::truncated)?;
+        if header_end > cmds.len() {
+            return Err(MetaError::truncated());
+        }
         seen += 1;
         let cmd = ru32(&cmds, at, mach.be)?;
         let cmdsize = ru32(&cmds, at + 4, mach.be)? as usize;
-        if cmdsize < 8 || at + cmdsize > cmds.len() {
+        let next = command_end(at, cmdsize)?;
+        if next > cmds.len() {
             return Err(MetaError::truncated());
         }
         if cmd == LC_CODE_SIGNATURE && cmdsize >= 16 {
             let dataoff = ru32(&cmds, at + 8, mach.be)? as u64;
             let datasize = ru32(&cmds, at + 12, mach.be)? as usize;
-            read_superblob(reader, base + dataoff, datasize, meta)?;
+            // A broken blob keeps the header rows. Only the signature line fails.
+            match base.checked_add(dataoff) {
+                Some(at_blob) => {
+                    if read_superblob(reader, at_blob, datasize, meta).is_err() {
+                        meta.unread(Row::SignatureInfo);
+                    }
+                }
+                None => meta.unread(Row::SignatureInfo),
+            }
             return Ok(());
         }
-        at += cmdsize;
+        at = next;
     }
     Ok(())
 }
@@ -194,7 +220,7 @@ fn read_superblob(
             cms_len = slot_len;
         }
     }
-    let mut ad_hoc = cms_len <= 8;
+    let mut ad_hoc = false;
     if let Some((offset, len)) = code_dir {
         let dir = read::slice_at(&blob, offset, len.min(blob.len() - offset))?;
         if ru32(dir, 0, true)? != CSMAGIC_CODEDIRECTORY {
@@ -221,11 +247,15 @@ fn read_superblob(
             }
         }
     }
-    meta.signature = if ad_hoc {
-        Signature::AdHoc
+    if ad_hoc {
+        meta.signature = Signature::AdHoc;
+    } else if cms_len > 8 {
+        meta.signature = Signature::Certificate;
     } else {
-        Signature::Certificate
-    };
+        // An empty CMS slot is not an ad-hoc signature.
+        meta.signature = Signature::None;
+        meta.unread(Row::SignatureInfo);
+    }
     Ok(())
 }
 
