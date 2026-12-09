@@ -31,6 +31,15 @@ pub struct Palette {
     pub warning_soft: Color32,
     pub danger: Color32,
     pub danger_soft: Color32,
+    /// Filled accent button. Dark uses a different blue from `accent`.
+    pub accent_fill: Color32,
+    pub on_accent: Color32,
+    pub success_text: Color32,
+    pub warning_text: Color32,
+    pub danger_fill: Color32,
+    pub danger_text: Color32,
+    pub highlight: Color32,
+    pub caption: Color32,
     /// The dimmed backdrop behind a modal.
     pub backdrop: Color32,
 }
@@ -51,7 +60,7 @@ pub const LIGHT: Palette = Palette {
     border_strong: rgb(0xD2D4DA),
     text: rgb(0x1B1C1F),
     text_2: rgb(0x5D616A),
-    text_3: rgb(0x8B9099),
+    text_3: rgb(0x666B74),
     accent: rgb(0x5E6AD2),
     accent_soft: rgb(0xECEEFC),
     accent_text: rgb(0x4450B8),
@@ -61,6 +70,14 @@ pub const LIGHT: Palette = Palette {
     warning_soft: rgb(0xFBF1DF),
     danger: rgb(0xCD3B3F),
     danger_soft: rgb(0xFBE9E9),
+    accent_fill: rgb(0x5E6AD2),
+    on_accent: rgb(0xFFFFFF),
+    success_text: rgb(0x227A4D),
+    warning_text: rgb(0x8A5A12),
+    danger_fill: rgb(0xC0292E),
+    danger_text: rgb(0xB42F33),
+    highlight: rgb(0xFFF1B8),
+    caption: rgb(0x1B1C1F),
     // Black at 32 %.
     backdrop: Color32::from_rgba_premultiplied(0, 0, 0, 82),
 };
@@ -69,16 +86,15 @@ pub const DARK: Palette = Palette {
     bg_app: rgb(0x0F1011),
     bg_sidebar: rgb(0x131416),
     bg_surface: rgb(0x17181A),
-    bg_elevated: rgb(0x1D1E21),
+    bg_elevated: rgb(0x1F2023),
     bg_subtle: rgb(0x1B1C1F),
     bg_hover: rgb(0x222327),
-    bg_selected: rgb(0x262A45),
-    border: rgb(0x25272B),
+    bg_selected: rgb(0x2D3254),
+    border: rgb(0x26282C),
     border_strong: rgb(0x34363C),
     text: rgb(0xE6E7E9),
     text_2: rgb(0xA0A4AC),
-    // The notes suggest #767B84 when #6D727B reads too faint in egui.
-    text_3: rgb(0x767B84),
+    text_3: rgb(0x878C95),
     accent: rgb(0x6C76E0),
     accent_soft: rgb(0x23264A),
     accent_text: rgb(0xA7AEF5),
@@ -88,6 +104,14 @@ pub const DARK: Palette = Palette {
     warning_soft: rgb(0x2C2314),
     danger: rgb(0xE5484D),
     danger_soft: rgb(0x2D1718),
+    accent_fill: rgb(0x5A64D8),
+    on_accent: rgb(0xFFFFFF),
+    success_text: rgb(0x6FCB9C),
+    warning_text: rgb(0xE9B35A),
+    danger_fill: rgb(0xC73A3F),
+    danger_text: rgb(0xFF8A8D),
+    highlight: rgb(0x4A3D12),
+    caption: rgb(0xE6E7E9),
     // Black at 55 %.
     backdrop: Color32::from_rgba_premultiplied(0, 0, 0, 140),
 };
@@ -164,6 +188,14 @@ impl Palette {
             warning_soft: soft(warning, t.warning_soft),
             danger,
             danger_soft: soft(danger, t.danger_soft),
+            accent_fill: t.accent_fill.map(rgb3).unwrap_or(accent),
+            on_accent: t.on_accent.map(rgb3).unwrap_or(Color32::WHITE),
+            success_text: t.success_text.map(rgb3).unwrap_or(success),
+            warning_text: t.warning_text.map(rgb3).unwrap_or(warning),
+            danger_fill: t.danger_fill.map(rgb3).unwrap_or(danger),
+            danger_text: t.danger_text.map(rgb3).unwrap_or(danger),
+            highlight: t.highlight.map(rgb3).unwrap_or(mix(warning, surface, 0.82)),
+            caption: t.caption.map(rgb3).unwrap_or(rgb3(theme.text_primary)),
             backdrop: Self::for_theme(theme.is_dark).backdrop,
         }
     }
@@ -191,12 +223,12 @@ impl Palette {
         let (light, dark_c) = match kind {
             FileKind::Folder => (0x6E78D9, 0x8F97F2),
             FileKind::Pdf => (0xD0494D, 0xEC6A6E),
-            FileKind::Image => (0x2B9A8C, 0x4CC0B0),
+            FileKind::Image => (0x24887B, 0x4CC0B0),
             FileKind::Archive => (0xB7791F, 0xE2A33B),
             FileKind::Code => (0x3B8F4F, 0x5FC277),
             FileKind::Document => (0x3B74D1, 0x6C9CF0),
             FileKind::Sheet => (0x2E8F5E, 0x4CB782),
-            FileKind::Other => (0x8B9099, 0x8A8F98),
+            FileKind::Other => (0x7C818A, 0x8A8F98),
         };
         rgb(if dark { dark_c } else { light })
     }
@@ -322,15 +354,19 @@ pub fn toned(ui: &mut egui::Ui, text: impl Into<String>, tone: Tone) -> egui::Re
     ui.label(RichText::new(text.into()).small().color(fg))
 }
 
+/// Smallest height of a dialog button. Delete, restore, and the primary
+/// action share this one click target.
+pub const CLICK_MIN_HEIGHT: f32 = 28.0;
+
 /// The filled accent button (the main action of a screen).
 pub fn primary_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
     let p = Palette::of(ui);
     ui.add_enabled(
         enabled,
-        egui::Button::new(RichText::new(text).color(Color32::WHITE))
-            .fill(p.accent)
+        egui::Button::new(RichText::new(text).color(p.on_accent))
+            .fill(p.accent_fill)
             .rounding(7.0)
-            .min_size(egui::vec2(0.0, 26.0)),
+            .min_size(egui::vec2(0.0, CLICK_MIN_HEIGHT)),
     )
 }
 
@@ -514,14 +550,26 @@ pub fn describe(response: &egui::Response, text: &str) {
     });
 }
 
-/// Gives `button` the keyboard focus while the [`modal`] `modal_id` has no focused
-/// widget of its own (it has just opened, or Tab left its last widget), so that a
-/// dialog that destroys something opens with its safe answer focused.
+/// Gives `button` the keyboard focus once, when [`modal`] `modal_id` opens
+/// and nothing inside it is focused yet, so a dialog opens on its safe answer.
+///
+/// The focused widget clears the focus while it handles Tab, before this
+/// runs. Taking the focus back on later frames traps Tab on this button when
+/// it is the last one. The flag lasts while the dialog is drawn and is
+/// forgotten when it closes, so the next open focuses the safe answer again.
+/// A dialog that starts on the modal anchor (a permanent delete with no
+/// default, then a Close row) still takes that anchor once.
 pub fn focus_by_default(button: &egui::Response, modal_id: &str) {
-    let focused = button.ctx.memory(|m| m.focused());
-    if focused.is_none() || focused == Some(modal_focus_anchor(modal_id)) {
+    let given = egui::Id::new((modal_id, "default_focus_given"));
+    let already = button
+        .ctx
+        .data(|data| data.get_temp::<bool>(given).unwrap_or(false));
+    let focused = button.ctx.memory(|memory| memory.focused());
+    let anchor = modal_focus_anchor(modal_id);
+    if !already && (focused.is_none() || focused == Some(anchor)) {
         button.request_focus();
     }
+    button.ctx.data_mut(|data| data.insert_temp(given, true));
 }
 
 /// The layer a [`modal`] with this `id` is drawn on.
@@ -722,6 +770,10 @@ mod tests {
         assert_eq!(p.bg_elevated, rgb3(t.bg_panel));
         assert_eq!(p.accent_soft, mix(rgb3(t.accent), rgb3(t.bg_panel), 0.85));
         assert_ne!(p.accent_soft, p.accent);
+        assert_eq!(p.accent_fill, p.accent);
+        assert_eq!(p.danger_fill, p.danger);
+        assert_eq!(p.danger_text, p.danger);
+        assert_eq!(p.on_accent, Color32::WHITE);
         assert_eq!(p.backdrop, DARK.backdrop);
     }
 

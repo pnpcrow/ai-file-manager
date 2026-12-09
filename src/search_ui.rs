@@ -18,6 +18,7 @@ use crate::search::engine::{self, Answer, Engine, Meaning, Models, Phase, Settin
 use crate::search::kodic;
 use crate::search::models::{EmbedModel, EGEMMA2_ID};
 use crate::search::query::{SortKey, KIND_ALIASES};
+use crate::ui_icons::VectorIcon;
 use crate::ui_kit::{self, Tone};
 
 /// Folders kept indexed at once; the one used least recently is closed first.
@@ -521,10 +522,37 @@ impl ContentSearch {
                         ui_kit::hint(ui, i18n.cs_reading_question());
                     });
                 }
+                let mut reveal = None;
+                let mut remove_kind = false;
+                let mut remove_date = false;
                 if let Some(a) = &t.answer {
-                    if let Some(path) = results(ui, a, &root, i18n) {
-                        action = Some(PanelAction::Reveal(path));
+                    let looked = status.as_ref().map(|s| s.files).unwrap_or(0);
+                    match results(ui, a, &root, looked, i18n) {
+                        Some(ResultAction::Reveal(path)) => reveal = Some(path),
+                        Some(ResultAction::RemoveKind) => remove_kind = true,
+                        Some(ResultAction::RemoveDate) => remove_date = true,
+                        None => {}
                     }
+                }
+                if remove_kind || remove_date {
+                    if let Some(a) = &mut t.answer {
+                        let edit = if remove_kind {
+                            Edit::Remove(Field::Kind)
+                        } else {
+                            Edit::Remove(Field::Date)
+                        };
+                        chips::apply(
+                            &mut a.intent,
+                            &mut a.by_model,
+                            edit,
+                            crate::search::query::today(),
+                        );
+                        a.reading = false;
+                        edited = true;
+                    }
+                }
+                if let Some(path) = reveal {
+                    action = Some(PanelAction::Reveal(path));
                 }
             }
             if search_again {
@@ -668,7 +696,23 @@ fn conditions(
                 edit = Some(Edit::Remove(c.field));
             }
         }
-        if ui.small_button(i18n.cs_add_condition()).clicked() {
+        let add = ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new(i18n.cs_add_condition())
+                        .small()
+                        .color(ui_kit::Palette::of(ui).text_2),
+                )
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    ui_kit::Palette::of(ui).border_strong,
+                ))
+                .fill(egui::Color32::TRANSPARENT)
+                .rounding(10.0),
+            )
+            .on_hover_text(i18n.cs_add_condition());
+        // egui 0.29 has no dashed stroke, so the outline is a solid 1px line.
+        if add.clicked() {
             *editing = (*editing != Some(Pick::Add)).then_some(Pick::Add);
         }
     });
@@ -702,7 +746,7 @@ fn condition_chip(ui: &mut egui::Ui, text: String, by_model: bool, i18n: &I18n) 
     };
     let (fg, bg) = ui_kit::Palette::of(ui).tone(tone);
     let (text, tip) = if by_model {
-        (format!("AI · {text}"), i18n.cs_chip_by_model())
+        (format!("✦ {text}"), i18n.cs_chip_by_model())
     } else {
         (text, i18n.cs_chip_edit())
     };
@@ -870,15 +914,38 @@ fn status_lines(ui: &mut egui::Ui, s: &Status, i18n: &I18n) {
     }
 }
 
-/// The answer's files; the one clicked.
-fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<PathBuf> {
+/// What a click in the result list asked for.
+enum ResultAction {
+    Reveal(PathBuf),
+    RemoveKind,
+    RemoveDate,
+}
+
+/// A hit in this folder or in a folder under it. 「이 폴더」 means that whole tree.
+fn hit_in_this_folder(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
+/// The answer's files; the one clicked, or an empty-state button.
+fn results(
+    ui: &mut egui::Ui,
+    a: &Answer,
+    root: &Path,
+    looked: usize,
+    i18n: &I18n,
+) -> Option<ResultAction> {
+    let visible: Vec<_> = a
+        .hits
+        .iter()
+        .filter(|hit| hit_in_this_folder(&hit.path, root))
+        .collect();
     ui.horizontal_wrapped(|ui| {
         ui_kit::hint(
             ui,
             format!(
                 "{} {} · {} ms",
                 i18n.cs_results(),
-                a.hits.len(),
+                visible.len(),
                 a.took.as_millis()
             ),
         );
@@ -892,9 +959,38 @@ fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<Pa
             ui_kit::hint(ui, i18n.cs_model_read());
         }
     });
-    if a.hits.is_empty() {
-        ui_kit::hint(ui, i18n.cs_no_results());
-        return None;
+    if visible.is_empty() {
+        ui.add_space(16.0);
+        let mut action = None;
+        ui.vertical_centered(|ui| {
+            let p = ui_kit::Palette::of(ui);
+            ui.horizontal(|ui| {
+                crate::ui_icons::icon(ui, VectorIcon::Search, 28.0, p.text_3);
+                ui.label(egui::RichText::new("×").size(22.0).color(p.text_3));
+            });
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(i18n.cs_no_results()).strong());
+            ui_kit::hint(ui, i18n.cs_looked_through(looked));
+            ui_kit::hint(ui, i18n.cs_no_results_detail());
+            ui.add_space(8.0);
+            let has_kind = !a.intent.extensions.is_empty();
+            let has_date = a.intent.modified.is_some();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(has_kind, egui::Button::new(i18n.cs_drop_kind()))
+                    .clicked()
+                {
+                    action = Some(ResultAction::RemoveKind);
+                }
+                if ui
+                    .add_enabled(has_date, egui::Button::new(i18n.cs_drop_date()))
+                    .clicked()
+                {
+                    action = Some(ResultAction::RemoveDate);
+                }
+            });
+        });
+        return action;
     }
     let mut picked = None;
     egui::ScrollArea::vertical()
@@ -902,7 +998,7 @@ fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<Pa
         .max_height(220.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            for hit in &a.hits {
+            for hit in visible {
                 ui.horizontal(|ui| {
                     if hit.by_words {
                         ui_kit::chip(ui, i18n.cs_by_words(), Tone::Neutral);
@@ -921,7 +1017,7 @@ fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<Pa
                 });
             }
         });
-    picked
+    picked.map(ResultAction::Reveal)
 }
 
 /// A dictionary download or removal running on its own thread.
@@ -1277,6 +1373,40 @@ mod tests {
     use super::*;
     use crate::search::models::QWEN3_ID;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn this_folder_includes_a_hit_in_a_subfolder() {
+        let root = Path::new("/docs");
+        assert!(hit_in_this_folder(Path::new("/docs/a.txt"), root));
+        assert!(hit_in_this_folder(Path::new("/docs/sub/a.txt"), root));
+        assert!(!hit_in_this_folder(Path::new("/other/a.txt"), root));
+        assert!(!hit_in_this_folder(Path::new("/docs-extra/a.txt"), root));
+    }
+
+    /// `C:\a` does not contain `C:\ab`, and a trailing separator agrees.
+    #[test]
+    fn a_shorter_folder_name_is_not_a_prefix_and_a_trailing_separator_agrees() {
+        let root = PathBuf::from("C:").join("a");
+        let under = root.join("file.txt");
+        let neighbor = PathBuf::from("C:").join("ab").join("file.txt");
+        assert!(hit_in_this_folder(&under, &root));
+        assert!(
+            !hit_in_this_folder(&neighbor, &root),
+            "C:\\a must not match C:\\ab"
+        );
+        let mut trailing = root.clone().into_os_string();
+        trailing.push(std::path::MAIN_SEPARATOR_STR);
+        let trailing = PathBuf::from(trailing);
+        assert_eq!(
+            hit_in_this_folder(&under, &root),
+            hit_in_this_folder(&under, &trailing),
+            "a trailing separator changed whether the file is in the folder"
+        );
+        assert_eq!(
+            hit_in_this_folder(&neighbor, &root),
+            hit_in_this_folder(&neighbor, &trailing)
+        );
+    }
 
     #[test]
     fn own_models_get_unique_ids_from_their_names() {

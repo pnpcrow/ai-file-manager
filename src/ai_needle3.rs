@@ -341,6 +341,38 @@ impl ConflictDecision {
     }
 }
 
+/// Which side is newer. `clock_text` writes `%Y-%m-%d %H:%M:%S`, so the
+/// strings sort. `-` is unknown and is not marked.
+fn conflict_source_is_newer(source_modified: &str, dest_modified: &str) -> Option<bool> {
+    if source_modified == "-" || dest_modified == "-" || source_modified == dest_modified {
+        None
+    } else {
+        Some(source_modified > dest_modified)
+    }
+}
+
+#[cfg(test)]
+mod conflict_time_tests {
+    use super::conflict_source_is_newer;
+
+    #[test]
+    fn the_newer_card_follows_the_clock_string() {
+        assert_eq!(
+            conflict_source_is_newer("2024-02-01 00:00:00", "2024-01-01 00:00:00"),
+            Some(true)
+        );
+        assert_eq!(
+            conflict_source_is_newer("2024-01-01 00:00:00", "2024-02-01 00:00:00"),
+            Some(false)
+        );
+        assert_eq!(conflict_source_is_newer("-", "2024-01-01 00:00:00"), None);
+        assert_eq!(
+            conflict_source_is_newer("2024-01-01 00:00:00", "2024-01-01 00:00:00"),
+            None
+        );
+    }
+}
+
 /// Where a conflict row came from.
 ///
 /// A scan and a copy or move are one value. A row cannot be both, and a copy
@@ -4011,7 +4043,10 @@ impl Needle3Engine {
         egui::Window::new(i18n.needle3_title())
             .open(&mut open)
             .resizable(true)
-            .default_size([880.0, 640.0])
+            // 600 keeps the framed window inside an 800px screen once the
+            // title, toolbar and status bars take their token heights. A
+            // taller default is pushed up on the second frame.
+            .default_size([880.0, 600.0])
             .enabled(!inert)
             .show(ctx, |ui| {
                 let p = crate::ui_kit::Palette::of(ui);
@@ -5086,129 +5121,244 @@ impl Needle3Engine {
         crate::ui_kit::hint(ui, i18n.conflict_auto_resolve_hint());
 
         ui.separator();
+        let apply_rest_id = egui::Id::new("aifm-conflict-apply-rest");
+        let mut apply_rest = ui.data(|data| data.get_temp(apply_rest_id).unwrap_or(false));
+        if ui
+            .checkbox(
+                &mut apply_rest,
+                i18n.pick([
+                    "나머지에도 적용",
+                    "Apply to the rest",
+                    "残りにも適用",
+                    "应用到其余项",
+                    "Aplicar al resto",
+                    "Auf den Rest anwenden",
+                ]),
+            )
+            .changed()
+        {
+            ui.data_mut(|data| data.insert_temp(apply_rest_id, apply_rest));
+        }
+        let mut broadcast: Option<(usize, ConflictDecision)> = None;
         // Scan rows are removed when the pin breaks, so Apply, Keep both,
         // and Resolve for me above cannot run one that belonged to the old folder.
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (idx, item) in self.pending_conflicts.iter_mut().enumerate() {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(format!("#{}: {}", idx + 1, item.file_name));
-                        ui.separator();
-                        let badge_color = if item.exact_sha256_match {
-                            crate::ui_kit::Palette::of(ui).success
-                        } else if item.content_similarity > 0.75 {
-                            crate::ui_kit::Palette::of(ui).warning
-                        } else {
-                            crate::ui_kit::Palette::of(ui).danger
-                        };
-                        ui.colored_label(
-                            badge_color,
-                            format!(
-                                "유사도(Similarity): {:.0}% | 규칙 신뢰도: {:.0}%",
-                                item.content_similarity * 100.0,
-                                item.confidence * 100.0
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .show(ui, |ui| {
+                for (idx, item) in self.pending_conflicts.iter_mut().enumerate() {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(format!("#{}: {}", idx + 1, item.file_name));
+                            ui.separator();
+                            let badge_color = if item.exact_sha256_match {
+                                crate::ui_kit::Palette::of(ui).success
+                            } else if item.content_similarity > 0.75 {
+                                crate::ui_kit::Palette::of(ui).warning
+                            } else {
+                                crate::ui_kit::Palette::of(ui).danger
+                            };
+                            ui.colored_label(
+                                badge_color,
+                                format!(
+                                    "유사도(Similarity): {:.0}% | 규칙 신뢰도: {:.0}%",
+                                    item.content_similarity * 100.0,
+                                    item.confidence * 100.0
+                                ),
+                            );
+                        });
+
+                        let size_label =
+                            i18n.pick(["크기", "Size", "サイズ", "大小", "Tamaño", "Größe"]);
+                        let created_label = i18n.pick([
+                            "만든 날짜",
+                            "Date created",
+                            "作成日",
+                            "创建日期",
+                            "Fecha de creación",
+                            "Erstellt",
+                        ]);
+                        let modified_label = i18n.pick([
+                            "수정한 날짜",
+                            "Date modified",
+                            "更新日",
+                            "修改日期",
+                            "Fecha de modificación",
+                            "Geändert",
+                        ]);
+                        let newer_label = i18n.pick([
+                            "더 최신",
+                            "Newer",
+                            "より新しい",
+                            "较新",
+                            "Más reciente",
+                            "Neuer",
+                        ]);
+                        let source_newer =
+                            conflict_source_is_newer(&item.source_modified, &item.dest_modified);
+                        let p = crate::ui_kit::Palette::of(ui);
+                        let cards = [
+                            (
+                                i18n.pick([
+                                    "새 파일",
+                                    "New file",
+                                    "新しいファイル",
+                                    "新文件",
+                                    "Archivo nuevo",
+                                    "Neue Datei",
+                                ]),
+                                item.source_size,
+                                item.source_created.as_str(),
+                                item.source_modified.as_str(),
+                                source_newer == Some(true),
                             ),
+                            (
+                                i18n.pick([
+                                    "기존 파일",
+                                    "Existing file",
+                                    "既存のファイル",
+                                    "现有文件",
+                                    "Archivo existente",
+                                    "Vorhandene Datei",
+                                ]),
+                                item.dest_size,
+                                item.dest_created.as_str(),
+                                item.dest_modified.as_str(),
+                                source_newer == Some(false),
+                            ),
+                        ];
+                        ui.horizontal(|ui| {
+                            let width = ((ui.available_width() - 8.0) / 2.0).max(80.0);
+                            for (nth, (title, size, created, modified, newer)) in
+                                cards.into_iter().enumerate()
+                            {
+                                if nth == 1 {
+                                    ui.add_space(8.0);
+                                }
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(width, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        egui::Frame::none()
+                                            .fill(p.bg_subtle)
+                                            .rounding(8.0)
+                                            .inner_margin(egui::Margin::same(8.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.strong(title);
+                                                    if newer {
+                                                        ui.label(
+                                                            egui::RichText::new(newer_label)
+                                                                .small()
+                                                                .color(p.accent_text),
+                                                        );
+                                                    }
+                                                });
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{size_label} {}",
+                                                        format_bytes(size)
+                                                    ))
+                                                    .small()
+                                                    .color(p.text_2),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{created_label} {created}"
+                                                    ))
+                                                    .small()
+                                                    .color(p.text_2),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{modified_label} {modified}"
+                                                    ))
+                                                    .small()
+                                                    .color(p.text_2),
+                                                );
+                                            });
+                                    },
+                                );
+                            }
+                        });
+
+                        ui.colored_label(p.accent_text, &item.explanation);
+
+                        ui.horizontal_wrapped(|ui| {
+                            let choices = [
+                                (
+                                    ConflictDecision::OverwriteWithSource,
+                                    i18n.pick([
+                                        "바꾸기",
+                                        "Replace",
+                                        "置き換える",
+                                        "替换",
+                                        "Reemplazar",
+                                        "Ersetzen",
+                                    ]),
+                                ),
+                                (
+                                    ConflictDecision::KeepBothWithSuffix,
+                                    i18n.pick([
+                                        "둘 다 유지",
+                                        "Keep both",
+                                        "両方残す",
+                                        "保留两者",
+                                        "Conservar ambos",
+                                        "Beide behalten",
+                                    ]),
+                                ),
+                                (
+                                    ConflictDecision::Skip,
+                                    i18n.pick([
+                                        "건너뛰기",
+                                        "Skip",
+                                        "スキップ",
+                                        "跳过",
+                                        "Omitir",
+                                        "Überspringen",
+                                    ]),
+                                ),
+                            ];
+                            for (dec, label) in choices {
+                                let on = item.chosen_decision == dec;
+                                let text = if on {
+                                    egui::RichText::new(label).color(p.on_accent).strong()
+                                } else {
+                                    egui::RichText::new(label).color(p.text)
+                                };
+                                let button = egui::Button::new(text).fill(if on {
+                                    p.accent_fill
+                                } else {
+                                    p.bg_elevated
+                                });
+                                if ui.add(button).clicked() {
+                                    item.chosen_decision = dec;
+                                    if apply_rest {
+                                        broadcast = Some((idx, dec));
+                                    }
+                                }
+                            }
+                        });
+                        crate::ui_kit::hint(
+                            ui,
+                            i18n.pick([
+                                "바꾸기는 기존 파일을 .conflicts 폴더에 옮겨 둡니다",
+                                "Replace moves the existing file into .conflicts",
+                                "置き換えると、既存のファイルは .conflicts に移ります",
+                                "替换会把现有文件移到 .conflicts",
+                                "Reemplazar mueve el archivo existente a .conflicts",
+                                "Ersetzen verschiebt die vorhandene Datei nach .conflicts",
+                            ]),
                         );
                     });
-
-                    let side =
-                        |title: &str, name: &str, size: u64, created: &str, modified: &str| {
-                            format!(
-                                "{title}: {name}  {} {}  {} {}  {} {}",
-                                i18n.pick(["크기", "Size", "サイズ", "大小", "Tamaño", "Größe"]),
-                                format_bytes(size),
-                                i18n.pick([
-                                    "만든 날짜",
-                                    "Date created",
-                                    "作成日",
-                                    "创建日期",
-                                    "Fecha de creación",
-                                    "Erstellt",
-                                ]),
-                                created,
-                                i18n.pick([
-                                    "수정한 날짜",
-                                    "Date modified",
-                                    "更新日",
-                                    "修改日期",
-                                    "Fecha de modificación",
-                                    "Geändert",
-                                ]),
-                                modified
-                            )
-                        };
-                    ui.label(side(
-                        i18n.pick([
-                            "새 파일",
-                            "New file",
-                            "新しいファイル",
-                            "新文件",
-                            "Archivo nuevo",
-                            "Neue Datei",
-                        ]),
-                        &item.file_name,
-                        item.source_size,
-                        &item.source_created,
-                        &item.source_modified,
-                    ));
-                    ui.label(side(
-                        i18n.pick([
-                            "기존 파일",
-                            "Existing file",
-                            "既存のファイル",
-                            "现有文件",
-                            "Archivo existente",
-                            "Vorhandene Datei",
-                        ]),
-                        &item.file_name,
-                        item.dest_size,
-                        &item.dest_created,
-                        &item.dest_modified,
-                    ));
-
-                    ui.colored_label(
-                        crate::ui_kit::Palette::of(ui).accent_text,
-                        &item.explanation,
-                    );
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(i18n.pick([
-                            "결정 선택:",
-                            "Decision:",
-                            "決定:",
-                            "决定:",
-                            "Decisión:",
-                            "Entscheidung:",
-                        ]));
-                        for dec in [
-                            ConflictDecision::Skip,
-                            ConflictDecision::OverwriteWithSource,
-                            ConflictDecision::KeepBothWithSuffix,
-                        ] {
-                            let is_rec = dec == item.recommended_decision;
-                            let text = if is_rec {
-                                format!(
-                                    "{}{}",
-                                    dec.name(i18n),
-                                    i18n.pick([
-                                        " (추천)",
-                                        " (recommended)",
-                                        " (おすすめ)",
-                                        " (推荐)",
-                                        " (recomendado)",
-                                        " (empfohlen)"
-                                    ])
-                                )
-                            } else {
-                                dec.name(i18n).to_string()
-                            };
-                            ui.radio_value(&mut item.chosen_decision, dec, text);
-                        }
-                    });
-                });
-                ui.add_space(4.0);
+                    ui.add_space(4.0);
+                }
+            });
+        if let Some((from, decision)) = broadcast {
+            for item in self.pending_conflicts.iter_mut().skip(from) {
+                item.chosen_decision = decision;
             }
-        });
+        }
 
         changed
     }

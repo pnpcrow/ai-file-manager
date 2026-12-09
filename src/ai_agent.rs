@@ -2501,9 +2501,17 @@ impl LargeAiAgent {
                                 i18n.pick(["목록의 파일을 앱 휴지통으로 옮기는 것을 확인했습니다 (되돌리기로 복구 가능).", "I checked the files it moves to the app trash (undo brings them back).", "一覧のファイルをアプリのごみ箱へ移すことを確認しました (元に戻すで復元できます)。", "我已确认列表中的文件会移到应用回收站 (可通过撤销恢复)。", "He revisado los archivos que se moverán a la papelera de la app (deshacer los recupera).", "Ich habe die Dateien geprüft, die in den App-Papierkorb wandern (Rückgängig holt sie zurück)."]),
                             );
                         }
+                        ui.label(i18n.pick([
+                            "적용 전에는 아무것도 바뀌지 않습니다",
+                            "Nothing changes until you apply",
+                            "適用するまで何も変わりません",
+                            "应用之前不会有任何更改",
+                            "No cambia nada hasta que apliques",
+                            "Bis zum Anwenden ändert sich nichts",
+                        ]));
                         ui.horizontal_wrapped(|ui| {
                             let n = review.checked.steps.len();
-                            let label = i18n.pick(["변경 {n}건 승인 및 실행", "Approve {n} change(s) and run", "{n} 件の変更を承認して実行", "批准 {n} 项更改并运行", "Aprobar {n} cambio(s) y ejecutar", "{n} Änderung(en) genehmigen und ausführen"])
+                            let label = i18n.pick(["{n}건 적용", "Apply {n}", "{n} 件を適用", "应用 {n} 项", "Aplicar {n}", "{n} anwenden"])
                                 .replace("{n}", &n.to_string());
                             if ui
                                 .add_enabled(
@@ -2520,7 +2528,14 @@ impl LargeAiAgent {
                             }
                             if ui
                                 .button(
-                                    egui::RichText::new(i18n.ai_reject_btn())
+                                    egui::RichText::new(i18n.pick([
+                                        "적용 안 함",
+                                        "Don't apply",
+                                        "適用しない",
+                                        "不应用",
+                                        "No aplicar",
+                                        "Nicht anwenden",
+                                    ]))
                                         .color(crate::ui_kit::Palette::of(ui).danger),
                                 )
                                 .clicked()

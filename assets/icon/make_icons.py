@@ -108,6 +108,10 @@ def render(size):
 
 
 def main():
+    raise SystemExit(
+        "The v1.2.1 app icon is the committed SVG, PNG and ICO files. "
+        "This script draws the previous icon and would overwrite them."
+    )
     (HERE / "app-icon.svg").write_text(svg(), encoding="utf-8")
     for s in (16, 32, 48, 64, 128, 256, 512):
         render(s).save(HERE / f"app-icon-{s}.png", optimize=True)

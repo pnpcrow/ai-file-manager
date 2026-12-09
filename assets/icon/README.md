@@ -1,15 +1,18 @@
 # App icon
 
-`app-icon.svg` is the source of the app icon: a two-pane folder with a spark, on the
-accent gradient of the app's design system. It is original artwork made for this
-project and is covered by the project's own license, not by a third-party one.
+`app-icon.svg` and the PNG and ICO files are the design v1.2.1 app icon: an indigo
+tile, an open folder, a white preview card and a spark. The artwork is original to
+this project and is covered by the project's own license.
 
-`make_icons.py` writes the SVG and draws every bitmap from the same shapes:
+- `app-icon-16.png` … `app-icon-512.png`: the sizes this tree already used.
+- `../app_icon.png` is the 256 px PNG.
+- `../app_icon.ico` holds 16, 20, 24, 32, 48, 64, 128 and 256 px. `build.rs` embeds
+  that file in the Windows executable. The window icon is the 64 px PNG
+  (`src/icon.rs`).
 
-- `app-icon-16.png` … `app-icon-512.png`: PNG sizes for Linux desktops, macOS and docs.
-- `../app_icon.png` (256 px) and `../app_icon.ico` (16, 24, 32, 48, 64, 128, 256 px),
-  which `build.rs` puts into the Windows executable.
+The 20 px and 24 px simplified drawings live in `docs/design/v1.2.1/app-icon/`.
+The 24 px image is inside the ICO. This folder keeps the file names the build
+already used, so there is no separate 20 or 24 px PNG here.
 
-To change the icon, edit the shapes at the top of `make_icons.py` and run
-`python3 assets/icon/make_icons.py` from the repository root (needs Pillow).
-The app embeds the 64 px and 256 px PNGs and the ICO (`src/icon.rs`).
+`make_icons.py` draws the icon from before v1.2.1. Running it replaces these files.
+Do not run it.

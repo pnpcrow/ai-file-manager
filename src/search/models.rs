@@ -265,12 +265,39 @@ impl EmbedModel {
     }
 }
 
+/// Where a content search looks.
+///
+/// The next PR uses this for a search of every indexed folder. Until then
+/// search looks only in this folder (the open folder and the folders under
+/// it). The value is stored so an older file still loads, and search does
+/// not read it yet. Saved names from the old toggle (`WithChildren`,
+/// `AllIndexed`, and anything else) read as [`SearchScope::ThisFolder`], so
+/// a config file does not fail to load and get replaced by the defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum SearchScope {
+    #[default]
+    ThisFolder,
+}
+
+impl<'de> Deserialize<'de> for SearchScope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Any JSON value is accepted. A string the current build does not
+        // know (`WithChildren`, `AllIndexed`) must not fail the whole file.
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Self::ThisFolder)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchConfig {
     pub embed_models: Vec<EmbedModel>,
     /// [`EmbedModel::id`] of the picked model; empty when none is picked.
     pub embed_model: String,
+    /// Always [`SearchScope::ThisFolder`]. Kept so an older file that stored
+    /// another name still loads.
+    #[serde(default)]
+    pub scope: SearchScope,
     /// Read what the rules could not with the downloaded question reader
     /// ([`SearchConfig::question_reader`]) when it is installed. Off until the user
     /// picks it, since it is a download of 2.5 GB or more.
@@ -285,6 +312,7 @@ impl Default for SearchConfig {
         SearchConfig {
             embed_models: builtin_models(),
             embed_model: String::new(),
+            scope: SearchScope::ThisFolder,
             read_questions_with_model: false,
             question_reader: Feature::QueryQwen3.id().into(),
         }
@@ -487,6 +515,33 @@ mod tests {
         let old: SearchConfig =
             serde_json::from_str(r#"{"read_questions_with_model":true}"#).unwrap();
         assert_eq!(old.reader(), Some(Feature::QueryQwen3));
+    }
+
+    /// An older scope name, or a value that is not a string, becomes this
+    /// folder. The rest of the file still loads.
+    #[test]
+    fn an_old_search_scope_reads_as_this_folder() {
+        for saved in ["ThisFolder", "WithChildren", "AllIndexed", "no-such-scope"] {
+            let raw = format!(r#"{{"scope":"{saved}"}}"#);
+            let c: SearchConfig = serde_json::from_str(&raw).unwrap();
+            assert_eq!(c.scope, SearchScope::ThisFolder, "{saved}");
+        }
+        let missing: SearchConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.scope, SearchScope::ThisFolder);
+        for raw in [
+            r#"{"scope":null}"#,
+            r#"{"scope":{"old":true}}"#,
+            r#"{"scope":1}"#,
+        ] {
+            let c: SearchConfig = serde_json::from_str(raw).unwrap();
+            assert_eq!(c.scope, SearchScope::ThisFolder, "{raw}");
+        }
+        let cfg: crate::config::AppConfig =
+            serde_json::from_str(r#"{"search":{"scope":"WithChildren"}}"#).unwrap();
+        assert_eq!(cfg.search.scope, SearchScope::ThisFolder);
+        let saved = serde_json::to_string(&SearchConfig::default()).unwrap();
+        let back: SearchConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(back.scope, SearchScope::ThisFolder);
     }
 
     /// Vectors are asked only of the server running the picked model: right after a

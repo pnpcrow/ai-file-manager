@@ -1,6 +1,8 @@
-//! The app icon. The artwork is `assets/icon/app-icon.svg`, original to this project;
-//! `assets/icon/make_icons.py` draws the PNG and ICO files from the same shapes, and
-//! the app embeds them so it never depends on files next to the executable.
+//! The app icon. The artwork is the design v1.2.1 icon in `assets/icon/app-icon.svg`
+//! and the PNG and ICO files next to it. It is original to this project. The app
+//! embeds the 64 px PNG, the 256 px PNG and the ICO so it never depends on files
+//! next to the executable. `build.rs` puts `assets/app_icon.ico` into the Windows
+//! executable. `make_icons.py` draws the previous icon and must not be run.
 
 use eframe::egui;
 use std::path::Path;

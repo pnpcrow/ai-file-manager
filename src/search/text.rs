@@ -185,12 +185,63 @@ impl I18n {
     }
     pub fn cs_no_results(&self) -> &'static str {
         self.pick([
-            "찾은 파일이 없습니다",
-            "No files found",
-            "見つかったファイルはありません",
-            "没有找到文件",
-            "No se encontraron archivos",
-            "Keine Dateien gefunden",
+            "조건에 맞는 파일이 없습니다",
+            "No files match these conditions",
+            "条件に合うファイルはありません",
+            "没有符合条件的文件",
+            "Ningún archivo coincide con estas condiciones",
+            "Keine Datei entspricht diesen Bedingungen",
+        ])
+    }
+    /// How many files in this folder were looked through for an empty result.
+    pub fn cs_looked_through(&self, n: usize) -> String {
+        match self.lang {
+            crate::config::Language::Korean => format!("이 폴더 {n}개를 찾아봤습니다"),
+            crate::config::Language::English => {
+                format!("Looked through {n} files in this folder")
+            }
+            crate::config::Language::Japanese => {
+                format!("このフォルダーの {n} 件を調べました")
+            }
+            crate::config::Language::ChineseSimplified => {
+                format!("已查看此文件夹中的 {n} 个文件")
+            }
+            crate::config::Language::Spanish => {
+                format!("Se revisaron {n} archivos de esta carpeta")
+            }
+            crate::config::Language::German => {
+                format!("{n} Dateien in diesem Ordner wurden angesehen")
+            }
+        }
+    }
+    pub fn cs_no_results_detail(&self) -> &'static str {
+        self.pick([
+            "조건에 맞는 파일이 없습니다. 조건을 빼거나 검색어를 바꿔 보세요.",
+            "Nothing matched. Remove a condition, or change the words.",
+            "条件に合うファイルはありません。条件を外すか、言葉を変えてください。",
+            "没有符合条件的文件。去掉条件或改一下搜索词。",
+            "Ningún archivo coincide. Quita una condición o cambia las palabras.",
+            "Nichts passt. Eine Bedingung entfernen oder die Wörter ändern.",
+        ])
+    }
+    pub fn cs_drop_kind(&self) -> &'static str {
+        self.pick([
+            "종류 조건 빼기",
+            "Remove the kind",
+            "種類の条件を外す",
+            "去掉类型条件",
+            "Quitar el tipo",
+            "Art entfernen",
+        ])
+    }
+    pub fn cs_drop_date(&self) -> &'static str {
+        self.pick([
+            "날짜 조건 빼기",
+            "Remove the date",
+            "日付の条件を外す",
+            "去掉日期条件",
+            "Quitar la fecha",
+            "Datum entfernen",
         ])
     }
     pub fn cs_results(&self) -> &'static str {
@@ -813,5 +864,15 @@ mod tests {
             assert!(texts.iter().all(|t| !t.trim().is_empty()), "{texts:?}");
             assert_ne!(texts[0], texts[1], "{texts:?}");
         }
+    }
+
+    #[test]
+    fn the_empty_result_says_how_many_were_looked_through() {
+        let ko = I18n::new(Language::Korean);
+        assert_eq!(ko.cs_no_results(), "조건에 맞는 파일이 없습니다");
+        assert_eq!(ko.cs_looked_through(3204), "이 폴더 3204개를 찾아봤습니다");
+        let en = I18n::new(Language::English);
+        assert!(en.cs_looked_through(3).contains('3'));
+        assert_ne!(ko.cs_looked_through(3), en.cs_looked_through(3));
     }
 }
