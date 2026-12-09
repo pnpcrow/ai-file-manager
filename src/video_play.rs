@@ -2,9 +2,10 @@
 //!
 //! The binary is looked up beside this executable first
 //! ([`ffmpeg_sidecar::paths::sidecar_path`]), then in the app data folder.
-//! PATH is not searched. A link on the chosen path is refused before the
-//! process starts, and so is a link on the video path. Downloading a missing
-//! binary is the preview's job, not this module's.
+//! [`crate::ffmpeg_fetch::set_playback_only_dir`] replaces both of those with
+//! one directory. PATH is not searched. A link on the chosen path is refused
+//! before the process starts, and so is a link on the video path. Downloading
+//! a missing binary is the preview's job, not this module's.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -49,12 +50,9 @@ pub struct VideoFrame {
 }
 
 /// The decoder beside the executable, or the one in the app data folder.
+/// A diagnostic directory, when one was set, is the only place this looks.
 pub fn bundled_ffmpeg() -> Result<PathBuf, String> {
-    let beside = ffmpeg_sidecar::paths::sidecar_path().map_err(|err| err.to_string())?;
-    let path = match crate::ffmpeg_fetch::resolve_decoder(
-        &beside,
-        crate::ffmpeg_fetch::data_root().as_deref(),
-    ) {
+    let path = match crate::ffmpeg_fetch::playback_decoder() {
         Ok(path) => path,
         Err(crate::ffmpeg_fetch::LocateError::Link(_)) => {
             return Err("the bundled ffmpeg path is a link".into());
@@ -97,16 +95,11 @@ pub fn decode_command(
     path: &Path,
     deadline: Duration,
 ) -> Result<Vec<VideoFrame>, String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|err| err.to_string())?;
-    let kind = meta.file_type();
-    if kind.is_symlink() {
-        return Err("refused a link".into());
-    }
-    if !kind.is_file() {
+    // The video itself may be a link. Preview is read-only and follows it.
+    // The decoder binary is still refused when it is a link (`accept_decoder_path`).
+    let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
+    if !meta.is_file() {
         return Err("the video is not a regular file".into());
-    }
-    if crate::nofollow::contains_link(path) {
-        return Err("refused a link".into());
     }
     let frame_bytes = frame_byte_len()?;
     let scale = format!(

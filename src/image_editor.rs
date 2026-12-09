@@ -75,6 +75,37 @@ pub fn apply_image_operation(
     op: &ImageEditOp,
     save_mode: SaveTargetMode,
 ) -> Result<PathBuf, String> {
+    apply_image_operation_inner(source_path, op, save_mode, true)
+}
+
+/// The preview overlay's edit. A link is previewed read-only, so every
+/// operation (in place, copy, or format conversion) is refused before a write
+/// when `source_path` is a symlink, a junction, or any other link component.
+/// Bytes that do get written go through [`crate::nofollow::overwrite`].
+/// The file-list context menu keeps [`apply_image_operation`].
+pub fn apply_preview_image_operation(
+    source_path: &Path,
+    op: &ImageEditOp,
+    save_mode: SaveTargetMode,
+) -> Result<PathBuf, String> {
+    if preview_path_is_link(source_path) {
+        return Err(format!("refused a link: {}", source_path.display()));
+    }
+    apply_image_operation_inner(source_path, op, save_mode, false)
+}
+
+/// True when the preview path is a name-surrogate reparse point, or the walk
+/// cannot prove that it is not.
+fn preview_path_is_link(path: &Path) -> bool {
+    crate::nofollow::is_name_surrogate(path) || crate::nofollow::contains_link(path)
+}
+
+fn apply_image_operation_inner(
+    source_path: &Path,
+    op: &ImageEditOp,
+    save_mode: SaveTargetMode,
+    follow_links: bool,
+) -> Result<PathBuf, String> {
     let img = image::open(source_path)
         .map_err(|e| format!("Failed to decode image {}: {}", source_path.display(), e))?;
     let (orig_w, orig_h) = img.dimensions();
@@ -141,15 +172,17 @@ pub fn apply_image_operation(
                     ImageEditOp::FlipHorizontal => "fliph",
                     ImageEditOp::FlipVertical => "flipv",
                     ImageEditOp::ResizePercent(p) => {
-                        return save_image_to_disk(
+                        return save_transformed(
                             &transformed,
                             &parent.join(format!("{stem}_{p}pct.{orig_ext}")),
+                            follow_links,
                         );
                     }
                     ImageEditOp::ResizeExact { width, height, .. } => {
-                        return save_image_to_disk(
+                        return save_transformed(
                             &transformed,
                             &parent.join(format!("{stem}_{width}x{height}.{orig_ext}")),
+                            follow_links,
                         );
                     }
                     ImageEditOp::Grayscale => "gray",
@@ -163,12 +196,70 @@ pub fn apply_image_operation(
         },
     };
 
-    save_image_to_disk(&transformed, &out_path)
+    save_transformed(&transformed, &out_path, follow_links)
+}
+
+fn save_transformed(
+    img: &DynamicImage,
+    out_path: &Path,
+    follow_links: bool,
+) -> Result<PathBuf, String> {
+    if follow_links {
+        save_image_to_disk(img, out_path)
+    } else {
+        save_image_nofollow(img, out_path)
+    }
 }
 
 fn save_image_to_disk(img: &DynamicImage, out_path: &Path) -> Result<PathBuf, String> {
     img.save(out_path)
         .map_err(|e| format!("Failed to save image to {}: {}", out_path.display(), e))?;
+    Ok(out_path.to_path_buf())
+}
+
+/// Encode in memory, then write only through a nofollow handle.
+/// `O_NOFOLLOW` / `FILE_OPEN_REPARSE_POINT` refuses a link that appears
+/// after the check, and nothing is truncated until that handle is a file.
+fn save_image_nofollow(img: &DynamicImage, out_path: &Path) -> Result<PathBuf, String> {
+    if crate::nofollow::is_name_surrogate(out_path) || crate::nofollow::contains_link(out_path) {
+        return Err(format!("refused a link: {}", out_path.display()));
+    }
+    let format = image::ImageFormat::from_path(out_path)
+        .map_err(|err| format!("Failed to save image to {}: {err}", out_path.display()))?;
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut encoded, format)
+        .map_err(|err| format!("Failed to save image to {}: {err}", out_path.display()))?;
+    let bytes = encoded.into_inner();
+    match crate::nofollow::overwrite(out_path, &bytes) {
+        Ok(()) => Ok(out_path.to_path_buf()),
+        Err(crate::nofollow::OpenError::Link(_)) => {
+            Err(format!("refused a link: {}", out_path.display()))
+        }
+        Err(crate::nofollow::OpenError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            write_new_nofollow(out_path, &bytes)
+        }
+        Err(crate::nofollow::OpenError::Io(err)) => Err(format!(
+            "Failed to save image to {}: {err}",
+            out_path.display()
+        )),
+    }
+}
+
+fn write_new_nofollow(out_path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let mut file = match crate::nofollow::create_new(out_path) {
+        Ok(file) => file,
+        Err(crate::nofollow::OpenError::Link(_)) => {
+            return Err(format!("refused a link: {}", out_path.display()));
+        }
+        Err(crate::nofollow::OpenError::Io(err)) => {
+            return Err(format!(
+                "Failed to save image to {}: {err}",
+                out_path.display()
+            ));
+        }
+    };
+    std::io::Write::write_all(&mut file, bytes)
+        .map_err(|err| format!("Failed to save image to {}: {err}", out_path.display()))?;
     Ok(out_path.to_path_buf())
 }
 
@@ -433,281 +524,288 @@ pub fn render_preview_image_overlay(
                         return;
                     }
 
-                    ui.separator();
+                    // A followed read can show a link's target. Do not offer an
+                    // edit, a copy, or a conversion of that link.
+                    if !preview_path_is_link(image_path) {
+                        ui.separator();
 
-                    // 1-Click Rotate & Flip Icon Buttons
-                    let ccw = i18n.rotate_ccw();
-                    let ccw_btn = ui.button("↺").on_hover_text(ccw);
-                    if crate::ui_kit::named(ccw_btn, egui::WidgetType::Button, ccw, None).clicked()
-                    {
-                        triggered = Some(apply_image_operation(
-                            image_path,
-                            &ImageEditOp::Rotate90Ccw,
-                            state.save_mode,
-                        ));
-                    }
-                    let cw = i18n.rotate_cw();
-                    let cw_btn = ui.button("↻").on_hover_text(cw);
-                    if crate::ui_kit::named(cw_btn, egui::WidgetType::Button, cw, None).clicked() {
-                        triggered = Some(apply_image_operation(
-                            image_path,
-                            &ImageEditOp::Rotate90Cw,
-                            state.save_mode,
-                        ));
-                    }
-                    let flip_h = i18n.flip_horizontal();
-                    let flip_h_btn = ui.button("↔").on_hover_text(flip_h);
-                    if crate::ui_kit::named(flip_h_btn, egui::WidgetType::Button, flip_h, None)
-                        .clicked()
-                    {
-                        triggered = Some(apply_image_operation(
-                            image_path,
-                            &ImageEditOp::FlipHorizontal,
-                            state.save_mode,
-                        ));
-                    }
-                    let flip_v = i18n.flip_vertical();
-                    let flip_v_btn = ui.button("↕").on_hover_text(flip_v);
-                    if crate::ui_kit::named(flip_v_btn, egui::WidgetType::Button, flip_v, None)
-                        .clicked()
-                    {
-                        triggered = Some(apply_image_operation(
-                            image_path,
-                            &ImageEditOp::FlipVertical,
-                            state.save_mode,
-                        ));
-                    }
+                        // 1-Click Rotate & Flip Icon Buttons
+                        let ccw = i18n.rotate_ccw();
+                        let ccw_btn = ui.button("↺").on_hover_text(ccw);
+                        if crate::ui_kit::named(ccw_btn, egui::WidgetType::Button, ccw, None)
+                            .clicked()
+                        {
+                            triggered = Some(apply_preview_image_operation(
+                                image_path,
+                                &ImageEditOp::Rotate90Ccw,
+                                state.save_mode,
+                            ));
+                        }
+                        let cw = i18n.rotate_cw();
+                        let cw_btn = ui.button("↻").on_hover_text(cw);
+                        if crate::ui_kit::named(cw_btn, egui::WidgetType::Button, cw, None)
+                            .clicked()
+                        {
+                            triggered = Some(apply_preview_image_operation(
+                                image_path,
+                                &ImageEditOp::Rotate90Cw,
+                                state.save_mode,
+                            ));
+                        }
+                        let flip_h = i18n.flip_horizontal();
+                        let flip_h_btn = ui.button("↔").on_hover_text(flip_h);
+                        if crate::ui_kit::named(flip_h_btn, egui::WidgetType::Button, flip_h, None)
+                            .clicked()
+                        {
+                            triggered = Some(apply_preview_image_operation(
+                                image_path,
+                                &ImageEditOp::FlipHorizontal,
+                                state.save_mode,
+                            ));
+                        }
+                        let flip_v = i18n.flip_vertical();
+                        let flip_v_btn = ui.button("↕").on_hover_text(flip_v);
+                        if crate::ui_kit::named(flip_v_btn, egui::WidgetType::Button, flip_v, None)
+                            .clicked()
+                        {
+                            triggered = Some(apply_preview_image_operation(
+                                image_path,
+                                &ImageEditOp::FlipVertical,
+                                state.save_mode,
+                            ));
+                        }
 
-                    // Compact Resize Popover Menu
-                    ui.menu_button(
-                        i18n.pick([
-                            "📐 크기",
-                            "📐 Resize",
-                            "📐 サイズ変更",
-                            "📐 调整尺寸",
-                            "📐 Tamaño",
-                            "📐 Größe",
-                        ]),
-                        |ui| {
-                            ui.set_min_width(210.0);
-                            ui.small(i18n.pick([
-                                "빠른 비율 리사이즈",
-                                "Quick Scale",
-                                "すばやく倍率変更",
-                                "按比例快速缩放",
-                                "Escala rápida",
-                                "Schnell skalieren",
-                            ]));
-                            ui.horizontal_wrapped(|ui| {
-                                for pct in [25u32, 50, 75, 150, 200] {
-                                    if ui.small_button(format!("{pct}%")).clicked() {
-                                        triggered = Some(apply_image_operation(
+                        // Compact Resize Popover Menu
+                        ui.menu_button(
+                            i18n.pick([
+                                "📐 크기",
+                                "📐 Resize",
+                                "📐 サイズ変更",
+                                "📐 调整尺寸",
+                                "📐 Tamaño",
+                                "📐 Größe",
+                            ]),
+                            |ui| {
+                                ui.set_min_width(210.0);
+                                ui.small(i18n.pick([
+                                    "빠른 비율 리사이즈",
+                                    "Quick Scale",
+                                    "すばやく倍率変更",
+                                    "按比例快速缩放",
+                                    "Escala rápida",
+                                    "Schnell skalieren",
+                                ]));
+                                ui.horizontal_wrapped(|ui| {
+                                    for pct in [25u32, 50, 75, 150, 200] {
+                                        if ui.small_button(format!("{pct}%")).clicked() {
+                                            triggered = Some(apply_preview_image_operation(
+                                                image_path,
+                                                &ImageEditOp::ResizePercent(pct),
+                                                state.save_mode,
+                                            ));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                                ui.separator();
+                                ui.small(i18n.pick([
+                                    "해상도 직접 지정",
+                                    "Custom Dimensions",
+                                    "解像度を直接指定",
+                                    "自定义分辨率",
+                                    "Dimensiones personalizadas",
+                                    "Eigene Abmessungen",
+                                ]));
+                                ui.horizontal(|ui| {
+                                    ui.label("W");
+                                    ui.add(
+                                        egui::DragValue::new(&mut state.custom_width)
+                                            .range(1..=16384)
+                                            .speed(4.0),
+                                    );
+                                    ui.label("× H");
+                                    ui.add(
+                                        egui::DragValue::new(&mut state.custom_height)
+                                            .range(1..=16384)
+                                            .speed(4.0),
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut state.preserve_aspect,
+                                        i18n.pick([
+                                            "비율 유지",
+                                            "Aspect",
+                                            "縦横比を保持",
+                                            "保持宽高比",
+                                            "Proporción",
+                                            "Seitenverhältnis",
+                                        ]),
+                                    );
+                                    if ui
+                                        .button(i18n.pick([
+                                            "적용", "Apply", "適用", "应用", "Aplicar", "Anwenden",
+                                        ]))
+                                        .clicked()
+                                    {
+                                        triggered = Some(apply_preview_image_operation(
                                             image_path,
-                                            &ImageEditOp::ResizePercent(pct),
+                                            &ImageEditOp::ResizeExact {
+                                                width: state.custom_width,
+                                                height: state.custom_height,
+                                                preserve_aspect: state.preserve_aspect,
+                                            },
                                             state.save_mode,
                                         ));
                                         ui.close_menu();
                                     }
-                                }
-                            });
-                            ui.separator();
-                            ui.small(i18n.pick([
-                                "해상도 직접 지정",
-                                "Custom Dimensions",
-                                "解像度を直接指定",
-                                "自定义分辨率",
-                                "Dimensiones personalizadas",
-                                "Eigene Abmessungen",
-                            ]));
-                            ui.horizontal(|ui| {
-                                ui.label("W");
-                                ui.add(
-                                    egui::DragValue::new(&mut state.custom_width)
-                                        .range(1..=16384)
-                                        .speed(4.0),
-                                );
-                                ui.label("× H");
-                                ui.add(
-                                    egui::DragValue::new(&mut state.custom_height)
-                                        .range(1..=16384)
-                                        .speed(4.0),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.checkbox(
-                                    &mut state.preserve_aspect,
+                                });
+                            },
+                        );
+
+                        // Compact Filter & Save Target Popover Menu
+                        ui.menu_button(
+                            i18n.pick([
+                                "✨ 효과",
+                                "✨ Filter",
+                                "✨ フィルター",
+                                "✨ 滤镜",
+                                "✨ Filtro",
+                                "✨ Effekt",
+                            ]),
+                            |ui| {
+                                ui.set_min_width(180.0);
+                                ui.small(i18n.pick([
+                                    "저장 방식",
+                                    "Save Mode",
+                                    "保存方法",
+                                    "保存方式",
+                                    "Modo de guardado",
+                                    "Speichermodus",
+                                ]));
+                                ui.radio_value(
+                                    &mut state.save_mode,
+                                    SaveTargetMode::OverwriteInPlace,
                                     i18n.pick([
-                                        "비율 유지",
-                                        "Aspect",
-                                        "縦横比を保持",
-                                        "保持宽高比",
-                                        "Proporción",
-                                        "Seitenverhältnis",
+                                        "원본 덮어쓰기",
+                                        "Overwrite",
+                                        "元のファイルを上書き",
+                                        "覆盖原文件",
+                                        "Sobrescribir",
+                                        "Überschreiben",
                                     ]),
                                 );
+                                ui.radio_value(
+                                    &mut state.save_mode,
+                                    SaveTargetMode::SaveAsCopy,
+                                    i18n.pick([
+                                        "사본으로 저장",
+                                        "Save Copy",
+                                        "コピーとして保存",
+                                        "另存为副本",
+                                        "Guardar copia",
+                                        "Kopie speichern",
+                                    ]),
+                                );
+                                ui.separator();
                                 if ui
                                     .button(i18n.pick([
-                                        "적용", "Apply", "適用", "应用", "Aplicar", "Anwenden",
+                                        "🌑 흑백 변환",
+                                        "🌑 Grayscale",
+                                        "🌑 白黒に変換",
+                                        "🌑 转为灰度",
+                                        "🌑 Escala de grises",
+                                        "🌑 Graustufen",
                                     ]))
                                     .clicked()
                                 {
-                                    triggered = Some(apply_image_operation(
+                                    triggered = Some(apply_preview_image_operation(
                                         image_path,
-                                        &ImageEditOp::ResizeExact {
-                                            width: state.custom_width,
-                                            height: state.custom_height,
-                                            preserve_aspect: state.preserve_aspect,
-                                        },
-                                        state.save_mode,
-                                    ));
-                                    ui.close_menu();
-                                }
-                            });
-                        },
-                    );
-
-                    // Compact Filter & Save Target Popover Menu
-                    ui.menu_button(
-                        i18n.pick([
-                            "✨ 효과",
-                            "✨ Filter",
-                            "✨ フィルター",
-                            "✨ 滤镜",
-                            "✨ Filtro",
-                            "✨ Effekt",
-                        ]),
-                        |ui| {
-                            ui.set_min_width(180.0);
-                            ui.small(i18n.pick([
-                                "저장 방식",
-                                "Save Mode",
-                                "保存方法",
-                                "保存方式",
-                                "Modo de guardado",
-                                "Speichermodus",
-                            ]));
-                            ui.radio_value(
-                                &mut state.save_mode,
-                                SaveTargetMode::OverwriteInPlace,
-                                i18n.pick([
-                                    "원본 덮어쓰기",
-                                    "Overwrite",
-                                    "元のファイルを上書き",
-                                    "覆盖原文件",
-                                    "Sobrescribir",
-                                    "Überschreiben",
-                                ]),
-                            );
-                            ui.radio_value(
-                                &mut state.save_mode,
-                                SaveTargetMode::SaveAsCopy,
-                                i18n.pick([
-                                    "사본으로 저장",
-                                    "Save Copy",
-                                    "コピーとして保存",
-                                    "另存为副本",
-                                    "Guardar copia",
-                                    "Kopie speichern",
-                                ]),
-                            );
-                            ui.separator();
-                            if ui
-                                .button(i18n.pick([
-                                    "🌑 흑백 변환",
-                                    "🌑 Grayscale",
-                                    "🌑 白黒に変換",
-                                    "🌑 转为灰度",
-                                    "🌑 Escala de grises",
-                                    "🌑 Graustufen",
-                                ]))
-                                .clicked()
-                            {
-                                triggered = Some(apply_image_operation(
-                                    image_path,
-                                    &ImageEditOp::Grayscale,
-                                    state.save_mode,
-                                ));
-                                ui.close_menu();
-                            }
-                            if ui
-                                .button(i18n.pick([
-                                    "🌗 색상 반전",
-                                    "🌗 Invert",
-                                    "🌗 色反転",
-                                    "🌗 颜色反转",
-                                    "🌗 Invertir",
-                                    "🌗 Invertieren",
-                                ]))
-                                .clicked()
-                            {
-                                triggered = Some(apply_image_operation(
-                                    image_path,
-                                    &ImageEditOp::Invert,
-                                    state.save_mode,
-                                ));
-                                ui.close_menu();
-                            }
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .small_button(i18n.pick([
-                                        "☀ 밝기+",
-                                        "☀ Bright+",
-                                        "☀ 明るさ+",
-                                        "☀ 亮度+",
-                                        "☀ Brillo+",
-                                        "☀ Helligkeit+",
-                                    ]))
-                                    .clicked()
-                                {
-                                    triggered = Some(apply_image_operation(
-                                        image_path,
-                                        &ImageEditOp::Brightness(20),
+                                        &ImageEditOp::Grayscale,
                                         state.save_mode,
                                     ));
                                     ui.close_menu();
                                 }
                                 if ui
-                                    .small_button(i18n.pick([
-                                        "🌙 밝기-",
-                                        "🌙 Bright-",
-                                        "🌙 明るさ-",
-                                        "🌙 亮度-",
-                                        "🌙 Brillo-",
-                                        "🌙 Helligkeit-",
+                                    .button(i18n.pick([
+                                        "🌗 색상 반전",
+                                        "🌗 Invert",
+                                        "🌗 色反転",
+                                        "🌗 颜色反转",
+                                        "🌗 Invertir",
+                                        "🌗 Invertieren",
                                     ]))
                                     .clicked()
                                 {
-                                    triggered = Some(apply_image_operation(
+                                    triggered = Some(apply_preview_image_operation(
                                         image_path,
-                                        &ImageEditOp::Brightness(-20),
+                                        &ImageEditOp::Invert,
                                         state.save_mode,
                                     ));
                                     ui.close_menu();
                                 }
-                            });
-                            ui.separator();
-                            ui.small(i18n.pick([
-                                "포맷 변환 (사본)",
-                                "Convert Format",
-                                "形式を変換（コピー）",
-                                "转换格式（副本）",
-                                "Convertir formato",
-                                "Format umwandeln",
-                            ]));
-                            ui.horizontal(|ui| {
-                                for fmt in ["png", "jpg", "webp", "bmp"] {
-                                    if ui.small_button(fmt.to_uppercase()).clicked() {
-                                        triggered = Some(apply_image_operation(
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button(i18n.pick([
+                                            "☀ 밝기+",
+                                            "☀ Bright+",
+                                            "☀ 明るさ+",
+                                            "☀ 亮度+",
+                                            "☀ Brillo+",
+                                            "☀ Helligkeit+",
+                                        ]))
+                                        .clicked()
+                                    {
+                                        triggered = Some(apply_preview_image_operation(
                                             image_path,
-                                            &ImageEditOp::ConvertFormat(fmt.to_string()),
-                                            SaveTargetMode::SaveAsCopy,
+                                            &ImageEditOp::Brightness(20),
+                                            state.save_mode,
                                         ));
                                         ui.close_menu();
                                     }
-                                }
-                            });
-                        },
-                    );
+                                    if ui
+                                        .small_button(i18n.pick([
+                                            "🌙 밝기-",
+                                            "🌙 Bright-",
+                                            "🌙 明るさ-",
+                                            "🌙 亮度-",
+                                            "🌙 Brillo-",
+                                            "🌙 Helligkeit-",
+                                        ]))
+                                        .clicked()
+                                    {
+                                        triggered = Some(apply_preview_image_operation(
+                                            image_path,
+                                            &ImageEditOp::Brightness(-20),
+                                            state.save_mode,
+                                        ));
+                                        ui.close_menu();
+                                    }
+                                });
+                                ui.separator();
+                                ui.small(i18n.pick([
+                                    "포맷 변환 (사본)",
+                                    "Convert Format",
+                                    "形式を変換（コピー）",
+                                    "转换格式（副本）",
+                                    "Convertir formato",
+                                    "Format umwandeln",
+                                ]));
+                                ui.horizontal(|ui| {
+                                    for fmt in ["png", "jpg", "webp", "bmp"] {
+                                        if ui.small_button(fmt.to_uppercase()).clicked() {
+                                            triggered = Some(apply_preview_image_operation(
+                                                image_path,
+                                                &ImageEditOp::ConvertFormat(fmt.to_string()),
+                                                SaveTargetMode::SaveAsCopy,
+                                            ));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            },
+                        );
+                    }
 
                     ui.separator();
 

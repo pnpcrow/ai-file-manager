@@ -1993,30 +1993,68 @@ mod tests {
         let older = dir.join(older_name);
         let younger = dir.join(younger_name);
         fs::create_dir_all(dir).unwrap();
+        // Each final name is created once. Deleting it and creating the same
+        // name again makes NTFS return the old creation time from its tunnel
+        // cache, so both files stay in the same second.
         fs::write(&older, b"born-first").unwrap();
-        let born = fs::metadata(&older)
-            .unwrap()
-            .created()
-            .expect("this volume keeps a creation time");
-        let born_secs = born.duration_since(UNIX_EPOCH).unwrap().as_secs();
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            fs::write(&younger, b"born-later").unwrap();
-            let later = fs::metadata(&younger).unwrap().created().unwrap();
-            if later.duration_since(UNIX_EPOCH).unwrap().as_secs() > born_secs {
-                break;
-            }
-            fs::remove_file(&younger).unwrap();
+        fs::write(&younger, b"born-later").unwrap();
+        #[cfg(windows)]
+        {
+            // Modified time says the opposite of the birth order.
+            stamp_birth(&older, 1_600_000_000, 1_900_000_000);
+            stamp_birth(&younger, 1_700_000_000, 1_600_000_000);
             assert!(
-                std::time::Instant::now() < deadline,
-                "creation times stayed in the same second"
+                fs::metadata(&younger).unwrap().created().unwrap()
+                    > fs::metadata(&older).unwrap().created().unwrap()
             );
-            std::thread::sleep(Duration::from_millis(50));
         }
-        // Modified time says the opposite of the birth order.
-        set_mtime(&older, 1_900_000_000);
-        set_mtime(&younger, 1_600_000_000);
+        #[cfg(not(windows))]
+        {
+            let born_secs = fs::metadata(&older)
+                .unwrap()
+                .created()
+                .expect("this volume keeps a creation time")
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let later = fs::metadata(&younger).unwrap().created().unwrap();
+            if later.duration_since(UNIX_EPOCH).unwrap().as_secs() <= born_secs {
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                let mut n = 0u32;
+                loop {
+                    let scratch = dir.join(format!(".born-{n}"));
+                    fs::write(&scratch, b"born-later").unwrap();
+                    let created = fs::metadata(&scratch).unwrap().created().unwrap();
+                    if created.duration_since(UNIX_EPOCH).unwrap().as_secs() > born_secs {
+                        fs::rename(&scratch, &younger).unwrap();
+                        break;
+                    }
+                    n += 1;
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "creation times stayed in the same second"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            set_mtime(&older, 1_900_000_000);
+            set_mtime(&younger, 1_600_000_000);
+        }
         (older, younger)
+    }
+
+    /// Creation time and modified time in one `SetFileTime`. A later
+    /// modified-only update is not used: the birth time is the value under test.
+    #[cfg(windows)]
+    fn stamp_birth(path: &Path, born_secs: u64, modified_secs: u64) {
+        use std::os::windows::fs::FileTimesExt;
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(
+            fs::FileTimes::new()
+                .set_created(UNIX_EPOCH + Duration::from_secs(born_secs))
+                .set_modified(UNIX_EPOCH + Duration::from_secs(modified_secs)),
+        )
+        .unwrap();
     }
 
     #[test]

@@ -58,8 +58,9 @@ It is used unmodified; its source code is at https://github.com/soc/option-ext a
 https://crates.io/crates/option-ext/0.2.0. htmlescape 0.3.1 (used by `pdf-extract`
 for search) is offered under Apache-2.0, MIT or MPL-2.0; the app uses it under MIT.
 symphonia 0.5.5, symphonia-core 0.5.5, symphonia-metadata 0.5.5, symphonia-utils-xiph 0.5.5,
-symphonia-bundle-mp3 0.5.5, and symphonia-bundle-flac 0.5.5 decode MP3 and FLAC under
-MPL-2.0. They are used unmodified. Source: https://github.com/pdeljanov/Symphonia and
+symphonia-bundle-mp3 0.5.5, symphonia-bundle-flac 0.5.5, symphonia-format-ogg 0.5.5,
+and symphonia-codec-vorbis 0.5.5 decode MP3, FLAC, and Ogg Vorbis under MPL-2.0.
+They are used unmodified. Source: https://github.com/pdeljanov/Symphonia and
 https://crates.io/crates/symphonia/0.5.5.
 No GPL, LGPL or AGPL crate is linked.
 

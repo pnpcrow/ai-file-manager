@@ -1,4 +1,4 @@
-//! MP3 and FLAC for the preview. The bytes come from a no-follow read.
+//! MP3, FLAC, and Ogg Vorbis for the preview. The bytes come from a no-follow read.
 //! Decoded samples stop at [`MAX_SAMPLES`]. A file that claims more is an error.
 
 use std::io::Cursor;
@@ -17,7 +17,7 @@ pub struct Clip {
     pub samples: Vec<i16>,
 }
 
-/// Decode an MP3 or FLAC. `ext` is `mp3` or `flac`.
+/// Decode an MP3, FLAC, or Ogg Vorbis file. `ext` is `mp3`, `flac`, or `ogg`.
 pub fn decode(bytes: &[u8], ext: &str) -> Result<Clip, String> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::DecoderOptions;
