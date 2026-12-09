@@ -41,6 +41,23 @@ fn inspect_ok(name: &str) -> ExeMeta {
     inspect(&path).unwrap_or_else(|err| panic!("{}: {err:?}", path.display()))
 }
 
+fn assert_pe_not_trusted_here(meta: &ExeMeta) {
+    #[cfg(not(windows))]
+    assert_eq!(meta.verify, Verify::NotThisBuild);
+    #[cfg(windows)]
+    assert!(!matches!(meta.verify, Verify::Trusted));
+}
+
+fn assert_verify_sentence_for_this_build(verify: &str) {
+    #[cfg(not(windows))]
+    assert!(verify.contains("검증 안 함(이 빌드에서는 확인 못 함)"));
+    #[cfg(windows)]
+    {
+        assert!(verify.starts_with("확인 못 함"));
+        assert!(!verify.contains("이 빌드에서는 확인 못 함"));
+    }
+}
+
 fn inspect_err(name: &str) -> Fail {
     let path = fixture(name);
     inspect(&path)
@@ -72,12 +89,16 @@ fn the_fixture_hashes_match() {
 }
 
 #[test]
-fn the_windows_trust_features_stay_off() {
+fn the_windows_trust_features_are_enabled() {
     let cargo = include_str!("../../Cargo.toml");
-    let windows = cargo.split("windows-sys").next().unwrap_or(cargo);
-    assert!(!windows.contains("Win32_Security_WinTrust"));
-    assert!(!windows.contains("Win32_Security_Cryptography"));
-    assert!(!windows.contains("Win32_Storage_FileSystem"));
+    let windows = cargo
+        .split("windows = { version = \"0.58\"")
+        .nth(1)
+        .expect("windows 0.58 dependency");
+    let block = windows.split('}').next().unwrap_or("");
+    assert!(block.contains("Win32_Security_WinTrust"));
+    assert!(block.contains("Win32_Security_Cryptography"));
+    assert!(block.contains("Win32_Storage_FileSystem"));
 }
 
 #[test]
@@ -85,7 +106,7 @@ fn an_unsigned_pe_shows_the_korean_version_block_and_no_embedded_signature() {
     let meta = inspect_ok("pe-unsigned.exe");
     assert_eq!(meta.format, Format::Pe32Plus);
     assert_eq!(meta.signature, Signature::NoEmbedded);
-    assert_eq!(meta.verify, Verify::NotThisBuild);
+    assert_pe_not_trusted_here(&meta);
     assert_eq!(must(&meta, ExeLabel::Architecture), "x86-64");
     assert_eq!(must(&meta, ExeLabel::Kind), "EXE (console)");
     assert_eq!(must(&meta, ExeLabel::VersionBlock), "041204B0");
@@ -103,7 +124,7 @@ fn an_unsigned_pe_shows_the_korean_version_block_and_no_embedded_signature() {
     );
     assert_eq!(must(&meta, ExeLabel::Signature), "내장 서명 없음");
     let verify = must(&meta, ExeLabel::Verify);
-    assert!(verify.contains("검증 안 함(이 빌드에서는 확인 못 함)"));
+    assert_verify_sentence_for_this_build(&verify);
     assert!(verify.contains("인증서 폐기 여부는 확인 안 함"));
     assert!(meta.hex_prefix.starts_with(b"MZ"));
     assert!(meta.hex_prefix.len() <= 4096);
@@ -140,9 +161,11 @@ fn a_hand_built_certificate_is_named_without_being_verified() {
     assert_eq!(must(&meta, ExeLabel::Signer), "CN=Example, O=Test Org");
     assert_eq!(must(&meta, ExeLabel::Issuer), "CN=Example CA, O=Test CA");
     assert_eq!(must(&meta, ExeLabel::Validity), "2020-01-01 ~ 2030-01-01");
+    #[cfg(not(windows))]
     assert_eq!(meta.verify, Verify::NotThisBuild);
     let tampered = inspect_ok("pe-tampered-signed.exe");
     assert_eq!(must(&tampered, ExeLabel::Signer), "CN=Example, O=Test Org");
+    #[cfg(not(windows))]
     assert_eq!(tampered.verify, Verify::NotThisBuild);
 }
 
@@ -498,6 +521,7 @@ fn the_same_cache_serves_the_docked_brief() {
     assert_eq!(brief.version.as_deref(), Some("1.2.3"));
     assert_eq!(brief.signature, "서명 있음(검증 아님)");
     assert!(brief.verify.contains("인증서 폐기 여부는 확인 안 함"));
+    #[cfg(not(windows))]
     assert!(brief
         .verify
         .contains("검증 안 함(이 빌드에서는 확인 못 함)"));
@@ -526,6 +550,118 @@ fn present_is_worded_as_unverified_in_every_language() {
         let brief = meta.brief(&i18n);
         assert_eq!(brief.verify, verify);
         assert_eq!(brief.signature, meta.signature.text(&i18n));
+    }
+}
+
+#[test]
+fn wintrust_status_words_cover_every_language() {
+    let cases = [
+        (0, ExeLabel::VerifyTrusted),
+        (trust::TRUST_E_NOSIGNATURE, ExeLabel::VerifyUnchecked),
+        (trust::TRUST_E_PROVIDER_UNKNOWN, ExeLabel::VerifyUnchecked),
+        (trust::CRYPT_E_FILE_ERROR, ExeLabel::VerifyUnchecked),
+        (trust::TRUST_E_BAD_DIGEST, ExeLabel::VerifyMismatch),
+        (trust::TRUST_E_CERT_SIGNATURE, ExeLabel::VerifyMismatch),
+        (trust::NTE_BAD_SIGNATURE, ExeLabel::VerifyMismatch),
+        (trust::CERT_E_UNTRUSTEDROOT, ExeLabel::VerifyUntrustedRoot),
+        (trust::CERT_E_UNTRUSTEDCA, ExeLabel::VerifyUntrustedRoot),
+        (trust::CERT_E_EXPIRED, ExeLabel::VerifyExpired),
+        (trust::CERT_E_CHAINING, ExeLabel::VerifyChain),
+        (trust::TRUST_E_EXPLICIT_DISTRUST, ExeLabel::VerifyDistrusted),
+        (
+            trust::TRUST_E_SUBJECT_NOT_TRUSTED,
+            ExeLabel::VerifyDistrusted,
+        ),
+        (trust::CERT_E_REVOKED, ExeLabel::VerifyFailed),
+        (0x8009_0001u32 as i32, ExeLabel::VerifyFailed),
+    ];
+    let languages = [
+        Language::Korean,
+        Language::English,
+        Language::Japanese,
+        Language::ChineseSimplified,
+        Language::Spanish,
+        Language::German,
+    ];
+    for (status, label) in cases {
+        let verify = trust::classify(status);
+        for lang in languages {
+            let i18n = I18n::new(lang);
+            let text = verify.text(&i18n);
+            let head = i18n.exe_label(label);
+            assert!(
+                text.starts_with(head),
+                "status {status:#x} {lang:?}: {text}"
+            );
+            assert!(text.contains(i18n.exe_label(ExeLabel::RevokeSkip)));
+            assert!(text.contains(". "));
+        }
+    }
+    assert_eq!(trust::classify(0), Verify::Trusted);
+    assert_eq!(
+        trust::classify(trust::TRUST_E_BAD_DIGEST),
+        Verify::Failed(TrustFail::Mismatch)
+    );
+    assert_eq!(
+        trust::classify(trust::CERT_E_REVOKED),
+        Verify::Failed(TrustFail::Other)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_header_codes_match_the_preview_constants() {
+    use windows::Win32::Foundation::{
+        CERT_E_CHAINING, CERT_E_EXPIRED, CERT_E_REVOKED, CERT_E_UNTRUSTEDCA, CERT_E_UNTRUSTEDROOT,
+        CRYPT_E_FILE_ERROR, NTE_BAD_SIGNATURE, TRUST_E_BAD_DIGEST, TRUST_E_CERT_SIGNATURE,
+        TRUST_E_EXPLICIT_DISTRUST, TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN,
+        TRUST_E_SUBJECT_NOT_TRUSTED,
+    };
+    assert_eq!(trust::TRUST_E_NOSIGNATURE, TRUST_E_NOSIGNATURE.0);
+    assert_eq!(trust::TRUST_E_PROVIDER_UNKNOWN, TRUST_E_PROVIDER_UNKNOWN.0);
+    assert_eq!(trust::CRYPT_E_FILE_ERROR, CRYPT_E_FILE_ERROR.0);
+    assert_eq!(trust::TRUST_E_BAD_DIGEST, TRUST_E_BAD_DIGEST.0);
+    assert_eq!(trust::TRUST_E_CERT_SIGNATURE, TRUST_E_CERT_SIGNATURE.0);
+    assert_eq!(trust::NTE_BAD_SIGNATURE, NTE_BAD_SIGNATURE.0);
+    assert_eq!(trust::CERT_E_UNTRUSTEDROOT, CERT_E_UNTRUSTEDROOT.0);
+    assert_eq!(trust::CERT_E_UNTRUSTEDCA, CERT_E_UNTRUSTEDCA.0);
+    assert_eq!(trust::CERT_E_EXPIRED, CERT_E_EXPIRED.0);
+    assert_eq!(trust::CERT_E_CHAINING, CERT_E_CHAINING.0);
+    assert_eq!(
+        trust::TRUST_E_EXPLICIT_DISTRUST,
+        TRUST_E_EXPLICIT_DISTRUST.0
+    );
+    assert_eq!(
+        trust::TRUST_E_SUBJECT_NOT_TRUSTED,
+        TRUST_E_SUBJECT_NOT_TRUSTED.0
+    );
+    assert_eq!(trust::CERT_E_REVOKED, CERT_E_REVOKED.0);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_unsigned_pe_is_not_trusted_and_keeps_the_revocation_sentence() {
+    let unsigned = inspect_ok("pe-unsigned.exe");
+    assert_eq!(unsigned.signature, Signature::NoEmbedded);
+    assert!(!matches!(unsigned.verify, Verify::Trusted));
+    assert!(!matches!(unsigned.verify, Verify::NotThisBuild));
+    for name in ["pe-unsigned.exe", "pe-signed.exe", "pe-empty-cert.exe"] {
+        let meta = inspect_ok(name);
+        for lang in [
+            Language::Korean,
+            Language::English,
+            Language::Japanese,
+            Language::ChineseSimplified,
+            Language::Spanish,
+            Language::German,
+        ] {
+            let i18n = I18n::new(lang);
+            let text = meta.verify.text(&i18n);
+            assert!(
+                text.contains(i18n.exe_label(ExeLabel::RevokeSkip)),
+                "{name} {lang:?}: {text}"
+            );
+        }
     }
 }
 
@@ -646,6 +782,66 @@ fn the_ui_keeps_a_ready_result_after_the_file_is_removed() {
     assert_eq!(poll_path(&path), Poll::Ready);
     assert!(cached(&path).is_some());
     assert_eq!(cached_len(&path), Some(stamped));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_fails_quickly_and_four_of_them_do_not_block_a_real_executable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fifo = tmp.path().join("block.exe");
+    make_fifo(&fifo);
+    let entry = FileEntry::from_path(fifo.clone()).unwrap();
+    let started = std::time::Instant::now();
+    let mut poll = poll_entry(&entry);
+    for _ in 0..50 {
+        if poll != Poll::Pending {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        poll = poll_entry(&entry);
+    }
+    assert_eq!(poll, Poll::Failed);
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let mut queued = Vec::new();
+    for index in 0..4 {
+        let path = tmp.path().join(format!("queue-{index}.exe"));
+        make_fifo(&path);
+        let _ = poll_path(&path);
+        queued.push(path);
+    }
+    let elf = tmp.path().join("still-ready.elf");
+    std::fs::copy(fixture("elf64-linux"), &elf).unwrap();
+    let mut poll = poll_path(&elf);
+    for _ in 0..300 {
+        if poll != Poll::Pending {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        poll = poll_path(&elf);
+    }
+    assert_eq!(poll, Poll::Ready, "a fifo must not pin every worker");
+    for path in &queued {
+        let mut state = poll_path(path);
+        for _ in 0..50 {
+            if state != Poll::Pending {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            state = poll_path(path);
+        }
+        assert_eq!(state, Poll::Failed);
+    }
+}
+
+#[cfg(unix)]
+fn make_fifo(path: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a NUL-terminated path. `mkfifo` creates the node and
+    // does not open it, so this test does not wait for a writer.
+    let rc = unsafe { libc::mkfifo(name.as_ptr(), 0o644) };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
 }
 
 #[test]

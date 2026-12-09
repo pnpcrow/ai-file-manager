@@ -87,19 +87,7 @@ pub fn parse(reader: &mut Reader, head: &[u8]) -> Result<ExeMeta, MetaError> {
             }
         }
     }
-    let _ = authenticode_verify();
     Ok(meta)
-}
-
-/// `WinVerifyTrust` is not called in this build.
-///
-/// The call needs the `windows` 0.58 features `Win32_Security_WinTrust`,
-/// `Win32_Security_Cryptography`, and `Win32_Storage_FileSystem`. Those
-/// features are not enabled, so this function does not load wintrust.dll and
-/// does not contact a certificate server. The preview says the build cannot
-/// check the signature.
-fn authenticode_verify() -> Verify {
-    Verify::NotThisBuild
 }
 
 struct DataDir {

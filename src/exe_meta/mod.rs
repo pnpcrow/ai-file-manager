@@ -14,6 +14,10 @@ mod pe;
 mod plist;
 mod read;
 mod squash;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod trust;
+#[cfg(windows)]
+mod wintrust;
 
 use crate::config::Language;
 use crate::fs_engine::{FileCategory, FileEntry};
@@ -66,6 +70,24 @@ pub enum Verify {
     NotThisBuild,
     /// The signature was only parsed.
     NotChecked,
+    /// `WinVerifyTrust` returned success. Revocation was not checked.
+    Trusted,
+    /// The embedded signature could not be checked in time, or the provider
+    /// could not treat the block as a signature.
+    Unchecked,
+    /// `WinVerifyTrust` rejected the signature.
+    Failed(TrustFail),
+}
+
+/// Why `WinVerifyTrust` rejected a signature. The sentence stays short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustFail {
+    Mismatch,
+    UntrustedRoot,
+    Expired,
+    Chain,
+    Distrusted,
+    Other,
 }
 
 /// A row stored before it is translated. An empty value means the section
@@ -233,11 +255,27 @@ impl Signature {
     }
 }
 
+impl TrustFail {
+    fn label(self) -> ExeLabel {
+        match self {
+            Self::Mismatch => ExeLabel::VerifyMismatch,
+            Self::UntrustedRoot => ExeLabel::VerifyUntrustedRoot,
+            Self::Expired => ExeLabel::VerifyExpired,
+            Self::Chain => ExeLabel::VerifyChain,
+            Self::Distrusted => ExeLabel::VerifyDistrusted,
+            Self::Other => ExeLabel::VerifyFailed,
+        }
+    }
+}
+
 impl Verify {
     pub fn text(self, i18n: &I18n) -> String {
         let head = i18n.exe_label(match self {
             Self::NotThisBuild => ExeLabel::VerifyBuild,
             Self::NotChecked => ExeLabel::VerifySkip,
+            Self::Trusted => ExeLabel::VerifyTrusted,
+            Self::Unchecked => ExeLabel::VerifyUnchecked,
+            Self::Failed(reason) => reason.label(),
         });
         format!("{head}. {}", i18n.exe_label(ExeLabel::RevokeSkip))
     }
@@ -304,10 +342,26 @@ fn read_path(path: &Path, deadline: Instant, follow: bool) -> Result<ExeMeta, Me
     let mut reader = Reader::open(path, follow, deadline)?;
     let head = reader.prefix(4096, 4096)?;
     let mut meta = dispatch(&mut reader, path, &head)?;
+    #[cfg(windows)]
+    apply_windows_trust(&reader, path, &mut meta);
     if meta.hex_prefix.is_empty() {
         meta.hex_prefix = head.into_iter().take(4096).collect();
     }
     Ok(meta)
+}
+
+/// PE trust uses the handle `read_path` already opened. A missing embedded
+/// signature is not sent to `WinVerifyTrust`. A deadline that has already
+/// passed becomes `Unchecked` so the parsed PE rows stay on screen.
+#[cfg(windows)]
+fn apply_windows_trust(reader: &Reader, path: &Path, meta: &mut ExeMeta) {
+    if !matches!(meta.format, Format::Pe32 | Format::Pe32Plus) {
+        return;
+    }
+    meta.verify = match meta.signature {
+        Signature::Present | Signature::Unreadable => wintrust::verdict(reader, path),
+        _ => Verify::Unchecked,
+    };
 }
 
 fn dispatch(reader: &mut Reader, path: &Path, head: &[u8]) -> Result<ExeMeta, MetaError> {

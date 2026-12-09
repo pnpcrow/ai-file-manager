@@ -100,6 +100,14 @@ impl Reader {
         }
     }
 
+    /// The descriptor `WinVerifyTrust` should use, so the trust call sees the
+    /// same follow decision as the parse.
+    #[cfg(windows)]
+    pub(crate) fn raw_handle(&self) -> std::os::windows::io::RawHandle {
+        use std::os::windows::io::AsRawHandle;
+        self.file.as_raw_handle()
+    }
+
     pub fn read_at(&mut self, at: u64, n: usize, cap: usize) -> Result<Vec<u8>, MetaError> {
         self.check()?;
         if n > cap {
@@ -140,12 +148,77 @@ impl Reader {
 }
 
 fn open_file(path: &Path, follow: bool) -> Result<File, MetaError> {
-    if !follow {
-        return crate::nofollow::open_read(path).map_err(|_| MetaError::format());
+    // A FIFO blocks in `open` until another process writes to it. Reject
+    // anything that is not a regular file before opening, then check again
+    // on the descriptor so a swap between stat and open cannot leave the
+    // worker parked.
+    if !is_regular_file(path, follow) {
+        return Err(MetaError::format());
     }
-    match crate::nofollow::open_read(path) {
-        Ok(file) => Ok(file),
-        Err(_) => File::open(path).map_err(|_| MetaError::format()),
+    let file = open_regular(path, follow)?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(MetaError::format());
+    }
+    #[cfg(unix)]
+    clear_nonblock(&file)?;
+    Ok(file)
+}
+
+fn is_regular_file(path: &Path, follow: bool) -> bool {
+    let meta = if follow {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    };
+    meta.is_ok_and(|meta| meta.file_type().is_file())
+}
+
+#[cfg(unix)]
+fn open_regular(path: &Path, follow: bool) -> Result<File, MetaError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // `O_NOFOLLOW` keeps the bundle rule. `O_NONBLOCK` makes a raced FIFO
+    // return instead of waiting for a writer. `O_CLOEXEC` matches the
+    // existing nofollow open.
+    let mut flags = libc::O_CLOEXEC | libc::O_NONBLOCK;
+    if !follow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|_| MetaError::format())
+}
+
+#[cfg(not(unix))]
+fn open_regular(path: &Path, follow: bool) -> Result<File, MetaError> {
+    if follow {
+        File::open(path).map_err(|_| MetaError::format())
+    } else {
+        crate::nofollow::open_read(path).map_err(|_| MetaError::format())
+    }
+}
+
+#[cfg(unix)]
+fn clear_nonblock(file: &File) -> Result<(), MetaError> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` belongs to `file`, which stays open across this call.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(MetaError::format());
+    }
+    let updated = flags & !libc::O_NONBLOCK;
+    if updated == flags {
+        return Ok(());
+    }
+    // SAFETY: same descriptor. The new flags are the previous status flags
+    // with `O_NONBLOCK` cleared, so later reads wait for ordinary file data.
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, updated) };
+    if rc < 0 {
+        Err(MetaError::format())
+    } else {
+        Ok(())
     }
 }
 
@@ -246,6 +319,29 @@ mod tests {
         assert!(Reader::open(&link, false, deadline).is_err());
         let mut reader = Reader::open(&link, true, deadline).unwrap();
         assert_eq!(reader.prefix(2, 2).unwrap(), b"MZ");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_rejected_without_waiting_for_a_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("block.exe");
+        make_fifo(&path);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(3);
+        assert!(Reader::open(&path, true, deadline).is_err());
+        assert!(Reader::open(&path, false, deadline).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a NUL-terminated path in this temp directory.
+        // `mkfifo` only creates the node; it does not open it.
+        let rc = unsafe { libc::mkfifo(name.as_ptr(), 0o644) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
     }
 
     #[test]
