@@ -21,6 +21,7 @@ pub mod conflict_auto;
 pub mod conflict_resolve;
 pub mod design;
 pub mod diag;
+pub mod exe_meta;
 pub mod explorer_ui;
 pub mod ffmpeg_fetch;
 pub mod file_clipboard;

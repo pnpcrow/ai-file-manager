@@ -5057,11 +5057,30 @@ impl AiCommanderApp {
             .filter(|e| e.category == FileCategory::Image)
             .map(|e| self.thumbnails.get(ctx, &e.path));
         let window_id = self.window_mgr.windows[win_idx].window_id;
+        let exe = entry
+            .as_ref()
+            .and_then(|entry| match crate::exe_meta::poll_entry(entry) {
+                crate::exe_meta::Poll::Pending => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    None
+                }
+                crate::exe_meta::Poll::Ready => {
+                    crate::exe_meta::cached(&entry.path).map(|meta| meta.brief(&i18n))
+                }
+                crate::exe_meta::Poll::Failed | crate::exe_meta::Poll::Skip => None,
+            });
         let action = egui::ScrollArea::vertical()
             .id_salt(chrome_id("preview_scroll", window_id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                crate::explorer_ui::preview_pane(ui, entry.as_ref(), picture, kind, &i18n)
+                crate::explorer_ui::preview_pane(
+                    ui,
+                    entry.as_ref(),
+                    picture,
+                    kind,
+                    &i18n,
+                    exe.as_ref(),
+                )
             })
             .inner;
         let (Some(action), Some(entry)) = (action, entry) else {

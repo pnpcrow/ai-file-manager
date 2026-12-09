@@ -86,6 +86,29 @@ pub enum PreviewContent {
         hex_dump: String,
         head_bytes: usize,
     },
+    /// Platform metadata for a PE, ELF, Mach-O, AppImage, desktop file, or
+    /// `.app` bundle. The hex page stays folded underneath.
+    ExecutableMeta(Box<ExeView>),
+}
+
+/// One executable preview: the parsed rows, an optional folder summary for an
+/// `.app` bundle, and the same 4096-byte hex page the fallback uses.
+#[derive(Debug, Clone)]
+pub struct ExeView {
+    pub meta: crate::exe_meta::ExeMeta,
+    pub hex_dump: String,
+    pub head_bytes: usize,
+    pub folder: Option<FolderFacts>,
+}
+
+/// The directory summary shown under an `.app` bundle's metadata.
+#[derive(Debug, Clone)]
+pub struct FolderFacts {
+    pub folder_count: usize,
+    pub file_count: usize,
+    pub total_size: u64,
+    pub modified: String,
+    pub sample_items: Vec<String>,
 }
 
 pub struct QuickLookPreview {
@@ -126,6 +149,10 @@ pub struct QuickLookPreview {
     /// Language of banners built while loading. The window copies it from the
     /// app before a file is read.
     pub(crate) lang: crate::config::Language,
+    /// Bumped each time a new file starts a metadata read. A result is applied
+    /// only when this still matches the watch.
+    pub(crate) meta_gen: u64,
+    pub(crate) meta_watch: Option<(u64, PathBuf)>,
     /// Offer to download FFmpeg when a video has no decoder.
     ffmpeg: FfmpegOffer,
 }
@@ -310,6 +337,8 @@ impl Default for QuickLookPreview {
             video_rx: None,
             lang: crate::config::Language::Korean,
             ffmpeg: FfmpegOffer::Idle,
+            meta_gen: 0,
+            meta_watch: None,
         }
     }
 }
@@ -382,6 +411,7 @@ impl QuickLookPreview {
         self.wav = None;
         self.speaker = None;
         self.video_rx = None;
+        self.meta_watch = None;
         if !matches!(
             self.ffmpeg,
             FfmpegOffer::Running { .. } | FfmpegOffer::Paused { .. }
@@ -391,6 +421,10 @@ impl QuickLookPreview {
 
         if entry.category == FileCategory::ParentDir || entry.is_dir {
             self.content = load_directory_preview(&entry.path);
+            if crate::exe_meta::is_candidate(entry) {
+                self.arm_meta(&entry.path);
+                self.poll_exe_meta(ctx);
+            }
             self.note_diag();
             return;
         }
@@ -423,6 +457,8 @@ impl QuickLookPreview {
             }
             FileCategory::Executable | FileCategory::Binary => {
                 self.content = load_hex_preview(&entry.path);
+                self.arm_meta(&entry.path);
+                self.poll_exe_meta(ctx);
             }
             FileCategory::ParentDir | FileCategory::Directory => {
                 self.content = load_directory_preview(&entry.path);
@@ -626,6 +662,76 @@ impl QuickLookPreview {
             Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => self.video_rx = None,
         }
+    }
+
+    fn arm_meta(&mut self, path: &Path) {
+        self.meta_gen = self.meta_gen.wrapping_add(1);
+        self.meta_watch = Some((self.meta_gen, path.to_path_buf()));
+    }
+
+    /// Apply a finished metadata read when it still belongs to this file.
+    /// Returns whether the body changed.
+    fn poll_exe_meta(&mut self, ctx: &egui::Context) -> bool {
+        let Some((gen, path)) = self.meta_watch.clone() else {
+            return false;
+        };
+        let Some(current) = self.current_path.clone() else {
+            self.meta_watch = None;
+            return false;
+        };
+        if !crate::exe_meta::same_watch(self.meta_gen, &current, gen, &path) {
+            self.meta_watch = None;
+            return false;
+        }
+        match crate::exe_meta::poll_path(&path) {
+            crate::exe_meta::Poll::Pending => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                false
+            }
+            crate::exe_meta::Poll::Ready => {
+                let Some(meta) = crate::exe_meta::cached(&path) else {
+                    return false;
+                };
+                if !crate::exe_meta::same_watch(self.meta_gen, &current, gen, &path) {
+                    return false;
+                }
+                self.install_meta(meta);
+                self.meta_watch = None;
+                true
+            }
+            crate::exe_meta::Poll::Failed | crate::exe_meta::Poll::Skip => {
+                self.meta_watch = None;
+                false
+            }
+        }
+    }
+
+    fn install_meta(&mut self, meta: crate::exe_meta::ExeMeta) {
+        let folder = match &self.content {
+            PreviewContent::Directory {
+                folder_count,
+                file_count,
+                total_size,
+                modified,
+                sample_items,
+                ..
+            } => Some(FolderFacts {
+                folder_count: *folder_count,
+                file_count: *file_count,
+                total_size: *total_size,
+                modified: modified.clone(),
+                sample_items: sample_items.clone(),
+            }),
+            _ => None,
+        };
+        let head_bytes = meta.hex_prefix.len();
+        let hex_dump = hex_dump(&meta.hex_prefix);
+        self.content = PreviewContent::ExecutableMeta(Box::new(ExeView {
+            meta,
+            hex_dump,
+            head_bytes,
+            folder,
+        }));
     }
 
     fn note_ffmpeg(&mut self) {
@@ -868,6 +974,9 @@ impl QuickLookPreview {
     /// frame and the playhead stay. Time alone does not invent samples.
     pub fn tick_motion(&mut self, ctx: &egui::Context, dt_ms: u32) {
         self.poll_video(ctx);
+        if self.poll_exe_meta(ctx) {
+            self.note_diag();
+        }
         self.poll_ffmpeg(ctx);
         if self
             .speaker
@@ -1565,6 +1674,61 @@ impl QuickLookPreview {
                                 .desired_rows(20)
                                 .interactive(false),
                         );
+                    });
+            }
+            PreviewContent::ExecutableMeta(view) => {
+                let lines = view.meta.lines(i18n);
+                let hex_dump = view.hex_dump.clone();
+                let head_bytes = view.head_bytes;
+                let folder = view.folder.clone();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("exe_meta_grid")
+                            .striped(true)
+                            .num_columns(2)
+                            .show(ui, |ui| {
+                                for (label, value) in &lines {
+                                    ui.label(label);
+                                    ui.label(value);
+                                    ui.end_row();
+                                }
+                            });
+                        if let Some(folder) = &folder {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.small(format!(
+                                "📁 {} {}   📄 {} {}   💾 {}   {}: {}",
+                                i18n.preview_folders(),
+                                folder.folder_count,
+                                i18n.preview_files(),
+                                folder.file_count,
+                                format_bytes(folder.total_size),
+                                i18n.preview_modified(),
+                                folder.modified
+                            ));
+                            for item in &folder.sample_items {
+                                ui.monospace(item);
+                            }
+                        }
+                        if head_bytes > 0 {
+                            ui.add_space(8.0);
+                            egui::CollapsingHeader::new(fill_in(
+                                i18n.preview_hex_head(),
+                                &[&head_bytes],
+                            ))
+                            .id_salt("exe_meta_hex")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut hex_dump.clone())
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(12)
+                                        .interactive(false),
+                                );
+                            });
+                        }
                     });
             }
         }
