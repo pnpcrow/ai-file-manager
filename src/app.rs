@@ -8313,18 +8313,24 @@ fn original_leaf(path: &Path) -> String {
 /// Cancel is made first, so it is the first Tab stop. `focus_confirm` puts the
 /// keyboard on the main button when the dialog opens, so Enter confirms.
 /// A delete dialog uses that. Other dialogs still open on Cancel.
-fn delete_card_names(targets: &[PathBuf]) -> (Vec<String>, Option<usize>) {
+fn delete_card_leaf(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// The names on the delete card: at most three, then how many are left off
+/// and the name of the first one left off.
+fn delete_card_names(targets: &[PathBuf]) -> (Vec<String>, Option<(usize, String)>) {
     let names = targets
         .iter()
         .take(3)
-        .map(|path| {
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string())
-        })
+        .map(|path| delete_card_leaf(path))
         .collect();
-    let rest = targets.len().saturating_sub(3);
-    (names, (rest > 0).then_some(rest))
+    let rest = targets
+        .get(3)
+        .map(|path| (targets.len().saturating_sub(3), delete_card_leaf(path)));
+    (names, rest)
 }
 
 fn draw_delete_targets(
@@ -8378,8 +8384,8 @@ fn draw_delete_targets(
                 }
             });
         }
-        if let Some(rest) = rest {
-            crate::ui_kit::hint(ui, i18n.dlg_more_items(rest));
+        if let Some((rest, name)) = rest {
+            crate::ui_kit::hint(ui, i18n.dlg_more_items(rest, &name));
         }
     });
 }
@@ -18022,7 +18028,8 @@ mod range_selection_tests {
         assert_eq!(targets.len(), 5, "{targets:?}");
         let (names, rest) = super::delete_card_names(&targets);
         assert_eq!(names.len(), 3, "{names:?}");
-        assert_eq!(rest, Some(2));
+        let fourth = super::delete_card_leaf(&targets[3]);
+        assert_eq!(rest, Some((2, fourth.clone())));
         for (name, path) in names.iter().zip(targets.iter()) {
             assert_eq!(name, path.file_name().unwrap().to_str().unwrap());
             assert!(!name.contains('/'), "{name}");
@@ -18030,7 +18037,9 @@ mod range_selection_tests {
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
         assert!(
-            asked.iter().any(|text| text == &i18n.dlg_more_items(2)),
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_more_items(2, &fourth)),
             "five names did not collapse to three plus the rest: {asked:?}"
         );
         for path in &targets {
@@ -18052,8 +18061,9 @@ mod range_selection_tests {
         };
         assert!(targets.len() > 3, "{}", targets.len());
         let (names, rest) = super::delete_card_names(&targets);
+        let fourth = super::delete_card_leaf(&targets[3]);
         assert_eq!(names.len(), 3);
-        assert_eq!(rest, Some(targets.len() - 3));
+        assert_eq!(rest, Some((targets.len() - 3, fourth.clone())));
         let shown_missing = targets[0].clone();
         let hidden_missing: Vec<_> = targets.iter().skip(3).take(2).cloned().collect();
         std::fs::remove_file(&shown_missing).unwrap();
@@ -18064,7 +18074,7 @@ mod range_selection_tests {
         assert!(
             asked
                 .iter()
-                .any(|text| text == &i18n.dlg_more_items(targets.len() - 3)),
+                .any(|text| text == &i18n.dlg_more_items(targets.len() - 3, &fourth)),
             "the rest count left the card: {asked:?}"
         );
         assert!(
@@ -18822,6 +18832,12 @@ mod range_selection_tests {
         assert!(
             asked.iter().any(|text| text == &question),
             "the no-trash question was not shown: {asked:?}"
+        );
+        assert!(
+            asked
+                .iter()
+                .all(|text| text != &i18n.dlg_delete_question(1)),
+            "the old permanent question is still the subtitle: {asked:?}"
         );
         press(
             &mut app,

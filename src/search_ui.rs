@@ -115,9 +115,10 @@ impl Models for NoModels {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SearchScope {
     /// Files whose parent is the folder the search was started in.
-    #[default]
     ThisFolder,
-    /// The whole tree under that folder. This is what the index scanned.
+    /// The whole tree under that folder. This is what the index scanned,
+    /// and the default, so a search still shows hits in subfolders.
+    #[default]
     WithChildren,
     /// Shown as a choice. A search still reads this folder's index: each
     /// index is one folder, and an answer is not merged across engines.
@@ -146,7 +147,7 @@ pub struct TabSearch {
     /// run that question in the new folder. Nothing is searched until the user
     /// says yes.
     ask_again: bool,
-    /// Which of this folder's hits to show. Default is this folder only.
+    /// Which of this folder's hits to show. Default includes subfolders.
     scope: SearchScope,
 }
 
@@ -656,7 +657,7 @@ impl ContentSearch {
                 editing: None,
                 word: String::new(),
                 ask_again: false,
-                scope: SearchScope::ThisFolder,
+                scope: SearchScope::WithChildren,
             },
         );
     }
@@ -1687,7 +1688,7 @@ mod tests {
                 editing: Some(Pick::Sort),
                 word: "말고".into(),
                 ask_again: false,
-                scope: SearchScope::ThisFolder,
+                scope: SearchScope::WithChildren,
             },
         );
         cs.end_tab(7);
@@ -1739,7 +1740,7 @@ mod tests {
                 editing: Some(Pick::Add),
                 word: "말고".into(),
                 ask_again: false,
-                scope: SearchScope::ThisFolder,
+                scope: SearchScope::WithChildren,
             },
         );
         cs.use_folder(8, &other);
@@ -1786,7 +1787,7 @@ mod tests {
                 editing: Some(Pick::Sort),
                 word: "말고".into(),
                 ask_again: false,
-                scope: SearchScope::ThisFolder,
+                scope: SearchScope::WithChildren,
             },
         );
         cs.tabs.insert(

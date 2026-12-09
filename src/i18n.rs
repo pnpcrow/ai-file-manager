@@ -1515,14 +1515,15 @@ impl I18n {
         }
     }
 
-    pub fn dlg_more_items(&self, n: usize) -> String {
+    /// `name` is the first item that is not drawn, as in "외 2개 (invoice_oct.pdf 등)".
+    pub fn dlg_more_items(&self, n: usize, name: &str) -> String {
         match self.lang {
-            Language::Korean => format!("외 {n}개 (… 등)"),
-            Language::English => format!("{n} more (…)"),
-            Language::Japanese => format!("ほか {n} 件 (…)"),
-            Language::ChineseSimplified => format!("另有 {n} 项 (…)"),
-            Language::Spanish => format!("{n} más (…)"),
-            Language::German => format!("{n} weitere (…)"),
+            Language::Korean => format!("외 {n}개 ({name} 등)"),
+            Language::English => format!("{n} more ({name})"),
+            Language::Japanese => format!("ほか {n} 件 ({name} など)"),
+            Language::ChineseSimplified => format!("另有 {n} 项（{name} 等）"),
+            Language::Spanish => format!("{n} más ({name})"),
+            Language::German => format!("{n} weitere ({name})"),
         }
     }
 
@@ -1634,37 +1635,37 @@ impl I18n {
     pub fn dlg_no_bin_question(&self, permanent: usize, to_trash: usize) -> String {
         match self.lang {
             Language::Korean if to_trash == 0 => format!(
-                "휴지통으로 보낼 수 없습니다. 항목 {permanent}개를 영구적으로 삭제하시겠습니까?"
+                "선택한 {permanent}개 항목을 휴지통을 거치지 않고 지웁니다."
             ),
             Language::Korean => format!(
                 "휴지통으로 보낼 수 없는 항목 {permanent}개는 영구적으로 삭제됩니다. 나머지 {to_trash}개는 휴지통으로 보냅니다. 계속하시겠습니까?"
             ),
             Language::English if to_trash == 0 => format!(
-                "These items cannot go to the trash. Permanently delete {permanent} item(s)?"
+                "This deletes the selected {permanent} item(s) without using the trash."
             ),
             Language::English => format!(
                 "{permanent} item(s) cannot go to the trash and will be permanently deleted. The other {to_trash} will go to the trash. Continue?"
             ),
             Language::Japanese if to_trash == 0 => format!(
-                "ごみ箱に移動できません。{permanent} 件を完全に削除しますか?"
+                "選択した {permanent} 件をごみ箱を通さず削除します。"
             ),
             Language::Japanese => format!(
                 "ごみ箱に移動できない {permanent} 件は完全に削除されます。残りの {to_trash} 件はごみ箱へ移動します。続けますか?"
             ),
             Language::ChineseSimplified if to_trash == 0 => format!(
-                "无法移动到回收站。要永久删除 {permanent} 项吗?"
+                "将不经过回收站删除所选的 {permanent} 项。"
             ),
             Language::ChineseSimplified => format!(
                 "有 {permanent} 项无法移动到回收站，将被永久删除。其余 {to_trash} 项会移动到回收站。要继续吗?"
             ),
             Language::Spanish if to_trash == 0 => format!(
-                "No se pueden enviar a la papelera. ¿Eliminar {permanent} elemento(s) de forma permanente?"
+                "Esto elimina los {permanent} elemento(s) seleccionados sin usar la papelera."
             ),
             Language::Spanish => format!(
                 "{permanent} elemento(s) no pueden ir a la papelera y se eliminarán de forma permanente. Los otros {to_trash} irán a la papelera. ¿Continuar?"
             ),
             Language::German if to_trash == 0 => format!(
-                "Diese Elemente können nicht in den Papierkorb. {permanent} Element(e) endgültig löschen?"
+                "Dies löscht die ausgewählten {permanent} Element(e) ohne den Papierkorb."
             ),
             Language::German => format!(
                 "{permanent} Element(e) können nicht in den Papierkorb und werden endgültig gelöscht. Die anderen {to_trash} kommen in den Papierkorb. Fortfahren?"
