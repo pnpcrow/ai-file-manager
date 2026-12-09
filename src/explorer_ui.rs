@@ -863,6 +863,7 @@ pub fn preview_pane(
     picture: Option<Thumb<'_>>,
     kind_label: &str,
     i18n: &I18n,
+    exe: Option<&crate::exe_meta::ExeBrief>,
 ) -> Option<PreviewAction> {
     let p = Palette::of(ui);
     section_title(ui, i18n.preview_pane());
@@ -944,6 +945,19 @@ pub fn preview_pane(
     }
     if let Some(parent) = entry.path.parent() {
         info_line(ui, i18n.preview_location(), &parent.display().to_string());
+    }
+    if let Some(exe) = exe {
+        if let Some(name) = &exe.app_name {
+            info_line(ui, i18n.exe_label(crate::i18n::ExeLabel::AppName), name);
+        }
+        if let Some(version) = &exe.version {
+            info_line(ui, i18n.exe_label(crate::i18n::ExeLabel::Version), version);
+        }
+        info_line(
+            ui,
+            i18n.exe_label(crate::i18n::ExeLabel::Signature),
+            &exe.signature,
+        );
     }
     action
 }

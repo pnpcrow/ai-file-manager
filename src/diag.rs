@@ -110,6 +110,7 @@ pub fn body_kind(content: &PreviewContent, category: FileCategory) -> &'static s
         }
         PreviewContent::Archive { .. } => "archive",
         PreviewContent::BinaryHex { .. } => "hex",
+        PreviewContent::ExecutableMeta(_) => "exe_meta",
     }
 }
 
@@ -125,6 +126,14 @@ pub fn report_line(path: &Path) -> String {
     let ctx = egui::Context::default();
     let mut preview = QuickLookPreview::default();
     preview.load_entry(&ctx, &entry, true);
+    if crate::exe_meta::is_candidate(&entry) {
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(3) && crate::exe_meta::pending(&entry.path) {
+            preview.tick_motion(&ctx, 50);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        preview.tick_motion(&ctx, 50);
+    }
     if entry.category == FileCategory::Video {
         let started = std::time::Instant::now();
         while started.elapsed() < Duration::from_secs(8) {
@@ -302,7 +311,8 @@ fn decoded_flag(preview: &QuickLookPreview, category: FileCategory) -> &'static 
         | PreviewContent::TextOrCode { .. }
         | PreviewContent::PdfDocument { .. }
         | PreviewContent::BinaryHex { .. }
-        | PreviewContent::Directory { .. } => true,
+        | PreviewContent::Directory { .. }
+        | PreviewContent::ExecutableMeta(_) => true,
     };
     yes_no(yes)
 }
@@ -370,6 +380,7 @@ fn content_name(content: &PreviewContent) -> &'static str {
         PreviewContent::Media { .. } => "Media",
         PreviewContent::Archive { .. } => "Archive",
         PreviewContent::BinaryHex { .. } => "BinaryHex",
+        PreviewContent::ExecutableMeta(_) => "ExecutableMeta",
     }
 }
 

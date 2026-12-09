@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=English App
+Name[ko]=한글 앱
+GenericName=Sample
+Comment=A sample entry
+Exec=sample --flag %f
+Icon=sample
+Categories=Utility;
+Terminal=false
+Version=1.0
