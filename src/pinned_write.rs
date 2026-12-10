@@ -178,6 +178,16 @@ fn note_before_create() {
     }
 }
 
+/// Runs once after the overwrite id is known and before the name is opened
+/// again for the rename. Tests swap that name for a different file there.
+#[cfg(windows)]
+fn note_before_overwrite_rename() {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_OVERWRITE_RENAME.with(|slot| slot.take()) {
+        hook();
+    }
+}
+
 /// A test asks the next mode copy to fail before the destination is truncated.
 fn mode_refused() -> bool {
     #[cfg(test)]
@@ -196,6 +206,12 @@ thread_local! {
     static BEFORE_RENAME: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
     static BEFORE_CREATE: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
     static FAIL_NEXT_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    static BEFORE_OVERWRITE_RENAME: std::cell::Cell<Option<fn()>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(all(test, unix))]
@@ -232,6 +248,14 @@ pub(crate) fn disarm_after_directory_kind() {
 #[cfg(test)]
 pub(crate) fn arm_before_rename(hook: fn()) {
     BEFORE_RENAME.with(|slot| slot.set(Some(hook)));
+}
+
+/// Runs once after an overwrite has checked the file id and before that
+/// name is opened again under the parent handle. Tests swap in a different
+/// file there. The checked handle is still open.
+#[cfg(all(test, windows))]
+pub(crate) fn arm_before_overwrite_rename(hook: fn()) {
+    BEFORE_OVERWRITE_RENAME.with(|slot| slot.set(Some(hook)));
 }
 
 /// Runs once after the parent directory is open and before a new file is
@@ -1922,7 +1946,10 @@ fn reopen_checked(
     Ok(file)
 }
 
-/// `file` is already open. Its new name is one component of `parent`.
+/// `file` is already open with `DELETE`. Its new name is the single component
+/// `name` of `parent`, not a path. `parent` is the directory handle, and it
+/// stays the `RootDirectory` of the rename. A path-based `MoveFileExW` is not
+/// used when this returns an error.
 #[cfg(windows)]
 fn rename_opened(
     file: &File,
@@ -1931,36 +1958,285 @@ fn rename_opened(
     dest: &Path,
     replace: bool,
 ) -> Result<(), Fail> {
+    rename_relative(file, parent, name, replace).map_err(|err| copy_err(dest, dest, err))
+}
+
+/// Why a checked overwrite did not replace the name.
+#[cfg(windows)]
+pub(crate) enum ReplaceDeny {
+    /// The name under the parent is not the checked file anymore.
+    Changed,
+    /// The name is a reparse point. It was not followed.
+    Link,
+    /// The handle rename failed. The destination bytes were not written.
+    Io(io::Error),
+}
+
+/// Replace `name` under `parent` with `tmp` while `verified` is still open.
+///
+/// The id is read from `verified`, then the test hook runs, then `name` is
+/// opened under `parent` and kept only when that id matches. The rename uses
+/// that parent handle and the leaf name. It does not fall back to a path
+/// rename. `verified` is not closed here.
+#[cfg(windows)]
+pub(crate) fn replace_checked_name(
+    tmp: &Path,
+    parent: &File,
+    name: &std::ffi::OsStr,
+    verified: &File,
+) -> Result<(), ReplaceDeny> {
+    let expect = match file_id(verified) {
+        Ok(Some(id)) => id,
+        Ok(None) => return Err(ReplaceDeny::Changed),
+        Err(err) => return Err(ReplaceDeny::Io(err)),
+    };
+    note_before_overwrite_rename();
+    let checked = open_same_name(parent, name, expect)?;
+    rename_holding(tmp, parent, name, checked, expect)
+}
+
+/// Open `name` under `parent` and keep the handle only when its id is `expect`.
+#[cfg(windows)]
+fn open_same_name(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    expect: FileId,
+) -> Result<File, ReplaceDeny> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+    // `FILE_READ_ATTRIBUTES | SYNCHRONIZE`. Share mode, including
+    // `FILE_SHARE_DELETE`, is the one `nt_open_relative` already sets.
+    match reopen_checked(
+        parent,
+        name,
+        false,
+        expect,
+        FILE_READ_ATTRIBUTES | 0x0010_0000,
+    ) {
+        Ok(file) => Ok(file),
+        Err(ReopenError::Fail(Fail::Link)) => Err(ReplaceDeny::Link),
+        Err(ReopenError::Fail(_)) => Err(ReplaceDeny::Changed),
+        Err(ReopenError::Io(err)) if err.raw_os_error() == Some(32) => {
+            // A sharing violation: open once more. The share mode still
+            // includes `FILE_SHARE_DELETE`.
+            match reopen_checked(
+                parent,
+                name,
+                false,
+                expect,
+                FILE_READ_ATTRIBUTES | 0x0010_0000,
+            ) {
+                Ok(file) => Ok(file),
+                Err(ReopenError::Fail(Fail::Link)) => Err(ReplaceDeny::Link),
+                Err(ReopenError::Fail(_)) => Err(ReplaceDeny::Changed),
+                Err(ReopenError::Io(err)) => Err(ReplaceDeny::Io(err)),
+            }
+        }
+        Err(ReopenError::Io(err)) => Err(ReplaceDeny::Io(err)),
+    }
+}
+
+/// Rename `tmp` onto `name` while `checked` is open. A sharing violation
+/// drops that handle, opens the name once more with `FILE_SHARE_DELETE`,
+/// and retries. Any other failure, including access denied, is returned
+/// as-is. There is no path rename after that.
+#[cfg(windows)]
+fn rename_holding(
+    tmp: &Path,
+    parent: &File,
+    name: &std::ffi::OsStr,
+    checked: File,
+    expect: FileId,
+) -> Result<(), ReplaceDeny> {
+    // `checked` is the reopened name. It stays open until this rename returns.
+    let first = {
+        let _checked = &checked;
+        rename_handle_io(tmp, parent, name, true)
+    };
+    let err = match first {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    if err.raw_os_error() != Some(32) {
+        drop(checked);
+        return Err(ReplaceDeny::Io(refuse_handle_rename(err)));
+    }
+    drop(checked);
+    let again = open_same_name(parent, name, expect)?;
+    let second = rename_handle_io(tmp, parent, name, true);
+    drop(again);
+    match second {
+        Ok(()) => Ok(()),
+        Err(err) => Err(ReplaceDeny::Io(refuse_handle_rename(err))),
+    }
+}
+
+#[cfg(windows)]
+fn refuse_handle_rename(err: io::Error) -> io::Error {
+    // `err` already includes the Win32 code (`os error 5` for access denied).
+    io::Error::other(format!(
+        "refused to replace the checked file while its handle is open: {err}"
+    ))
+}
+
+#[cfg(windows)]
+fn rename_handle_io(
+    source: &Path,
+    parent: &File,
+    name: &std::ffi::OsStr,
+    replace: bool,
+) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(source)?;
+    rename_relative(&file, parent, name, replace)
+}
+
+/// `FILE_RENAME_FLAG_REPLACE_IF_EXISTS` and `FILE_RENAME_FLAG_POSIX_SEMANTICS`.
+#[cfg(windows)]
+const RENAME_REPLACE_POSIX: u32 = 0x1 | 0x2;
+
+/// Rename `file` onto the leaf `name` of `parent`.
+///
+/// `SetFileInformationByHandle(FileRenameInfoEx)` is tried first, then
+/// `FileRenameInfo`, both with `RootDirectory` set to `parent`. Wine 9
+/// returns error 87 for a non-null root, so the same buffer is then passed
+/// to `NtSetInformationFile` (`FileRenameInformationEx`, then
+/// `FileRenameInformation`). A path rename is not attempted.
+#[cfg(windows)]
+fn rename_relative(
+    file: &File,
+    parent: &File,
+    name: &std::ffi::OsStr,
+    replace: bool,
+) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
+        FileRenameInfo, FileRenameInfoEx, FILE_RENAME_INFO,
     };
-    // The name is the full destination. `RootDirectory` stays null: a non-null
-    // root makes `SetFileInformationByHandle(FileRenameInfo)` return error 87.
-    // `file` is the source, opened with DELETE, and it is still open here.
-    let _ = (parent, name);
-    let wide: Vec<u16> = dest.as_os_str().encode_wide().collect();
+
+    let wide: Vec<u16> = name.encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the rename name is not one component",
+        ));
+    }
+    let flags = if replace { RENAME_REPLACE_POSIX } else { 0 };
     let bytes = std::mem::size_of::<FILE_RENAME_INFO>() + wide.len().saturating_mul(2);
     let mut buf = vec![0u8; bytes];
-    // SAFETY: `buf` covers the header and the UTF-16 name. The call reads it.
-    let ok = unsafe {
+    // SAFETY: `buf` covers the header, the UTF-16 leaf, and one extra NUL
+    // wchar from the struct's `FileName[1]`. `FileNameLength` excludes that
+    // NUL. `parent` and `file` stay open across every call below.
+    unsafe {
         let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-        (*info).Anonymous.ReplaceIfExists = u8::from(replace);
-        (*info).RootDirectory = std::ptr::null_mut();
+        (*info).Anonymous.Flags = flags;
+        (*info).RootDirectory = parent.as_raw_handle();
         (*info).FileNameLength = (wide.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(wide.as_ptr(), (*info).FileName.as_mut_ptr(), wide.len());
+    }
+    if set_rename_info(file, FileRenameInfoEx, &buf).is_ok() {
+        return Ok(());
+    }
+    // SAFETY: `ReplaceIfExists` is the boolean form `FileRenameInfo` reads
+    // from the same union as `Flags`.
+    unsafe {
+        (*buf.as_mut_ptr().cast::<FILE_RENAME_INFO>())
+            .Anonymous
+            .ReplaceIfExists = u8::from(replace);
+    }
+    if set_rename_info(file, FileRenameInfo, &buf).is_ok() {
+        return Ok(());
+    }
+    // SAFETY: restore `Flags` for `FileRenameInformationEx` (class 65).
+    unsafe {
+        (*buf.as_mut_ptr().cast::<FILE_RENAME_INFO>())
+            .Anonymous
+            .Flags = flags;
+    }
+    let ex = nt_set_rename(file, 65, &buf);
+    if ex.is_ok() {
+        return Ok(());
+    }
+    // `FileRenameInformation` is class 10. Prefer access denied from the
+    // extended class when the classic class fails for a different reason.
+    match nt_set_rename(file, 10, &buf) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(match ex {
+            Err(first) if first.raw_os_error() == Some(5) => first,
+            _ => err,
+        }),
+    }
+}
+
+#[cfg(windows)]
+fn set_rename_info(file: &File, class: i32, buf: &[u8]) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
+    // SAFETY: `buf` is a `FILE_RENAME_INFO` and outlives the call.
+    let ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
-            FileRenameInfo,
+            class,
             buf.as_ptr().cast(),
             buf.len() as u32,
         )
     };
     if ok == 0 {
-        return Err(copy_err(dest, dest, io::Error::last_os_error()));
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
-    Ok(())
+}
+
+#[cfg(windows)]
+fn nt_set_rename(file: &File, class: i32, buf: &[u8]) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSetInformationFile(
+            handle: HANDLE,
+            io: *mut IO_STATUS_BLOCK,
+            info: *const core::ffi::c_void,
+            length: u32,
+            class: i32,
+        ) -> i32;
+    }
+    // SAFETY: `buf` is the rename information. A negative status is an
+    // NTSTATUS and is converted to the Win32 code.
+    let mut io_status = unsafe { std::mem::zeroed() };
+    let status = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut io_status,
+            buf.as_ptr().cast(),
+            buf.len() as u32,
+            class,
+        )
+    };
+    if status < 0 {
+        Err(ntstatus_error(status))
+    } else {
+        Ok(())
+    }
+}
+
+/// Open `path` as a directory for a rename root. A reparse point on the way
+/// is [`Fail::Link`]. The last directory is opened with add-file and
+/// delete-child so a child name can be replaced.
+#[cfg(windows)]
+pub(crate) fn open_rename_directory(path: &Path) -> Result<File, Fail> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_DELETE_CHILD};
+    open_parent_by_handle(path, FILE_ADD_FILE | FILE_DELETE_CHILD)
 }
 
 #[cfg(windows)]
@@ -2045,13 +2321,37 @@ fn write_source(source: &Path, dest: &Path, mut out: File, replace: bool) -> Res
     if windows_file_id(&out) != before {
         return Err(remove_staged(&tmp, Fail::Unreadable));
     }
-    // `MoveFileExW` returns access denied while this handle, or the source
-    // handle of the same file, is still open. The id was already checked.
+    let Some(parent_path) = dest.parent().filter(|path| !path.as_os_str().is_empty()) else {
+        return Err(remove_staged(&tmp, Fail::Unreadable));
+    };
+    let Some(leaf) = dest.file_name() else {
+        return Err(remove_staged(&tmp, Fail::Unreadable));
+    };
+    // The source read is finished. `out` stays open across the rename: dropping
+    // it and renaming by path would replace whatever file is at this name now.
     drop(input);
+    let parent = match open_rename_directory(parent_path) {
+        Ok(dir) => dir,
+        Err(err) => return Err(remove_staged(&tmp, err)),
+    };
+    let replaced = replace_checked_name(&tmp, &parent, leaf, &out);
     drop(out);
-    match replace_move(&tmp, dest) {
+    drop(parent);
+    match replaced {
         Ok(()) => Ok(()),
-        Err(err) => Err(remove_staged(&tmp, copy_err(source, dest, err))),
+        Err(deny) => Err(remove_staged(&tmp, deny_fail(source, dest, deny))),
+    }
+}
+
+#[cfg(windows)]
+fn deny_fail(source: &Path, dest: &Path, deny: ReplaceDeny) -> Fail {
+    match deny {
+        ReplaceDeny::Changed => Fail::Copy(CopyReport::from(format!(
+            "the file changed: {}",
+            dest.display()
+        ))),
+        ReplaceDeny::Link => Fail::Link,
+        ReplaceDeny::Io(err) => copy_err(source, dest, err),
     }
 }
 
@@ -2061,30 +2361,6 @@ fn remove_staged(tmp: &Path, err: Fail) -> Fail {
         Ok(()) => err,
         Err(remove) if remove.kind() == io::ErrorKind::NotFound => err,
         Err(remove) => copy_err(tmp, tmp, io::Error::other(format!("{err:?}; {remove}"))),
-    }
-}
-
-#[cfg(windows)]
-fn replace_move(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
-    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: both buffers are NUL-terminated and live across the call.
-    // Replacing the name leaves other hard links on the previous file.
-    let ok = unsafe {
-        MoveFileExW(
-            from_w.as_ptr(),
-            to_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
     }
 }
 
@@ -2957,7 +3233,8 @@ impl PinSession {
     ) -> Result<(), Fail> {
         let (dir, dir_path, name) = self.open_parent(
             steps,
-            windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE,
+            windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE
+                | windows_sys::Win32::Storage::FileSystem::FILE_DELETE_CHILD,
         )?;
         match lookup(&dir, &dir_path, &name)? {
             Listed::Link => Err(Fail::Link),
@@ -3009,14 +3286,15 @@ impl PinSession {
                 if windows_file_id(&out) != before {
                     return Err(remove_staged(&tmp, Fail::Unreadable));
                 }
-                // The source and the destination are one file when the names
-                // are hard links. `MoveFileExW` is denied while either handle
-                // is open. The id was already checked.
-                drop(out);
+                // `input` is the source read. `out` and `dir` stay open until
+                // the rename returns. The name is checked again under `dir`.
                 drop(input);
-                match replace_move(&tmp, &dest) {
+                let replaced = replace_checked_name(&tmp, &dir, &name, &out);
+                drop(out);
+                drop(dir);
+                match replaced {
                     Ok(()) => Ok(()),
-                    Err(err) => Err(remove_staged(&tmp, copy_err(source, &dest, err))),
+                    Err(deny) => Err(remove_staged(&tmp, deny_fail(source, &dest, deny))),
                 }
             }
             Listed::Missing => {
@@ -4136,5 +4414,79 @@ mod rename_tests {
         .unwrap_err();
         assert!(matches!(err, Fail::Unreadable), "{err:?}");
         assert_eq!(fs::read(&note).unwrap(), b"old");
+    }
+
+    std::thread_local! {
+        static SWAP: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn swap_destination() {
+        SWAP.with(|slot| {
+            let (dest, planted) = slot.borrow_mut().take().expect("swap paths");
+            let parked = dest.with_file_name("note.parked");
+            fs::rename(&dest, &parked).expect("park the checked file");
+            fs::rename(&planted, &dest).expect("plant the other file");
+        });
+    }
+
+    fn assert_planted_stays(err: Fail, dest: &Path) {
+        match err {
+            Fail::Copy(report) => assert!(
+                report.contains("the file changed"),
+                "the planted file was not refused as a changed file: {report}"
+            ),
+            other => panic!("the planted file was not refused: {other:?}"),
+        }
+        assert_eq!(fs::read(dest).unwrap(), b"PLANTED");
+        assert_eq!(
+            fs::read(dest.with_file_name("note.parked")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[test]
+    fn swapping_the_name_before_write_source_rename_keeps_the_planted_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        let dest = pin.join("note.txt");
+        let planted = pin.join("planted.txt");
+        let source = pin.join("source.txt");
+        fs::write(&dest, b"original").unwrap();
+        fs::write(&planted, b"PLANTED").unwrap();
+        fs::write(&source, b"NEW-BYTES").unwrap();
+        SWAP.with(|slot| slot.replace(Some((dest.clone(), planted.clone()))));
+        arm_before_overwrite_rename(swap_destination);
+        let session = PinSession::open(&pin).unwrap();
+        let err = session
+            .place_file(&source, &[RelStep::Name("note.txt".into())], false)
+            .unwrap_err();
+        assert_planted_stays(err, &dest);
+        assert_eq!(fs::read(&source).unwrap(), b"NEW-BYTES");
+    }
+
+    #[test]
+    fn swapping_the_name_before_write_from_windows_rename_keeps_the_planted_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        let dest = pin.join("note.txt");
+        let planted = pin.join("planted.txt");
+        let source = pin.join("source.txt");
+        fs::write(&dest, b"original").unwrap();
+        fs::write(&planted, b"PLANTED").unwrap();
+        fs::write(&source, b"NEW-BYTES").unwrap();
+        SWAP.with(|slot| slot.replace(Some((dest.clone(), planted.clone()))));
+        arm_before_overwrite_rename(swap_destination);
+        let session = PinSession::open(&pin).unwrap();
+        let err = session
+            .copy_between(
+                &[RelStep::Name("source.txt".into())],
+                &[RelStep::Name("note.txt".into())],
+            )
+            .unwrap_err();
+        assert_planted_stays(err, &dest);
+        assert_eq!(fs::read(&source).unwrap(), b"NEW-BYTES");
     }
 }

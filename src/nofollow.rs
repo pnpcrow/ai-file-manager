@@ -1324,6 +1324,31 @@ pub fn rename_replacing(src: &Path, dst: &Path) -> Result<(), OpenError> {
     replace_move(src, dst).map_err(OpenError::Io)
 }
 
+/// Path rename used by [`rename_replacing`] after both parents were opened
+/// without following a link. Overwrite of a checked file does not call this.
+#[cfg(windows)]
+fn replace_move(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both buffers are NUL-terminated and live across the call.
+    let ok = unsafe {
+        MoveFileExW(
+            from_w.as_ptr(),
+            to_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 fn parent_or_dot(path: &Path) -> &Path {
     match path.parent() {
@@ -1899,38 +1924,54 @@ fn windows_overwrite_atomic(
         && u64::from(again_info.nNumberOfLinks) == nlink
         && again_len == len
         && again_modified == modified;
-    drop(again);
     if !same {
         return Err(discard_temp(&tmp, OpenError::Changed(lexical(path))));
     }
-    match replace_move(&tmp, path) {
+    let Some(parent_path) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Err(discard_temp(
+            &tmp,
+            OpenError::Io(io::Error::other("the file has no parent directory")),
+        ));
+    };
+    let Some(leaf) = path.file_name() else {
+        return Err(discard_temp(
+            &tmp,
+            OpenError::Io(io::Error::other("the file has no name")),
+        ));
+    };
+    // `again` stays open until the rename returns. The parent is opened
+    // without following a link and is the rename root.
+    let parent = match crate::pinned_write::open_rename_directory(parent_path) {
+        Ok(dir) => dir,
+        Err(crate::pinned_write::Fail::Link) => {
+            return Err(discard_temp(&tmp, OpenError::Link(lexical(path))));
+        }
+        Err(err) => {
+            return Err(discard_temp(
+                &tmp,
+                OpenError::Io(io::Error::other(format!(
+                    "the parent directory could not be opened: {err:?}"
+                ))),
+            ));
+        }
+    };
+    let replaced = crate::pinned_write::replace_checked_name(&tmp, &parent, leaf, &again);
+    drop(again);
+    drop(parent);
+    match replaced {
         Ok(()) => Ok(()),
-        Err(err) => Err(discard_temp(&tmp, OpenError::Io(err))),
-    }
-}
-
-#[cfg(windows)]
-fn replace_move(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
-    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: both buffers are NUL-terminated and live across the call.
-    // `MOVEFILE_REPLACE_EXISTING` replaces the destination name.
-    // `MOVEFILE_WRITE_THROUGH` flushes the file data before returning.
-    let ok = unsafe {
-        MoveFileExW(
-            from_w.as_ptr(),
-            to_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+        Err(crate::pinned_write::ReplaceDeny::Changed) => {
+            Err(discard_temp(&tmp, OpenError::Changed(lexical(path))))
+        }
+        Err(crate::pinned_write::ReplaceDeny::Link) => {
+            Err(discard_temp(&tmp, OpenError::Link(lexical(path))))
+        }
+        Err(crate::pinned_write::ReplaceDeny::Io(err)) => {
+            Err(discard_temp(&tmp, OpenError::Io(err)))
+        }
     }
 }
 
@@ -2515,6 +2556,44 @@ mod tests {
         } else {
             Ok(())
         }
+    }
+
+    #[cfg(windows)]
+    std::thread_local! {
+        static OVERWRITE_SWAP: std::cell::RefCell<
+            Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(windows)]
+    fn swap_overwrite_name() {
+        OVERWRITE_SWAP.with(|slot| {
+            let (dest, planted, parked) = slot.borrow_mut().take().expect("swap paths");
+            std::fs::rename(&dest, &parked).expect("park the checked file");
+            std::fs::rename(&planted, &dest).expect("plant the other file");
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn swapping_the_name_before_windows_overwrite_atomic_keeps_the_planted_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("note.txt");
+        let planted = tmp.path().join("planted.txt");
+        let parked = tmp.path().join("note.parked");
+        std::fs::write(&dest, b"original").unwrap();
+        std::fs::write(&planted, b"PLANTED").unwrap();
+        OVERWRITE_SWAP.with(|slot| {
+            *slot.borrow_mut() = Some((dest.clone(), planted.clone(), parked.clone()));
+        });
+        crate::pinned_write::arm_before_overwrite_rename(swap_overwrite_name);
+        let err = overwrite(&dest, b"NEW-BYTES").unwrap_err();
+        assert!(
+            matches!(err, OpenError::Changed(_)),
+            "the planted file was not refused: {err}"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"PLANTED");
+        assert_eq!(std::fs::read(&parked).unwrap(), b"original");
     }
 
     #[cfg(windows)]
