@@ -1125,23 +1125,42 @@ fn delete_windows(
     } else {
         DELETE | FILE_READ_ATTRIBUTES
     };
-    let file = fs::OpenOptions::new()
+    let opened = fs::OpenOptions::new()
         .access_mode(access)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .map_err(|err| format!("failed to remove {}: {err}", path.display()))?;
-    if let Some(expect) = expect {
-        if !expect.same_open_file(&file) {
-            return Ok(Removed::NotTheSame);
-        }
-    }
-    if directory {
+        .open(path);
+    if let Ok(file) = opened {
         if let Some(expect) = expect {
-            if !expect.same_file(path) {
+            if !expect.same_open_file(&file) {
                 return Ok(Removed::NotTheSame);
             }
         }
+        if directory {
+            if let Some(expect) = expect {
+                if !expect.same_file(path) {
+                    return Ok(Removed::NotTheSame);
+                }
+            }
+        }
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: `file` was opened with DELETE and `FILE_FLAG_OPEN_REPARSE_POINT`,
+        // so a symlink or junction is the link itself. The struct matches the class.
+        let _ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                &info as *const FILE_DISPOSITION_INFO as *const _,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        // Drop before the path remove. Wine often leaves the name after
+        // `FileDispositionInfo`, including when that call itself fails.
+        drop(file);
+    }
+    // List children after the check handle is closed. Wine returns a sharing
+    // violation if `read_dir` runs while that handle is still open.
+    if directory && !link {
         let mut children = Vec::new();
         for entry in fs::read_dir(path).map_err(|err| err.to_string())? {
             let entry = entry.map_err(|err| err.to_string())?;
@@ -1151,27 +1170,27 @@ fn delete_windows(
             delete_windows(&child, None)?;
         }
     }
-    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    // SAFETY: `file` was opened with DELETE and `FILE_FLAG_OPEN_REPARSE_POINT`,
-    // so a symlink or junction is the link itself. The struct matches the class.
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfo,
-            &info as *const FILE_DISPOSITION_INFO as *const _,
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    };
-    // Wine often accepts `FileDispositionInfo` and still leaves the directory.
-    // The handle already proved this is not a name-surrogate and, when asked,
-    // that the id matches. Drop it, then remove the name. A junction or a
-    // symlink is removed as the link, not the target (`directory` is false).
-    drop(file);
-    if ok == 0 {
-        let _ = io::Error::last_os_error();
-    }
-    if fs::symlink_metadata(path).is_err() {
-        return Ok(Removed::Gone);
+    finish_windows_remove(path, directory && !link)
+}
+
+/// Remove a name that is already known not to be a junction or symlink
+/// directory we would follow. `NotFound` is success.
+#[cfg(windows)]
+fn finish_windows_remove(path: &Path, directory: bool) -> Result<Removed, String> {
+    use std::os::windows::fs::FileTypeExt;
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Removed::Gone),
+        Err(err) => return Err(format!("failed to remove {}: {err}", path.display())),
+        Ok(meta) => {
+            let kind = meta.file_type();
+            if kind.is_symlink() || kind.is_symlink_file() || kind.is_symlink_dir() {
+                return match fs::remove_file(path) {
+                    Ok(()) => Ok(Removed::Gone),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Removed::Gone),
+                    Err(err) => Err(format!("failed to remove {}: {err}", path.display())),
+                };
+            }
+        }
     }
     let removed = if directory {
         fs::remove_dir(path)
@@ -1374,7 +1393,13 @@ mod tests {
                     .file_name()
                     .to_string_lossy()
                     .starts_with(".aifm-unpack-")),
-            "a failed unpack left its temporary directory"
+            "a failed unpack left its temporary directory: {}",
+            fs::read_dir(tmp.path())
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
 
@@ -1426,7 +1451,13 @@ mod tests {
                     .to_string_lossy()
                     .starts_with(".aifm-unpack-")
             }),
-            "a limited unpack left its temporary directory"
+            "a limited unpack left its temporary directory: {} ({err})",
+            fs::read_dir(tmp.path())
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
 
