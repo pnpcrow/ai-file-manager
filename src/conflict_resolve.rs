@@ -1678,7 +1678,7 @@ mod tests {
     #[test]
     fn move_across_volumes_checks_the_size_and_removes_the_source() {
         let Some(other) = crate::script_runs::other_volume_dir() else {
-            eprintln!("no second volume; skipped");
+            crate::fs_safe::skip_environment("no second volume");
             return;
         };
         let tmp = tempfile::tempdir().unwrap();
@@ -1701,7 +1701,7 @@ mod tests {
     #[test]
     fn a_failed_size_check_across_volumes_leaves_the_source() {
         let Some(other) = crate::script_runs::other_volume_dir() else {
-            eprintln!("no second volume; skipped");
+            crate::fs_safe::skip_environment("no second volume");
             return;
         };
         let _bad = ForceSizeMismatch::on();

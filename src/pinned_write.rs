@@ -1177,14 +1177,22 @@ fn windows_commit(held: PinnedWrite, source: &Path, is_move: bool) -> Result<(),
                 let Some(id) = id else {
                     return Err(Fail::Unreadable);
                 };
+                // The check handle stays open across the rename. It was opened
+                // with `FILE_SHARE_DELETE`, so the source can replace the name.
+                // After the hook the name is listed again and compared with
+                // this handle's id. A planted file is not the one we rename.
                 let checked = reopen_for_rename(&dir, &final_name, false, id)?;
-                drop(checked);
-                // The id is checked again after the hook, on a new handle of
-                // the same name. A file planted in between is not replaced.
                 note_before_rename();
-                let checked = reopen_for_rename(&dir, &final_name, false, id)?;
+                let still = file_id(&checked).map_err(|_| Fail::Unreadable)?;
+                let named = lookup(&dir, &dir_path, &final_name)?;
+                let same = matches!(named, Listed::File { id: Some(found) } if still == Some(found) && found == id);
+                if !same {
+                    drop(checked);
+                    return Err(Fail::Unreadable);
+                }
+                let renamed = rename_into(&dir, &final_name, source, &held.dest, true);
                 drop(checked);
-                rename_into(&dir, &final_name, source, &held.dest, true)
+                renamed
             } else {
                 copy_over(&dir, &dir_path, &final_name, id, source, &held.dest)
             }
@@ -1925,48 +1933,32 @@ fn rename_opened(
 ) -> Result<(), Fail> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO;
-    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-    // `SetFileInformationByHandle(FileRenameInfo)` rejects a non-null
-    // `RootDirectory` (error 87). The relative rename is `NtSetInformationFile`
-    // with `FileRenameInformation`. On 64-bit the Win32 header matches that
-    // NT struct: the replace flag, the parent handle, then the name.
-    #[link(name = "ntdll")]
-    extern "system" {
-        fn NtSetInformationFile(
-            file: windows_sys::Win32::Foundation::HANDLE,
-            io: *mut IO_STATUS_BLOCK,
-            information: *const core::ffi::c_void,
-            length: u32,
-            class: u32,
-        ) -> i32;
-    }
-    let wide: Vec<u16> = name.encode_wide().collect();
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
+    };
+    // The name is the full destination. `RootDirectory` stays null: a non-null
+    // root makes `SetFileInformationByHandle(FileRenameInfo)` return error 87.
+    // `file` is the source, opened with DELETE, and it is still open here.
+    let _ = (parent, name);
+    let wide: Vec<u16> = dest.as_os_str().encode_wide().collect();
     let bytes = std::mem::size_of::<FILE_RENAME_INFO>() + wide.len().saturating_mul(2);
     let mut buf = vec![0u8; bytes];
-    // SAFETY: `buf` is large enough for the header plus the UTF-16 name.
-    // `FileName` is the flexible array at the end of that header. The NT
-    // call reads that buffer only.
-    let status = unsafe {
+    // SAFETY: `buf` covers the header and the UTF-16 name. The call reads it.
+    let ok = unsafe {
         let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
         (*info).Anonymous.ReplaceIfExists = u8::from(replace);
-        (*info).RootDirectory = parent.as_raw_handle();
+        (*info).RootDirectory = std::ptr::null_mut();
         (*info).FileNameLength = (wide.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(wide.as_ptr(), (*info).FileName.as_mut_ptr(), wide.len());
-        let mut io_status = IO_STATUS_BLOCK {
-            Anonymous: std::mem::zeroed(),
-            Information: 0,
-        };
-        NtSetInformationFile(
+        SetFileInformationByHandle(
             file.as_raw_handle(),
-            &mut io_status,
+            FileRenameInfo,
             buf.as_ptr().cast(),
             buf.len() as u32,
-            10, // FileRenameInformation
         )
     };
-    if status < 0 {
-        return Err(copy_err(dest, dest, ntstatus_error(status)));
+    if ok == 0 {
+        return Err(copy_err(dest, dest, io::Error::last_os_error()));
     }
     Ok(())
 }

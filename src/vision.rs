@@ -131,25 +131,29 @@ fn cannot_open(lang: Language, detail: &str) -> String {
 /// A symlink, a junction, or a link in an earlier component is refused before
 /// any byte is read, so that picture is not sent to a model.
 pub fn thumbnail_data_url(path: &Path, lang: Language) -> Result<String, String> {
-    if crate::nofollow::is_name_surrogate(path) || crate::nofollow::contains_link(path) {
-        return Err(fill(
-            lang,
-            [
-                "링크의 그림은 보내지 않습니다: {}",
-                "A link is not sent: {}",
-                "リンクの画像は送りません: {}",
-                "链接中的图片不会发送: {}",
-                "Un enlace no se envía: {}",
-                "Eine Verknüpfung wird nicht gesendet: {}",
-            ],
-            &[&path.display().to_string()],
-        ));
+    match crate::nofollow::walk(path) {
+        crate::nofollow::Walk::Io(err) => return Err(cannot_open(lang, &err.to_string())),
+        crate::nofollow::Walk::Clear => {}
+        crate::nofollow::Walk::Link => {
+            return Err(fill(
+                lang,
+                [
+                    "링크의 그림은 보내지 않습니다: {}",
+                    "A link is not sent: {}",
+                    "リンクの画像は送りません: {}",
+                    "链接中的图片不会发送: {}",
+                    "Un enlace no se envía: {}",
+                    "Eine Verknüpfung wird nicht gesendet: {}",
+                ],
+                &[&path.display().to_string()],
+            ));
+        }
     }
     // Higher than the preview cap: an uncompressed photo is larger than 32 MiB,
     // and reducing it is the stretch of time a revoked consent is checked against.
     // The read still stops, so a multi-gigabyte file is not loaded whole.
     let capped = crate::fs_safe::read_capped(path, VISION_READ_LIMIT, false)
-        .map_err(|detail| cannot_open(lang, &detail))?;
+        .map_err(|detail| cannot_open(lang, &detail.to_string()))?;
     if capped.truncated {
         return Err(fill(
             lang,

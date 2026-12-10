@@ -3755,7 +3755,7 @@ mod tests {
     #[test]
     fn a_trash_to_another_drive_is_refused_and_moves_nothing() {
         let Some(other) = script_runs::other_volume_dir() else {
-            eprintln!("no second volume; skipped");
+            crate::fs_safe::skip_environment("no second volume");
             return;
         };
         let f = folder();
@@ -3807,7 +3807,7 @@ mod tests {
     #[test]
     fn a_rollback_left_unfinished_is_not_called_rolled_back() {
         let Some(other) = script_runs::other_volume_dir() else {
-            eprintln!("no second volume; skipped");
+            crate::fs_safe::skip_environment("no second volume");
             return;
         };
         let f = folder();
@@ -4392,7 +4392,7 @@ mod tests {
         let copy = f.root.join("c.txt");
         fs::set_permissions(&copy, fs::Permissions::from_mode(0o000)).unwrap();
         if fs::read(&copy).is_ok() {
-            eprintln!("files stay readable here (root?); skipped");
+            crate::fs_safe::skip_environment("files stay readable here (root?)");
             return;
         }
         let u = script_runs::undo(&out.run_dir, Language::Korean).unwrap();
@@ -4655,7 +4655,7 @@ mod tests {
             || dev("/dev/shm") == dev("/")
             || dev("/") != dev(runs.path().to_str().unwrap())
         {
-            eprintln!("no mount inside /; skipped");
+            crate::fs_safe::skip_environment("no mount inside /");
             return;
         }
         let name = format!("dev/shm/aifm-v13-{}", std::process::id());

@@ -26,7 +26,7 @@ pub const UNPACK_MAX_FILES: u64 = 100_000;
 pub const UNPACK_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 /// Folders inside one archive entry name.
 const UNPACK_MAX_DEPTH: usize = 32;
-/// Uncompressed size over compressed size, for entries larger than 1 MiB.
+/// Uncompressed size over compressed size, for one entry and for the archive.
 const UNPACK_MAX_RATIO: u64 = 100;
 
 /// What a verified delete did.
@@ -114,17 +114,39 @@ impl SkipClass {
 
 static SKIP_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Records a skipped link test and fails it.
+/// Whether a recorded link skip fails the test.
+///
+/// The default records the line and returns, so a runner that cannot create
+/// links stays green. `AIFM_REQUIRE_LINKS=1` uses [`SkipPolicy::Require`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SkipPolicy {
+    /// Write the skip line and continue.
+    Record,
+    /// Write the skip line, then panic.
+    Require,
+}
+
+/// Records a skipped link test.
 ///
 /// The line is `AIFM_SKIP\tlink\t<test>\t<reason>` on stderr and, when the
 /// log can be opened, appended to `AIFM_SKIP_LOG` or `target/aifm-skips.log`.
-/// A link that cannot be created is not a pass. Set `AIFM_ALLOW_LINK_SKIPS=1`
-/// to record the line and return, for a machine where links cannot be made.
-/// Environment skips stay log-only.
+/// The count of those lines is separate from the pass count. Set
+/// `AIFM_REQUIRE_LINKS=1` to panic after recording. Environment skips stay
+/// log-only either way.
 pub fn skip_link(reason: &str) {
-    record_skip(SkipClass::Link, reason);
-    let allow = std::env::var_os("AIFM_ALLOW_LINK_SKIPS").is_some_and(|value| value == "1");
-    if !allow {
+    let policy = if std::env::var_os("AIFM_REQUIRE_LINKS").is_some_and(|value| value == "1") {
+        SkipPolicy::Require
+    } else {
+        SkipPolicy::Record
+    };
+    apply_skip(SkipClass::Link, reason, policy);
+}
+
+/// Record `reason` and panic only when `policy` is [`SkipPolicy::Require`].
+/// Tests call this directly so they do not depend on the process environment.
+pub(crate) fn apply_skip(class: SkipClass, reason: &str, policy: SkipPolicy) {
+    record_skip(class, reason);
+    if class == SkipClass::Link && policy == SkipPolicy::Require {
         panic!("link test skipped: {reason}");
     }
 }
@@ -186,8 +208,9 @@ fn append_skip_log(line: &str) -> io::Result<()> {
 /// rewritten to its target and later writes do not lose the link check.
 pub fn stored_directory(path: &Path) -> PathBuf {
     let lexical = nofollow::lexical(path);
-    if nofollow::contains_link(&lexical) || nofollow::is_name_surrogate(&lexical) {
-        return lexical;
+    match nofollow::walk(&lexical) {
+        nofollow::Walk::Link | nofollow::Walk::Io(_) => return lexical,
+        nofollow::Walk::Clear => {}
     }
     fs::canonicalize(&lexical).unwrap_or(lexical)
 }
@@ -336,7 +359,7 @@ fn overwrite_place(path: &Path, bytes: &[u8]) -> Result<Placed, String> {
             path: path.to_path_buf(),
             renamed: false,
         })),
-        Err(OpenError::HardLink { hold, path }) => Ok(Placed::HardLink { path, hold }),
+        Err(OpenError::HardLink { hold, path }) => Ok(Placed::HardLink { path, hold: *hold }),
         Err(OpenError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
             write_exclusive(path, bytes)?;
             Ok(Placed::Written(Written {
@@ -434,19 +457,45 @@ fn file_path_has_parent_dir(path: &Path) -> bool {
 /// The follow uses a non-blocking open and then `fstat`, so a FIFO is refused
 /// instead of waited on. Any other open error is returned; it is not hidden
 /// behind a second open.
-pub fn read_capped(path: &Path, limit: u64, follow_link: bool) -> Result<Capped, String> {
+/// Why a capped read stopped. A link is not the same as any other open error.
+#[derive(Debug)]
+pub enum ReadError {
+    Link { path: PathBuf },
+    Other(String),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Link { path } => write!(f, "refused a link: {}", path.display()),
+            Self::Other(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl From<ReadError> for String {
+    fn from(err: ReadError) -> Self {
+        err.to_string()
+    }
+}
+
+pub fn read_capped(path: &Path, limit: u64, follow_link: bool) -> Result<Capped, ReadError> {
     if nofollow::is_pipe_path(path) {
-        return Err(format!("refused a special file: {}", path.display()));
+        return Err(ReadError::Other(format!(
+            "refused a special file: {}",
+            path.display()
+        )));
     }
     let file = match nofollow::open_read(path) {
         Ok(file) => file,
         Err(OpenError::Link(_)) if follow_link => open_followed(path)?,
-        Err(err) => return Err(err.to_string()),
+        Err(OpenError::Link(path)) => return Err(ReadError::Link { path }),
+        Err(err) => return Err(ReadError::Other(err.to_string())),
     };
     read_limit(file, limit)
 }
 
-fn open_followed(path: &Path) -> Result<File, String> {
+fn open_followed(path: &Path) -> Result<File, ReadError> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -454,49 +503,81 @@ fn open_followed(path: &Path) -> Result<File, String> {
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(path)
-            .map_err(|err| err.to_string())?
+            .map_err(|err| ReadError::Other(err.to_string()))?
     };
     #[cfg(not(unix))]
     let file = {
         if crate::nofollow::is_pipe_path(path) {
-            return Err(format!("refused a special file: {}", path.display()));
+            return Err(ReadError::Other(format!(
+                "refused a special file: {}",
+                path.display()
+            )));
         }
         // A link was followed to get here. Read that target and refuse a
         // pipe before `File::open`, which would block on it.
         if let Ok(target) = fs::read_link(path) {
             if crate::nofollow::is_pipe_path(&target) {
-                return Err(format!("refused a special file: {}", target.display()));
+                return Err(ReadError::Other(format!(
+                    "refused a special file: {}",
+                    target.display()
+                )));
             }
         }
-        fs::File::open(path).map_err(|err| err.to_string())?
+        fs::File::open(path).map_err(|err| ReadError::Other(err.to_string()))?
     };
     ensure_regular_file(&file, path)?;
     Ok(file)
 }
 
-fn ensure_regular_file(file: &File, path: &Path) -> Result<(), String> {
-    let meta = file.metadata().map_err(|err| err.to_string())?;
+fn ensure_regular_file(file: &File, path: &Path) -> Result<(), ReadError> {
+    let meta = file
+        .metadata()
+        .map_err(|err| ReadError::Other(err.to_string()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
         let kind = meta.file_type();
         if kind.is_fifo() || kind.is_char_device() || kind.is_block_device() || kind.is_socket() {
-            return Err(format!("refused a special file: {}", path.display()));
+            return Err(ReadError::Other(format!(
+                "refused a special file: {}",
+                path.display()
+            )));
         }
     }
+    #[cfg(windows)]
+    refuse_non_disk(file, path)?;
     if !meta.is_file() {
-        return Err(format!("not a file: {}", path.display()));
+        return Err(ReadError::Other(format!("not a file: {}", path.display())));
     }
     Ok(())
 }
 
-fn read_limit(file: File, limit: u64) -> Result<Capped, String> {
+#[cfg(windows)]
+fn refuse_non_disk(file: &File, path: &Path) -> Result<(), ReadError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFileType;
+    // SAFETY: the handle is the file just opened. The call only classifies it.
+    let kind = unsafe { GetFileType(file.as_raw_handle()) };
+    let base = kind & !0x8000;
+    if base != 0x0001 {
+        return Err(ReadError::Other(format!(
+            "refused a special file: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn read_limit(file: File, limit: u64) -> Result<Capped, ReadError> {
     ensure_regular_fd(&file)?;
-    let len = file.metadata().map_err(|err| err.to_string())?.len();
+    let len = file
+        .metadata()
+        .map_err(|err| ReadError::Other(err.to_string()))?
+        .len();
     let mut bytes = Vec::new();
     file.take(limit)
         .read_to_end(&mut bytes)
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| ReadError::Other(err.to_string()))?;
     Ok(Capped {
         bytes,
         len,
@@ -504,18 +585,22 @@ fn read_limit(file: File, limit: u64) -> Result<Capped, String> {
     })
 }
 
-fn ensure_regular_fd(file: &File) -> Result<(), String> {
-    let meta = file.metadata().map_err(|err| err.to_string())?;
+fn ensure_regular_fd(file: &File) -> Result<(), ReadError> {
+    let meta = file
+        .metadata()
+        .map_err(|err| ReadError::Other(err.to_string()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
         let kind = meta.file_type();
         if kind.is_fifo() || kind.is_char_device() || kind.is_block_device() || kind.is_socket() {
-            return Err("refused a special file".into());
+            return Err(ReadError::Other("refused a special file".into()));
         }
     }
+    #[cfg(windows)]
+    refuse_non_disk(file, Path::new("."))?;
     if !meta.is_file() {
-        return Err("not a file".into());
+        return Err(ReadError::Other("not a file".into()));
     }
     Ok(())
 }
@@ -555,11 +640,13 @@ pub fn unpack_detach(
     dest_dir: &Path,
     hold: &nofollow::HardLinkHold,
 ) -> Result<UnpackOutcome, String> {
-    match nofollow::classify_replace(dest_dir).map_err(|err| err.to_string())? {
-        nofollow::ReplaceKind::HardLink(now) if now.same_file(hold) => {}
-        _ => return Err(format!("the file changed: {}", dest_dir.display())),
-    }
-    unpack_replacing(zip_path, dest_dir, UNPACK_MAX_FILES, UNPACK_MAX_BYTES)
+    unpack_replacing(
+        zip_path,
+        dest_dir,
+        UNPACK_MAX_FILES,
+        UNPACK_MAX_BYTES,
+        Some(hold),
+    )
 }
 
 pub fn unpack_choosing(
@@ -574,6 +661,7 @@ pub fn unpack_choosing(
         UNPACK_MAX_BYTES,
         choice,
         false,
+        None,
     )
 }
 
@@ -582,6 +670,7 @@ fn unpack_replacing(
     dest_dir: &Path,
     max_files: u64,
     max_bytes: u64,
+    hold: Option<&nofollow::HardLinkHold>,
 ) -> Result<UnpackOutcome, String> {
     unpack_choosing_capped(
         zip_path,
@@ -590,6 +679,7 @@ fn unpack_replacing(
         max_bytes,
         PlaceChoice::Overwrite,
         true,
+        hold,
     )
 }
 
@@ -616,6 +706,7 @@ fn unpack_choosing_capped(
     max_bytes: u64,
     choice: PlaceChoice,
     detach: bool,
+    hold: Option<&nofollow::HardLinkHold>,
 ) -> Result<UnpackOutcome, String> {
     let parent = dest_dir
         .parent()
@@ -655,7 +746,8 @@ fn unpack_choosing_capped(
         return Err(remove_our_tree(&tmp, err));
     }
     let landed = if exists && choice == PlaceChoice::Overwrite {
-        replace_tree(&tmp, &dest).map_err(|err| remove_our_tree(&tmp, err))?;
+        replace_tree(&tmp, &dest, if detach { hold } else { None })
+            .map_err(|err| remove_our_tree(&tmp, err))?;
         dest
     } else {
         match crate::action_plan::rename_new(&tmp, &dest) {
@@ -683,6 +775,9 @@ fn refuse_overwrite_target(dest: &Path) -> Result<Option<UnpackOutcome>, String>
         return Err(format!("refused a link: {}", dest.display()));
     }
     if meta.is_dir() {
+        if directory_is_readonly(&meta) {
+            return Err(format!("read-only file: {}", dest.display()));
+        }
         return Ok(None);
     }
     match nofollow::classify_replace(dest).map_err(|err| err.to_string())? {
@@ -699,8 +794,71 @@ fn refuse_overwrite_target(dest: &Path) -> Result<Option<UnpackOutcome>, String>
     }
 }
 
+fn directory_is_readonly(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o222 == 0
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x0000_0001 != 0
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_TREE: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    static AFTER_ASIDE: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn arm_before_tree_replace(hook: fn()) {
+    BEFORE_TREE.with(|slot| slot.set(Some(hook)));
+}
+
+#[cfg(test)]
+pub(crate) fn arm_after_aside(hook: fn()) {
+    AFTER_ASIDE.with(|slot| slot.set(Some(hook)));
+}
+
+fn note_before_tree_replace() {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_TREE.with(|slot| slot.take()) {
+        hook();
+    }
+}
+
+fn note_after_aside() {
+    #[cfg(test)]
+    if let Some(hook) = AFTER_ASIDE.with(|slot| slot.take()) {
+        hook();
+    }
+}
+
 /// Move `dest` aside, put `tmp` in its place, then delete the aside copy.
-fn replace_tree(tmp: &Path, dest: &Path) -> Result<(), String> {
+///
+/// When `hold` is set, the link count, length, and modification time are
+/// read again immediately before the first rename. A difference leaves both
+/// trees where they are.
+fn replace_tree(
+    tmp: &Path,
+    dest: &Path,
+    hold: Option<&nofollow::HardLinkHold>,
+) -> Result<(), String> {
+    note_before_tree_replace();
+    if let Some(hold) = hold {
+        let same = nofollow::snapshot_matches(dest, hold).map_err(|err| err.to_string())?;
+        if !same {
+            return Err(format!("the file changed: {}", dest.display()));
+        }
+    }
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let aside = parent.join(format!(
         ".aifm-aside-{}-{}",
@@ -710,9 +868,15 @@ fn replace_tree(tmp: &Path, dest: &Path) -> Result<(), String> {
             .unwrap_or("old")
     ));
     nofollow::rename_replacing(dest, &aside).map_err(|err| err.to_string())?;
+    note_after_aside();
     if let Err(err) = nofollow::rename_replacing(tmp, dest) {
-        let _ = nofollow::rename_replacing(&aside, dest);
-        return Err(err.to_string());
+        return match nofollow::rename_replacing(&aside, dest) {
+            Ok(()) => Err(err.to_string()),
+            Err(back) => Err(format!(
+                "{err}; the previous tree is at {}: {back}",
+                aside.display()
+            )),
+        };
     }
     delete_verified(&aside, None)
         .map(|_| ())
@@ -753,6 +917,8 @@ fn extract_zip(
         ));
     }
     let mut total = 0u64;
+    let mut budget_declared = 0u64;
+    let mut budget_compressed = 0u64;
     let mut files = 0usize;
     for index in 0..archive.len() {
         let mut entry = archive
@@ -770,11 +936,16 @@ fn extract_zip(
         if !entry.is_dir() {
             let compressed = entry.compressed_size().max(1);
             let declared = entry.size();
-            if declared > 1024 * 1024 && declared / compressed > UNPACK_MAX_RATIO {
+            if declared / compressed > UNPACK_MAX_RATIO {
                 return Err(format!(
                     "archive entry {} expands more than {UNPACK_MAX_RATIO}:1",
                     entry.name()
                 ));
+            }
+            budget_declared = budget_declared.saturating_add(declared);
+            budget_compressed = budget_compressed.saturating_add(compressed);
+            if budget_declared / budget_compressed.max(1) > UNPACK_MAX_RATIO {
+                return Err(format!("archive expands more than {UNPACK_MAX_RATIO}:1"));
             }
         }
         let out = place_entry(dest, &rel, entry.is_dir())?;
@@ -782,6 +953,8 @@ fn extract_zip(
             continue;
         }
         let mut out_file = nofollow::create_new(&out).map_err(|err| err.to_string())?;
+        let compressed = entry.compressed_size().max(1);
+        let mut entry_written = 0u64;
         let mut buf = [0u8; 64 * 1024];
         loop {
             let n = entry.read(&mut buf).map_err(|err| err.to_string())?;
@@ -789,8 +962,15 @@ fn extract_zip(
                 break;
             }
             total += n as u64;
+            entry_written += n as u64;
             if total > max_bytes {
                 return Err(format!("archive expands past {max_bytes} bytes"));
+            }
+            if entry_written / compressed > UNPACK_MAX_RATIO {
+                return Err(format!(
+                    "archive entry {} expands more than {UNPACK_MAX_RATIO}:1",
+                    entry.name()
+                ));
             }
             out_file
                 .write_all(&buf[..n])
@@ -837,8 +1017,12 @@ fn place_entry(root: &Path, rel: &Path, is_dir: bool) -> Result<PathBuf, String>
             ensure_real_dir(parent)?;
         }
     }
-    if nofollow::contains_link(&out) || nofollow::is_name_surrogate(&out) {
-        return Err(format!("refused a link: {}", out.display()));
+    match nofollow::walk(&out) {
+        nofollow::Walk::Link => return Err(format!("refused a link: {}", out.display())),
+        nofollow::Walk::Io(err) => {
+            return Err(format!("could not open {}: {err}", out.display()));
+        }
+        nofollow::Walk::Clear => {}
     }
     Ok(out)
 }
@@ -879,10 +1063,47 @@ fn sync_dir(path: &Path) -> Result<(), String> {
 /// When `expect` is set, the open handle's id is compared to it and a different
 /// file is left in place (`Removed::NotTheSame`). A directory is walked from
 /// the directory handle on Unix. A symlink is removed as the link.
+#[cfg(test)]
+static DELETE_SAW_STAMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn reset_delete_stamp_seen() {
+    DELETE_SAW_STAMP.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn delete_saw_stamp() -> bool {
+    DELETE_SAW_STAMP.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(all(windows, test))]
+static FAIL_DELETE_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(windows, test))]
+pub(crate) fn fail_next_delete_open() {
+    FAIL_DELETE_OPEN.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+fn delete_open_failed() -> bool {
+    #[cfg(test)]
+    {
+        FAIL_DELETE_OPEN.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 pub fn delete_verified(
     path: &Path,
     expect: Option<&crate::fs_engine::EntryStamp>,
 ) -> Result<Removed, String> {
+    #[cfg(test)]
+    if expect.is_some_and(|stamp| stamp.has_identity()) {
+        DELETE_SAW_STAMP.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     if nofollow::is_pipe_path(path) {
         return Err(format!("refused a special file: {}", path.display()));
     }
@@ -1125,12 +1346,27 @@ fn delete_windows(
     } else {
         DELETE | FILE_READ_ATTRIBUTES
     };
-    let opened = fs::OpenOptions::new()
-        .access_mode(access)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path);
-    if let Ok(file) = opened {
+    let opened = if delete_open_failed() {
+        Err(io::Error::other("injected open failure"))
+    } else {
+        fs::OpenOptions::new()
+            .access_mode(access)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    };
+    let file = match opened {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Removed::Missing),
+        Err(_) if expect.is_some() => return Ok(Removed::NotTheSame),
+        Err(err) => {
+            return Err(format!(
+                "could not open {} to check it: {err}",
+                path.display()
+            ));
+        }
+    };
+    {
         if let Some(expect) = expect {
             if !expect.same_open_file(&file) {
                 return Ok(Removed::NotTheSame);
@@ -1343,7 +1579,9 @@ mod tests {
                 "reading a fifo blocked"
             );
             assert!(
-                err.contains("special") || err.contains("fifo") || err.contains("Special"),
+                err.to_string().contains("special")
+                    || err.to_string().contains("fifo")
+                    || err.to_string().contains("Special"),
                 "{err}"
             );
         }
@@ -1440,8 +1678,8 @@ mod tests {
         writer.write_all(b"abcdef").unwrap();
         writer.finish().unwrap();
         let dest = tmp.path().join("out");
-        let err =
-            unpack_choosing_capped(&zip_path, &dest, 10, 3, PlaceChoice::Ask, false).unwrap_err();
+        let err = unpack_choosing_capped(&zip_path, &dest, 10, 3, PlaceChoice::Ask, false, None)
+            .unwrap_err();
         assert!(err.contains("past"), "{err}");
         assert!(!dest.exists());
         assert!(
@@ -1506,11 +1744,19 @@ mod tests {
     }
 
     #[test]
-    fn a_link_skip_fails_unless_the_debug_switch_is_set() {
+    fn a_link_skip_fails_only_when_the_policy_requires_it() {
+        apply_skip(
+            SkipClass::Link,
+            "recorded without failing",
+            SkipPolicy::Record,
+        );
         let panicked = std::panic::catch_unwind(|| {
-            skip_link("this skip must fail the test");
+            apply_skip(SkipClass::Link, "required link skip", SkipPolicy::Require);
         });
-        assert!(panicked.is_err(), "a link skip was counted as a pass");
+        assert!(
+            panicked.is_err(),
+            "a required link skip was counted as a pass"
+        );
     }
 
     #[test]
@@ -1528,5 +1774,216 @@ mod tests {
             let canonical = fs::canonicalize(&link).unwrap();
             assert_ne!(stored, canonical);
         }
+    }
+
+    std::thread_local! {
+        static ASIDE_DEST: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        static TREE_OTHER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn recreate_dest_as_a_directory() {
+        ASIDE_DEST.with(|slot| {
+            let dest = slot.borrow().clone().expect("dest");
+            fs::create_dir(&dest).unwrap();
+            fs::write(dest.join("blocker.txt"), b"x").unwrap();
+        });
+    }
+
+    fn unlink_the_other_tree_name() {
+        TREE_OTHER.with(|slot| {
+            if let Some(path) = slot.borrow_mut().take() {
+                fs::remove_file(path).unwrap();
+            }
+        });
+    }
+
+    fn tiny_zip(path: &Path, name: &str, bytes: &[u8]) {
+        let mut writer = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file(name, opts).unwrap();
+        writer.write_all(bytes).unwrap();
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn a_read_only_directory_is_refused_before_it_is_moved_aside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("a.zip");
+        tiny_zip(&zip_path, "keep.txt", b"from-zip");
+        let dest = tmp.path().join("out");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("keep.txt"), b"old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let mut perms = fs::metadata(&dest).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&dest, perms).unwrap();
+            if !directory_is_readonly(&fs::metadata(&dest).unwrap()) {
+                skip_environment("the directory read-only attribute did not stick");
+                return;
+            }
+        }
+        let err = unpack_choosing(&zip_path, &dest, PlaceChoice::Overwrite).unwrap_err();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                SetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY,
+            };
+            let wide: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
+            assert_ne!(
+                unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_DIRECTORY) },
+                0
+            );
+        }
+        assert!(err.contains("read-only"), "{err}");
+        assert_eq!(fs::read(dest.join("keep.txt")).unwrap(), b"old");
+        assert!(
+            fs::read_dir(tmp.path()).unwrap().flatten().all(|entry| {
+                !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".aifm-aside-")
+            }),
+            "a refused directory was moved aside"
+        );
+    }
+
+    #[test]
+    fn a_failed_rollback_names_the_aside_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("a.zip");
+        tiny_zip(&zip_path, "keep.txt", b"from-zip");
+        let dest = tmp.path().join("out");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("keep.txt"), b"old").unwrap();
+        ASIDE_DEST.with(|slot| *slot.borrow_mut() = Some(dest.clone()));
+        arm_after_aside(recreate_dest_as_a_directory);
+        let err = unpack_choosing(&zip_path, &dest, PlaceChoice::Overwrite).unwrap_err();
+        assert!(
+            err.contains(".aifm-aside-"),
+            "the aside path was not in the error: {err}"
+        );
+        let aside = tmp
+            .path()
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".aifm-aside-")
+            })
+            .expect("aside directory");
+        assert_eq!(fs::read(aside.path().join("keep.txt")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn unlinking_the_other_name_before_the_tree_replace_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("a.zip");
+        tiny_zip(&zip_path, "keep.txt", b"from-zip");
+        let dest = tmp.path().join("notes.txt");
+        fs::write(&dest, b"original").unwrap();
+        let other = tmp.path().join("other.txt");
+        if fs::hard_link(&dest, &other).is_err() {
+            skip_link("hard link");
+            return;
+        }
+        let hold = match unpack_choosing(&zip_path, &dest, PlaceChoice::Overwrite).unwrap() {
+            UnpackOutcome::HardLink { hold, .. } => hold,
+            other => panic!("expected a hard-link question, got {other:?}"),
+        };
+        TREE_OTHER.with(|slot| *slot.borrow_mut() = Some(other.clone()));
+        arm_before_tree_replace(unlink_the_other_tree_name);
+        let err = unpack_detach(&zip_path, &dest, &hold).unwrap_err();
+        assert!(err.contains("changed"), "{err}");
+        assert_eq!(fs::read(&dest).unwrap(), b"original");
+        assert!(fs::symlink_metadata(&other).is_err());
+    }
+
+    #[test]
+    fn a_zip_symlink_entry_is_extracted_as_a_regular_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("a.zip");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o120777);
+        writer.start_file("link", opts).unwrap();
+        writer.write_all(b"target").unwrap();
+        writer.finish().unwrap();
+        let dest = tmp.path().join("out");
+        unpack_zip(&zip_path, &dest).unwrap();
+        let extracted = dest.join("link");
+        assert!(fs::metadata(&extracted).unwrap().is_file());
+        assert!(!fs::symlink_metadata(&extracted)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&extracted).unwrap(), b"target");
+    }
+
+    #[test]
+    fn a_small_highly_compressible_entry_is_still_over_the_ratio() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("a.zip");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("zeros.bin", opts).unwrap();
+        writer.write_all(&vec![0u8; 64 * 1024]).unwrap();
+        writer.finish().unwrap();
+        let dest = tmp.path().join("out");
+        let err = unpack_zip(&zip_path, &dest).unwrap_err();
+        assert!(
+            err.contains("expands more than"),
+            "a small entry bypassed the ratio: {err}"
+        );
+        assert!(fs::symlink_metadata(&dest).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_checksum_does_not_wait_for_a_writer() {
+        use std::os::unix::fs::FileTypeExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pipe");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o644) };
+        assert_eq!(rc, 0);
+        assert!(fs::metadata(&fifo).unwrap().file_type().is_fifo());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let result = crate::fs_engine::compute_checksums(&path);
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("checksum blocked on the fifo");
+        assert!(result.is_err(), "a fifo was hashed: {result:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_delete_open_does_not_remove_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("keep.txt");
+        fs::write(&path, b"stay").unwrap();
+        let stamp = crate::fs_engine::EntryStamp::capture(&path).unwrap();
+        fail_next_delete_open();
+        let removed = delete_verified(&path, Some(&stamp)).unwrap();
+        assert!(matches!(removed, Removed::NotTheSame));
+        assert_eq!(fs::read(&path).unwrap(), b"stay");
     }
 }

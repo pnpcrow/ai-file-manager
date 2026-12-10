@@ -70,6 +70,49 @@ impl ImageQuickEditState {
     }
 }
 
+std::thread_local! {
+    static IMAGE_JOB: std::cell::RefCell<Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn queue_image_edit(source: &Path, op: &ImageEditOp, mode: SaveTargetMode) {
+    let source = source.to_path_buf();
+    let op = op.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("image-save".into())
+        .spawn(move || {
+            let result = apply_image_operation(&source, &op, mode);
+            let _ = tx.send(result);
+        });
+    if spawned.is_ok() {
+        IMAGE_JOB.with(|slot| *slot.borrow_mut() = Some(rx));
+    }
+}
+
+pub fn image_edit_pending() -> bool {
+    IMAGE_JOB.with(|slot| slot.borrow().is_some())
+}
+
+/// The image edit started from the context menu, if it has finished.
+pub fn poll_image_edit() -> Option<Result<PathBuf, String>> {
+    IMAGE_JOB.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let rx = slot.as_ref()?;
+        match rx.try_recv() {
+            Ok(result) => {
+                *slot = None;
+                Some(result)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                *slot = None;
+                Some(Err("the image save stopped before it finished".into()))
+            }
+        }
+    })
+}
+
 pub fn apply_image_operation(
     source_path: &Path,
     op: &ImageEditOp,
@@ -211,8 +254,20 @@ fn save_transformed(
     out_path: &Path,
     in_place: bool,
 ) -> Result<PathBuf, String> {
-    if preview_path_is_link(out_path) {
-        return Err(format!("refused a link: {}", out_path.display()));
+    match crate::nofollow::walk(out_path) {
+        crate::nofollow::Walk::Link => {
+            return Err(format!("refused a link: {}", out_path.display()));
+        }
+        crate::nofollow::Walk::Io(err) => {
+            return Err(format!("could not open {}: {err}", out_path.display()));
+        }
+        crate::nofollow::Walk::Clear => {}
+    }
+    if in_place {
+        if let Some(names) = crate::nofollow::hard_link_count(out_path) {
+            return Err(crate::i18n::I18n::new(crate::config::Language::English)
+                .dlg_hard_link(names, &out_path.display().to_string()));
+        }
     }
     let format = image::ImageFormat::from_path(out_path)
         .map_err(|err| format!("Failed to save image to {}: {err}", out_path.display()))?;
@@ -253,9 +308,13 @@ pub fn render_image_context_menu(
     image_path: &Path,
     i18n: &I18n,
 ) -> Option<Result<PathBuf, String>> {
-    let mut result = None;
+    let result = None;
 
     ui.menu_button(format!("🎨 {}", i18n.image_quick_edit()), |ui| {
+        if let Some(names) = crate::nofollow::hard_link_count(image_path) {
+            ui.label(i18n.dlg_hard_link(names, &image_path.display().to_string()));
+            return;
+        }
         ui.label(
             egui::RichText::new(i18n.pick([
                 "즉시 회전 및 반전 (원본 저장)",
@@ -269,43 +328,43 @@ pub fn render_image_context_menu(
             .strong(),
         );
         if ui.button(i18n.rotate_cw()).clicked() {
-            result = Some(apply_image_operation(
+            queue_image_edit(
                 image_path,
                 &ImageEditOp::Rotate90Cw,
                 SaveTargetMode::OverwriteInPlace,
-            ));
+            );
             ui.close_menu();
         }
         if ui.button(i18n.rotate_ccw()).clicked() {
-            result = Some(apply_image_operation(
+            queue_image_edit(
                 image_path,
                 &ImageEditOp::Rotate90Ccw,
                 SaveTargetMode::OverwriteInPlace,
-            ));
+            );
             ui.close_menu();
         }
         if ui.button(i18n.rotate_180()).clicked() {
-            result = Some(apply_image_operation(
+            queue_image_edit(
                 image_path,
                 &ImageEditOp::Rotate180,
                 SaveTargetMode::OverwriteInPlace,
-            ));
+            );
             ui.close_menu();
         }
         if ui.button(i18n.flip_horizontal()).clicked() {
-            result = Some(apply_image_operation(
+            queue_image_edit(
                 image_path,
                 &ImageEditOp::FlipHorizontal,
                 SaveTargetMode::OverwriteInPlace,
-            ));
+            );
             ui.close_menu();
         }
         if ui.button(i18n.flip_vertical()).clicked() {
-            result = Some(apply_image_operation(
+            queue_image_edit(
                 image_path,
                 &ImageEditOp::FlipVertical,
                 SaveTargetMode::OverwriteInPlace,
-            ));
+            );
             ui.close_menu();
         }
 
@@ -344,11 +403,11 @@ pub fn render_image_context_menu(
                 ]),
             );
             if ui.button(label).clicked() {
-                result = Some(apply_image_operation(
+                queue_image_edit(
                     image_path,
                     &ImageEditOp::ResizePercent(pct),
                     SaveTargetMode::SaveAsCopy,
-                ));
+                );
                 ui.close_menu();
             }
         }
@@ -359,7 +418,7 @@ pub fn render_image_context_menu(
             (512, 512, "Icon 512x512"),
         ] {
             if ui.button(format!("📐 {tag}")).clicked() {
-                result = Some(apply_image_operation(
+                queue_image_edit(
                     image_path,
                     &ImageEditOp::ResizeExact {
                         width: w,
@@ -367,7 +426,7 @@ pub fn render_image_context_menu(
                         preserve_aspect: true,
                     },
                     SaveTargetMode::SaveAsCopy,
-                ));
+                );
                 ui.close_menu();
             }
         }
@@ -396,11 +455,11 @@ pub fn render_image_context_menu(
             ]))
             .clicked()
         {
-            result = Some(apply_image_operation(
+            queue_image_edit(
                 image_path,
                 &ImageEditOp::Grayscale,
                 SaveTargetMode::SaveAsCopy,
-            ));
+            );
             ui.close_menu();
         }
         if ui
@@ -414,11 +473,7 @@ pub fn render_image_context_menu(
             ]))
             .clicked()
         {
-            result = Some(apply_image_operation(
-                image_path,
-                &ImageEditOp::Invert,
-                SaveTargetMode::SaveAsCopy,
-            ));
+            queue_image_edit(image_path, &ImageEditOp::Invert, SaveTargetMode::SaveAsCopy);
             ui.close_menu();
         }
         for fmt in ["png", "jpg", "webp", "bmp"] {
@@ -426,11 +481,11 @@ pub fn render_image_context_menu(
                 .button(format!("🔄 Convert -> .{}", fmt.to_uppercase()))
                 .clicked()
             {
-                result = Some(apply_image_operation(
+                queue_image_edit(
                     image_path,
                     &ImageEditOp::ConvertFormat(fmt.to_string()),
                     SaveTargetMode::SaveAsCopy,
-                ));
+                );
                 ui.close_menu();
             }
         }
@@ -832,6 +887,51 @@ pub fn render_preview_image_overlay(
         });
 
     triggered
+}
+
+#[cfg(test)]
+mod hard_link_tests {
+    use super::*;
+    use crate::config::Language;
+
+    #[test]
+    fn an_in_place_edit_of_a_hard_link_does_not_change_either_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("picture.png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]))
+            .save(&path)
+            .unwrap();
+        let other = tmp.path().join("other.png");
+        if std::fs::hard_link(&path, &other).is_err() {
+            crate::fs_safe::skip_link("hard link");
+            return;
+        }
+        let before = std::fs::read(&path).unwrap();
+        let err = apply_image_operation(
+            &path,
+            &ImageEditOp::Rotate90Cw,
+            SaveTargetMode::OverwriteInPlace,
+        )
+        .unwrap_err();
+        let names = crate::nofollow::hard_link_count(&path).unwrap();
+        assert_eq!(
+            err,
+            I18n::new(Language::English).dlg_hard_link(names, &path.display().to_string())
+        );
+        for lang in [
+            Language::Korean,
+            Language::English,
+            Language::Japanese,
+            Language::ChineseSimplified,
+            Language::Spanish,
+            Language::German,
+        ] {
+            let sentence = I18n::new(lang).dlg_hard_link(names, &path.display().to_string());
+            assert!(sentence.contains(&path.display().to_string()), "{sentence}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read(&other).unwrap(), before);
+    }
 }
 
 #[cfg(test)]

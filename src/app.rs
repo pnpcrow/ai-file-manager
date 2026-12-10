@@ -86,7 +86,8 @@ fn apply_clash(
     choice: crate::fs_safe::PlaceChoice,
     i18n: &I18n,
     show_hidden: bool,
-) {
+) -> Option<ModalDialog> {
+    let mut follow = None;
     let result = match job {
         ClashJob::Unpack { zip, dest } => crate::fs_engine::unpack_zip_choice(zip, dest, choice)
             .map(|outcome| match outcome {
@@ -102,7 +103,16 @@ fn apply_clash(
                 crate::fs_safe::UnpackOutcome::Clash { dest } => {
                     format!("the name is still taken: {}", dest.display())
                 }
-                crate::fs_safe::UnpackOutcome::HardLink { .. } => "hard link".to_string(),
+                crate::fs_safe::UnpackOutcome::HardLink { dest, hold } => {
+                    follow = Some(ModalDialog::HardLinkChoice {
+                        hold,
+                        job: HardLinkJob::Unpack {
+                            zip: zip.clone(),
+                            dest,
+                        },
+                    });
+                    String::new()
+                }
             }),
         ClashJob::CreateFile {
             parent,
@@ -122,7 +132,16 @@ fn apply_clash(
                 crate::fs_safe::Placed::Clash { path } => {
                     format!("the name is still taken: {}", path.display())
                 }
-                crate::fs_safe::Placed::HardLink { .. } => "hard link".to_string(),
+                crate::fs_safe::Placed::HardLink { path, hold } => {
+                    follow = Some(ModalDialog::HardLinkChoice {
+                        hold,
+                        job: HardLinkJob::Bytes {
+                            path,
+                            bytes: bytes.clone(),
+                        },
+                    });
+                    String::new()
+                }
             }
         }),
         ClashJob::Combine { first, output } => {
@@ -140,11 +159,23 @@ fn apply_clash(
                     CombineOutcome::Clash { path } => {
                         format!("the name is still taken: {}", path.display())
                     }
-                    CombineOutcome::HardLink { .. } => "hard link".to_string(),
+                    CombineOutcome::HardLink { path, hold } => {
+                        follow = Some(ModalDialog::HardLinkChoice {
+                            hold,
+                            job: HardLinkJob::Combine {
+                                first: first.clone(),
+                                output: path,
+                            },
+                        });
+                        String::new()
+                    }
                 }
             })
         }
     };
+    if follow.is_some() {
+        return follow;
+    }
     match result {
         Ok(text) => {
             app.status_text = text;
@@ -152,6 +183,7 @@ fn apply_clash(
         }
         Err(err) => app.status_text = fail_status(i18n, &err),
     }
+    None
 }
 
 fn apply_hard_link(
@@ -454,6 +486,21 @@ fn occupant_stamp(pending: &[crate::trash::Trashed]) -> Option<crate::fs_engine:
     pending
         .first()
         .and_then(|item| crate::fs_engine::EntryStamp::capture(&item.original))
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_RESTORE_DELETE: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn take_before_restore_delete() -> Option<fn()> {
+    BEFORE_RESTORE_DELETE.with(|slot| slot.take())
+}
+
+#[cfg(test)]
+fn arm_before_restore_delete(hook: fn()) {
+    BEFORE_RESTORE_DELETE.with(|slot| slot.set(Some(hook)));
 }
 
 /// Yes may delete `path` only when `stamp` still names that file and the
@@ -2151,6 +2198,10 @@ impl AiCommanderApp {
                 self.status_text = format!("refused a link: {}", path.display());
                 return;
             }
+            Err(crate::file_drag::Refuse::Unreadable(path)) => {
+                self.status_text = format!("could not open {}: not written", path.display());
+                return;
+            }
             Err(crate::file_drag::Refuse::Empty) => return,
         };
         let effect = jobs[0].effect;
@@ -3014,6 +3065,10 @@ impl AiCommanderApp {
                 return RestoreOver::NeedPermanent;
             }
             if permanent {
+                #[cfg(test)]
+                if let Some(hook) = take_before_restore_delete() {
+                    hook();
+                }
                 match delete_path_if_same(&item.original, occupant) {
                     Ok(crate::fs_safe::Removed::NotTheSame) => return RestoreOver::Changed,
                     Ok(crate::fs_safe::Removed::Gone) => {
@@ -3781,10 +3836,17 @@ impl AiCommanderApp {
                     .active_pane()
                     .active_tab()
                     .actionable_paths();
-                let items: Vec<FileChecksumInfo> = paths
-                    .iter()
-                    .filter_map(|p| compute_checksums(p).ok())
-                    .collect();
+                let mut items = Vec::new();
+                let mut failed = None;
+                for path in &paths {
+                    match compute_checksums(path) {
+                        Ok(info) => items.push(info),
+                        Err(err) => failed = Some(err),
+                    }
+                }
+                if let Some(err) = failed {
+                    self.status_text = fail_status(&I18n::new(self.config.language), &err);
+                }
                 if !items.is_empty() {
                     self.modal = ModalDialog::ChecksumsView { items };
                 }
@@ -6225,7 +6287,17 @@ impl AiCommanderApp {
                                         ui.close_menu();
                                     }
 
-                                    if crate::explorer_ui::show_edit_verb(
+                                    if let Some(names) =
+                                        crate::nofollow::hard_link_count(&entry.path)
+                                    {
+                                        ui.label(
+                                            egui::RichText::new(i18n.dlg_hard_link(
+                                                names,
+                                                &entry.path.display().to_string(),
+                                            ))
+                                            .small(),
+                                        );
+                                    } else if crate::explorer_ui::show_edit_verb(
                                         clicked_can_edit,
                                         selection_has_folder,
                                         menu_targets.len(),
@@ -6729,10 +6801,17 @@ impl AiCommanderApp {
                     }
                 }
                 DeferredPaneAction::ShowChecksums(paths) => {
-                    let items: Vec<FileChecksumInfo> = paths
-                        .iter()
-                        .filter_map(|p| compute_checksums(p).ok())
-                        .collect();
+                    let mut items = Vec::new();
+                    let mut failed = None;
+                    for path in &paths {
+                        match compute_checksums(path) {
+                            Ok(info) => items.push(info),
+                            Err(err) => failed = Some(err),
+                        }
+                    }
+                    if let Some(err) = failed {
+                        self.status_text = fail_status(&i18n, &err);
+                    }
                     if !items.is_empty() {
                         self.modal = ModalDialog::ChecksumsView { items };
                     }
@@ -7742,10 +7821,11 @@ impl AiCommanderApp {
                 .navigate_to(dir, show_hidden);
             close_modal = true;
         }
+        let mut opened_by_clash = None;
         if let Some(pending) = pending_modal {
             match pending {
                 PendingModal::Clash(job, choice) => {
-                    apply_clash(self, &job, choice, &i18n, show_hidden);
+                    opened_by_clash = apply_clash(self, &job, choice, &i18n, show_hidden);
                 }
                 PendingModal::HardLink(job, hold) => {
                     apply_hard_link(self, &job, &hold, &i18n, show_hidden);
@@ -7759,6 +7839,9 @@ impl AiCommanderApp {
                 self.confirm_ids.clear();
             }
             self.modal = ModalDialog::None;
+        }
+        if let Some(next) = opened_by_clash {
+            self.modal = next;
         }
     }
 
@@ -9050,6 +9133,15 @@ impl eframe::App for AiCommanderApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if crate::image_editor::image_edit_pending() {
+            ctx.request_repaint();
+        }
+        if let Some(result) = crate::image_editor::poll_image_edit() {
+            self.status_text = match result {
+                Ok(path) => format!("✅ Image edited: {}", path.display()),
+                Err(err) => fail_status(&I18n::new(self.config.language), &err),
+            };
+        }
         let pressed = {
             let windows: Vec<(usize, &str)> = self
                 .window_mgr
@@ -19939,6 +20031,140 @@ mod range_selection_tests {
         assert_eq!(app.status_text, i18n.status_delete_not_same(1));
     }
 
+    thread_local! {
+        static RESTORE_PLANT: std::cell::RefCell<Option<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn plant_after_the_stamp_check() {
+        RESTORE_PLANT.with(|slot| {
+            let path = slot.borrow().clone().expect("plant path");
+            // The old inode has to stay allocated. Replacing the only name can
+            // reuse that inode, and the id check would then see the new file.
+            let held = path.with_file_name("occupant-kept");
+            std::fs::hard_link(&path, &held).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, b"planted-after").unwrap();
+        });
+    }
+
+    /// The stamp still matches when the question is answered, then the bytes
+    /// change before the delete. The delete is entered with that stamp and
+    /// leaves the new bytes. Passing no stamp never sets the seen flag.
+    #[test]
+    fn a_yes_refuses_the_delete_when_the_stamp_changes_after_the_check() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        let original = std::fs::read(&file).unwrap();
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        std::fs::write(&file, b"occupant").unwrap();
+        undo(&mut app, &ctx);
+        let stored = trash_copy(&app);
+        let _no_bin = crate::trash::override_no_bin_under(file.clone());
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        crate::fs_safe::reset_delete_stamp_seen();
+        RESTORE_PLANT.with(|slot| *slot.borrow_mut() = Some(file.clone()));
+        super::arm_before_restore_delete(plant_after_the_stamp_check);
+        click_named(
+            &mut app,
+            &ctx,
+            "예",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(crate::fs_safe::delete_saw_stamp());
+        assert_eq!(std::fs::read(&file).unwrap(), b"planted-after");
+        assert_eq!(std::fs::read(&stored).unwrap(), original);
+    }
+
+    #[test]
+    fn choosing_overwrite_on_a_hard_link_asks_before_it_detaches() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let dir = tmp.path().join("files");
+        let file = dir.join("a.txt");
+        let other = dir.join("other.txt");
+        let old = std::fs::read(&file).unwrap();
+        if std::fs::hard_link(&file, &other).is_err() {
+            crate::fs_safe::skip_link("hard link");
+            return;
+        }
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        app.modal = super::ModalDialog::NameClash {
+            job: super::ClashJob::CreateFile {
+                parent: dir.clone(),
+                name: "a.txt".into(),
+                bytes: b"fresh".to_vec(),
+            },
+        };
+        let _ = tree(&mut app, &ctx);
+        click_named(
+            &mut app,
+            &ctx,
+            crate::ai_needle3::ConflictDecision::OverwriteWithSource.name(&i18n),
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            matches!(app.modal, super::ModalDialog::HardLinkChoice { .. }),
+            "overwrite did not open the hard-link question: {:?}",
+            app.modal
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), old);
+        assert_eq!(std::fs::read(&other).unwrap(), old);
+        click_named(
+            &mut app,
+            &ctx,
+            i18n.common_cancel(),
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(matches!(app.modal, super::ModalDialog::None));
+        assert_eq!(std::fs::read(&file).unwrap(), old);
+        assert_eq!(std::fs::read(&other).unwrap(), old);
+
+        app.modal = super::ModalDialog::NameClash {
+            job: super::ClashJob::CreateFile {
+                parent: dir,
+                name: "a.txt".into(),
+                bytes: b"fresh".to_vec(),
+            },
+        };
+        let _ = tree(&mut app, &ctx);
+        click_named(
+            &mut app,
+            &ctx,
+            crate::ai_needle3::ConflictDecision::OverwriteWithSource.name(&i18n),
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        click_named(
+            &mut app,
+            &ctx,
+            i18n.dlg_detach_this_name(),
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"fresh");
+        assert_eq!(std::fs::read(&other).unwrap(), old);
+    }
+
     /// Yes on a replaced name closes the permanent question and forgets the old
     /// id. A second confirm still does not delete the new folder.
     #[test]
@@ -30187,6 +30413,7 @@ mod conflict_pin_tests {
         let dirs = tree();
         let via = dirs.a.join("via");
         if matches!(link_dir(&dirs.root, &via), LinkMade::Skip) || !created_link_is_visible(&via) {
+            crate::fs_safe::skip_link("directory symlink");
             return;
         }
         let mut engine = pin_a(&dirs);
@@ -30237,6 +30464,7 @@ mod conflict_pin_tests {
             || !created_link_is_visible(&cyc_a)
             || !created_link_is_visible(&cyc_b)
         {
+            crate::fs_safe::skip_link("directory symlink");
             return;
         }
         let mut engine = pin_a(&dirs);
@@ -30286,6 +30514,7 @@ mod conflict_pin_tests {
             LinkMade::Skip
         ) || !created_link_is_visible(&link)
         {
+            crate::fs_safe::skip_link("file symlink");
             return;
         }
         let mut engine = pin_a(&dirs);
@@ -30368,6 +30597,7 @@ mod conflict_pin_tests {
         std::fs::write(&inside, b"inside").unwrap();
         let jump = dirs.tmp.path().join("jump");
         if matches!(link_dir(&inner, &jump), LinkMade::Skip) || !created_link_is_visible(&jump) {
+            crate::fs_safe::skip_link("directory symlink");
             return;
         }
         let escaped = jump.join("..").join("folder-a").join("kept.txt");
@@ -30409,6 +30639,7 @@ mod conflict_pin_tests {
         if matches!(link_dir(Path::new("self-jump"), &self_link), LinkMade::Skip)
             || !created_link_is_visible(&self_link)
         {
+            crate::fs_safe::skip_link("directory symlink");
             let _ = dirs.tmp;
             return;
         }
@@ -30581,6 +30812,7 @@ mod conflict_pin_tests {
             LinkMade::Skip
         ) || !created_link_is_visible(&probe)
         {
+            crate::fs_safe::skip_link("file symlink");
             return;
         }
         std::fs::remove_file(&probe).unwrap();

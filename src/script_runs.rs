@@ -1513,7 +1513,7 @@ mod tests {
     #[test]
     fn the_trash_does_not_cross_drives_and_leaves_the_original_whole() {
         let Some(other) = other_volume_dir() else {
-            eprintln!("no second volume; skipped");
+            crate::fs_safe::skip_environment("no second volume");
             return;
         };
         let f = folder();

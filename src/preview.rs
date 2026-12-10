@@ -449,7 +449,8 @@ impl QuickLookPreview {
         match std::thread::Builder::new()
             .name("preview-read".into())
             .spawn(move || {
-                let body = crate::fs_safe::read_capped(&path, limit, true);
+                let body =
+                    crate::fs_safe::read_capped(&path, limit, true).map_err(|err| err.to_string());
                 let _ = tx.send(PreviewRead { gen, body });
             }) {
             Ok(_) => {}
@@ -1202,6 +1203,18 @@ impl QuickLookPreview {
         self.describe.blocked = route.as_ref().and_then(|r| r.as_ref().err().cloned());
 
         let mut disk_modified = false;
+        if text_save_pending() {
+            ctx.request_repaint();
+        }
+        if let Some(result) = poll_text_save() {
+            match result {
+                Ok(()) => {
+                    self.status_banner = Some(i18n.preview_saved().to_string());
+                    disk_modified = true;
+                }
+                Err(message) => self.status_banner = Some(format!("❌ {message}")),
+            }
+        }
         let mut win_open = self.open;
         let title = if let Some(entry) = &self.current_entry {
             format!(
@@ -1656,8 +1669,8 @@ impl QuickLookPreview {
             PreviewContent::TextOrCode {
                 text,
                 line_count,
-                word_count,
-                char_count,
+                word_count: _,
+                char_count: _,
                 editable_buffer,
                 is_editing,
             } => {
@@ -1672,23 +1685,17 @@ impl QuickLookPreview {
                     );
                     // A followed read can show a link's target as text. Editing
                     // and saving that buffer must not be offered for a link.
-                    if preview_save_allowed(&entry.path) {
+                    if let Some(names) = crate::nofollow::hard_link_count(&entry.path) {
+                        ui.separator();
+                        ui.small(i18n.dlg_hard_link(names, &entry.path.display().to_string()));
+                    } else if preview_save_allowed(&entry.path) {
                         ui.separator();
                         ui.checkbox(is_editing, i18n.preview_edit());
                         if *is_editing && ui.small_button(i18n.preview_save()).clicked() {
-                            match save_preview_text(&entry.path, editable_buffer.as_bytes(), i18n) {
-                                Ok(()) => {
-                                    *text = editable_buffer.clone();
-                                    *line_count = text.lines().count();
-                                    *word_count = text.split_whitespace().count();
-                                    *char_count = text.chars().count();
-                                    new_status = Some(i18n.preview_saved().to_string());
-                                    disk_modified = true;
-                                }
-                                Err(message) => {
-                                    new_status = Some(format!("❌ {message}"));
-                                }
-                            }
+                            let lang = i18n.lang;
+                            let path = entry.path.clone();
+                            let bytes = editable_buffer.as_bytes().to_vec();
+                            start_text_save(path, bytes, lang);
                         }
                     }
                 });
@@ -2184,7 +2191,9 @@ fn load_hex_preview(path: &Path) -> PreviewContent {
 /// name-surrogate reparse point, or a path the walk cannot prove is free of
 /// links. [`save_preview_text`] refuses the same paths before it writes.
 fn preview_save_allowed(path: &Path) -> bool {
-    !crate::nofollow::is_name_surrogate(path) && !crate::nofollow::contains_link(path)
+    matches!(crate::nofollow::walk(path), crate::nofollow::Walk::Clear)
+        && !crate::nofollow::is_name_surrogate(path)
+        && crate::nofollow::hard_link_count(path).is_none()
 }
 
 /// Write edited preview text.
@@ -2194,13 +2203,20 @@ fn preview_save_allowed(path: &Path) -> bool {
 /// uses a nofollow handle, so a link swapped in after the check is not
 /// followed either. Reading a preview may still follow a link.
 fn save_preview_text(path: &Path, bytes: &[u8], i18n: &I18n) -> Result<(), String> {
+    if let Some(names) = crate::nofollow::hard_link_count(path) {
+        return Err(i18n.dlg_hard_link(names, &path.display().to_string()));
+    }
+    match crate::nofollow::walk(path) {
+        crate::nofollow::Walk::Link => {
+            return Err(fill_in(i18n.preview_refused_link(), &[&path.display()]));
+        }
+        crate::nofollow::Walk::Io(_) => {
+            return Err(fill_in(i18n.preview_file_unopenable(), &[&path.display()]));
+        }
+        crate::nofollow::Walk::Clear => {}
+    }
     if crate::nofollow::is_name_surrogate(path) {
         return Err(fill_in(i18n.preview_refused_link(), &[&path.display()]));
-    }
-    // `contains_link` is also true when the walk cannot be sure. Fail closed
-    // without writing. That case is an open error, not a confirmed link.
-    if crate::nofollow::contains_link(path) {
-        return Err(fill_in(i18n.preview_file_unopenable(), &[&path.display()]));
     }
     match crate::fs_safe::replace_or_create(path, bytes) {
         Ok(()) => Ok(()),
@@ -2218,6 +2234,47 @@ struct PreviewRead {
 
 std::thread_local! {
     static STAGED_PREVIEW: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+std::thread_local! {
+    static TEXT_SAVE: std::cell::RefCell<Option<std::sync::mpsc::Receiver<Result<(), String>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn start_text_save(path: PathBuf, bytes: Vec<u8>, lang: crate::config::Language) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("preview-save".into())
+        .spawn(move || {
+            let result = save_preview_text(&path, &bytes, &I18n::new(lang));
+            let _ = tx.send(result);
+        });
+    if spawned.is_err() {
+        return;
+    }
+    TEXT_SAVE.with(|slot| *slot.borrow_mut() = Some(rx));
+}
+
+fn text_save_pending() -> bool {
+    TEXT_SAVE.with(|slot| slot.borrow().is_some())
+}
+
+fn poll_text_save() -> Option<Result<(), String>> {
+    TEXT_SAVE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let rx = slot.as_ref()?;
+        match rx.try_recv() {
+            Ok(result) => {
+                *slot = None;
+                Some(result)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                *slot = None;
+                Some(Err("the save stopped before it finished".into()))
+            }
+        }
+    })
 }
 
 fn stage_preview(bytes: Vec<u8>) {
@@ -2253,7 +2310,7 @@ fn preview_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     }
     match crate::fs_safe::read_capped(path, limit, true) {
         Ok(capped) => Ok(capped.bytes),
-        Err(err) => Err(io::Error::other(err)),
+        Err(err) => Err(io::Error::other(err.to_string())),
     }
 }
 
@@ -2364,6 +2421,34 @@ fn archive_notice(lang: Language, path: &Path, err: &crate::archive_list::ListEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_a_hard_link_leaves_both_names_and_explains_in_every_language() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("notes.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let other = tmp.path().join("other.txt");
+        if std::fs::hard_link(&path, &other).is_err() {
+            crate::fs_safe::skip_link("hard link");
+            return;
+        }
+        let names = crate::nofollow::hard_link_count(&path).unwrap();
+        for lang in [
+            crate::config::Language::Korean,
+            crate::config::Language::English,
+            crate::config::Language::Japanese,
+            crate::config::Language::ChineseSimplified,
+            crate::config::Language::Spanish,
+            crate::config::Language::German,
+        ] {
+            let i18n = I18n::new(lang);
+            let err = save_preview_text(&path, b"changed", &i18n).unwrap_err();
+            assert_eq!(err, i18n.dlg_hard_link(names, &path.display().to_string()));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read(&other).unwrap(), b"original");
+    }
+
     use crate::ai_connection::AiFeature;
     use crate::config::{AppConfig, ConnectionPreset, FeatureRoute};
     use std::sync::atomic::Ordering;
@@ -2853,7 +2938,11 @@ mod tests {
             "a directory we cannot search is not a symlink"
         );
         assert!(
-            crate::nofollow::contains_link(&photo),
+            !crate::nofollow::contains_link(&photo),
+            "an open error is not a link"
+        );
+        assert!(
+            crate::nofollow::refuse_link_overwrite(&photo),
             "writes still fail closed when the walk cannot be sure"
         );
 

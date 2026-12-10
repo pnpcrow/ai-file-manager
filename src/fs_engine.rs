@@ -5446,7 +5446,7 @@ pub struct FileChecksumInfo {
 }
 
 pub fn compute_checksums(path: &Path) -> Result<FileChecksumInfo, String> {
-    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut file = crate::fs_safe::open_regular(path, false)?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     let mut sha256_hasher = Sha256::new();
     let mut md5_hasher = Md5::new();
@@ -6394,11 +6394,28 @@ pub fn combine_detach(
     let Some(base_str) = first_str.strip_suffix(".001") else {
         return Err("Select a .001 file to combine parts".to_string());
     };
-    match crate::nofollow::classify_replace(output_path) {
-        Ok(crate::nofollow::ReplaceKind::HardLink(now)) if now.same_file(hold) => {}
+    match crate::nofollow::snapshot_matches(output_path, hold) {
+        Ok(true) => {}
         _ => return Err(format!("the file changed: {}", output_path.display())),
     }
     combine_over(output_path, base_str, Some(hold))
+}
+
+#[cfg(unix)]
+fn copy_unix_mode(from: &Path, file: &fs::File) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
+    let meta = match fs::symlink_metadata(from) {
+        Ok(meta) if meta.is_file() => meta,
+        _ => return Ok(()),
+    };
+    let mode = meta.permissions().mode() & 0o777;
+    let rc = unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) };
+    if rc != 0 {
+        Err(std::io::Error::last_os_error().to_string())
+    } else {
+        Ok(())
+    }
 }
 
 fn combine_over(
@@ -6419,6 +6436,12 @@ fn combine_over(
         Ok(file) => file,
         Err(err) => return Err(err.to_string()),
     };
+    #[cfg(unix)]
+    if let Err(err) = copy_unix_mode(output_path, &out) {
+        drop(out);
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     let mut total_written = 0u64;
     let mut part_num = 1usize;
     let copied = (|| -> Result<(), String> {
@@ -6446,14 +6469,26 @@ fn combine_over(
     }
     drop(out);
     // The id is checked again immediately before the replacing rename.
-    match crate::nofollow::classify_replace(output_path) {
-        Ok(crate::nofollow::ReplaceKind::Ready) | Ok(crate::nofollow::ReplaceKind::Missing) => {}
-        Ok(crate::nofollow::ReplaceKind::HardLink(now)) => {
-            if allow.is_some_and(|hold| now.same_file(hold)) {
-            } else {
+    if let Some(hold) = allow {
+        match crate::nofollow::snapshot_matches(output_path, hold) {
+            Ok(true) => {}
+            Ok(false) => {
                 let _ = fs::remove_file(&tmp);
                 return Err(format!("the file changed: {}", output_path.display()));
             }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.to_string());
+            }
+        }
+    }
+    match crate::nofollow::classify_replace(output_path) {
+        Ok(crate::nofollow::ReplaceKind::Ready) | Ok(crate::nofollow::ReplaceKind::Missing)
+            if allow.is_none() => {}
+        Ok(crate::nofollow::ReplaceKind::HardLink(_)) if allow.is_some() => {}
+        Ok(crate::nofollow::ReplaceKind::Ready) | Ok(crate::nofollow::ReplaceKind::Missing) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("the file changed: {}", output_path.display()));
         }
         other => {
             let _ = fs::remove_file(&tmp);
@@ -11514,5 +11549,30 @@ mod zip_tests {
         std::io::Read::read_to_string(&mut entry, &mut body).unwrap();
         assert_eq!(body, "notes");
         DROP_NOTES_READS.with(|slot| slot.set(slot.get().saturating_add(1)));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod combine_mode_tests {
+    use super::combine_file_parts_choice;
+    use crate::fs_safe::PlaceChoice;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn combining_over_a_0600_file_keeps_that_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("bundle.001");
+        std::fs::write(&part, b"joined").unwrap();
+        let output = tmp.path().join("bundle");
+        std::fs::write(&output, b"old").unwrap();
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o600)).unwrap();
+        combine_file_parts_choice(&part, &output, PlaceChoice::Overwrite).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"joined");
+        let mode = std::fs::symlink_metadata(&output)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "combine widened 0600 to {mode:o}");
     }
 }

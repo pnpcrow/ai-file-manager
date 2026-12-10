@@ -109,6 +109,8 @@ pub const COM_PANIC_HRESULT: u32 = 0x8000_FFFF;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refuse {
     Link(PathBuf),
+    /// The path could not be stated. This is not a link.
+    Unreadable(PathBuf),
     Empty,
 }
 
@@ -142,12 +144,22 @@ pub fn plan(sources: &[PathBuf], dest_dir: &Path, mods: Mods) -> Result<Vec<Job>
             Effect::Link => dest_dir.join(shortcut_name(name)),
             Effect::Copy | Effect::Move => dest_dir.join(name),
         };
-        if crate::nofollow::contains_link(&dest) {
-            eprintln!(
-                "ai-file-manager: refused overwrite through a link: {}",
-                dest.display()
-            );
-            return Err(Refuse::Link(dest));
+        match crate::nofollow::walk(&dest) {
+            crate::nofollow::Walk::Link => {
+                eprintln!(
+                    "ai-file-manager: refused overwrite through a link: {}",
+                    dest.display()
+                );
+                return Err(Refuse::Link(dest));
+            }
+            crate::nofollow::Walk::Io(err) => {
+                eprintln!(
+                    "ai-file-manager: refused overwrite because the path could not be opened: {} ({err})",
+                    dest.display()
+                );
+                return Err(Refuse::Unreadable(dest));
+            }
+            crate::nofollow::Walk::Clear => {}
         }
         jobs.push(Job {
             source: source.clone(),

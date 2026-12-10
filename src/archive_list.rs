@@ -67,8 +67,8 @@ pub fn list_path(path: &Path) -> Result<Vec<Listed>, ListError> {
             ))
         }
         Ok(capped) => capped.bytes,
-        Err(err) if err.starts_with("refused a link") => return Err(ListError::Link),
-        Err(err) => return Err(ListError::Unreadable(err)),
+        Err(crate::fs_safe::ReadError::Link { .. }) => return Err(ListError::Link),
+        Err(err) => return Err(ListError::Unreadable(err.to_string())),
     };
     let name = path
         .file_name()
