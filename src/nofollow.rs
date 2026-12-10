@@ -2596,6 +2596,51 @@ mod tests {
         assert_eq!(std::fs::read(&parked).unwrap(), b"original");
     }
 
+    /// The leaf is swapped after the id recheck and before the object move.
+    /// The planted bytes stay. The checked file is refused or receives the
+    /// new bytes itself.
+    #[cfg(windows)]
+    #[test]
+    fn swapping_after_recheck_before_windows_overwrite_atomic_keeps_the_planted_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("note.txt");
+        let planted = tmp.path().join("planted.txt");
+        let parked = tmp.path().join("note.parked");
+        std::fs::write(&dest, b"original").unwrap();
+        std::fs::write(&planted, b"PLANTED").unwrap();
+        OVERWRITE_SWAP.with(|slot| {
+            *slot.borrow_mut() = Some((dest.clone(), planted.clone(), parked.clone()));
+        });
+        crate::pinned_write::arm_after_recheck_before_rename(swap_overwrite_name);
+        let err = overwrite(&dest, b"NEW-BYTES");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"PLANTED");
+        match err {
+            Err(err) => {
+                let text = err.to_string();
+                assert!(
+                    text.contains(".aifm-aside-")
+                        || text.contains("refused")
+                        || text.contains("the file changed"),
+                    "the planted file was not refused: {text}"
+                );
+                let kept = std::fs::read_dir(tmp.path()).unwrap().any(|entry| {
+                    let path = entry.unwrap().path();
+                    path.is_file() && std::fs::read(&path).ok().as_deref() == Some(b"original")
+                });
+                assert!(kept, "the checked file's bytes were lost: {text}");
+            }
+            Ok(()) => {
+                let wrote = std::fs::read_dir(tmp.path()).unwrap().any(|entry| {
+                    let path = entry.unwrap().path();
+                    path.is_file()
+                        && path != dest
+                        && std::fs::read(&path).ok().as_deref() == Some(b"NEW-BYTES")
+                });
+                assert!(wrote, "success did not write the checked file");
+            }
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn volume_keys_match_explorer_drives_without_resolving_the_path() {
