@@ -3228,6 +3228,81 @@ impl I18n {
         }
     }
 
+    pub fn dlg_name_taken(&self, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("이 이름이 이미 있습니다: {path}"),
+            Language::English => format!("This name is already taken: {path}"),
+            Language::Japanese => format!("この名前は既にあります: {path}"),
+            Language::ChineseSimplified => format!("这个名称已经存在: {path}"),
+            Language::Spanish => format!("Ese nombre ya existe: {path}"),
+            Language::German => format!("Dieser Name ist schon vergeben: {path}"),
+        }
+    }
+
+    pub fn dlg_hard_link(&self, names: u64, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!(
+                "이 파일은 {names}개 이름이 같은 내용을 가리킵니다. 이 이름만 새 파일로 저장하면 다른 이름은 예전 내용을 유지합니다: {path}"
+            ),
+            Language::English => format!(
+                "This file has {names} names for the same bytes. Saving this name as a new file leaves the other names unchanged: {path}"
+            ),
+            Language::Japanese => format!(
+                "このファイルは {names} 個の名前が同じ内容を指しています。この名前だけ新しいファイルにすると、他の名前は以前の内容のままです: {path}"
+            ),
+            Language::ChineseSimplified => format!(
+                "这个文件有 {names} 个名称指向同一内容。只把这个名称存成新文件时，其他名称保持原内容: {path}"
+            ),
+            Language::Spanish => format!(
+                "Este archivo tiene {names} nombres para los mismos bytes. Guardar solo este nombre como archivo nuevo deja los demás igual: {path}"
+            ),
+            Language::German => format!(
+                "Diese Datei hat {names} Namen für denselben Inhalt. Nur diesen Namen als neue Datei zu speichern lässt die anderen Namen unverändert: {path}"
+            ),
+        }
+    }
+
+    pub fn dlg_detach_this_name(&self) -> &'static str {
+        self.pick([
+            "이 이름만 따로 떼어 새 파일로 저장",
+            "Save this name as its own file",
+            "この名前だけ新しいファイルとして保存",
+            "只把这个名称存成新文件",
+            "Guardar este nombre como archivo nuevo",
+            "Nur diesen Namen als neue Datei speichern",
+        ])
+    }
+
+    pub fn status_read_only(&self, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("읽기 전용이라 바꾸지 않았습니다: {path}"),
+            Language::English => format!("Left unchanged because it is read-only: {path}"),
+            Language::Japanese => format!("読み取り専用のため変更しませんでした: {path}"),
+            Language::ChineseSimplified => format!("因为是只读，没有改动: {path}"),
+            Language::Spanish => format!("No se cambió porque es de solo lectura: {path}"),
+            Language::German => format!("Unverändert, weil schreibgeschützt: {path}"),
+        }
+    }
+
+    pub fn status_file_changed(&self, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("확인한 뒤에 파일이 바뀌어 쓰지 않았습니다: {path}"),
+            Language::English => {
+                format!("Not written because the file changed after the question: {path}")
+            }
+            Language::Japanese => {
+                format!("確認の後にファイルが変わったため書き込みませんでした: {path}")
+            }
+            Language::ChineseSimplified => format!("确认之后文件已改变，没有写入: {path}"),
+            Language::Spanish => {
+                format!("No se escribió porque el archivo cambió tras la pregunta: {path}")
+            }
+            Language::German => {
+                format!("Nicht geschrieben, weil die Datei nach der Frage geändert wurde: {path}")
+            }
+        }
+    }
+
     pub fn status_extracted(&self, files: usize, path: &str) -> String {
         match self.lang {
             Language::Korean => format!("파일 {files}개를 풀었습니다: {path}"),

@@ -4840,7 +4840,7 @@ pub(crate) fn clear_noreplace_hook() {
 }
 
 pub fn move_path(src: &Path, dst: &Path) -> Result<(), CopyReport> {
-    if !src.exists() {
+    if fs::symlink_metadata(src).is_err() {
         return Err(CopyReport::plain(format!(
             "Source does not exist: {}",
             src.display()
@@ -4849,12 +4849,24 @@ pub fn move_path(src: &Path, dst: &Path) -> Result<(), CopyReport> {
     if destination_is_inside_source(src, dst) {
         return Err(CopyReport::plain(COPIED_INTO_ITSELF));
     }
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
+    match crate::nofollow::rename_replacing(src, dst) {
+        Ok(()) => Ok(()),
+        Err(crate::nofollow::OpenError::Link(path)) => Err(CopyReport::plain(format!(
+            "refused a link: {}",
+            path.display()
+        ))),
+        Err(crate::nofollow::OpenError::Special(path))
+        | Err(crate::nofollow::OpenError::Reparse(path)) => Err(CopyReport::plain(format!(
+            "refused a special file: {}",
+            path.display()
+        ))),
+        // Cross-volume rename fails. Copy, then delete the source. A link
+        // error above does not take this path.
+        Err(_) => {
+            copy_path_recursive(src, dst)?;
+            delete_path(src).map(|_| ()).map_err(CopyReport::from)
+        }
     }
-    // Fallback for cross-volume moves
-    copy_path_recursive(src, dst)?;
-    delete_path(src).map(|_| ()).map_err(CopyReport::from)
 }
 
 /// Why the rename dialog cannot use a new name.
@@ -5402,14 +5414,25 @@ pub fn delete_path_if_same(
 }
 
 pub fn create_directory(dir_path: &Path) -> Result<(), String> {
-    fs::create_dir_all(dir_path)
+    if dir_path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err("name escapes the folder".into());
+    }
+    let parent = match dir_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    crate::nofollow::open_read(parent).map_err(|err| err.to_string())?;
+    fs::create_dir(dir_path)
         .map_err(|e| format!("Failed to create folder {}: {}", dir_path.display(), e))
 }
 
 pub fn create_empty_or_text_file(
     file_path: &Path,
     content: &str,
-) -> Result<crate::fs_safe::Written, String> {
+) -> Result<crate::fs_safe::Placed, String> {
     crate::fs_safe::create_at(file_path, content.as_bytes())
 }
 
@@ -5845,10 +5868,7 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<PackReport, S
     if let Some(bytes) = ZIP_OCCUPY_BEFORE_CREATE.with(|slot| slot.borrow_mut().take()) {
         let _ = fs::write(dest_zip, bytes);
     }
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest_zip)
+    let file = crate::nofollow::create_new(dest_zip)
         .map_err(|err| format!("{}: {err}", dest_zip.display()))?;
     // The clone keeps the inode alive until the identity-checked delete
     // finishes. The guard owns it from here, including when a later `?`
@@ -5972,8 +5992,16 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<PackReport, S
 pub fn unpack_zip(
     zip_path: &Path,
     dest_dir: &Path,
-) -> Result<crate::fs_safe::UnpackReport, String> {
+) -> Result<crate::fs_safe::UnpackOutcome, String> {
     crate::fs_safe::unpack_zip(zip_path, dest_dir)
+}
+
+pub fn unpack_zip_choice(
+    zip_path: &Path,
+    dest_dir: &Path,
+    choice: crate::fs_safe::PlaceChoice,
+) -> Result<crate::fs_safe::UnpackOutcome, String> {
+    crate::fs_safe::unpack_choosing(zip_path, dest_dir, choice)
 }
 
 // Directory Synchronization / Compare Panes
@@ -6248,17 +6276,79 @@ fn discard_parts(created: &[PathBuf], current: &Path, err: String) -> String {
     note
 }
 
-pub fn combine_file_parts(first_part: &Path, output_path: &Path) -> Result<CombineReport, String> {
+/// A combine finished, or the output name already exists and nothing was written.
+#[derive(Debug)]
+pub enum CombineOutcome {
+    Done(CombineReport),
+    Clash {
+        path: PathBuf,
+    },
+    Skipped {
+        path: PathBuf,
+    },
+    HardLink {
+        path: PathBuf,
+        hold: crate::nofollow::HardLinkHold,
+    },
+}
+
+pub fn combine_file_parts(first_part: &Path, output_path: &Path) -> Result<CombineOutcome, String> {
+    combine_file_parts_choice(first_part, output_path, crate::fs_safe::PlaceChoice::Ask)
+}
+
+pub fn combine_file_parts_choice(
+    first_part: &Path,
+    output_path: &Path,
+    choice: crate::fs_safe::PlaceChoice,
+) -> Result<CombineOutcome, String> {
     let first_str = first_part.to_string_lossy();
     let Some(base_str) = first_str.strip_suffix(".001") else {
         return Err("Select a .001 file to combine parts".to_string());
     };
-    let renamed = fs::symlink_metadata(output_path).is_ok();
-    let output = if renamed {
-        crate::fs_safe::unused_copy_name(output_path)?
+    let exists = fs::symlink_metadata(output_path).is_ok();
+    let output = if exists {
+        match choice {
+            crate::fs_safe::PlaceChoice::Ask => {
+                return Ok(CombineOutcome::Clash {
+                    path: output_path.to_path_buf(),
+                });
+            }
+            crate::fs_safe::PlaceChoice::Skip => {
+                return Ok(CombineOutcome::Skipped {
+                    path: output_path.to_path_buf(),
+                });
+            }
+            crate::fs_safe::PlaceChoice::NewName => crate::fs_safe::unused_copy_name(output_path)?,
+            crate::fs_safe::PlaceChoice::Overwrite => {
+                match crate::nofollow::classify_replace(output_path) {
+                    Ok(crate::nofollow::ReplaceKind::HardLink(hold)) => {
+                        return Ok(CombineOutcome::HardLink {
+                            path: output_path.to_path_buf(),
+                            hold,
+                        });
+                    }
+                    Ok(crate::nofollow::ReplaceKind::ReadOnly) => {
+                        return Err(format!("read-only file: {}", output_path.display()));
+                    }
+                    Ok(crate::nofollow::ReplaceKind::Link) => {
+                        return Err(format!("refused a link: {}", output_path.display()));
+                    }
+                    Ok(crate::nofollow::ReplaceKind::Special) => {
+                        return Err(format!("refused a special file: {}", output_path.display()));
+                    }
+                    Ok(crate::nofollow::ReplaceKind::Ready)
+                    | Ok(crate::nofollow::ReplaceKind::Missing)
+                    | Err(_) => output_path.to_path_buf(),
+                }
+            }
+        }
     } else {
         output_path.to_path_buf()
     };
+    let renamed = exists && choice == crate::fs_safe::PlaceChoice::NewName;
+    if exists && choice == crate::fs_safe::PlaceChoice::Overwrite {
+        return combine_over(output_path, base_str, None);
+    }
     let mut out = match crate::nofollow::create_new(&output) {
         Ok(file) => file,
         Err(err) => return Err(err.to_string()),
@@ -6288,11 +6378,103 @@ pub fn combine_file_parts(first_part: &Path, output_path: &Path) -> Result<Combi
             Err(remove) => format!("{err}; {remove}"),
         });
     }
-    Ok(CombineReport {
+    Ok(CombineOutcome::Done(CombineReport {
         bytes: total_written,
         path: output,
         renamed,
-    })
+    }))
+}
+
+pub fn combine_detach(
+    first_part: &Path,
+    output_path: &Path,
+    hold: &crate::nofollow::HardLinkHold,
+) -> Result<CombineOutcome, String> {
+    let first_str = first_part.to_string_lossy();
+    let Some(base_str) = first_str.strip_suffix(".001") else {
+        return Err("Select a .001 file to combine parts".to_string());
+    };
+    match crate::nofollow::classify_replace(output_path) {
+        Ok(crate::nofollow::ReplaceKind::HardLink(now)) if now.same_file(hold) => {}
+        _ => return Err(format!("the file changed: {}", output_path.display())),
+    }
+    combine_over(output_path, base_str, Some(hold))
+}
+
+fn combine_over(
+    output_path: &Path,
+    base_str: &str,
+    allow: Option<&crate::nofollow::HardLinkHold>,
+) -> Result<CombineOutcome, String> {
+    let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".aifm-combine-{}-{}.partial",
+        std::process::id(),
+        output_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("out")
+    ));
+    let mut out = match crate::nofollow::create_new(&tmp) {
+        Ok(file) => file,
+        Err(err) => return Err(err.to_string()),
+    };
+    let mut total_written = 0u64;
+    let mut part_num = 1usize;
+    let copied = (|| -> Result<(), String> {
+        loop {
+            let part_path = PathBuf::from(format!("{base_str}.{part_num:03}"));
+            if fs::symlink_metadata(&part_path).is_err() {
+                if part_num == 1 {
+                    return Err(format!("missing {}", part_path.display()));
+                }
+                break;
+            }
+            let mut pf = crate::fs_safe::open_regular(&part_path, false)?;
+            let bytes = std::io::copy(&mut pf, &mut out).map_err(|err| err.to_string())?;
+            total_written += bytes;
+            part_num += 1;
+        }
+        out.sync_all().map_err(|err| err.to_string())
+    })();
+    if let Err(err) = copied {
+        drop(out);
+        return Err(match fs::remove_file(&tmp) {
+            Ok(()) => err,
+            Err(remove) => format!("{err}; {remove}"),
+        });
+    }
+    drop(out);
+    // The id is checked again immediately before the replacing rename.
+    match crate::nofollow::classify_replace(output_path) {
+        Ok(crate::nofollow::ReplaceKind::Ready) | Ok(crate::nofollow::ReplaceKind::Missing) => {}
+        Ok(crate::nofollow::ReplaceKind::HardLink(now)) => {
+            if allow.is_some_and(|hold| now.same_file(hold)) {
+            } else {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("the file changed: {}", output_path.display()));
+            }
+        }
+        other => {
+            let _ = fs::remove_file(&tmp);
+            return Err(match other {
+                Ok(kind) => format!("the file changed: {kind:?}"),
+                Err(err) => err.to_string(),
+            });
+        }
+    }
+    if let Err(err) = crate::nofollow::rename_replacing(&tmp, output_path) {
+        let remove = fs::remove_file(&tmp);
+        return Err(match remove {
+            Ok(()) => err.to_string(),
+            Err(gone) => format!("{err}; {gone}"),
+        });
+    }
+    Ok(CombineOutcome::Done(CombineReport {
+        bytes: total_written,
+        path: output_path.to_path_buf(),
+        renamed: false,
+    }))
 }
 
 #[cfg(test)]
@@ -7132,6 +7314,26 @@ mod listed_entry_tests {
         move_path(&src, &dst).unwrap();
         assert!(!src.exists());
         assert_eq!(fs::read(&dst).unwrap(), b"new");
+    }
+
+    /// An intermediate directory is a symlink. `rename` would follow it and
+    /// replace the file outside. The outside file must stay.
+    #[cfg(unix)]
+    #[test]
+    fn move_path_does_not_follow_a_directory_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let victim = outside.join("dst.txt");
+        fs::write(&victim, b"keep").unwrap();
+        let link = tmp.path().join("via");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let src = tmp.path().join("src.txt");
+        fs::write(&src, b"moved").unwrap();
+        let err = move_path(&src, &link.join("dst.txt")).unwrap_err();
+        assert!(err.to_string().contains("link"), "{err}");
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(fs::read(&src).unwrap(), b"moved");
     }
 
     /// A folder copied or moved into itself is refused. The depth cap stops
@@ -11020,6 +11222,25 @@ mod zip_tests {
             "{bodies:?}"
         );
         assert_eq!(std::fs::read(&secret).unwrap(), b"SECRET-BYTES-MUST-STAY");
+    }
+
+    /// The archive path goes through a symlink directory. The zip must not
+    /// appear in the directory that link points at.
+    #[cfg(unix)]
+    #[test]
+    fn pack_to_zip_does_not_create_through_a_directory_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let link = tmp.path().join("via");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let src = tmp.path().join("notes.txt");
+        std::fs::write(&src, b"notes").unwrap();
+        let dest = link.join("out.zip");
+        let err = pack_to_zip(&[src], &dest).unwrap_err();
+        assert!(err.contains("link"), "{err}");
+        assert!(!outside.join("out.zip").exists());
+        assert!(!dest.exists());
     }
 
     #[test]

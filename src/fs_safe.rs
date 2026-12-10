@@ -24,6 +24,10 @@ pub const HEX_PREVIEW_LIMIT: u64 = 4096;
 pub const UNPACK_MAX_FILES: u64 = 100_000;
 /// Uncompressed bytes of one unpack.
 pub const UNPACK_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Folders inside one archive entry name.
+const UNPACK_MAX_DEPTH: usize = 32;
+/// Uncompressed size over compressed size, for entries larger than 1 MiB.
+const UNPACK_MAX_RATIO: u64 = 100;
 
 /// What a verified delete did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +45,37 @@ pub enum Removed {
 pub struct Written {
     pub path: PathBuf,
     pub renamed: bool,
+}
+
+/// What the caller chose when a name is already taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceChoice {
+    /// Write nothing and report the clash.
+    Ask,
+    /// Replace a regular file through the safety layer.
+    Overwrite,
+    /// Leave the existing name untouched.
+    Skip,
+    /// Write `stem_N` beside the existing name.
+    NewName,
+}
+
+/// Result of creating or unpacking when the name might already exist.
+#[derive(Debug)]
+pub enum Placed {
+    Written(Written),
+    /// The name exists. Nothing was written.
+    Clash {
+        path: PathBuf,
+    },
+    Skipped {
+        path: PathBuf,
+    },
+    /// The file has two or more names. Nothing was written.
+    HardLink {
+        path: PathBuf,
+        hold: nofollow::HardLinkHold,
+    },
 }
 
 /// Where an unpack landed.
@@ -79,15 +114,19 @@ impl SkipClass {
 
 static SKIP_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Records a skipped link test. `AIFM_REQUIRE_LINKS=1` makes that a failure.
+/// Records a skipped link test and fails it.
 ///
 /// The line is `AIFM_SKIP\tlink\t<test>\t<reason>` on stderr and, when the
 /// log can be opened, appended to `AIFM_SKIP_LOG` or `target/aifm-skips.log`.
-/// Count a run with `grep -c $'^AIFM_SKIP\\t' target/aifm-skips.log` after
-/// removing that file. libtest still lists the function as passed when the
-/// skip returns; the log is the skip count.
+/// A link that cannot be created is not a pass. Set `AIFM_ALLOW_LINK_SKIPS=1`
+/// to record the line and return, for a machine where links cannot be made.
+/// Environment skips stay log-only.
 pub fn skip_link(reason: &str) {
     record_skip(SkipClass::Link, reason);
+    let allow = std::env::var_os("AIFM_ALLOW_LINK_SKIPS").is_some_and(|value| value == "1");
+    if !allow {
+        panic!("link test skipped: {reason}");
+    }
 }
 
 /// Records a skip that is not a missing link. It is not a failure under
@@ -116,10 +155,7 @@ fn record_skip(class: SkipClass, reason: &str) {
     if let Err(err) = append_skip_log(&line) {
         eprintln!("AIFM_SKIP_LOG\t{err}");
     }
-    if class == SkipClass::Link && std::env::var("AIFM_REQUIRE_LINKS").ok().as_deref() == Some("1")
-    {
-        panic!("AIFM_REQUIRE_LINKS: {line}");
-    }
+    let _ = class;
 }
 
 fn skip_log_path() -> PathBuf {
@@ -170,18 +206,12 @@ pub fn unused_copy_name(dest: &Path) -> Result<PathBuf, String> {
         return Ok(dest.to_path_buf());
     }
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let stem = dest
-        .file_stem()
+    let file_name = dest
+        .file_name()
         .unwrap_or_else(|| std::ffi::OsStr::new("file"));
-    let ext = dest.extension();
+    let (stem, ext) = split_copy_suffix(file_name);
     for i in 1..10_000 {
-        let mut name = std::ffi::OsString::from(stem);
-        name.push("_");
-        name.push(i.to_string());
-        if let Some(ext) = ext {
-            name.push(".");
-            name.push(ext);
-        }
+        let name = fit_leaf_name(&stem, &format!("_{i}"), &ext);
         let candidate = parent.join(&name);
         if fs::symlink_metadata(&candidate).is_err() {
             return Ok(candidate);
@@ -190,29 +220,143 @@ pub fn unused_copy_name(dest: &Path) -> Result<PathBuf, String> {
     Err(format!("No free name beside {}", dest.display()))
 }
 
-/// Creates `name` inside `dir`. An existing name gets [`unused_copy_name`].
+/// `file.tar.gz` keeps `.tar.gz`. A single extension stays the last component.
+fn split_copy_suffix(file_name: &std::ffi::OsStr) -> (std::ffi::OsString, String) {
+    let text = file_name.to_string_lossy();
+    const MULTI: &[&str] = &[
+        ".tar.gz",
+        ".tar.bz2",
+        ".tar.xz",
+        ".tar.zst",
+        ".tar.lz",
+        ".tar.lzma",
+        ".tar.z",
+    ];
+    for ext in MULTI {
+        if let Some(stem) = text.strip_suffix(ext) {
+            if !stem.is_empty() {
+                return (std::ffi::OsString::from(stem), (*ext).to_string());
+            }
+        }
+    }
+    let path = Path::new(file_name);
+    let stem = path.file_stem().unwrap_or(file_name).to_os_string();
+    let ext = path
+        .extension()
+        .map(|ext| format!(".{}", ext.to_string_lossy()))
+        .unwrap_or_default();
+    (stem, ext)
+}
+
+/// Leaf names are at most 255 bytes. The cut stays on a UTF-8 boundary.
+fn fit_leaf_name(stem: &std::ffi::OsStr, suffix: &str, ext: &str) -> std::ffi::OsString {
+    let extra = suffix.len() + ext.len();
+    let room = 255usize.saturating_sub(extra.max(1));
+    let bytes = os_bytes(stem);
+    let mut end = room.min(bytes.len());
+    while end > 0 && (bytes[end - 1] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    if end == 0 {
+        end = room.min(bytes.len()).min(1);
+    }
+    let mut name = os_from_bytes(&bytes[..end]);
+    name.push(suffix);
+    name.push(ext);
+    name
+}
+
+#[cfg(unix)]
+fn os_bytes(name: &std::ffi::OsStr) -> &[u8] {
+    use std::os::unix::ffi::OsStrExt;
+    name.as_bytes()
+}
+
+#[cfg(not(unix))]
+fn os_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    name.to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(unix)]
+fn os_from_bytes(bytes: &[u8]) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(bytes).to_os_string()
+}
+
+#[cfg(not(unix))]
+fn os_from_bytes(bytes: &[u8]) -> std::ffi::OsString {
+    String::from_utf8_lossy(bytes).into_owned().into()
+}
+
+/// Creates `name` inside `dir`. An existing name is a clash and is not written.
 ///
 /// `name` is not joined if it contains a separator, `..`, or an absolute form.
 /// Intermediate directories are not created.
-pub fn create_named(dir: &Path, name: &str, bytes: &[u8]) -> Result<Written, String> {
+pub fn create_named(dir: &Path, name: &str, bytes: &[u8]) -> Result<Placed, String> {
+    create_named_choice(dir, name, bytes, PlaceChoice::Ask)
+}
+
+/// [`create_named`], applying `choice` when the name already exists.
+pub fn create_named_choice(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    choice: PlaceChoice,
+) -> Result<Placed, String> {
     let name = leaf_name(name)?;
     let requested = dir.join(&name);
     if requested.parent() != Some(dir) {
         return Err("name escapes the folder".into());
     }
-    let renamed = fs::symlink_metadata(&requested).is_ok();
-    let path = if renamed {
-        unused_copy_name(&requested)?
-    } else {
-        requested
-    };
-    write_exclusive(&path, bytes)?;
-    Ok(Written { path, renamed })
+    if fs::symlink_metadata(&requested).is_err() {
+        write_exclusive(&requested, bytes)?;
+        return Ok(Placed::Written(Written {
+            path: requested,
+            renamed: false,
+        }));
+    }
+    match choice {
+        PlaceChoice::Ask => Ok(Placed::Clash { path: requested }),
+        PlaceChoice::Skip => Ok(Placed::Skipped { path: requested }),
+        PlaceChoice::NewName => {
+            let path = unused_copy_name(&requested)?;
+            write_exclusive(&path, bytes)?;
+            Ok(Placed::Written(Written {
+                path,
+                renamed: true,
+            }))
+        }
+        PlaceChoice::Overwrite => overwrite_place(&requested, bytes),
+    }
+}
+
+fn overwrite_place(path: &Path, bytes: &[u8]) -> Result<Placed, String> {
+    match nofollow::overwrite(path, bytes) {
+        Ok(()) => Ok(Placed::Written(Written {
+            path: path.to_path_buf(),
+            renamed: false,
+        })),
+        Err(OpenError::HardLink { hold, path }) => Ok(Placed::HardLink { path, hold }),
+        Err(OpenError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+            write_exclusive(path, bytes)?;
+            Ok(Placed::Written(Written {
+                path: path.to_path_buf(),
+                renamed: false,
+            }))
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Replaces one hard-link name after the user chose that. Other names keep
+/// the old bytes. A changed id writes nothing.
+pub fn detach_name(path: &Path, bytes: &[u8], hold: &nofollow::HardLinkHold) -> Result<(), String> {
+    nofollow::overwrite_detached(path, bytes, hold).map_err(|err| err.to_string())
 }
 
 /// Creates `file_path` when its final component is a safe leaf and the path
 /// does not contain `..`. An existing name is not overwritten.
-pub fn create_at(file_path: &Path, bytes: &[u8]) -> Result<Written, String> {
+pub fn create_at(file_path: &Path, bytes: &[u8]) -> Result<Placed, String> {
     if file_path
         .components()
         .any(|component| matches!(component, Component::ParentDir))
@@ -227,15 +371,17 @@ pub fn create_at(file_path: &Path, bytes: &[u8]) -> Result<Written, String> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "file name is empty".to_string())?;
-    let written = create_named(parent, name, bytes)?;
-    if written.path.parent() != Some(parent) {
-        let remove = fs::remove_file(&written.path);
-        return Err(match remove {
-            Ok(()) => "name escapes the folder".into(),
-            Err(err) => format!("name escapes the folder; {err}"),
-        });
+    let placed = create_named(parent, name, bytes)?;
+    if let Placed::Written(ref written) = placed {
+        if written.path.parent() != Some(parent) {
+            let remove = fs::remove_file(&written.path);
+            return Err(match remove {
+                Ok(()) => "name escapes the folder".into(),
+                Err(err) => format!("name escapes the folder; {err}"),
+            });
+        }
     }
-    Ok(written)
+    Ok(placed)
 }
 
 fn write_exclusive(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -311,7 +457,19 @@ fn open_followed(path: &Path) -> Result<File, String> {
             .map_err(|err| err.to_string())?
     };
     #[cfg(not(unix))]
-    let file = fs::File::open(path).map_err(|err| err.to_string())?;
+    let file = {
+        if crate::nofollow::is_pipe_path(path) {
+            return Err(format!("refused a special file: {}", path.display()));
+        }
+        // A link was followed to get here. Read that target and refuse a
+        // pipe before `File::open`, which would block on it.
+        if let Ok(target) = fs::read_link(path) {
+            if crate::nofollow::is_pipe_path(&target) {
+                return Err(format!("refused a special file: {}", target.display()));
+            }
+        }
+        fs::File::open(path).map_err(|err| err.to_string())?
+    };
     ensure_regular_file(&file, path)?;
     Ok(file)
 }
@@ -385,27 +543,109 @@ pub fn open_regular(path: &Path, follow_link: bool) -> Result<File, String> {
 /// temporary directory starts empty. Entry names that leave the directory,
 /// and archives over the size or count limit, fail and the temporary directory
 /// is removed.
-pub fn unpack_zip(zip_path: &Path, dest_dir: &Path) -> Result<UnpackReport, String> {
-    unpack_capped(zip_path, dest_dir, UNPACK_MAX_FILES, UNPACK_MAX_BYTES)
+pub fn unpack_zip(zip_path: &Path, dest_dir: &Path) -> Result<UnpackOutcome, String> {
+    unpack_choosing(zip_path, dest_dir, PlaceChoice::Ask)
 }
 
-fn unpack_capped(
+/// [`unpack_zip`], applying `choice` when `dest_dir` already exists.
+/// Unpack over a hard-linked file after the user chose to detach that name.
+/// The other names keep the old bytes. A changed id writes nothing.
+pub fn unpack_detach(
+    zip_path: &Path,
+    dest_dir: &Path,
+    hold: &nofollow::HardLinkHold,
+) -> Result<UnpackOutcome, String> {
+    match nofollow::classify_replace(dest_dir).map_err(|err| err.to_string())? {
+        nofollow::ReplaceKind::HardLink(now) if now.same_file(hold) => {}
+        _ => return Err(format!("the file changed: {}", dest_dir.display())),
+    }
+    unpack_replacing(zip_path, dest_dir, UNPACK_MAX_FILES, UNPACK_MAX_BYTES)
+}
+
+pub fn unpack_choosing(
+    zip_path: &Path,
+    dest_dir: &Path,
+    choice: PlaceChoice,
+) -> Result<UnpackOutcome, String> {
+    unpack_choosing_capped(
+        zip_path,
+        dest_dir,
+        UNPACK_MAX_FILES,
+        UNPACK_MAX_BYTES,
+        choice,
+        false,
+    )
+}
+
+fn unpack_replacing(
     zip_path: &Path,
     dest_dir: &Path,
     max_files: u64,
     max_bytes: u64,
-) -> Result<UnpackReport, String> {
+) -> Result<UnpackOutcome, String> {
+    unpack_choosing_capped(
+        zip_path,
+        dest_dir,
+        max_files,
+        max_bytes,
+        PlaceChoice::Overwrite,
+        true,
+    )
+}
+
+/// Where an unpack landed, or why it stopped before writing.
+#[derive(Debug)]
+pub enum UnpackOutcome {
+    Done(UnpackReport),
+    Clash {
+        dest: PathBuf,
+    },
+    Skipped {
+        dest: PathBuf,
+    },
+    HardLink {
+        dest: PathBuf,
+        hold: nofollow::HardLinkHold,
+    },
+}
+
+fn unpack_choosing_capped(
+    zip_path: &Path,
+    dest_dir: &Path,
+    max_files: u64,
+    max_bytes: u64,
+    choice: PlaceChoice,
+    detach: bool,
+) -> Result<UnpackOutcome, String> {
     let parent = dest_dir
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or_else(|| "no folder".to_string())?;
     nofollow::open_read(parent).map_err(|err| err.to_string())?;
-    let renamed = fs::symlink_metadata(dest_dir).is_ok();
-    let dest = if renamed {
-        unused_copy_name(dest_dir)?
+    let exists = fs::symlink_metadata(dest_dir).is_ok();
+    let dest = if exists {
+        match choice {
+            PlaceChoice::Ask => {
+                return Ok(UnpackOutcome::Clash {
+                    dest: dest_dir.to_path_buf(),
+                });
+            }
+            PlaceChoice::Skip => {
+                return Ok(UnpackOutcome::Skipped {
+                    dest: dest_dir.to_path_buf(),
+                });
+            }
+            PlaceChoice::NewName => unused_copy_name(dest_dir)?,
+            PlaceChoice::Overwrite => dest_dir.to_path_buf(),
+        }
     } else {
         dest_dir.to_path_buf()
     };
+    if exists && choice == PlaceChoice::Overwrite && !detach {
+        if let Some(outcome) = refuse_overwrite_target(&dest)? {
+            return Ok(outcome);
+        }
+    }
     let tmp = make_temp_dir(parent, ".aifm-unpack-")?;
     let extracted = match extract_zip(zip_path, &tmp, max_files, max_bytes) {
         Ok(count) => count,
@@ -414,14 +654,69 @@ fn unpack_capped(
     if let Err(err) = sync_dir(&tmp) {
         return Err(remove_our_tree(&tmp, err));
     }
-    match crate::action_plan::rename_new(&tmp, &dest) {
-        Ok(()) => Ok(UnpackReport {
-            files: extracted,
-            dest,
-            renamed,
-        }),
-        Err(err) => Err(remove_our_tree(&tmp, err.to_string())),
+    let landed = if exists && choice == PlaceChoice::Overwrite {
+        replace_tree(&tmp, &dest).map_err(|err| remove_our_tree(&tmp, err))?;
+        dest
+    } else {
+        match crate::action_plan::rename_new(&tmp, &dest) {
+            Ok(()) => dest,
+            Err(err) => return Err(remove_our_tree(&tmp, err.to_string())),
+        }
+    };
+    // The directory entry is already the new tree. A failed parent fsync
+    // does not undo that.
+    if let Err(err) = sync_dir(parent) {
+        eprintln!("parent fsync after unpack failed: {err}");
     }
+    Ok(UnpackOutcome::Done(UnpackReport {
+        files: extracted,
+        dest: landed,
+        renamed: exists && choice == PlaceChoice::NewName,
+    }))
+}
+
+/// A symlink or a read-only file is not replaced. A hard-linked file asks.
+/// Nothing is written.
+fn refuse_overwrite_target(dest: &Path) -> Result<Option<UnpackOutcome>, String> {
+    let meta = fs::symlink_metadata(dest).map_err(|err| err.to_string())?;
+    if meta.file_type().is_symlink() || nofollow::is_name_surrogate(dest) {
+        return Err(format!("refused a link: {}", dest.display()));
+    }
+    if meta.is_dir() {
+        return Ok(None);
+    }
+    match nofollow::classify_replace(dest).map_err(|err| err.to_string())? {
+        nofollow::ReplaceKind::ReadOnly => Err(format!("read-only file: {}", dest.display())),
+        nofollow::ReplaceKind::HardLink(hold) => Ok(Some(UnpackOutcome::HardLink {
+            dest: dest.to_path_buf(),
+            hold,
+        })),
+        nofollow::ReplaceKind::Link => Err(format!("refused a link: {}", dest.display())),
+        nofollow::ReplaceKind::Special => {
+            Err(format!("refused a special file: {}", dest.display()))
+        }
+        nofollow::ReplaceKind::Missing | nofollow::ReplaceKind::Ready => Ok(None),
+    }
+}
+
+/// Move `dest` aside, put `tmp` in its place, then delete the aside copy.
+fn replace_tree(tmp: &Path, dest: &Path) -> Result<(), String> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let aside = parent.join(format!(
+        ".aifm-aside-{}-{}",
+        std::process::id(),
+        dest.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("old")
+    ));
+    nofollow::rename_replacing(dest, &aside).map_err(|err| err.to_string())?;
+    if let Err(err) = nofollow::rename_replacing(tmp, dest) {
+        let _ = nofollow::rename_replacing(&aside, dest);
+        return Err(err.to_string());
+    }
+    delete_verified(&aside, None)
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
 fn remove_our_tree(path: &Path, err: String) -> String {
@@ -466,6 +761,22 @@ fn extract_zip(
         let Some(rel) = entry.enclosed_name().map(|path| path.to_path_buf()) else {
             return Err(format!("archive entry {} escapes the folder", entry.name()));
         };
+        if rel.components().count() > UNPACK_MAX_DEPTH {
+            return Err(format!(
+                "archive entry {} is nested past {UNPACK_MAX_DEPTH} folders",
+                entry.name()
+            ));
+        }
+        if !entry.is_dir() {
+            let compressed = entry.compressed_size().max(1);
+            let declared = entry.size();
+            if declared > 1024 * 1024 && declared / compressed > UNPACK_MAX_RATIO {
+                return Err(format!(
+                    "archive entry {} expands more than {UNPACK_MAX_RATIO}:1",
+                    entry.name()
+                ));
+            }
+        }
         let out = place_entry(dest, &rel, entry.is_dir())?;
         if entry.is_dir() {
             continue;
@@ -851,14 +1162,27 @@ fn delete_windows(
             std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
         )
     };
+    // Wine often accepts `FileDispositionInfo` and still leaves the directory.
+    // The handle already proved this is not a name-surrogate and, when asked,
+    // that the id matches. Drop it, then remove the name. A junction or a
+    // symlink is removed as the link, not the target (`directory` is false).
+    drop(file);
     if ok == 0 {
-        return Err(format!(
-            "failed to remove {}: {}",
-            path.display(),
-            io::Error::last_os_error()
-        ));
+        let _ = io::Error::last_os_error();
     }
-    Ok(Removed::Gone)
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(Removed::Gone);
+    }
+    let removed = if directory {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    };
+    match removed {
+        Ok(()) => Ok(Removed::Gone),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Removed::Gone),
+        Err(err) => Err(format!("failed to remove {}: {err}", path.display())),
+    }
 }
 
 #[cfg(test)]
@@ -894,11 +1218,44 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("notes.txt");
         fs::write(&path, b"old").unwrap();
-        let written = create_named(tmp.path(), "notes.txt", b"new").unwrap();
+        let placed = create_named(tmp.path(), "notes.txt", b"new").unwrap();
+        assert!(matches!(placed, Placed::Clash { .. }));
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        let placed =
+            create_named_choice(tmp.path(), "notes.txt", b"new", PlaceChoice::NewName).unwrap();
+        let Placed::Written(written) = placed else {
+            panic!("expected a new name");
+        };
         assert!(written.renamed);
         assert_eq!(fs::read(&path).unwrap(), b"old");
         assert_eq!(fs::read(&written.path).unwrap(), b"new");
         assert_ne!(written.path, path);
+        let archive = tmp.path().join("file.tar.gz");
+        fs::write(&archive, b"tar").unwrap();
+        let next = unused_copy_name(&archive).unwrap();
+        assert_eq!(
+            next.file_name().unwrap(),
+            "file_1.tar.gz",
+            "a compound suffix was split"
+        );
+        let long = "a".repeat(250);
+        let long_path = tmp.path().join(format!("{long}.txt"));
+        fs::write(&long_path, b"x").unwrap();
+        let fitted = unused_copy_name(&long_path).unwrap();
+        let name = fitted.file_name().unwrap();
+        let bytes = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                name.as_bytes().len()
+            }
+            #[cfg(not(unix))]
+            {
+                name.to_string_lossy().len()
+            }
+        };
+        assert!(bytes <= 255, "the leaf name is {bytes} bytes");
+        assert!(name.to_string_lossy().ends_with(".txt"));
     }
 
     #[test]
@@ -912,7 +1269,15 @@ mod tests {
         {
             let other = tmp.path().join("other.txt");
             std::fs::hard_link(&path, &other).unwrap();
-            replace_or_create(&path, b"only-this-name").unwrap();
+            let err = replace_or_create(&path, b"only-this-name").unwrap_err();
+            assert!(err.contains("hard link"), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), b"replaced");
+            assert_eq!(fs::read(&other).unwrap(), b"replaced");
+            let hold = match nofollow::overwrite(&path, b"only-this-name") {
+                Err(OpenError::HardLink { hold, .. }) => hold,
+                other => panic!("expected a hard-link question, got {other:?}"),
+            };
+            detach_name(&path, b"only-this-name", &hold).unwrap();
             assert_eq!(fs::read(&path).unwrap(), b"only-this-name");
             assert_eq!(
                 fs::read(&other).unwrap(),
@@ -994,10 +1359,13 @@ mod tests {
         fs::write(dest.join("keep.txt"), b"already").unwrap();
         let outside = tmp.path().join("outside.txt");
         fs::write(&outside, b"safe").unwrap();
-        let err = unpack_zip(&zip_path, &dest).unwrap_err();
-        assert!(!err.is_empty(), "{err}");
+        let placed = unpack_zip(&zip_path, &dest).unwrap();
+        assert!(matches!(placed, UnpackOutcome::Clash { .. }));
         assert_eq!(fs::read(dest.join("keep.txt")).unwrap(), b"already");
         assert_eq!(fs::read(&outside).unwrap(), b"safe");
+        let fresh = tmp.path().join("fresh");
+        let err = unpack_zip(&zip_path, &fresh).unwrap_err();
+        assert!(err.contains("escapes"), "{err}");
         assert!(
             fs::read_dir(tmp.path())
                 .unwrap()
@@ -1023,7 +1391,13 @@ mod tests {
         let dest = tmp.path().join("ok");
         fs::create_dir(&dest).unwrap();
         fs::write(dest.join("mine.txt"), b"mine").unwrap();
-        let report = unpack_zip(&zip_path, &dest).unwrap();
+        let placed = unpack_zip(&zip_path, &dest).unwrap();
+        assert!(matches!(placed, UnpackOutcome::Clash { .. }));
+        assert_eq!(fs::read(dest.join("mine.txt")).unwrap(), b"mine");
+        let placed = unpack_choosing(&zip_path, &dest, PlaceChoice::NewName).unwrap();
+        let UnpackOutcome::Done(report) = placed else {
+            panic!("expected the new folder");
+        };
         assert!(report.renamed);
         assert_ne!(report.dest, dest);
         assert_eq!(fs::read(report.dest.join("sub/a.txt")).unwrap(), b"alpha");
@@ -1041,7 +1415,8 @@ mod tests {
         writer.write_all(b"abcdef").unwrap();
         writer.finish().unwrap();
         let dest = tmp.path().join("out");
-        let err = unpack_capped(&zip_path, &dest, 10, 3).unwrap_err();
+        let err =
+            unpack_choosing_capped(&zip_path, &dest, 10, 3, PlaceChoice::Ask, false).unwrap_err();
         assert!(err.contains("past"), "{err}");
         assert!(!dest.exists());
         assert!(
@@ -1086,7 +1461,7 @@ mod tests {
     #[test]
     fn a_link_skip_is_recorded_and_is_not_a_success_marker() {
         let before = skip_lines().len();
-        skip_link("unit-test cannot create a symlink");
+        record_skip(SkipClass::Link, "unit-test cannot create a symlink");
         let lines = skip_lines();
         assert!(lines.len() > before);
         let last = lines.last().unwrap();
@@ -1097,6 +1472,14 @@ mod tests {
             log.contains("unit-test cannot create a symlink"),
             "skip log missing the line: {log}"
         );
+    }
+
+    #[test]
+    fn a_link_skip_fails_unless_the_debug_switch_is_set() {
+        let panicked = std::panic::catch_unwind(|| {
+            skip_link("this skip must fail the test");
+        });
+        assert!(panicked.is_err(), "a link skip was counted as a pass");
     }
 
     #[test]

@@ -426,18 +426,42 @@ fn move_into(
     }
     let source_name =
         std::ffi::CString::new(source.as_os_str().as_bytes()).map_err(|_| Fail::Unreadable)?;
-    if exists {
-        let info = dir.stat(name).map_err(|_| Fail::Unreadable)?;
-        if !is_regular(info.st_mode) {
+    // The id is taken from a handle that stays open across the test hook and
+    // the last name lookup. `renameat` then uses that directory fd. A file
+    // planted at the name after the id was read is not the held file.
+    let held = if exists {
+        use std::os::unix::io::AsRawFd;
+        let held = dir
+            .open_at(name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .map_err(|_| Fail::Unreadable)?;
+        let mut info: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `held` is the destination file opened without following a link.
+        let rc = unsafe { libc::fstat(held.as_raw_fd(), &mut info) };
+        if rc != 0 || !is_regular(info.st_mode) {
             return Err(Fail::Unreadable);
         }
+        Some((held, info.st_dev, info.st_ino))
+    } else {
+        None
+    };
+    note_before_rename();
+    if let Some((held, dev, ino)) = &held {
+        use std::os::unix::io::AsRawFd;
         let again = dir.stat(name).map_err(|_| Fail::Unreadable)?;
-        if again.st_dev != info.st_dev || again.st_ino != info.st_ino || !is_regular(again.st_mode)
+        let mut now: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `held` is still the file opened before the hook.
+        let rc = unsafe { libc::fstat(held.as_raw_fd(), &mut now) };
+        if rc != 0
+            || again.st_dev != *dev
+            || again.st_ino != *ino
+            || now.st_dev != *dev
+            || now.st_ino != *ino
+            || !is_regular(again.st_mode)
         {
             return Err(Fail::Unreadable);
         }
     }
-    note_before_rename();
+    drop(held);
     let renamed = if exists {
         // SAFETY: both names are NUL-terminated. The destination is one
         // component of `dir`. The source was not a symlink.
@@ -1155,6 +1179,11 @@ fn windows_commit(held: PinnedWrite, source: &Path, is_move: bool) -> Result<(),
                 };
                 let checked = reopen_for_rename(&dir, &final_name, false, id)?;
                 drop(checked);
+                // The id is checked again after the hook, on a new handle of
+                // the same name. A file planted in between is not replaced.
+                note_before_rename();
+                let checked = reopen_for_rename(&dir, &final_name, false, id)?;
+                drop(checked);
                 rename_into(&dir, &final_name, source, &held.dest, true)
             } else {
                 copy_over(&dir, &dir_path, &final_name, id, source, &held.dest)
@@ -1724,7 +1753,7 @@ fn copy_over(
     source: &Path,
     dest: &Path,
 ) -> Result<(), Fail> {
-    let mut out = if let Some(id) = id {
+    let out = if let Some(id) = id {
         // Rename and disposition on an `OpenFileById` handle return
         // `STATUS_INVALID_PARAMETER`. Length and attribute updates are
         // set-info on this handle too, so the overwrite is the same
@@ -1746,7 +1775,7 @@ fn copy_over(
         reopen_listed(parent, parent_path, name, None, false)?
     };
     not_reparse(&out)?;
-    write_source(source, dest, &mut out, true)
+    write_source(source, dest, out, true)
 }
 
 #[cfg(windows)]
@@ -1759,9 +1788,8 @@ fn copy_created(
     let tmp = temp_beside(source).map_err(|err| copy_err(source, dest, err))?;
     let file = fs::File::create(&tmp).map_err(|err| copy_err(source, dest, err))?;
     if let Err(err) = (|| -> Result<(), Fail> {
-        let mut out = file;
-        write_source(source, dest, &mut out, false)?;
-        drop(out);
+        let out = file;
+        write_source(source, dest, out, false)?;
         rename_handle(&tmp, parent, name, dest, false)
     })() {
         let _ = fs::remove_file(&tmp);
@@ -1965,11 +1993,11 @@ fn temp_beside(source: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn write_source(source: &Path, dest: &Path, out: &mut File, replace: bool) -> Result<(), Fail> {
+fn write_source(source: &Path, dest: &Path, mut out: File, replace: bool) -> Result<(), Fail> {
     let mut input = File::open(source).map_err(|err| copy_err(source, dest, err))?;
     // Same volume serial and file index, or an id that did not come back.
     // Truncating first would copy the emptied bytes back.
-    let buffered = if same_or_unknown_id(&input, out) {
+    let buffered = if same_or_unknown_id(&input, &out) {
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut input, &mut bytes)
             .map_err(|err| copy_err(source, dest, err))?;
@@ -1990,7 +2018,7 @@ fn write_source(source: &Path, dest: &Path, out: &mut File, replace: bool) -> Re
             out.write_all(bytes)
                 .map_err(|err| copy_err(source, dest, err))?;
         } else {
-            io::copy(&mut input, out).map_err(|err| copy_err(source, dest, err))?;
+            io::copy(&mut input, &mut out).map_err(|err| copy_err(source, dest, err))?;
         }
         if let Ok(modified) = meta.modified() {
             out.set_modified(modified)
@@ -1998,7 +2026,7 @@ fn write_source(source: &Path, dest: &Path, out: &mut File, replace: bool) -> Re
         }
         return out.sync_all().map_err(|err| copy_err(source, dest, err));
     }
-    let before = windows_file_id(out);
+    let before = windows_file_id(&out);
     let tmp = temp_beside(dest).map_err(|err| copy_err(source, dest, err))?;
     let staged = (|| -> Result<(), Fail> {
         let mut file = fs::OpenOptions::new()
@@ -2022,9 +2050,13 @@ fn write_source(source: &Path, dest: &Path, out: &mut File, replace: bool) -> Re
     if let Err(err) = staged {
         return Err(remove_staged(&tmp, err));
     }
-    if windows_file_id(out) != before {
+    if windows_file_id(&out) != before {
         return Err(remove_staged(&tmp, Fail::Unreadable));
     }
+    // `MoveFileExW` returns access denied while this handle, or the source
+    // handle of the same file, is still open. The id was already checked.
+    drop(input);
+    drop(out);
     match replace_move(&tmp, dest) {
         Ok(()) => Ok(()),
         Err(err) => Err(remove_staged(&tmp, copy_err(source, dest, err))),
@@ -2200,7 +2232,12 @@ impl PinSession {
     /// Copy the open pin file at `from` onto `to` without holding the whole
     /// file in memory. The same inode is still read before it is truncated.
     pub(crate) fn copy_between(&self, from: &[RelStep], to: &[RelStep]) -> Result<(), Fail> {
+        #[cfg(unix)]
         let mut input = self.open_leaf(from)?;
+        #[cfg(windows)]
+        let input = self.open_leaf(from)?;
+        #[cfg(not(any(unix, windows)))]
+        let input = self.open_leaf(from)?;
         #[cfg(unix)]
         {
             self.write_from_unix(to, &mut input)
@@ -2213,7 +2250,7 @@ impl PinSession {
                     source.push(name);
                 }
             }
-            self.write_from_windows(to, &mut input, &source)
+            self.write_from_windows(to, input, &source)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -2881,6 +2918,9 @@ impl PinSession {
                     };
                     let checked = reopen_for_rename(&dir, &name, false, id)?;
                     drop(checked);
+                    note_before_rename();
+                    let checked = reopen_for_rename(&dir, &name, false, id)?;
+                    drop(checked);
                     rename_into(&dir, &name, source, &display, true)
                 } else {
                     copy_over(&dir, &dir_path, &name, id, source, &display)
@@ -2920,7 +2960,7 @@ impl PinSession {
     fn write_from_windows(
         &self,
         steps: &[RelStep],
-        input: &mut File,
+        mut input: File,
         source: &Path,
     ) -> Result<(), Fail> {
         let (dir, dir_path, name) = self.open_parent(
@@ -2949,9 +2989,10 @@ impl PinSession {
                     Err(ReopenError::Fail(fail)) => return Err(fail),
                     Err(ReopenError::Io(err)) => return Err(copy_err(source, &dest, err)),
                 };
-                let buffered = if same_or_unknown_id(input, &out) {
+                let buffered = if same_or_unknown_id(&input, &out) {
                     let mut bytes = Vec::new();
-                    std::io::Read::read_to_end(input, &mut bytes).map_err(|_| Fail::Unreadable)?;
+                    std::io::Read::read_to_end(&mut input, &mut bytes)
+                        .map_err(|_| Fail::Unreadable)?;
                     Some(bytes)
                 } else {
                     None
@@ -2966,7 +3007,7 @@ impl PinSession {
                     if let Some(bytes) = &buffered {
                         file.write_all(bytes).map_err(|_| Fail::Unreadable)?;
                     } else {
-                        std::io::copy(input, &mut file).map_err(|_| Fail::Unreadable)?;
+                        std::io::copy(&mut input, &mut file).map_err(|_| Fail::Unreadable)?;
                     }
                     file.sync_all().map_err(|_| Fail::Unreadable)
                 })();
@@ -2976,6 +3017,11 @@ impl PinSession {
                 if windows_file_id(&out) != before {
                     return Err(remove_staged(&tmp, Fail::Unreadable));
                 }
+                // The source and the destination are one file when the names
+                // are hard links. `MoveFileExW` is denied while either handle
+                // is open. The id was already checked.
+                drop(out);
+                drop(input);
                 match replace_move(&tmp, &dest) {
                     Ok(()) => Ok(()),
                     Err(err) => Err(remove_staged(&tmp, copy_err(source, &dest, err))),
@@ -2985,7 +3031,7 @@ impl PinSession {
                 note_before_create();
                 let mut out = create_under(&dir, &name).map_err(|_| Fail::Unreadable)?;
                 not_reparse(&out)?;
-                std::io::copy(input, &mut out).map_err(|_| Fail::Unreadable)?;
+                std::io::copy(&mut input, &mut out).map_err(|_| Fail::Unreadable)?;
                 Ok(())
             }
         }

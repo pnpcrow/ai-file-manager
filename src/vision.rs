@@ -945,6 +945,23 @@ mod tests {
         );
     }
 
+    /// A symlink is refused before any byte of the target is read. Following
+    /// the link would return a data URL and this test would fail.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_image_is_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("photo.png");
+        image::RgbImage::new(8, 8).save(&real).unwrap();
+        let before = std::fs::read(&real).unwrap();
+        let link = dir.path().join("link.png");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = thumbnail_data_url(&link, Language::Korean).unwrap_err();
+        assert!(err.contains("링크의 그림은 보내지 않습니다"), "{err}");
+        assert!(!err.contains("data:image"), "{err}");
+        assert_eq!(std::fs::read(&real).unwrap(), before);
+    }
+
     /// A JPEG of `img` at `path`, with an EXIF Orientation tag when `orientation` is set.
     fn jpeg_with_orientation(path: &Path, img: &image::RgbImage, orientation: Option<u8>) {
         use image::ImageEncoder;

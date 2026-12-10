@@ -3367,6 +3367,43 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"planted");
     }
 
+    /// The destination id is read, then the test plants a different inode,
+    /// then the rename runs. The planted bytes must stay. Removing the
+    /// recheck after the hook replaces them with the source.
+    #[test]
+    #[cfg(unix)]
+    fn a_move_does_not_replace_an_inode_planted_after_the_id_check() {
+        thread_local! {
+            static SLOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        }
+        fn plant() {
+            SLOT.with(|slot| {
+                let dest = slot.borrow().clone().expect("dest");
+                fs::remove_file(&dest).unwrap();
+                fs::write(&dest, b"planted").unwrap();
+            });
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = tmp.path().join("pin");
+        fs::create_dir(&pin).unwrap();
+        let dest = pin.join("b.txt");
+        fs::write(&dest, b"original").unwrap();
+        let source = tmp.path().join("src.txt");
+        fs::write(&source, b"moving").unwrap();
+        SLOT.with(|slot| slot.replace(Some(dest.clone())));
+        crate::pinned_write::arm_before_rename(plant);
+        let write = crate::pinned_write::PinnedWrite::open(
+            &pin,
+            &dest,
+            vec![crate::pinned_write::RelStep::Name("b.txt".into())],
+        )
+        .unwrap();
+        let err = write.commit(&source, true);
+        assert!(err.is_err(), "the planted inode was replaced: {err:?}");
+        assert_eq!(fs::read(&dest).unwrap(), b"planted");
+        assert_eq!(fs::read(&source).unwrap(), b"moving");
+    }
+
     /// The directory fd is already open. Swapping its path for a symlink
     /// must not make the rename follow that link.
     #[test]

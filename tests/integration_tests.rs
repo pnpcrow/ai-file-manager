@@ -11,8 +11,10 @@ use ai_file_manager::fs_engine::{
     combine_file_parts, compare_directories, compare_two_files, compute_checksums,
     copy_path_recursive, create_directory, create_empty_or_text_file, delete_path,
     inspect_zip_archive, move_path, pack_to_zip, read_directory_entries, search_files_recursive,
-    split_file_into_parts, unpack_zip, FileCategory, SortColumn, SortSpec, SyncStatus,
+    split_file_into_parts, unpack_zip, CombineOutcome, FileCategory, SortColumn, SortSpec,
+    SyncStatus,
 };
+use ai_file_manager::fs_safe::UnpackOutcome;
 use ai_file_manager::i18n::I18n;
 use ai_file_manager::image_editor::{apply_image_operation, ImageEditOp, SaveTargetMode};
 use ai_file_manager::preview::{PreviewContent, QuickLookPreview};
@@ -104,7 +106,10 @@ fn test_file_categories_and_commander_operations() {
     assert_eq!(inspected.len(), 2);
 
     let unpacked_dir = root.join("unpacked_out");
-    let unpacked_cnt = unpack_zip(&archive_file, &unpacked_dir).unwrap();
+    let unpacked_cnt = match unpack_zip(&archive_file, &unpacked_dir).unwrap() {
+        UnpackOutcome::Done(report) => report,
+        other => panic!("unpack stopped before writing: {other:?}"),
+    };
     assert_eq!(unpacked_cnt.files, 2);
     assert!(unpacked_dir.join("readme.txt").exists());
 
@@ -119,7 +124,10 @@ fn test_file_categories_and_commander_operations() {
     let parts = split_file_into_parts(&big_file, 2048).unwrap();
     assert_eq!(parts.len(), 3);
     let combined_file = root.join("bigdata_restored.bin");
-    let total_restored = combine_file_parts(&parts[0], &combined_file).unwrap();
+    let total_restored = match combine_file_parts(&parts[0], &combined_file).unwrap() {
+        CombineOutcome::Done(report) => report,
+        other => panic!("combine stopped before writing: {other:?}"),
+    };
     assert_eq!(total_restored.bytes, 5000);
     assert_eq!(total_restored.path, combined_file);
 

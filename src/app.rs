@@ -7,11 +7,11 @@ use crate::config::{
 use crate::file_clipboard::{self, ClipboardOp};
 use crate::fs_engine::{
     combine_file_parts, compare_directories, compare_two_files, compute_checksums,
-    copy_path_recursive, create_directory, delete_path, delete_path_if_same, format_bytes,
-    kept_link_copy, list_available_drives, lost_link_copy, move_path, pack_to_zip, path_present,
-    pick_listed_path, same_listed_entry, search_files_recursive, settled_kept_path,
-    split_file_into_parts, unpack_zip, unused_zip_path, DirSyncEntry, FileCategory,
-    FileChecksumInfo, FileCompareResult, FileEntry, LinkCopyReclaim, SearchResultItem, SyncStatus,
+    copy_path_recursive, create_directory, delete_path_if_same, format_bytes, kept_link_copy,
+    list_available_drives, lost_link_copy, move_path, pack_to_zip, path_present, pick_listed_path,
+    same_listed_entry, search_files_recursive, settled_kept_path, split_file_into_parts,
+    unpack_zip, unused_zip_path, CombineOutcome, DirSyncEntry, FileCategory, FileChecksumInfo,
+    FileCompareResult, FileEntry, LinkCopyReclaim, SearchResultItem, SyncStatus,
 };
 use crate::i18n::I18n;
 use crate::image_editor::render_image_context_menu;
@@ -39,9 +39,158 @@ fn fail_status(i18n: &I18n, err: &str) -> String {
     if let Some(at) = err.find(MARK) {
         let after = &err[at + MARK.len()..];
         let path = after.split(" (").next().unwrap_or(after);
-        i18n.status_refused_link(path)
-    } else {
-        i18n.status_failed(err)
+        return i18n.status_refused_link(path);
+    }
+    if let Some(path) = err.strip_prefix("read-only file: ") {
+        return i18n.status_read_only(path);
+    }
+    if let Some(path) = err.strip_prefix("the file changed: ") {
+        return i18n.status_file_changed(path);
+    }
+    i18n.status_failed(err)
+}
+
+fn clash_choice(
+    ctx: &egui::Context,
+    i18n: &I18n,
+    path: &str,
+) -> Option<crate::fs_safe::PlaceChoice> {
+    use crate::ai_needle3::ConflictDecision;
+    use crate::fs_safe::PlaceChoice;
+    let shown = crate::ui_kit::modal(ctx, "name_clash", 520.0, |ui| {
+        let question = i18n.dlg_name_taken(path);
+        crate::ui_kit::title(ui, &question, None);
+        ui.add_space(8.0);
+        if crate::ui_kit::primary_button(ui, true, ConflictDecision::OverwriteWithSource.name(i18n))
+            .clicked()
+        {
+            return Some(PlaceChoice::Overwrite);
+        }
+        if ui.button(ConflictDecision::Skip.name(i18n)).clicked() {
+            return Some(PlaceChoice::Skip);
+        }
+        if ui
+            .button(ConflictDecision::KeepBothWithSuffix.name(i18n))
+            .clicked()
+        {
+            return Some(PlaceChoice::NewName);
+        }
+        None
+    });
+    shown.inner.flatten()
+}
+
+fn apply_clash(
+    app: &mut AiCommanderApp,
+    job: &ClashJob,
+    choice: crate::fs_safe::PlaceChoice,
+    i18n: &I18n,
+    show_hidden: bool,
+) {
+    let result = match job {
+        ClashJob::Unpack { zip, dest } => crate::fs_engine::unpack_zip_choice(zip, dest, choice)
+            .map(|outcome| match outcome {
+                crate::fs_safe::UnpackOutcome::Done(report) => {
+                    let shown = report.dest.display().to_string();
+                    if report.renamed {
+                        i18n.status_extracted_renamed(report.files, &shown)
+                    } else {
+                        i18n.status_extracted(report.files, &shown)
+                    }
+                }
+                crate::fs_safe::UnpackOutcome::Skipped { .. } => i18n.common_cancel().to_string(),
+                crate::fs_safe::UnpackOutcome::Clash { dest } => {
+                    format!("the name is still taken: {}", dest.display())
+                }
+                crate::fs_safe::UnpackOutcome::HardLink { .. } => "hard link".to_string(),
+            }),
+        ClashJob::CreateFile {
+            parent,
+            name,
+            bytes,
+        } => crate::fs_safe::create_named_choice(parent, name, bytes, choice).map(|placed| {
+            match placed {
+                crate::fs_safe::Placed::Written(written) => {
+                    let shown = written.path.display().to_string();
+                    if written.renamed {
+                        i18n.status_renamed_copy(&shown)
+                    } else {
+                        i18n.status_created(&shown)
+                    }
+                }
+                crate::fs_safe::Placed::Skipped { .. } => i18n.common_cancel().to_string(),
+                crate::fs_safe::Placed::Clash { path } => {
+                    format!("the name is still taken: {}", path.display())
+                }
+                crate::fs_safe::Placed::HardLink { .. } => "hard link".to_string(),
+            }
+        }),
+        ClashJob::Combine { first, output } => {
+            crate::fs_engine::combine_file_parts_choice(first, output, choice).map(|outcome| {
+                match outcome {
+                    CombineOutcome::Done(report) => {
+                        let shown = report.path.display().to_string();
+                        if report.renamed {
+                            i18n.status_renamed_copy(&shown)
+                        } else {
+                            i18n.status_combined(&format_bytes(report.bytes), &shown)
+                        }
+                    }
+                    CombineOutcome::Skipped { .. } => i18n.common_cancel().to_string(),
+                    CombineOutcome::Clash { path } => {
+                        format!("the name is still taken: {}", path.display())
+                    }
+                    CombineOutcome::HardLink { .. } => "hard link".to_string(),
+                }
+            })
+        }
+    };
+    match result {
+        Ok(text) => {
+            app.status_text = text;
+            app.window_mgr.refresh_all_windows(show_hidden);
+        }
+        Err(err) => app.status_text = fail_status(i18n, &err),
+    }
+}
+
+fn apply_hard_link(
+    app: &mut AiCommanderApp,
+    job: &HardLinkJob,
+    hold: &crate::nofollow::HardLinkHold,
+    i18n: &I18n,
+    show_hidden: bool,
+) {
+    let result = match job {
+        HardLinkJob::Bytes { path, bytes } => crate::fs_safe::detach_name(path, bytes, hold)
+            .map(|()| i18n.status_created(&path.display().to_string())),
+        HardLinkJob::Unpack { zip, dest } => {
+            crate::fs_safe::unpack_detach(zip, dest, hold).map(|outcome| match outcome {
+                crate::fs_safe::UnpackOutcome::Done(report) => {
+                    i18n.status_extracted(report.files, &report.dest.display().to_string())
+                }
+                _ => i18n.status_file_changed(&dest.display().to_string()),
+            })
+        }
+        HardLinkJob::Combine { first, output } => {
+            crate::fs_engine::combine_detach(first, output, hold).map(|outcome| match outcome {
+                CombineOutcome::Done(report) => i18n.status_combined(
+                    &format_bytes(report.bytes),
+                    &report.path.display().to_string(),
+                ),
+                CombineOutcome::HardLink { .. } => {
+                    i18n.status_file_changed(&output.display().to_string())
+                }
+                _ => i18n.status_file_changed(&output.display().to_string()),
+            })
+        }
+    };
+    match result {
+        Ok(text) => {
+            app.status_text = text;
+            app.window_mgr.refresh_all_windows(show_hidden);
+        }
+        Err(err) => app.status_text = fail_status(i18n, &err),
     }
 }
 
@@ -388,6 +537,46 @@ pub enum ModalDialog {
         chunk_kb: u64,
     },
     OpenSourceNotices,
+    /// A name is already taken. Nothing has been written.
+    NameClash {
+        job: ClashJob,
+    },
+    /// Saving would replace one name of a hard-linked file.
+    HardLinkChoice {
+        hold: crate::nofollow::HardLinkHold,
+        job: HardLinkJob,
+    },
+}
+
+/// What confirming a hard-link question will detach.
+#[derive(Debug, Clone)]
+pub enum HardLinkJob {
+    Bytes { path: PathBuf, bytes: Vec<u8> },
+    Unpack { zip: PathBuf, dest: PathBuf },
+    Combine { first: PathBuf, output: PathBuf },
+}
+
+enum PendingModal {
+    Clash(ClashJob, crate::fs_safe::PlaceChoice),
+    HardLink(HardLinkJob, crate::nofollow::HardLinkHold),
+}
+
+/// A create, unpack, or combine that stopped because the name exists.
+#[derive(Debug, Clone)]
+pub enum ClashJob {
+    Unpack {
+        zip: PathBuf,
+        dest: PathBuf,
+    },
+    CreateFile {
+        parent: PathBuf,
+        name: String,
+        bytes: Vec<u8>,
+    },
+    Combine {
+        first: PathBuf,
+        output: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -2825,12 +3014,14 @@ impl AiCommanderApp {
                 return RestoreOver::NeedPermanent;
             }
             if permanent {
-                let removed = delete_path(&item.original).ok() == Some(true);
-                if !removed && path_present(&item.original) {
-                    return RestoreOver::Failed;
-                }
-                if removed {
-                    self.clear_cut_if_removed(std::slice::from_ref(&item.original));
+                match delete_path_if_same(&item.original, occupant) {
+                    Ok(crate::fs_safe::Removed::NotTheSame) => return RestoreOver::Changed,
+                    Ok(crate::fs_safe::Removed::Gone) => {
+                        self.clear_cut_if_removed(std::slice::from_ref(&item.original));
+                    }
+                    Ok(crate::fs_safe::Removed::Missing) => {}
+                    Err(_) if path_present(&item.original) => return RestoreOver::Failed,
+                    Err(_) => {}
                 }
             } else {
                 let batch = crate::trash::trash_many(std::slice::from_ref(&item.original));
@@ -6507,7 +6698,7 @@ impl AiCommanderApp {
                 DeferredPaneAction::UnpackZip(zip_file, dest) => {
                     let i18n = I18n::new(self.config.language);
                     match unpack_zip(&zip_file, &dest) {
-                        Ok(report) => {
+                        Ok(crate::fs_safe::UnpackOutcome::Done(report)) => {
                             let shown = report.dest.display().to_string();
                             self.status_text = if report.renamed {
                                 i18n.status_extracted_renamed(report.files, &shown)
@@ -6515,6 +6706,24 @@ impl AiCommanderApp {
                                 i18n.status_extracted(report.files, &shown)
                             };
                             self.window_mgr.refresh_all_windows(show_hidden);
+                        }
+                        Ok(crate::fs_safe::UnpackOutcome::Clash { dest }) => {
+                            self.modal = ModalDialog::NameClash {
+                                job: ClashJob::Unpack {
+                                    zip: zip_file,
+                                    dest,
+                                },
+                            };
+                        }
+                        Ok(crate::fs_safe::UnpackOutcome::Skipped { .. }) => {}
+                        Ok(crate::fs_safe::UnpackOutcome::HardLink { dest, hold }) => {
+                            self.modal = ModalDialog::HardLinkChoice {
+                                hold,
+                                job: HardLinkJob::Unpack {
+                                    zip: zip_file,
+                                    dest,
+                                },
+                            };
                         }
                         Err(err) => self.status_text = fail_status(&i18n, &err),
                     }
@@ -6541,7 +6750,7 @@ impl AiCommanderApp {
                         first_part.to_string_lossy().trim_end_matches(".001")
                     ));
                     match combine_file_parts(&first_part, &out) {
-                        Ok(report) => {
+                        Ok(CombineOutcome::Done(report)) => {
                             let shown = report.path.display().to_string();
                             self.status_text = if report.renamed {
                                 i18n.status_renamed_copy(&shown)
@@ -6549,6 +6758,24 @@ impl AiCommanderApp {
                                 i18n.status_combined(&format_bytes(report.bytes), &shown)
                             };
                             self.window_mgr.refresh_all_windows(show_hidden);
+                        }
+                        Ok(CombineOutcome::Clash { path }) => {
+                            self.modal = ModalDialog::NameClash {
+                                job: ClashJob::Combine {
+                                    first: first_part,
+                                    output: path,
+                                },
+                            };
+                        }
+                        Ok(CombineOutcome::Skipped { .. }) => {}
+                        Ok(CombineOutcome::HardLink { path, hold }) => {
+                            self.modal = ModalDialog::HardLinkChoice {
+                                hold,
+                                job: HardLinkJob::Combine {
+                                    first: first_part,
+                                    output: path,
+                                },
+                            };
                         }
                         Err(err) => self.status_text = fail_status(&i18n, &err),
                     }
@@ -6649,6 +6876,7 @@ impl AiCommanderApp {
         let mut run_sync = false;
 
         let mut create_folder = false;
+        let mut pending_modal: Option<PendingModal> = None;
         match &mut self.modal {
             ModalDialog::None => {}
             ModalDialog::CreateFolder {
@@ -6681,12 +6909,17 @@ impl AiCommanderApp {
                     _ => {}
                 }
                 if create_folder {
-                    let target = parent_dir.join(folder_name.trim());
-                    if create_directory(&target).is_ok() {
-                        self.status_text = i18n.status_created(&target.display().to_string());
-                        self.window_mgr.refresh_all_windows(show_hidden);
+                    match crate::fs_safe::leaf_name(folder_name.trim())
+                        .and_then(|name| create_directory(&parent_dir.join(name)))
+                    {
+                        Ok(()) => {
+                            let target = parent_dir.join(folder_name.trim());
+                            self.status_text = i18n.status_created(&target.display().to_string());
+                            self.window_mgr.refresh_all_windows(show_hidden);
+                            close_modal = true;
+                        }
+                        Err(err) => self.status_text = fail_status(&i18n, &err),
                     }
-                    close_modal = true;
                 }
                 if shown.dismissed {
                     close_modal = true;
@@ -6727,18 +6960,36 @@ impl AiCommanderApp {
                             file_name.trim(),
                             initial_content.as_bytes(),
                         ) {
-                            Ok(written) => {
+                            Ok(crate::fs_safe::Placed::Written(written)) => {
                                 let shown = written.path.display().to_string();
-                                self.status_text = if written.renamed {
-                                    i18n.status_renamed_copy(&shown)
-                                } else {
-                                    i18n.status_created(&shown)
-                                };
+                                self.status_text = i18n.status_created(&shown);
                                 self.window_mgr.refresh_all_windows(show_hidden);
+                                close_modal = true;
                             }
-                            Err(err) => self.status_text = fail_status(&i18n, &err),
+                            Ok(crate::fs_safe::Placed::Clash { .. }) => {
+                                self.modal = ModalDialog::NameClash {
+                                    job: ClashJob::CreateFile {
+                                        parent: parent_dir.clone(),
+                                        name: file_name.trim().to_string(),
+                                        bytes: initial_content.as_bytes().to_vec(),
+                                    },
+                                };
+                            }
+                            Ok(crate::fs_safe::Placed::Skipped { .. }) => close_modal = true,
+                            Ok(crate::fs_safe::Placed::HardLink { path, hold }) => {
+                                self.modal = ModalDialog::HardLinkChoice {
+                                    hold,
+                                    job: HardLinkJob::Bytes {
+                                        path,
+                                        bytes: initial_content.as_bytes().to_vec(),
+                                    },
+                                };
+                            }
+                            Err(err) => {
+                                self.status_text = fail_status(&i18n, &err);
+                                close_modal = true;
+                            }
                         }
-                        close_modal = true;
                     }
                     Some(DialogChoice::Cancel) => close_modal = true,
                     _ => {}
@@ -7425,6 +7676,52 @@ impl AiCommanderApp {
                         });
                     });
             }
+            ModalDialog::NameClash { job } => {
+                let path = match job {
+                    ClashJob::Unpack { dest, .. } => dest.display().to_string(),
+                    ClashJob::CreateFile { parent, name, .. } => {
+                        parent.join(name).display().to_string()
+                    }
+                    ClashJob::Combine { output, .. } => output.display().to_string(),
+                };
+                let decision = clash_choice(ctx, &i18n, &path);
+                if let Some(choice) = decision {
+                    pending_modal = Some(PendingModal::Clash(job.clone(), choice));
+                    close_modal = true;
+                }
+            }
+            ModalDialog::HardLinkChoice { hold, job } => {
+                let path = match job {
+                    HardLinkJob::Bytes { path, .. } => path.display().to_string(),
+                    HardLinkJob::Unpack { dest, .. } => dest.display().to_string(),
+                    HardLinkJob::Combine { output, .. } => output.display().to_string(),
+                };
+                let shown = crate::ui_kit::modal(ctx, "hard_link_save", 560.0, |ui| {
+                    let question = i18n.dlg_hard_link(hold.nlink, &path);
+                    crate::ui_kit::title(ui, &question, None);
+                    ui.add_space(8.0);
+                    dialog_buttons(
+                        ui,
+                        i18n.dlg_detach_this_name(),
+                        true,
+                        None,
+                        false,
+                        i18n.common_cancel(),
+                        false,
+                    )
+                });
+                match shown.inner.flatten() {
+                    Some(DialogChoice::Confirm) => {
+                        pending_modal = Some(PendingModal::HardLink(job.clone(), hold.clone()));
+                        close_modal = true;
+                    }
+                    Some(DialogChoice::Cancel) => close_modal = true,
+                    _ => {}
+                }
+                if shown.dismissed {
+                    close_modal = true;
+                }
+            }
         }
 
         if run_sync {
@@ -7444,6 +7741,16 @@ impl AiCommanderApp {
                 .active_tab_mut()
                 .navigate_to(dir, show_hidden);
             close_modal = true;
+        }
+        if let Some(pending) = pending_modal {
+            match pending {
+                PendingModal::Clash(job, choice) => {
+                    apply_clash(self, &job, choice, &i18n, show_hidden);
+                }
+                PendingModal::HardLink(job, hold) => {
+                    apply_hard_link(self, &job, &hold, &i18n, show_hidden);
+                }
+            }
         }
         if close_modal {
             if matches!(self.modal, ModalDialog::ConfirmDelete { .. }) {

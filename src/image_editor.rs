@@ -232,9 +232,17 @@ fn save_transformed(
     } else {
         let mut file = crate::nofollow::create_new(&dest)
             .map_err(|err| format!("Failed to save image to {}: {err}", dest.display()))?;
-        std::io::Write::write_all(&mut file, &bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|err| format!("Failed to save image to {}: {err}", dest.display()))?;
+        if let Err(err) = std::io::Write::write_all(&mut file, &bytes).and_then(|_| file.sync_all())
+        {
+            drop(file);
+            let remove = std::fs::remove_file(&dest);
+            return Err(match remove {
+                Ok(()) => format!("Failed to save image to {}: {err}", dest.display()),
+                Err(gone) => {
+                    format!("Failed to save image to {}: {err}; {gone}", dest.display())
+                }
+            });
+        }
     }
     Ok(dest)
 }

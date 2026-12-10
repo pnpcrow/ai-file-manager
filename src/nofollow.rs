@@ -22,6 +22,15 @@ pub enum OpenError {
     Reparse(PathBuf),
     /// The file's id changed between the check and the replace.
     Changed(PathBuf),
+    /// The file mode has no write bit, or the Windows read-only attribute is set.
+    /// The bytes were not changed.
+    ReadOnly(PathBuf),
+    /// Several names share this file. Nothing was written. `hold` is the
+    /// identity a later detach must still see.
+    HardLink {
+        path: PathBuf,
+        hold: HardLinkHold,
+    },
     Io(io::Error),
 }
 
@@ -34,6 +43,10 @@ impl std::fmt::Display for OpenError {
                 write!(f, "refused a reparse point: {}", path.display())
             }
             Self::Changed(path) => write!(f, "the file changed: {}", path.display()),
+            Self::ReadOnly(path) => write!(f, "read-only file: {}", path.display()),
+            Self::HardLink { path, hold } => {
+                write!(f, "hard link: {} names: {}", hold.nlink, path.display())
+            }
             Self::Io(err) => write!(f, "{err}"),
         }
     }
@@ -212,6 +225,8 @@ pub fn open_facts(path: &Path) -> OpenFacts {
         Err(OpenError::Special(_)) => ("special", None, String::from("special")),
         Err(OpenError::Reparse(_)) => ("reparse", None, String::from("reparse")),
         Err(OpenError::Changed(_)) => ("changed", None, String::from("changed")),
+        Err(OpenError::ReadOnly(_)) => ("readonly", None, String::from("readonly")),
+        Err(OpenError::HardLink { .. }) => ("hardlink", None, String::from("hardlink")),
         Err(OpenError::Io(err)) => ("io", err.raw_os_error(), err.to_string()),
     };
     let raw_os_error = probe_raw.or(open_raw);
@@ -285,21 +300,106 @@ pub fn create_new(path: &Path) -> Result<File, OpenError> {
 /// component, a FIFO, a device node, or a non-surrogate reparse point is an
 /// error and nothing is written. Another name of a hard link keeps the old
 /// bytes, because the rename replaces this directory entry only.
+///
+/// A file with two or more names is not replaced until
+/// [`overwrite_detached`] is called with the same device and inode.
 pub fn overwrite(path: &Path, bytes: &[u8]) -> Result<(), OpenError> {
+    replace_contents(path, bytes, HardLinkChoice::Ask)
+}
+
+/// Replace one directory entry of a hard-linked file. Other names keep the
+/// old bytes. Refuses when `hold` is no longer the file at `path`.
+pub fn overwrite_detached(path: &Path, bytes: &[u8], hold: &HardLinkHold) -> Result<(), OpenError> {
+    replace_contents(path, bytes, HardLinkChoice::Detach(hold.clone()))
+}
+
+/// What a replace would do. Nothing is written.
+#[derive(Debug)]
+pub enum ReplaceKind {
+    Missing,
+    Ready,
+    ReadOnly,
+    Link,
+    Special,
+    HardLink(HardLinkHold),
+}
+
+/// Stat the final file without creating a temporary or renaming.
+pub fn classify_replace(path: &Path) -> Result<ReplaceKind, OpenError> {
+    if is_pipe_path(path) {
+        return Ok(ReplaceKind::Special);
+    }
+    #[cfg(unix)]
+    {
+        unix_classify(path)
+    }
+    #[cfg(windows)]
+    {
+        windows_classify(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(OpenError::Io(io::Error::other(
+            "atomic replace is not implemented on this platform",
+        )))
+    }
+}
+
+/// Identity captured while asking about a hard link. The replace checks it
+/// again on the same kind of open, and writes nothing when it differs.
+#[derive(Clone, Debug)]
+pub struct HardLinkHold {
+    pub nlink: u64,
+    pub dev: u64,
+    pub ino: u64,
+    #[cfg(windows)]
+    stamp: crate::fs_engine::EntryStamp,
+}
+
+impl HardLinkHold {
+    /// The same file the question was asked about.
+    pub fn same_file(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == other.dev && self.ino == other.ino
+        }
+        #[cfg(windows)]
+        {
+            self.stamp.same_identity(&other.stamp)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = other;
+            false
+        }
+    }
+}
+
+/// What to do when the open file has more than one name.
+#[derive(Clone)]
+enum HardLinkChoice {
+    /// Return [`OpenError::HardLink`] and write nothing.
+    Ask,
+    /// Replace this directory entry after the id still matches.
+    Detach(HardLinkHold),
+}
+
+fn replace_contents(path: &Path, bytes: &[u8], choice: HardLinkChoice) -> Result<(), OpenError> {
     if is_pipe_path(path) {
         return Err(OpenError::Special(lexical(path)));
     }
     #[cfg(unix)]
     {
-        unix_overwrite_atomic(path, bytes)
+        unix_overwrite_atomic(path, bytes, choice)
     }
     #[cfg(windows)]
     {
-        windows_overwrite_atomic(path, bytes)
+        windows_overwrite_atomic(path, bytes, choice)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = bytes;
+        let _ = (bytes, choice);
         Err(OpenError::Io(io::Error::other(
             "atomic replace is not implemented on this platform",
         )))
@@ -347,6 +447,15 @@ fn probe(path: &Path) -> Probe {
         Err(OpenError::Changed(path)) => {
             Probe::Io(io::Error::other(format!("file changed {}", path.display())))
         }
+        Err(OpenError::ReadOnly(path)) => Probe::Io(io::Error::other(format!(
+            "read-only file {}",
+            path.display()
+        ))),
+        Err(OpenError::HardLink { path, hold }) => Probe::Io(io::Error::other(format!(
+            "hard link {} {}",
+            hold.nlink,
+            path.display()
+        ))),
         Err(OpenError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Probe::Missing,
         Err(OpenError::Io(err)) => Probe::Io(err),
     }
@@ -673,7 +782,11 @@ fn fail_after_temp(
 }
 
 #[cfg(unix)]
-fn unix_overwrite_atomic(path: &Path, bytes: &[u8]) -> Result<(), OpenError> {
+fn unix_overwrite_atomic(
+    path: &Path,
+    bytes: &[u8],
+    choice: HardLinkChoice,
+) -> Result<(), OpenError> {
     use std::ffi::CString;
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
@@ -758,8 +871,35 @@ fn unix_overwrite_atomic(path: &Path, bytes: &[u8]) -> Result<(), OpenError> {
     if is_dir_mode(info.st_mode) || info.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Err(OpenError::Io(io::Error::other("not a file")));
     }
+    // No owner, group, or other write bit. Root could still write; we refuse
+    // so a read-only file is not replaced.
+    if info.st_mode & 0o222 == 0 {
+        return Err(OpenError::ReadOnly(lexical));
+    }
     let dev = info.st_dev;
     let ino = info.st_ino;
+    let nlink = info.st_nlink;
+    let dev_id = dev;
+    let ino_id = ino;
+    match choice {
+        HardLinkChoice::Detach(hold) => {
+            if hold.dev != dev_id || hold.ino != ino_id {
+                return Err(OpenError::Changed(lexical));
+            }
+        }
+        HardLinkChoice::Ask if nlink >= 2 => {
+            return Err(OpenError::HardLink {
+                path: lexical,
+                hold: HardLinkHold {
+                    nlink,
+                    dev: dev_id,
+                    ino: ino_id,
+                },
+            });
+        }
+        HardLinkChoice::Ask => {}
+    }
+    let file_mode = info.st_mode & 0o777;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(".aifm-{}-{seq}.partial", std::process::id());
     let tmp_c = CString::new(tmp_name).map_err(|_| {
@@ -772,8 +912,15 @@ fn unix_overwrite_atomic(path: &Path, bytes: &[u8]) -> Result<(), OpenError> {
         dir.as_raw_fd(),
         &tmp_c,
         libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        0o644,
+        file_mode as libc::c_int,
     )?;
+    // `open` applies the process umask, so 0600 can land as 0644. Put the
+    // original permission bits back before the rename.
+    let chmod = unsafe { libc::fchmod(tmp.as_raw_fd(), file_mode as libc::mode_t) };
+    if chmod != 0 {
+        let err = io::Error::last_os_error();
+        return Err(fail_after_temp(dir.as_raw_fd(), &tmp_c, OpenError::Io(err)));
+    }
     let written = tmp.write_all(bytes).and_then(|_| tmp.sync_all());
     if let Err(err) = written {
         return Err(fail_after_temp(dir.as_raw_fd(), &tmp_c, OpenError::Io(err)));
@@ -812,12 +959,160 @@ fn unix_overwrite_atomic(path: &Path, bytes: &[u8]) -> Result<(), OpenError> {
         let err = io::Error::last_os_error();
         return Err(fail_after_temp(dir.as_raw_fd(), &tmp_c, OpenError::Io(err)));
     }
-    // SAFETY: `dir` is the directory that holds the renamed file.
+    // The directory entry is already the new file. A failed directory fsync
+    // does not undo that, so it is logged and the replace still succeeds.
     let synced = unsafe { libc::fsync(dir.as_raw_fd()) };
     if synced != 0 {
-        return Err(OpenError::Io(io::Error::last_os_error()));
+        let err = io::Error::last_os_error();
+        eprintln!("directory fsync after replace failed: {err}");
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn unix_classify(path: &Path) -> Result<ReplaceKind, OpenError> {
+    use std::os::unix::io::AsRawFd;
+    let (dir, leaf) = unix_parent(path)?;
+    let Some(info) = fstatat(dir.as_raw_fd(), &leaf)? else {
+        return Ok(ReplaceKind::Missing);
+    };
+    if is_link_mode(info.st_mode) {
+        return Ok(ReplaceKind::Link);
+    }
+    if is_special_mode(info.st_mode) {
+        return Ok(ReplaceKind::Special);
+    }
+    if is_dir_mode(info.st_mode) || info.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(OpenError::Io(io::Error::other("not a file")));
+    }
+    if info.st_mode & 0o222 == 0 {
+        return Ok(ReplaceKind::ReadOnly);
+    }
+    let nlink = info.st_nlink;
+    if nlink >= 2 {
+        return Ok(ReplaceKind::HardLink(HardLinkHold {
+            nlink,
+            dev: info.st_dev,
+            ino: info.st_ino,
+        }));
+    }
+    Ok(ReplaceKind::Ready)
+}
+
+/// Rename `src` onto `dst` without following a link in either path.
+///
+/// The last component may be a symlink: that directory entry is renamed, not
+/// its target. A link in an earlier component is an error. `EXDEV` is
+/// returned as [`OpenError::Io`] so the caller can copy across devices.
+#[cfg(unix)]
+pub fn rename_replacing(src: &Path, dst: &Path) -> Result<(), OpenError> {
+    use std::os::unix::io::AsRawFd;
+    let (src_dir, src_name) = unix_parent(src)?;
+    let (dst_dir, dst_name) = unix_parent(dst)?;
+    // SAFETY: both names are one component of the directories opened above.
+    let rc = unsafe {
+        libc::renameat(
+            src_dir.as_raw_fd(),
+            src_name.as_ptr(),
+            dst_dir.as_raw_fd(),
+            dst_name.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        Err(OpenError::Io(io::Error::last_os_error()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Open every component except the last with `O_NOFOLLOW`.
+#[cfg(unix)]
+fn unix_parent(path: &Path) -> Result<(File, std::ffi::CString), OpenError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let lexical = lexical(path);
+    let mut names = Vec::new();
+    let mut absolute = false;
+    for component in lexical.components() {
+        match component {
+            Component::RootDir => absolute = true,
+            Component::Normal(name) => names.push(name.to_os_string()),
+            Component::ParentDir => names.push(std::ffi::OsString::from("..")),
+            Component::Prefix(_) | Component::CurDir => {}
+        }
+    }
+    if names.is_empty() {
+        return Err(OpenError::Io(io::Error::other("not a file")));
+    }
+    let leaf = names.pop().unwrap();
+    let start = if absolute { "/" } else { "." };
+    let start_name = CString::new(start).map_err(|_| {
+        OpenError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains a NUL",
+        ))
+    })?;
+    // SAFETY: `start_name` is NUL-terminated. The fd is owned by `File`.
+    let root_fd = unsafe {
+        libc::open(
+            start_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(OpenError::Io(io::Error::last_os_error()));
+    }
+    let mut dir = unsafe { File::from_raw_fd(root_fd) };
+    for name in &names {
+        let c_name = CString::new(name.as_bytes()).map_err(|_| {
+            OpenError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains a NUL",
+            ))
+        })?;
+        let info = fstatat(dir.as_raw_fd(), &c_name)?
+            .ok_or_else(|| OpenError::Io(io::Error::new(io::ErrorKind::NotFound, "not found")))?;
+        if is_link_mode(info.st_mode) {
+            return Err(OpenError::Link(lexical));
+        }
+        if !is_dir_mode(info.st_mode) {
+            return Err(OpenError::Io(io::Error::other("not a directory")));
+        }
+        dir = openat(
+            dir.as_raw_fd(),
+            &c_name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0,
+        )?;
+    }
+    let leaf_c = CString::new(leaf.as_bytes()).map_err(|_| {
+        OpenError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains a NUL",
+        ))
+    })?;
+    Ok((dir, leaf_c))
+}
+
+#[cfg(windows)]
+pub fn rename_replacing(src: &Path, dst: &Path) -> Result<(), OpenError> {
+    // Opening both parents with the no-follow walk refuses a junction or a
+    // symlink directory before `MoveFileExW`. The rename itself still names
+    // the two paths; the opens are what stop an intermediate link.
+    let src_parent = parent_or_dot(src);
+    let dst_parent = parent_or_dot(dst);
+    let _src_dir = open_read(src_parent)?;
+    let _dst_dir = open_read(dst_parent)?;
+    replace_move(src, dst).map_err(OpenError::Io)
+}
+
+#[cfg(windows)]
+fn parent_or_dot(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 #[cfg(windows)]
@@ -1194,18 +1489,101 @@ fn nt_io(err: io::Error) -> OpenError {
 }
 
 #[cfg(windows)]
-fn windows_overwrite_atomic(path: &Path, bytes: &[u8]) -> Result<(), OpenError> {
+fn windows_classify(path: &Path) -> Result<ReplaceKind, OpenError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_READONLY,
+    };
+    let file = match windows_open(path, WinOpen::Read) {
+        Ok(file) => file,
+        Err(OpenError::Link(_)) => return Ok(ReplaceKind::Link),
+        Err(OpenError::Special(_)) => return Ok(ReplaceKind::Special),
+        Err(OpenError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(ReplaceKind::Missing);
+        }
+        Err(err) => return Err(err),
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let got = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if got == 0 {
+        return Err(OpenError::Io(io::Error::last_os_error()));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(OpenError::Io(io::Error::other("not a file")));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
+        return Ok(ReplaceKind::ReadOnly);
+    }
+    let nlink = u64::from(info.nNumberOfLinks);
+    if nlink >= 2 {
+        let stamp = crate::fs_engine::EntryStamp::from_open_file(&file).ok_or_else(|| {
+            OpenError::Io(io::Error::other(
+                "the file has no id, so it was not replaced",
+            ))
+        })?;
+        return Ok(ReplaceKind::HardLink(HardLinkHold {
+            nlink,
+            dev: u64::from(info.dwVolumeSerialNumber),
+            ino: u64::from(info.nFileIndexLow) | (u64::from(info.nFileIndexHigh) << 32),
+            stamp,
+        }));
+    }
+    Ok(ReplaceKind::Ready)
+}
+
+#[cfg(windows)]
+fn windows_overwrite_atomic(
+    path: &Path,
+    bytes: &[u8],
+    choice: HardLinkChoice,
+) -> Result<(), OpenError> {
     use std::io::Write;
+    use std::os::windows::io::AsRawHandle;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_READONLY,
+    };
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     let file = windows_open(path, WinOpen::Overwrite)?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is zeroed and the handle is the file we are about to replace.
+    let got = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if got == 0 {
+        return Err(OpenError::Io(io::Error::last_os_error()));
+    }
     let before = crate::fs_engine::EntryStamp::from_open_file(&file).ok_or_else(|| {
         OpenError::Io(io::Error::other(
             "the file has no id, so it was not replaced",
         ))
     })?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
+        return Err(OpenError::ReadOnly(lexical(path)));
+    }
+    let nlink = u64::from(info.nNumberOfLinks);
+    let attributes = info.dwFileAttributes;
+    match &choice {
+        HardLinkChoice::Detach(hold) => {
+            if !hold.stamp.same_identity(&before) {
+                return Err(OpenError::Changed(lexical(path)));
+            }
+        }
+        HardLinkChoice::Ask if nlink >= 2 => {
+            return Err(OpenError::HardLink {
+                path: lexical(path),
+                hold: HardLinkHold {
+                    nlink,
+                    dev: u64::from(info.dwVolumeSerialNumber),
+                    ino: u64::from(info.nFileIndexLow) | (u64::from(info.nFileIndexHigh) << 32),
+                    stamp: before.clone(),
+                },
+            });
+        }
+        HardLinkChoice::Ask => {}
+    }
     drop(file);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1216,6 +1594,16 @@ fn windows_overwrite_atomic(path: &Path, bytes: &[u8]) -> Result<(), OpenError> 
         return Err(discard_temp(&tmp, OpenError::Io(err)));
     }
     drop(out);
+    // The new file keeps the original attributes (archive, hidden, and so on).
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let copied = unsafe { SetFileAttributesW(wide.as_ptr(), attributes) };
+        if copied == 0 {
+            let err = io::Error::last_os_error();
+            return Err(discard_temp(&tmp, OpenError::Io(err)));
+        }
+    }
     let again = match windows_open(path, WinOpen::Overwrite) {
         Ok(file) => file,
         Err(err) => return Err(discard_temp(&tmp, err)),
@@ -1545,6 +1933,88 @@ mod tests {
                 .unwrap()
                 .file_type()
                 .is_symlink());
+        }
+    }
+
+    #[test]
+    fn a_0600_file_keeps_its_mode_and_a_0444_file_is_refused() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let secret = tmp.path().join("secret.txt");
+            std::fs::write(&secret, b"hidden").unwrap();
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+            overwrite(&secret, b"still-hidden").unwrap();
+            assert_eq!(std::fs::read(&secret).unwrap(), b"still-hidden");
+            let mode = std::fs::symlink_metadata(&secret)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "the replace widened 0600");
+            let frozen = tmp.path().join("frozen.txt");
+            std::fs::write(&frozen, b"do-not-touch").unwrap();
+            std::fs::set_permissions(&frozen, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let err = overwrite(&frozen, b"overwritten").unwrap_err();
+            assert!(
+                matches!(err, OpenError::ReadOnly(_)),
+                "a read-only file was replaced: {err}"
+            );
+            assert_eq!(std::fs::read(&frozen).unwrap(), b"do-not-touch");
+        }
+    }
+
+    #[test]
+    fn a_hard_link_is_not_replaced_until_that_name_is_detached() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("notes.txt");
+            std::fs::write(&path, b"original").unwrap();
+            let other = tmp.path().join("other.txt");
+            std::fs::hard_link(&path, &other).unwrap();
+            let err = overwrite(&path, b"detached").unwrap_err();
+            assert_eq!(std::fs::read(&path).unwrap(), b"original");
+            assert_eq!(std::fs::read(&other).unwrap(), b"original");
+            let hold = match err {
+                OpenError::HardLink { hold, .. } => hold,
+                other => panic!("expected a hard-link question, got {other}"),
+            };
+            assert!(hold.nlink >= 2);
+            overwrite_detached(&path, b"detached", &hold).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"detached");
+            assert_eq!(
+                std::fs::read(&other).unwrap(),
+                b"original",
+                "the other name was rewritten in place"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hard_link_that_changes_after_the_question_is_not_written() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("notes.txt");
+            std::fs::write(&path, b"original").unwrap();
+            let other = tmp.path().join("other.txt");
+            std::fs::hard_link(&path, &other).unwrap();
+            let err = overwrite(&path, b"detached").unwrap_err();
+            let hold = match err {
+                OpenError::HardLink { hold, .. } => hold,
+                other => panic!("expected a hard-link question, got {other}"),
+            };
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, b"swapped").unwrap();
+            let err = overwrite_detached(&path, b"detached", &hold).unwrap_err();
+            assert!(
+                matches!(err, OpenError::Changed(_)),
+                "the swapped file was replaced: {err}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"swapped");
+            assert_eq!(std::fs::read(&other).unwrap(), b"original");
         }
     }
 
