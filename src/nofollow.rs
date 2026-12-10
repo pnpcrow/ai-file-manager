@@ -2596,9 +2596,9 @@ mod tests {
         assert_eq!(std::fs::read(&parked).unwrap(), b"original");
     }
 
-    /// The leaf is swapped after the id recheck and before the object move.
-    /// The planted bytes stay. The checked file is refused or receives the
-    /// new bytes itself.
+    /// The leaf is swapped after the id recheck. Success is not accepted.
+    /// The error names the aside file, that file still holds `original`,
+    /// and the `.partial` staging file is gone.
     #[cfg(windows)]
     #[test]
     fn swapping_after_recheck_before_windows_overwrite_atomic_keeps_the_planted_bytes() {
@@ -2614,31 +2614,28 @@ mod tests {
         crate::pinned_write::arm_after_recheck_before_rename(swap_overwrite_name);
         let err = overwrite(&dest, b"NEW-BYTES");
         assert_eq!(std::fs::read(&dest).unwrap(), b"PLANTED");
-        match err {
-            Err(err) => {
-                let text = err.to_string();
-                assert!(
-                    text.contains(".aifm-aside-")
-                        || text.contains("refused")
-                        || text.contains("the file changed"),
-                    "the planted file was not refused: {text}"
-                );
-                let kept = std::fs::read_dir(tmp.path()).unwrap().any(|entry| {
-                    let path = entry.unwrap().path();
-                    path.is_file() && std::fs::read(&path).ok().as_deref() == Some(b"original")
-                });
-                assert!(kept, "the checked file's bytes were lost: {text}");
-            }
-            Ok(()) => {
-                let wrote = std::fs::read_dir(tmp.path()).unwrap().any(|entry| {
-                    let path = entry.unwrap().path();
-                    path.is_file()
-                        && path != dest
-                        && std::fs::read(&path).ok().as_deref() == Some(b"NEW-BYTES")
-                });
-                assert!(wrote, "success did not write the checked file");
-            }
-        }
+        let err = err.expect_err("a swap after the recheck was treated as success");
+        let text = err.to_string();
+        let aside = std::fs::read_dir(tmp.path()).unwrap().any(|entry| {
+            let path = entry.unwrap().path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            name.starts_with(".aifm-aside-")
+                && text.contains(name)
+                && std::fs::read(&path).ok().as_deref() == Some(b"original")
+        });
+        assert!(
+            aside,
+            "the error did not name an aside file that still holds the original bytes: {text}"
+        );
+        let staging = std::fs::read_dir(tmp.path()).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(".aifm-pin-")
+                || (name.starts_with(".aifm-") && name.ends_with(".partial"))
+        });
+        assert!(!staging, "a staging file was left in the directory");
     }
 
     #[cfg(windows)]

@@ -4660,47 +4660,43 @@ mod rename_tests {
         assert_eq!(fs::read(&source).unwrap(), b"NEW-BYTES");
     }
 
-    /// After the id matches, the leaf is swapped. The planted bytes stay.
-    /// The checked file is either refused (its old bytes remain) or receives
-    /// the new bytes itself. The planted name does not.
+    /// After the id matches, the leaf is swapped. Success is not accepted:
+    /// a no-op rename still returns `Ok` while a staging file already holds
+    /// `NEW-BYTES`. The error must name the aside file, that file must still
+    /// hold `original`, and the staging names must be gone.
     fn assert_swap_after_recheck(pin: &Path, dest: &Path, source: &Path, err: Result<(), Fail>) {
         assert_eq!(fs::read(dest).unwrap(), b"PLANTED");
         assert_eq!(fs::read(source).unwrap(), b"NEW-BYTES");
-        match err {
-            Err(fail) => {
-                let text = format!("{fail:?}");
-                assert!(
-                    text.contains(".aifm-aside-")
-                        || text.contains("refused")
-                        || text.contains("the file changed"),
-                    "the planted file was not refused: {text}"
-                );
-                assert!(
-                    kept_original(pin),
-                    "the checked file's bytes were lost: {text}"
-                );
-            }
-            Ok(()) => assert!(
-                wrote_new_bytes_on_the_checked_file(pin, source, dest),
-                "success wrote neither the checked file nor left the planted name"
-            ),
-        }
+        let fail = err.expect_err("a swap after the recheck was treated as success");
+        let text = format!("{fail:?}");
+        assert!(
+            aside_holds_original(pin, &text),
+            "the error did not name an aside file that still holds the original bytes: {text}"
+        );
+        assert!(
+            !staging_temp_left(pin),
+            "a staging file was left in the directory"
+        );
     }
 
-    fn kept_original(pin: &Path) -> bool {
-        fs::read_dir(pin).unwrap().any(|entry| {
+    fn aside_holds_original(dir: &Path, text: &str) -> bool {
+        fs::read_dir(dir).unwrap().any(|entry| {
             let path = entry.unwrap().path();
-            path.is_file() && fs::read(&path).ok().as_deref() == Some(b"original".as_slice())
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            name.starts_with(".aifm-aside-")
+                && text.contains(name)
+                && fs::read(&path).ok().as_deref() == Some(b"original")
         })
     }
 
-    fn wrote_new_bytes_on_the_checked_file(pin: &Path, source: &Path, dest: &Path) -> bool {
-        fs::read_dir(pin).unwrap().any(|entry| {
-            let path = entry.unwrap().path();
-            path.is_file()
-                && path != source
-                && path != dest
-                && fs::read(&path).ok().as_deref() == Some(b"NEW-BYTES".as_slice())
+    fn staging_temp_left(dir: &Path) -> bool {
+        fs::read_dir(dir).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(".aifm-pin-")
+                || (name.starts_with(".aifm-") && name.ends_with(".partial"))
         })
     }
 
