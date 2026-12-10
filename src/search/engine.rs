@@ -1324,12 +1324,14 @@ impl Worker {
                     let Some(rel) = ix.rel(&p) else {
                         continue;
                     };
-                    if ix.skipped(&rel) || ix.is_current(&rel) {
+                    // A directory that became a reparse point drops the files
+                    // already stored under it. The check is before the
+                    // "already current" skip, which would leave those files.
+                    if linked_dir(&p) {
+                        ix.forget(&rel);
                         continue;
                     }
-                    // `linked_dir` is the check scan, start_update, and embed_file
-                    // use. Every directory reparse point stays out of the walk.
-                    if linked_dir(&p) {
+                    if ix.skipped(&rel) || ix.is_current(&rel) {
                         continue;
                     }
                     // Not `is_dir`: that follows a link out of the folder.
@@ -2390,6 +2392,53 @@ mod tests {
         std::fs::write(root.join("a.txt"), "other words").unwrap();
         w.handle(Cmd::Changed(vec![root.join("a.txt")]), &mut ix, &mut todo);
         assert_eq!(todo.read.len(), 1);
+    }
+
+    /// A folder that is already indexed and then replaced by a directory
+    /// symlink loses the files that were stored under it, and the link is
+    /// not walked.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_becomes_a_link_drops_what_was_indexed_under_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("folder");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("inside.txt"), "insidemarker").unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "zebrasecret").unwrap();
+        let (mut w, _rx) = worker(&root, tmp.path().join("search"));
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.rescan(&mut ix, &mut todo);
+        while w.step(&mut ix, &mut todo) {}
+        let inside = ix.rel(&sub.join("inside.txt")).unwrap();
+        assert!(
+            ix.entry(&inside).is_some(),
+            "the file under the folder was not indexed"
+        );
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+        w.handle(Cmd::Changed(vec![sub.clone()]), &mut ix, &mut todo);
+        assert!(
+            ix.entry(&inside).is_none(),
+            "the indexed file stayed after its folder became a link"
+        );
+        let secret = format!(
+            "{}/secret.txt",
+            ix.rel(&sub).unwrap_or_else(|| "sub".into())
+        );
+        assert!(ix.entry(&secret).is_none(), "the link target was indexed");
+        assert!(
+            todo.read.iter().all(|rel| !rel.contains("secret")),
+            "the link target was queued: {:?}",
+            todo.read
+        );
+        assert_eq!(
+            std::fs::read(outside.join("secret.txt")).unwrap(),
+            b"zebrasecret"
+        );
     }
 
     /// Opening, reading and closing files are not changes; making, writing, renaming

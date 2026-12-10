@@ -917,6 +917,7 @@ impl FolderIndex {
                 return Err(extract::ExtractError::Io("refused a link".into()));
             }
             Err(crate::nofollow::OpenError::Io(e)) => return Err(extract::io_error(&e)),
+            Err(err) => return Err(extract::ExtractError::Io(err.to_string())),
         };
         if !file
             .metadata()

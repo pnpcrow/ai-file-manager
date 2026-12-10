@@ -7,7 +7,7 @@ use crate::config::{
 use crate::file_clipboard::{self, ClipboardOp};
 use crate::fs_engine::{
     combine_file_parts, compare_directories, compare_two_files, compute_checksums,
-    copy_path_recursive, create_directory, create_empty_or_text_file, delete_path, format_bytes,
+    copy_path_recursive, create_directory, delete_path, delete_path_if_same, format_bytes,
     kept_link_copy, list_available_drives, lost_link_copy, move_path, pack_to_zip, path_present,
     pick_listed_path, same_listed_entry, search_files_recursive, settled_kept_path,
     split_file_into_parts, unpack_zip, unused_zip_path, DirSyncEntry, FileCategory,
@@ -30,6 +30,29 @@ fn link_copy_kept_text_at(i18n: &I18n, err: &str, reports: &[LinkCopyReclaim]) -
     let kept = kept_link_copy(err)?;
     let staged = settled_kept_path(&kept, reports);
     Some(i18n.status_link_copy_kept(&staged.display().to_string(), &kept.link_name, &kept.target))
+}
+
+/// A status line for a failed write. A link refusal is translated. Other
+/// failures keep the operation's own detail after the translated "failed".
+fn fail_status(i18n: &I18n, err: &str) -> String {
+    const MARK: &str = "refused a link: ";
+    if let Some(at) = err.find(MARK) {
+        let after = &err[at + MARK.len()..];
+        let path = after.split(" (").next().unwrap_or(after);
+        i18n.status_refused_link(path)
+    } else {
+        i18n.status_failed(err)
+    }
+}
+
+/// Packed-file status, including how many links were left out.
+fn pack_status(i18n: &I18n, report: &crate::fs_engine::PackReport, path: &Path) -> String {
+    let shown = path.display().to_string();
+    if report.skipped_links > 0 {
+        i18n.status_packed_skipped(report.files, report.skipped_links, &shown)
+    } else {
+        i18n.status_packed(report.files, &shown)
+    }
 }
 
 /// A kept copy, or a copy that stopped because its staging disappeared.
@@ -1484,6 +1507,10 @@ impl AiCommanderApp {
         self.preview.open = true;
         self.preview.load_entry(ctx, entry, true);
         if edit {
+            // The bytes are read on the worker. F4 waits for that capped read
+            // so the editor opens on the text, instead of editing an empty
+            // preview that has not arrived yet.
+            self.preview.finish_read(ctx);
             if let crate::preview::PreviewContent::TextOrCode { is_editing, .. } =
                 &mut self.preview.content
             {
@@ -2490,12 +2517,6 @@ impl AiCommanderApp {
         }
         ui.add_space(10.0);
         draw_delete_buttons(ui, i18n, prompt, self.delete_desktop())
-    }
-
-    /// The file at `path` is still the one recorded when the dialog opened.
-    /// No recorded id, or a volume that gives none, is not that file.
-    fn confirmed_still_same(&self, path: &Path) -> bool {
-        confirmed_stamp_matches(self.stamp_for(path), path)
     }
 
     fn stamp_for(&self, path: &Path) -> Option<&crate::fs_engine::EntryStamp> {
@@ -3514,13 +3535,13 @@ impl AiCommanderApp {
                     .actionable_paths();
                 if !paths.is_empty() {
                     let out_zip = unused_zip_path(&self.active_dir(win_idx), "archive");
+                    let i18n = I18n::new(self.config.language);
                     match pack_to_zip(&paths, &out_zip) {
-                        Ok(cnt) => {
-                            self.status_text =
-                                format!("Packed {} files into {}", cnt, out_zip.display());
+                        Ok(report) => {
+                            self.status_text = pack_status(&i18n, &report, &out_zip);
                             self.window_mgr.refresh_all_windows(show_hidden);
                         }
-                        Err(err) => self.status_text = err,
+                        Err(err) => self.status_text = fail_status(&i18n, &err),
                     }
                 }
             }
@@ -6474,19 +6495,28 @@ impl AiCommanderApp {
                     self.trash_from_origin(targets, source, window_id, pane, tab_id);
                 }
                 DeferredPaneAction::PackZip(out_zip, sources) => {
+                    let i18n = I18n::new(self.config.language);
                     match pack_to_zip(&sources, &out_zip) {
-                        Ok(cnt) => {
-                            self.status_text =
-                                format!("Packed {} files -> {}", cnt, out_zip.display());
+                        Ok(report) => {
+                            self.status_text = pack_status(&i18n, &report, &out_zip);
                             self.window_mgr.refresh_all_windows(show_hidden);
                         }
-                        Err(err) => self.status_text = err,
+                        Err(err) => self.status_text = fail_status(&i18n, &err),
                     }
                 }
                 DeferredPaneAction::UnpackZip(zip_file, dest) => {
-                    if let Ok(cnt) = unpack_zip(&zip_file, &dest) {
-                        self.status_text = format!("Extracted {} files -> {}", cnt, dest.display());
-                        self.window_mgr.refresh_all_windows(show_hidden);
+                    let i18n = I18n::new(self.config.language);
+                    match unpack_zip(&zip_file, &dest) {
+                        Ok(report) => {
+                            let shown = report.dest.display().to_string();
+                            self.status_text = if report.renamed {
+                                i18n.status_extracted_renamed(report.files, &shown)
+                            } else {
+                                i18n.status_extracted(report.files, &shown)
+                            };
+                            self.window_mgr.refresh_all_windows(show_hidden);
+                        }
+                        Err(err) => self.status_text = fail_status(&i18n, &err),
                     }
                 }
                 DeferredPaneAction::ShowChecksums(paths) => {
@@ -6505,14 +6535,22 @@ impl AiCommanderApp {
                     };
                 }
                 DeferredPaneAction::CombineParts(first_part) => {
+                    let i18n = I18n::new(self.config.language);
                     let out = PathBuf::from(format!(
                         "{}_combined",
                         first_part.to_string_lossy().trim_end_matches(".001")
                     ));
-                    if let Ok(bytes) = combine_file_parts(&first_part, &out) {
-                        self.status_text =
-                            format!("Combined {} into {}", format_bytes(bytes), out.display());
-                        self.window_mgr.refresh_all_windows(show_hidden);
+                    match combine_file_parts(&first_part, &out) {
+                        Ok(report) => {
+                            let shown = report.path.display().to_string();
+                            self.status_text = if report.renamed {
+                                i18n.status_renamed_copy(&shown)
+                            } else {
+                                i18n.status_combined(&format_bytes(report.bytes), &shown)
+                            };
+                            self.window_mgr.refresh_all_windows(show_hidden);
+                        }
+                        Err(err) => self.status_text = fail_status(&i18n, &err),
                     }
                 }
                 DeferredPaneAction::CreateFolder { parent } => {
@@ -6684,10 +6722,21 @@ impl AiCommanderApp {
                 });
                 match shown.inner.flatten() {
                     Some(DialogChoice::Confirm) => {
-                        let target = parent_dir.join(file_name.trim());
-                        if create_empty_or_text_file(&target, initial_content).is_ok() {
-                            self.status_text = i18n.status_created(&target.display().to_string());
-                            self.window_mgr.refresh_all_windows(show_hidden);
+                        match crate::fs_safe::create_named(
+                            parent_dir,
+                            file_name.trim(),
+                            initial_content.as_bytes(),
+                        ) {
+                            Ok(written) => {
+                                let shown = written.path.display().to_string();
+                                self.status_text = if written.renamed {
+                                    i18n.status_renamed_copy(&shown)
+                                } else {
+                                    i18n.status_created(&shown)
+                                };
+                                self.window_mgr.refresh_all_windows(show_hidden);
+                            }
+                            Err(err) => self.status_text = fail_status(&i18n, &err),
                         }
                         close_modal = true;
                     }
@@ -6864,24 +6913,28 @@ impl AiCommanderApp {
                                 let mut failed = 0;
                                 let mut skipped = 0;
                                 let mut removed = Vec::new();
+                                let mut failure: Option<String> = None;
                                 for path in &paths {
                                     // The id was taken when the dialog opened.
-                                    // A different file at this path, or a volume
-                                    // that gives no id, stays.
-                                    if !self.confirmed_still_same(path) {
-                                        if path_present(path) {
-                                            skipped += 1;
-                                        }
-                                        continue;
-                                    }
-                                    match delete_path(path) {
-                                        Ok(true) => {
+                                    // The open handle is checked again, so a
+                                    // different file at this path stays.
+                                    match delete_path_if_same(path, self.stamp_for(path)) {
+                                        Ok(crate::fs_safe::Removed::Gone) => {
                                             deleted += 1;
                                             removed.push(path.clone());
                                         }
-                                        // Already missing: not deleted, and not a failure.
-                                        Ok(false) => {}
-                                        Err(_) => failed += 1,
+                                        Ok(crate::fs_safe::Removed::Missing) => {}
+                                        Ok(crate::fs_safe::Removed::NotTheSame) => {
+                                            if path_present(path) {
+                                                skipped += 1;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            failed += 1;
+                                            if failure.is_none() {
+                                                failure = Some(err);
+                                            }
+                                        }
                                     }
                                 }
                                 if !removed.is_empty() {
@@ -6897,6 +6950,10 @@ impl AiCommanderApp {
                                         self.status_text.push(' ');
                                         self.status_text.push_str(&note);
                                     }
+                                }
+                                if let Some(err) = failure {
+                                    self.status_text.push(' ');
+                                    self.status_text.push_str(&i18n.status_failed(&err));
                                 }
                                 if deleted > 0 {
                                     self.window_mgr.refresh_all_windows(show_hidden);
@@ -7353,11 +7410,12 @@ impl AiCommanderApp {
                             if crate::ui_kit::primary_button(ui, true, i18n.tool_split_button())
                                 .clicked()
                             {
-                                if let Ok(parts) =
-                                    split_file_into_parts(source_file, *chunk_kb * 1024)
-                                {
-                                    self.status_text = i18n.status_split(parts.len());
-                                    self.window_mgr.refresh_all_windows(show_hidden);
+                                match split_file_into_parts(source_file, *chunk_kb * 1024) {
+                                    Ok(parts) => {
+                                        self.status_text = i18n.status_split(parts.len());
+                                        self.window_mgr.refresh_all_windows(show_hidden);
+                                    }
+                                    Err(err) => self.status_text = fail_status(&i18n, &err),
                                 }
                                 close_modal = true;
                             }
@@ -18517,7 +18575,12 @@ mod range_selection_tests {
             "the list changed before the delete was attempted: {asked:?}"
         );
         confirm_delete(&mut app, &ctx);
-        assert_eq!(app.status_text, i18n.status_delete_failed(2));
+        let failed = i18n.status_delete_failed(2);
+        assert!(
+            app.status_text.starts_with(&failed) && app.status_text.contains("Permission denied"),
+            "the failure count and the reason: {}",
+            app.status_text
+        );
         assert_ne!(app.status_text, i18n.status_deleted(0));
         assert_ne!(app.status_text, i18n.status_delete_partial(0, 2));
         assert!(files.join("a.txt").exists());
@@ -18554,7 +18617,12 @@ mod range_selection_tests {
             "the list did not count both paths: {asked:?}"
         );
         confirm_delete(&mut app, &ctx);
-        assert_eq!(app.status_text, i18n.status_delete_partial(1, 1));
+        let partial = i18n.status_delete_partial(1, 1);
+        assert!(
+            app.status_text.starts_with(&partial) && app.status_text.contains("Permission denied"),
+            "both counts and the reason: {}",
+            app.status_text
+        );
         assert_ne!(app.status_text, i18n.status_deleted(1));
         assert_ne!(app.status_text, i18n.status_deleted(0));
         assert_ne!(app.status_text, i18n.status_delete_failed(1));

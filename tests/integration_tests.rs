@@ -98,14 +98,14 @@ fn test_file_categories_and_commander_operations() {
     // ZIP Pack, Inspect, Unpack
     let archive_file = root.join("packed.zip");
     let packed_cnt = pack_to_zip(&[txt_path.clone(), code_path.clone()], &archive_file).unwrap();
-    assert_eq!(packed_cnt, 2);
+    assert_eq!(packed_cnt.files, 2);
 
     let inspected = inspect_zip_archive(&archive_file).unwrap();
     assert_eq!(inspected.len(), 2);
 
     let unpacked_dir = root.join("unpacked_out");
     let unpacked_cnt = unpack_zip(&archive_file, &unpacked_dir).unwrap();
-    assert_eq!(unpacked_cnt, 2);
+    assert_eq!(unpacked_cnt.files, 2);
     assert!(unpacked_dir.join("readme.txt").exists());
 
     // Recursive Search (Name & Content)
@@ -120,7 +120,8 @@ fn test_file_categories_and_commander_operations() {
     assert_eq!(parts.len(), 3);
     let combined_file = root.join("bigdata_restored.bin");
     let total_restored = combine_file_parts(&parts[0], &combined_file).unwrap();
-    assert_eq!(total_restored, 5000);
+    assert_eq!(total_restored.bytes, 5000);
+    assert_eq!(total_restored.path, combined_file);
 
     // Directory Sync Comparison
     let sync_items = compare_directories(root, &unpacked_dir).unwrap();
@@ -416,12 +417,14 @@ fn test_quick_look_preview_modes_and_selection_sync() {
 
     let txt_entry = entries.iter().find(|e| e.name == "doc.txt").unwrap();
     preview.toggle(&ctx, Some(txt_entry));
+    preview.finish_read(&ctx);
     assert!(preview.open);
     assert!(matches!(preview.content, PreviewContent::TextOrCode { .. }));
 
     // Simulate navigating with Arrow keys or Mouse Click to PDF file -> preview automatically updates
     let pdf_entry = entries.iter().find(|e| e.name == "sample.pdf").unwrap();
     preview.sync_with_selection(&ctx, Some(pdf_entry));
+    preview.finish_read(&ctx);
     assert!(matches!(
         preview.content,
         PreviewContent::PdfDocument { .. }
@@ -430,6 +433,7 @@ fn test_quick_look_preview_modes_and_selection_sync() {
     // A clip with no frames is hex, not an empty player. Frames replace it later.
     let media_entry = entries.iter().find(|e| e.name == "clip.mp4").unwrap();
     preview.sync_with_selection(&ctx, Some(media_entry));
+    preview.finish_read(&ctx);
     match &preview.content {
         PreviewContent::BinaryHex { hex_dump, .. } => assert!(!hex_dump.is_empty()),
         other => panic!("an undecoded clip was not hex: {other:?}"),

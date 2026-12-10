@@ -147,8 +147,7 @@ impl TabState {
             self.last_error = Some(format!("Directory not found: {}", target_dir.display()));
             return;
         }
-        let canonical = std::fs::canonicalize(&target_dir).unwrap_or(target_dir);
-        let cleaned = strip_windows_unc_prefix(canonical);
+        let cleaned = strip_windows_unc_prefix(crate::fs_safe::stored_directory(&target_dir));
         if cleaned != self.current_dir {
             self.history_back.push(self.current_dir.clone());
             self.history_forward.clear();
@@ -685,8 +684,7 @@ pub struct WindowManager {
 
 impl WindowManager {
     pub fn new(initial_dir: PathBuf, show_hidden: bool) -> Self {
-        let clean_dir =
-            strip_windows_unc_prefix(std::fs::canonicalize(&initial_dir).unwrap_or(initial_dir));
+        let clean_dir = strip_windows_unc_prefix(crate::fs_safe::stored_directory(&initial_dir));
         let second_dir = dirs::home_dir().unwrap_or_else(|| clean_dir.clone());
         let mut mgr = Self {
             windows: Vec::new(),

@@ -15,6 +15,13 @@ use std::path::{Component, Path, PathBuf};
 pub enum OpenError {
     /// Some component is a symlink or another reparse point.
     Link(PathBuf),
+    /// A FIFO, device node, socket, or Windows pipe path. It was not read or written.
+    Special(PathBuf),
+    /// A reparse point that does not redirect the name (cloud placeholder, dedup).
+    /// A write must not truncate it.
+    Reparse(PathBuf),
+    /// The file's id changed between the check and the replace.
+    Changed(PathBuf),
     Io(io::Error),
 }
 
@@ -22,6 +29,11 @@ impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Link(path) => write!(f, "refused a link: {}", path.display()),
+            Self::Special(path) => write!(f, "refused a special file: {}", path.display()),
+            Self::Reparse(path) => {
+                write!(f, "refused a reparse point: {}", path.display())
+            }
+            Self::Changed(path) => write!(f, "the file changed: {}", path.display()),
             Self::Io(err) => write!(f, "{err}"),
         }
     }
@@ -197,6 +209,9 @@ pub fn open_facts(path: &Path) -> OpenFacts {
     let (open_name, open_raw, open_message) = match open_read(path) {
         Ok(_) => ("ok", None, String::new()),
         Err(OpenError::Link(_)) => ("link", None, String::from("link")),
+        Err(OpenError::Special(_)) => ("special", None, String::from("special")),
+        Err(OpenError::Reparse(_)) => ("reparse", None, String::from("reparse")),
+        Err(OpenError::Changed(_)) => ("changed", None, String::from("changed")),
         Err(OpenError::Io(err)) => ("io", err.raw_os_error(), err.to_string()),
     };
     let raw_os_error = probe_raw.or(open_raw);
@@ -261,25 +276,41 @@ pub fn create_new(path: &Path) -> Result<File, OpenError> {
     open_kind(path, OpenKind::Create)
 }
 
-/// Replace the bytes of an existing file.
+/// Replace the bytes of an existing file without truncating it first.
 ///
-/// A symlink, a junction, or a link in any earlier component is an error and
-/// nothing is written. The file is opened with `O_NOFOLLOW` (Unix) or
-/// `FILE_FLAG_OPEN_REPARSE_POINT` (Windows). Truncation happens only after
-/// that handle is known not to be a link, so a name swapped in between a
-/// check and the write cannot redirect the bytes.
+/// The new bytes go to a temporary file in the same directory, and that file
+/// is renamed over the original only after `fsync` and a second check of the
+/// file id. The original inode is left intact until that rename, including
+/// when this call fails. A symlink, a junction, a link in any earlier
+/// component, a FIFO, a device node, or a non-surrogate reparse point is an
+/// error and nothing is written. Another name of a hard link keeps the old
+/// bytes, because the rename replaces this directory entry only.
 pub fn overwrite(path: &Path, bytes: &[u8]) -> Result<(), OpenError> {
-    let mut file = open_kind(path, OpenKind::Overwrite)?;
-    let meta = file.metadata()?;
-    if meta.file_type().is_symlink() {
-        return Err(OpenError::Link(lexical(path)));
+    if is_pipe_path(path) {
+        return Err(OpenError::Special(lexical(path)));
     }
-    if meta.is_dir() {
-        return Err(OpenError::Io(io::Error::other("not a file")));
+    #[cfg(unix)]
+    {
+        unix_overwrite_atomic(path, bytes)
     }
-    file.set_len(0)?;
-    io::Write::write_all(&mut file, bytes)?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        windows_overwrite_atomic(path, bytes)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = bytes;
+        Err(OpenError::Io(io::Error::other(
+            "atomic replace is not implemented on this platform",
+        )))
+    }
+}
+
+/// `\\.\pipe\` and `\\?\pipe\`, in either slash style.
+pub fn is_pipe_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let lower = text.to_ascii_lowercase().replace('/', "\\");
+    lower.starts_with(r"\\.\pipe\") || lower.starts_with(r"\\?\pipe\")
 }
 
 /// Device id of the final component (Unix `st_dev`), or the Windows volume key
@@ -292,8 +323,6 @@ pub fn device_id(path: &Path) -> Option<u64> {
 enum OpenKind {
     Read,
     Create,
-    /// Open an existing file for writing. Does not create and does not follow.
-    Overwrite,
 }
 
 enum Probe {
@@ -308,6 +337,16 @@ fn probe(path: &Path) -> Probe {
     match describe(path) {
         Ok(probe) => probe,
         Err(OpenError::Link(_)) => Probe::Link,
+        Err(OpenError::Special(path)) => {
+            Probe::Io(io::Error::other(format!("special file {}", path.display())))
+        }
+        Err(OpenError::Reparse(path)) => Probe::Io(io::Error::other(format!(
+            "reparse point {}",
+            path.display()
+        ))),
+        Err(OpenError::Changed(path)) => {
+            Probe::Io(io::Error::other(format!("file changed {}", path.display())))
+        }
         Err(OpenError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Probe::Missing,
         Err(OpenError::Io(err)) => Probe::Io(err),
     }
@@ -339,7 +378,6 @@ fn unix_open(path: &Path, kind: OpenKind) -> Result<File, OpenError> {
     let end = match kind {
         OpenKind::Read => WalkEnd::Read,
         OpenKind::Create => WalkEnd::Create,
-        OpenKind::Overwrite => WalkEnd::Overwrite,
     };
     let walked = unix_walk(path, end)?;
     walked.file.ok_or_else(|| {
@@ -360,7 +398,6 @@ enum WalkEnd {
     Stat,
     Read,
     Create,
-    Overwrite,
 }
 
 #[cfg(unix)]
@@ -376,6 +413,9 @@ fn unix_walk(path: &Path, end: WalkEnd) -> Result<Walked, OpenError> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{AsRawFd, FromRawFd};
 
+    if is_pipe_path(path) {
+        return Err(OpenError::Special(lexical(path)));
+    }
     let lexical = lexical(path);
     let mut names = Vec::new();
     let mut absolute = false;
@@ -463,13 +503,23 @@ fn unix_walk(path: &Path, end: WalkEnd) -> Result<Walked, OpenError> {
                 if is_link_mode(info.st_mode) {
                     return Err(OpenError::Link(lexical));
                 }
+                if is_special_mode(info.st_mode) {
+                    return Err(OpenError::Special(lexical));
+                }
                 let flags = if is_dir_mode(info.st_mode) {
                     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
                 } else {
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
                 };
                 let file = openat(dir.as_raw_fd(), &c_name, flags, 0)?;
                 let stated = fstat_buf(file.as_raw_fd())?;
+                if is_special_mode(stated.st_mode) || is_link_mode(stated.st_mode) {
+                    return Err(if is_link_mode(stated.st_mode) {
+                        OpenError::Link(lexical)
+                    } else {
+                        OpenError::Special(lexical)
+                    });
+                }
                 let len = stated.st_size.max(0) as u64;
                 let probe = if is_dir_mode(stated.st_mode) {
                     Probe::Dir { len }
@@ -512,42 +562,6 @@ fn unix_walk(path: &Path, end: WalkEnd) -> Result<Walked, OpenError> {
                     device: None,
                 });
             }
-            WalkEnd::Overwrite => {
-                let Some(info) = info else {
-                    return Err(OpenError::Io(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "not found",
-                    )));
-                };
-                if is_link_mode(info.st_mode) {
-                    return Err(OpenError::Link(lexical));
-                }
-                if is_dir_mode(info.st_mode) {
-                    return Err(OpenError::Io(io::Error::other("not a file")));
-                }
-                // No `O_TRUNC` here. A symlink that appears after the stat
-                // makes `O_NOFOLLOW` fail the open, and a handle that is
-                // itself a link is closed below before anything is truncated.
-                let file = openat(
-                    dir.as_raw_fd(),
-                    &c_name,
-                    libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    0,
-                )?;
-                let stated = fstat_buf(file.as_raw_fd())?;
-                if is_link_mode(stated.st_mode) {
-                    return Err(OpenError::Link(lexical));
-                }
-                if is_dir_mode(stated.st_mode) {
-                    return Err(OpenError::Io(io::Error::other("not a file")));
-                }
-                let len = stated.st_size.max(0) as u64;
-                return Ok(Walked {
-                    probe: Probe::File { len },
-                    file: Some(file),
-                    device: Some(dev_id(stated.st_dev)),
-                });
-            }
         }
     }
     Err(OpenError::Io(io::Error::new(
@@ -559,6 +573,15 @@ fn unix_walk(path: &Path, end: WalkEnd) -> Result<Walked, OpenError> {
 #[cfg(unix)]
 fn is_link_mode(mode: libc::mode_t) -> bool {
     mode & libc::S_IFMT == libc::S_IFLNK
+}
+
+/// FIFO, device, or socket. Opening one for write can block forever.
+#[cfg(unix)]
+fn is_special_mode(mode: libc::mode_t) -> bool {
+    matches!(
+        mode & libc::S_IFMT,
+        libc::S_IFIFO | libc::S_IFCHR | libc::S_IFBLK | libc::S_IFSOCK
+    )
 }
 
 #[cfg(unix)]
@@ -587,11 +610,7 @@ fn fstatat(dir: libc::c_int, name: &std::ffi::CStr) -> Result<Option<libc::stat>
 
 #[cfg(unix)]
 fn dev_id(dev: libc::dev_t) -> u64 {
-    // `dev_t` is `u64` on this host and a narrower integer on others.
-    #[allow(clippy::unnecessary_cast)]
-    {
-        dev as u64
-    }
+    dev
 }
 
 #[cfg(unix)]
@@ -634,6 +653,173 @@ fn openat(
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+/// Removes the temporary name. A failed removal is part of the error, so a
+/// leftover `.partial` file is not hidden behind the original failure.
+#[cfg(unix)]
+fn fail_after_temp(
+    dir_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::CStr,
+    err: OpenError,
+) -> OpenError {
+    // SAFETY: `name` is the temporary file this call created in `dir_fd`.
+    let rc = unsafe { libc::unlinkat(dir_fd, name.as_ptr(), 0) };
+    if rc == 0 {
+        return err;
+    }
+    let unlink_err = io::Error::last_os_error();
+    OpenError::Io(io::Error::other(format!(
+        "{err} (the temporary file is still there: {unlink_err})"
+    )))
+}
+
+#[cfg(unix)]
+fn unix_overwrite_atomic(path: &Path, bytes: &[u8]) -> Result<(), OpenError> {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let lexical = lexical(path);
+    let mut names = Vec::new();
+    let mut absolute = false;
+    for component in lexical.components() {
+        match component {
+            Component::RootDir => absolute = true,
+            Component::Normal(name) => names.push(name.to_os_string()),
+            Component::ParentDir => names.push(std::ffi::OsString::from("..")),
+            Component::Prefix(_) | Component::CurDir => {}
+        }
+    }
+    if names.is_empty() {
+        return Err(OpenError::Io(io::Error::other("not a file")));
+    }
+    let leaf = names.pop().unwrap();
+    let start = if absolute { "/" } else { "." };
+    let start_name = CString::new(start).map_err(|_| {
+        OpenError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains a NUL",
+        ))
+    })?;
+    // SAFETY: `start_name` is NUL-terminated. The fd is owned by `File`.
+    let root_fd = unsafe {
+        libc::open(
+            start_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(OpenError::Io(io::Error::last_os_error()));
+    }
+    let mut dir = unsafe { File::from_raw_fd(root_fd) };
+    for name in &names {
+        let c_name = CString::new(name.as_bytes()).map_err(|_| {
+            OpenError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains a NUL",
+            ))
+        })?;
+        let info = fstatat(dir.as_raw_fd(), &c_name)?
+            .ok_or_else(|| OpenError::Io(io::Error::new(io::ErrorKind::NotFound, "not found")))?;
+        if is_link_mode(info.st_mode) {
+            return Err(OpenError::Link(lexical.clone()));
+        }
+        if !is_dir_mode(info.st_mode) {
+            return Err(OpenError::Io(io::Error::other("not a directory")));
+        }
+        dir = openat(
+            dir.as_raw_fd(),
+            &c_name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0,
+        )?;
+    }
+    let leaf_c = CString::new(leaf.as_bytes()).map_err(|_| {
+        OpenError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains a NUL",
+        ))
+    })?;
+    let Some(info) = fstatat(dir.as_raw_fd(), &leaf_c)? else {
+        return Err(OpenError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "not found",
+        )));
+    };
+    if is_link_mode(info.st_mode) {
+        return Err(OpenError::Link(lexical));
+    }
+    if is_special_mode(info.st_mode) {
+        return Err(OpenError::Special(lexical));
+    }
+    if is_dir_mode(info.st_mode) || info.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(OpenError::Io(io::Error::other("not a file")));
+    }
+    let dev = info.st_dev;
+    let ino = info.st_ino;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".aifm-{}-{seq}.partial", std::process::id());
+    let tmp_c = CString::new(tmp_name).map_err(|_| {
+        OpenError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains a NUL",
+        ))
+    })?;
+    let mut tmp = openat(
+        dir.as_raw_fd(),
+        &tmp_c,
+        libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0o644,
+    )?;
+    let written = tmp.write_all(bytes).and_then(|_| tmp.sync_all());
+    if let Err(err) = written {
+        return Err(fail_after_temp(dir.as_raw_fd(), &tmp_c, OpenError::Io(err)));
+    }
+    drop(tmp);
+    let Some(again) = fstatat(dir.as_raw_fd(), &leaf_c)? else {
+        return Err(fail_after_temp(
+            dir.as_raw_fd(),
+            &tmp_c,
+            OpenError::Changed(lexical),
+        ));
+    };
+    if again.st_dev != dev || again.st_ino != ino || is_link_mode(again.st_mode) {
+        return Err(fail_after_temp(
+            dir.as_raw_fd(),
+            &tmp_c,
+            if is_link_mode(again.st_mode) {
+                OpenError::Link(lexical)
+            } else {
+                OpenError::Changed(lexical)
+            },
+        ));
+    }
+    // SAFETY: both names are one component of `dir`. This replaces the
+    // directory entry. It does not write the old inode, so another hard
+    // link keeps the previous bytes.
+    let rc = unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            tmp_c.as_ptr(),
+            dir.as_raw_fd(),
+            leaf_c.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        return Err(fail_after_temp(dir.as_raw_fd(), &tmp_c, OpenError::Io(err)));
+    }
+    // SAFETY: `dir` is the directory that holds the renamed file.
+    let synced = unsafe { libc::fsync(dir.as_raw_fd()) };
+    if synced != 0 {
+        return Err(OpenError::Io(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn describe(path: &Path) -> Result<Probe, OpenError> {
     windows_probe(path)
@@ -644,7 +830,6 @@ fn open_kind(path: &Path, kind: OpenKind) -> Result<File, OpenError> {
     let mode = match kind {
         OpenKind::Read => WinOpen::Read,
         OpenKind::Create => WinOpen::Create,
-        OpenKind::Overwrite => WinOpen::Overwrite,
     };
     windows_open(path, mode)
 }
@@ -725,7 +910,11 @@ fn windows_open(path: &Path, mode: WinOpen) -> Result<File, OpenError> {
 fn windows_walk(path: &Path, end: WinOpen) -> Result<File, OpenError> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_CHAR, FILE_TYPE_PIPE};
 
+    if is_pipe_path(path) {
+        return Err(OpenError::Special(lexical(path)));
+    }
     clear_nt_trace();
     let path = lexical(path);
     let (root, names) = windows_root(&path);
@@ -749,6 +938,15 @@ fn windows_walk(path: &Path, end: WinOpen) -> Result<File, OpenError> {
             CloseHandle(current);
         }
         current = child;
+    }
+    if matches!(end, WinOpen::Read | WinOpen::Overwrite) {
+        // SAFETY: `current` is the handle just opened for this path. The call
+        // only classifies it. A pipe or a character device is closed here.
+        let kind = unsafe { GetFileType(current) };
+        if kind == FILE_TYPE_PIPE || kind == FILE_TYPE_CHAR {
+            unsafe { CloseHandle(current) };
+            return Err(OpenError::Special(path));
+        }
     }
     Ok(unsafe { File::from_raw_handle(current as _) })
 }
@@ -844,8 +1042,15 @@ fn nt_open_child(
             Err(OpenError::Link(PathBuf::from(name)))
         }
         ReparseKind::Other => {
-            // A cloud placeholder does not redirect the name. Open it again
-            // without the reparse flag so a read sees the file bytes.
+            // A write must not truncate a cloud placeholder or a dedup file.
+            // A read opens it again without the reparse flag so the bytes
+            // (not the reparse buffer) come back.
+            if matches!(mode, WinOpen::Overwrite) {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(OpenError::Reparse(PathBuf::from(name)));
+            }
             unsafe {
                 CloseHandle(handle);
             }
@@ -985,6 +1190,79 @@ fn nt_io(err: io::Error) -> OpenError {
             "the name exists",
         )),
         _ => OpenError::Io(err),
+    }
+}
+
+#[cfg(windows)]
+fn windows_overwrite_atomic(path: &Path, bytes: &[u8]) -> Result<(), OpenError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let file = windows_open(path, WinOpen::Overwrite)?;
+    let before = crate::fs_engine::EntryStamp::from_open_file(&file).ok_or_else(|| {
+        OpenError::Io(io::Error::other(
+            "the file has no id, so it was not replaced",
+        ))
+    })?;
+    drop(file);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".aifm-{}-{seq}.partial", std::process::id()));
+    let mut out = create_new(&tmp)?;
+    if let Err(err) = out.write_all(bytes).and_then(|_| out.sync_all()) {
+        drop(out);
+        return Err(discard_temp(&tmp, OpenError::Io(err)));
+    }
+    drop(out);
+    let again = match windows_open(path, WinOpen::Overwrite) {
+        Ok(file) => file,
+        Err(err) => return Err(discard_temp(&tmp, err)),
+    };
+    let same = crate::fs_engine::EntryStamp::from_open_file(&again)
+        .is_some_and(|stamp| before.same_identity(&stamp));
+    drop(again);
+    if !same {
+        return Err(discard_temp(&tmp, OpenError::Changed(lexical(path))));
+    }
+    match replace_move(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(discard_temp(&tmp, OpenError::Io(err))),
+    }
+}
+
+#[cfg(windows)]
+fn replace_move(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both buffers are NUL-terminated and live across the call.
+    // `MOVEFILE_REPLACE_EXISTING` replaces the destination name.
+    // `MOVEFILE_WRITE_THROUGH` flushes the file data before returning.
+    let ok = unsafe {
+        MoveFileExW(
+            from_w.as_ptr(),
+            to_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn discard_temp(tmp: &Path, err: OpenError) -> OpenError {
+    match std::fs::remove_file(tmp) {
+        Ok(()) => err,
+        Err(remove) if remove.kind() == io::ErrorKind::NotFound => err,
+        Err(remove) => OpenError::Io(io::Error::other(format!("{err}; {remove}"))),
     }
 }
 
@@ -1249,7 +1527,7 @@ mod tests {
             );
             assert_eq!(std::fs::read(target.join("secret.txt")).unwrap(), b"secret");
         } else {
-            eprintln!("skipped: this environment cannot create a junction");
+            crate::fs_safe::skip_link("skipped: this environment cannot create a junction");
         }
 
         let real = tmp.path().join("real.txt");

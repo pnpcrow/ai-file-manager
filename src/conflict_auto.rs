@@ -2065,8 +2065,8 @@ mod tests {
         // The test stays enabled: a real Windows volume keeps the creation
         // time, and these checks run there.
         if !crate::conflict_resolve::volume_keeps_creation_time(tmp.path()) {
-            eprintln!(
-                "skipped: this volume does not keep a creation time apart from the modified time"
+            crate::fs_safe::skip_environment(
+                "skipped: this volume does not keep a creation time apart from the modified time",
             );
             return;
         }
@@ -2106,8 +2106,8 @@ mod tests {
         // The test stays enabled: a real Windows volume keeps the creation
         // time, and these checks run there.
         if !crate::conflict_resolve::volume_keeps_creation_time(tmp.path()) {
-            eprintln!(
-                "skipped: this volume does not keep a creation time apart from the modified time"
+            crate::fs_safe::skip_environment(
+                "skipped: this volume does not keep a creation time apart from the modified time",
             );
             return;
         }
@@ -2850,7 +2850,7 @@ mod tests {
             Err(err) => panic!("junction: {err}"),
         };
         if !linked {
-            eprintln!("skipped: this environment cannot create a junction");
+            crate::fs_safe::skip_link("skipped: this environment cannot create a junction");
             return;
         }
         let meta = fs::symlink_metadata(&dest).unwrap();
@@ -3493,7 +3493,7 @@ mod tests {
         fs::hard_link(&a, &b).unwrap();
         #[cfg(not(unix))]
         if fs::hard_link(&a, &b).is_err() {
-            eprintln!("skipped: hard links are not available");
+            crate::fs_safe::skip_link("skipped: hard links are not available");
             return;
         }
         let session = crate::pinned_write::PinSession::open(&pin).unwrap();
@@ -3517,7 +3517,7 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("child.txt"), b"old").unwrap();
         if !symlink_file(Path::new("child.txt"), &src.join("link")) {
-            eprintln!("skipped: this environment cannot create a file symlink");
+            crate::fs_safe::skip_link("skipped: this environment cannot create a file symlink");
             return;
         }
         let dest = pin.join("dst");

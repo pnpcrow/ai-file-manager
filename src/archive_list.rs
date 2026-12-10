@@ -57,13 +57,18 @@ impl std::fmt::Display for ListError {
 /// List `path` for the preview. The extension may be `gz` for both `.gz` and
 /// `.tar.gz`; the file name decides.
 pub fn list_path(path: &Path) -> Result<Vec<Listed>, ListError> {
-    let bytes = match crate::nofollow::read(path) {
-        Ok(bytes) => bytes,
-        // A link is not opened. An I/O error is the file itself, not a link.
-        Err(crate::nofollow::OpenError::Link(_)) => return Err(ListError::Link),
-        Err(crate::nofollow::OpenError::Io(err)) => {
-            return Err(ListError::Unreadable(err.to_string()))
+    // A listing does not follow a link. The preview may follow one to show
+    // bytes; this function is the gate that keeps a link archive unread.
+    let bytes = match crate::fs_safe::read_capped(path, crate::fs_safe::PREVIEW_BINARY_LIMIT, false)
+    {
+        Ok(capped) if capped.truncated => {
+            return Err(ListError::Unreadable(
+                "archive is larger than the preview limit".into(),
+            ))
         }
+        Ok(capped) => capped.bytes,
+        Err(err) if err.starts_with("refused a link") => return Err(ListError::Link),
+        Err(err) => return Err(ListError::Unreadable(err)),
     };
     let name = path
         .file_name()

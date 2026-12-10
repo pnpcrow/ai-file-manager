@@ -28,6 +28,7 @@ pub mod file_clipboard;
 pub mod file_drag;
 pub mod fonts;
 pub mod fs_engine;
+pub mod fs_safe;
 pub mod i18n;
 pub mod icon;
 pub mod image_editor;

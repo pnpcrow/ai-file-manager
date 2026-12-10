@@ -1325,8 +1325,8 @@ mod tests {
         // The test stays enabled: a real Windows volume keeps the creation
         // time, and the comparison runs there.
         if !volume_keeps_creation_time(tmp.path()) {
-            eprintln!(
-                "skipped: this volume does not keep a creation time apart from the modified time"
+            crate::fs_safe::skip_environment(
+                "skipped: this volume does not keep a creation time apart from the modified time",
             );
             return;
         }
@@ -1419,8 +1419,8 @@ mod tests {
                 }
             );
         } else {
-            eprintln!(
-                "skipped: this volume does not keep a creation time apart from the modified time"
+            crate::fs_safe::skip_environment(
+                "skipped: this volume does not keep a creation time apart from the modified time",
             );
         }
         // Modified time was requested, so a missing creation time is not a

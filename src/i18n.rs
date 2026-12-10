@@ -3181,6 +3181,131 @@ impl I18n {
         }
     }
 
+    pub fn status_failed(&self, detail: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("실패: {detail}"),
+            Language::English => format!("Failed: {detail}"),
+            Language::Japanese => format!("失敗: {detail}"),
+            Language::ChineseSimplified => format!("失败: {detail}"),
+            Language::Spanish => format!("Error: {detail}"),
+            Language::German => format!("Fehlgeschlagen: {detail}"),
+        }
+    }
+
+    pub fn status_packed(&self, files: usize, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("파일 {files}개를 압축했습니다: {path}"),
+            Language::English => format!("Packed {files} file(s) into {path}"),
+            Language::Japanese => format!("{files} 件を圧縮しました: {path}"),
+            Language::ChineseSimplified => format!("已打包 {files} 个文件: {path}"),
+            Language::Spanish => format!("{files} archivo(s) comprimidos en {path}"),
+            Language::German => format!("{files} Datei(en) gepackt: {path}"),
+        }
+    }
+
+    pub fn status_packed_skipped(&self, files: usize, skipped: usize, path: &str) -> String {
+        match self.lang {
+            Language::Korean => {
+                format!("파일 {files}개를 압축했습니다. 링크 {skipped}개는 건너뛰었습니다: {path}")
+            }
+            Language::English => {
+                format!("Packed {files} file(s) into {path}. Skipped {skipped} link(s)")
+            }
+            Language::Japanese => {
+                format!("{files} 件を圧縮しました。リンク {skipped} 件は除外しました: {path}")
+            }
+            Language::ChineseSimplified => {
+                format!("已打包 {files} 个文件，跳过 {skipped} 个链接: {path}")
+            }
+            Language::Spanish => {
+                format!(
+                    "{files} archivo(s) comprimidos en {path}. Se omitieron {skipped} enlace(s)"
+                )
+            }
+            Language::German => {
+                format!("{files} Datei(en) gepackt: {path}. {skipped} Verknüpfung(en) übersprungen")
+            }
+        }
+    }
+
+    pub fn status_extracted(&self, files: usize, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("파일 {files}개를 풀었습니다: {path}"),
+            Language::English => format!("Extracted {files} file(s) to {path}"),
+            Language::Japanese => format!("{files} 件を展開しました: {path}"),
+            Language::ChineseSimplified => format!("已解压 {files} 个文件: {path}"),
+            Language::Spanish => format!("{files} archivo(s) extraídos en {path}"),
+            Language::German => format!("{files} Datei(en) entpackt: {path}"),
+        }
+    }
+
+    pub fn status_extracted_renamed(&self, files: usize, path: &str) -> String {
+        match self.lang {
+            Language::Korean => {
+                format!("같은 이름이 있어 새 이름에 파일 {files}개를 풀었습니다: {path}")
+            }
+            Language::English => {
+                format!("That name was taken, so extracted {files} file(s) to {path}")
+            }
+            Language::Japanese => {
+                format!("同じ名前があったため、別の名前に {files} 件を展開しました: {path}")
+            }
+            Language::ChineseSimplified => {
+                format!("名称已存在，已将 {files} 个文件解压到新名称: {path}")
+            }
+            Language::Spanish => {
+                format!("Ese nombre ya existía, así que se extrajeron {files} archivo(s) en {path}")
+            }
+            Language::German => {
+                format!("Der Name war belegt, daher {files} Datei(en) entpackt nach {path}")
+            }
+        }
+    }
+
+    pub fn status_combined(&self, size: &str, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("{size}를 합쳤습니다: {path}"),
+            Language::English => format!("Combined {size} into {path}"),
+            Language::Japanese => format!("{size} を結合しました: {path}"),
+            Language::ChineseSimplified => format!("已合并 {size}: {path}"),
+            Language::Spanish => format!("{size} combinados en {path}"),
+            Language::German => format!("{size} zusammengefügt: {path}"),
+        }
+    }
+
+    pub fn status_renamed_copy(&self, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("같은 이름이 있어 새 이름으로 저장했습니다: {path}"),
+            Language::English => format!("That name was taken, so this was saved as {path}"),
+            Language::Japanese => format!("同じ名前があったため、別の名前で保存しました: {path}"),
+            Language::ChineseSimplified => format!("名称已存在，已另存为: {path}"),
+            Language::Spanish => format!("Ese nombre ya existía, así que se guardó como {path}"),
+            Language::German => format!("Der Name war belegt, daher gespeichert als {path}"),
+        }
+    }
+
+    pub fn status_preview_limited(&self) -> &'static str {
+        self.pick([
+            "파일이 커서 앞부분만 미리 봅니다",
+            "The file is large, so only the beginning is shown",
+            "ファイルが大きいため、先頭だけを表示しています",
+            "文件较大，仅显示开头部分",
+            "El archivo es grande, así que solo se muestra el principio",
+            "Die Datei ist groß, daher wird nur der Anfang gezeigt",
+        ])
+    }
+
+    pub fn status_refused_link(&self, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("링크에는 쓰지 않습니다: {path}"),
+            Language::English => format!("Not written through a link: {path}"),
+            Language::Japanese => format!("リンク先には書きません: {path}"),
+            Language::ChineseSimplified => format!("不会通过链接写入: {path}"),
+            Language::Spanish => format!("No se escribe a través de un enlace: {path}"),
+            Language::German => format!("Nicht über eine Verknüpfung geschrieben: {path}"),
+        }
+    }
+
     pub fn menu_detach_tab(&self) -> &'static str {
         self.pick([
             "이 탭을 새 창으로 분리",

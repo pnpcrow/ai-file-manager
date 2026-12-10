@@ -421,6 +421,7 @@ fn quick_look_shows_hex_until_the_metadata_arrives_and_drops_a_stale_generation(
     let mut preview = QuickLookPreview::default();
     let entry = FileEntry::from_path(fresh.clone()).unwrap();
     preview.load_entry(&ctx, &entry, true);
+    preview.finish_read(&ctx);
     assert!(
         matches!(preview.content, PreviewContent::BinaryHex { .. }),
         "the first paint is the hex page"
@@ -428,6 +429,7 @@ fn quick_look_shows_hex_until_the_metadata_arrives_and_drops_a_stale_generation(
     let gen_fresh = preview.meta_gen;
     let other_entry = FileEntry::from_path(other.clone()).unwrap();
     preview.load_entry(&ctx, &other_entry, true);
+    preview.finish_read(&ctx);
     assert_ne!(preview.meta_gen, gen_fresh);
     assert!(!same_watch(preview.meta_gen, &other, gen_fresh, &fresh));
     assert!(matches!(preview.content, PreviewContent::BinaryHex { .. }));
@@ -458,6 +460,7 @@ fn a_script_stays_hex_and_an_app_keeps_the_folder_summary() {
     let mut preview = QuickLookPreview::default();
     let entry = FileEntry::from_path(script).unwrap();
     preview.load_entry(&ctx, &entry, true);
+    preview.finish_read(&ctx);
     for _ in 0..100 {
         if !matches!(preview.content, PreviewContent::BinaryHex { .. }) {
             break;
@@ -474,6 +477,7 @@ fn a_script_stays_hex_and_an_app_keeps_the_folder_summary() {
     let entry = FileEntry::from_path(app).unwrap();
     assert!(entry.is_dir);
     preview.load_entry(&ctx, &entry, true);
+    preview.finish_read(&ctx);
     let mut saw_folder = false;
     for _ in 0..300 {
         preview.tick_motion(&ctx, 20);

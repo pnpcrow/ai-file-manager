@@ -397,6 +397,12 @@ fn unix_commit(held: PinnedWrite, source: &Path, is_move: bool) -> Result<(), Fa
     if matches!(kind, Kind::Dir) {
         return Err(Fail::Unreadable);
     }
+    if matches!(kind, Kind::File) {
+        let info = dir.stat(&name).map_err(|_| Fail::Unreadable)?;
+        if !is_regular(info.st_mode) {
+            return Err(Fail::Unreadable);
+        }
+    }
     if is_move {
         move_into(&dir, &name, source, &held.dest, matches!(kind, Kind::File))
     } else {
@@ -420,6 +426,17 @@ fn move_into(
     }
     let source_name =
         std::ffi::CString::new(source.as_os_str().as_bytes()).map_err(|_| Fail::Unreadable)?;
+    if exists {
+        let info = dir.stat(name).map_err(|_| Fail::Unreadable)?;
+        if !is_regular(info.st_mode) {
+            return Err(Fail::Unreadable);
+        }
+        let again = dir.stat(name).map_err(|_| Fail::Unreadable)?;
+        if again.st_dev != info.st_dev || again.st_ino != info.st_ino || !is_regular(again.st_mode)
+        {
+            return Err(Fail::Unreadable);
+        }
+    }
     note_before_rename();
     let renamed = if exists {
         // SAFETY: both names are NUL-terminated. The destination is one
@@ -577,7 +594,7 @@ fn copy_into(
     // old copy refused with `cannot copy or move an item into itself`.
     // Writing the followed bytes back is that same file again.
     let source_is_link = source_final_is_link(source)?;
-    let mut input = File::open(source).map_err(|err| copy_err(source, dest, err))?;
+    let mut input = open_source(source).map_err(|err| copy_err(source, dest, err))?;
     if source_is_link && opened_same_file(&input, dir, name) {
         return Err(Fail::Copy(CopyReport::from(
             crate::fs_engine::COPIED_INTO_ITSELF,
@@ -591,44 +608,140 @@ fn copy_into(
     } else {
         None
     };
-    // Mode is applied before the existing bytes are discarded. A failure
-    // here leaves the destination as it was.
-    let flags = if exists {
-        libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
-    } else {
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC
-    };
-    let mut out = dir.open_at(name, flags).map_err(|err| {
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            Fail::Link
-        } else {
-            copy_err(source, dest, err)
-        }
-    })?;
     let meta = input
         .metadata()
         .map_err(|err| copy_err(source, dest, err))?;
-    if let Err(err) = apply_copied_mode(&out, &meta, source, dest) {
-        if !exists {
-            // SAFETY: `name` is one component of the directory just created.
-            unsafe { libc::unlinkat(dir.fd(), name.as_ptr(), 0) };
+    let mut write_body = |out: &mut File| -> Result<(), Fail> {
+        apply_copied_mode(out, &meta, source, dest)?;
+        if let Some(bytes) = &buffered {
+            out.write_all(bytes)
+                .map_err(|err| copy_err(source, dest, err))?;
+        } else {
+            io::copy(&mut input, out).map_err(|err| copy_err(source, dest, err))?;
         }
-        return Err(err);
-    }
+        if let Ok(modified) = meta.modified() {
+            out.set_modified(modified)
+                .map_err(|err| copy_err(source, dest, err))?;
+        }
+        out.sync_all().map_err(|err| copy_err(source, dest, err))
+    };
     if exists {
-        out.set_len(0).map_err(|err| copy_err(source, dest, err))?;
+        let before = dir.stat(name).map_err(|_| Fail::Unreadable)?;
+        if !is_regular(before.st_mode) {
+            return Err(Fail::Unreadable);
+        }
+        return replace_regular(dir, name, before.st_dev, before.st_ino, write_body);
     }
-    if let Some(bytes) = buffered {
-        out.write_all(&bytes)
-            .map_err(|err| copy_err(source, dest, err))?;
-    } else {
-        io::copy(&mut input, &mut out).map_err(|err| copy_err(source, dest, err))?;
-    }
-    if let Ok(modified) = meta.modified() {
-        out.set_modified(modified)
-            .map_err(|err| copy_err(source, dest, err))?;
+    let mut out = dir
+        .open_at(
+            name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                Fail::Link
+            } else {
+                copy_err(source, dest, err)
+            }
+        })?;
+    if let Err(err) = write_body(&mut out) {
+        drop(out);
+        return Err(unlink_temp(dir, name, err));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn is_regular(mode: libc::mode_t) -> bool {
+    mode & libc::S_IFMT == libc::S_IFREG
+}
+
+#[cfg(unix)]
+fn open_source(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let kind = file.metadata()?.file_type();
+    if kind.is_fifo() || kind.is_char_device() || kind.is_block_device() || kind.is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refused a special file",
+        ));
+    }
+    if !kind.is_file() {
+        return Err(io::Error::other("not a file"));
+    }
+    Ok(file)
+}
+
+/// Writes a new file in `dir` and renames it over `name` only when that name
+/// is still the regular file `dev`/`ino` named.
+#[cfg(unix)]
+fn replace_regular(
+    dir: &Dir,
+    name: &std::ffi::CStr,
+    dev: libc::dev_t,
+    ino: libc::ino_t,
+    write: impl FnOnce(&mut File) -> Result<(), Fail>,
+) -> Result<(), Fail> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".aifm-pin-{}-{seq}", std::process::id());
+    let tmp = std::ffi::CString::new(tmp_name).map_err(|_| Fail::Unreadable)?;
+    let mut out = dir
+        .open_at(
+            &tmp,
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+        .map_err(|_| Fail::Unreadable)?;
+    if let Err(err) = write(&mut out) {
+        drop(out);
+        return Err(unlink_temp(dir, &tmp, err));
+    }
+    drop(out);
+    let again = match dir.stat(name) {
+        Ok(info) => info,
+        Err(err) => {
+            return Err(unlink_temp(
+                dir,
+                &tmp,
+                copy_err(Path::new("."), Path::new("."), err),
+            ))
+        }
+    };
+    if again.st_dev != dev || again.st_ino != ino || !is_regular(again.st_mode) {
+        return Err(unlink_temp(dir, &tmp, Fail::Unreadable));
+    }
+    // SAFETY: both names are one component of `dir`. The rename replaces the
+    // directory entry and does not write the previous inode.
+    let rc = unsafe { libc::renameat(dir.fd(), tmp.as_ptr(), dir.fd(), name.as_ptr()) };
+    if rc != 0 {
+        return Err(unlink_temp(
+            dir,
+            &tmp,
+            copy_err(Path::new("."), Path::new("."), io::Error::last_os_error()),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unlink_temp(dir: &Dir, name: &std::ffi::CStr, err: Fail) -> Fail {
+    // SAFETY: `name` is the temporary component this call created.
+    let rc = unsafe { libc::unlinkat(dir.fd(), name.as_ptr(), 0) };
+    if rc == 0 {
+        err
+    } else {
+        let remove = io::Error::last_os_error();
+        copy_err(
+            Path::new("."),
+            Path::new("."),
+            io::Error::other(format!("{err:?}; {remove}")),
+        )
+    }
 }
 
 /// The mode comes from the handle already open. A failure is the copy's
@@ -1037,6 +1150,11 @@ fn windows_commit(held: PinnedWrite, source: &Path, is_move: bool) -> Result<(),
         }
         Listed::File { id } => {
             if is_move {
+                let Some(id) = id else {
+                    return Err(Fail::Unreadable);
+                };
+                let checked = reopen_for_rename(&dir, &final_name, false, id)?;
+                drop(checked);
                 rename_into(&dir, &final_name, source, &held.dest, true)
             } else {
                 copy_over(&dir, &dir_path, &final_name, id, source, &held.dest)
@@ -1628,7 +1746,7 @@ fn copy_over(
         reopen_listed(parent, parent_path, name, None, false)?
     };
     not_reparse(&out)?;
-    write_source(source, dest, &mut out)
+    write_source(source, dest, &mut out, true)
 }
 
 #[cfg(windows)]
@@ -1642,7 +1760,7 @@ fn copy_created(
     let file = fs::File::create(&tmp).map_err(|err| copy_err(source, dest, err))?;
     if let Err(err) = (|| -> Result<(), Fail> {
         let mut out = file;
-        write_source(source, dest, &mut out)?;
+        write_source(source, dest, &mut out, false)?;
         drop(out);
         rename_handle(&tmp, parent, name, dest, false)
     })() {
@@ -1847,7 +1965,7 @@ fn temp_beside(source: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn write_source(source: &Path, dest: &Path, out: &mut File) -> Result<(), Fail> {
+fn write_source(source: &Path, dest: &Path, out: &mut File, replace: bool) -> Result<(), Fail> {
     let mut input = File::open(source).map_err(|err| copy_err(source, dest, err))?;
     // Same volume serial and file index, or an id that did not come back.
     // Truncating first would copy the emptied bytes back.
@@ -1865,20 +1983,85 @@ fn write_source(source: &Path, dest: &Path, out: &mut File) -> Result<(), Fail> 
     if mode_refused() {
         return Err(copy_err(source, dest, io::Error::other("mode refused")));
     }
-    out.set_permissions(meta.permissions())
-        .map_err(|err| copy_err(source, dest, err))?;
-    out.set_len(0).map_err(|err| copy_err(source, dest, err))?;
-    if let Some(bytes) = buffered {
-        out.write_all(&bytes)
+    if !replace {
+        out.set_permissions(meta.permissions())
             .map_err(|err| copy_err(source, dest, err))?;
+        if let Some(bytes) = &buffered {
+            out.write_all(bytes)
+                .map_err(|err| copy_err(source, dest, err))?;
+        } else {
+            io::copy(&mut input, out).map_err(|err| copy_err(source, dest, err))?;
+        }
+        if let Ok(modified) = meta.modified() {
+            out.set_modified(modified)
+                .map_err(|err| copy_err(source, dest, err))?;
+        }
+        return out.sync_all().map_err(|err| copy_err(source, dest, err));
+    }
+    let before = windows_file_id(out);
+    let tmp = temp_beside(dest).map_err(|err| copy_err(source, dest, err))?;
+    let staged = (|| -> Result<(), Fail> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .map_err(|err| copy_err(source, dest, err))?;
+        file.set_permissions(meta.permissions())
+            .map_err(|err| copy_err(source, dest, err))?;
+        if let Some(bytes) = &buffered {
+            file.write_all(bytes)
+                .map_err(|err| copy_err(source, dest, err))?;
+        } else {
+            io::copy(&mut input, &mut file).map_err(|err| copy_err(source, dest, err))?;
+        }
+        if let Ok(modified) = meta.modified() {
+            file.set_modified(modified)
+                .map_err(|err| copy_err(source, dest, err))?;
+        }
+        file.sync_all().map_err(|err| copy_err(source, dest, err))
+    })();
+    if let Err(err) = staged {
+        return Err(remove_staged(&tmp, err));
+    }
+    if windows_file_id(out) != before {
+        return Err(remove_staged(&tmp, Fail::Unreadable));
+    }
+    match replace_move(&tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(remove_staged(&tmp, copy_err(source, dest, err))),
+    }
+}
+
+#[cfg(windows)]
+fn remove_staged(tmp: &Path, err: Fail) -> Fail {
+    match fs::remove_file(tmp) {
+        Ok(()) => err,
+        Err(remove) if remove.kind() == io::ErrorKind::NotFound => err,
+        Err(remove) => copy_err(tmp, tmp, io::Error::other(format!("{err:?}; {remove}"))),
+    }
+}
+
+#[cfg(windows)]
+fn replace_move(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both buffers are NUL-terminated and live across the call.
+    // Replacing the name leaves other hard links on the previous file.
+    let ok = unsafe {
+        MoveFileExW(
+            from_w.as_ptr(),
+            to_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
     } else {
-        io::copy(&mut input, out).map_err(|err| copy_err(source, dest, err))?;
+        Ok(())
     }
-    if let Ok(modified) = meta.modified() {
-        out.set_modified(modified)
-            .map_err(|err| copy_err(source, dest, err))?;
-    }
-    Ok(())
 }
 
 /// True when both handles name one file, or when either id cannot be read.
@@ -2304,17 +2487,35 @@ impl PinSession {
     fn write_bytes_unix(&self, steps: &[RelStep], bytes: &[u8]) -> Result<(), Fail> {
         let (dir, name) = self.open_parent(steps)?;
         let child = component(&name)?;
-        let flags = match kind_at(&dir, &child)? {
-            Kind::Link => return Err(Fail::Link),
-            Kind::Dir => return Err(Fail::Unreadable),
-            Kind::File => libc::O_WRONLY | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        match kind_at(&dir, &child)? {
+            Kind::Link => Err(Fail::Link),
+            Kind::Dir => Err(Fail::Unreadable),
+            Kind::File => {
+                let before = dir.stat(&child).map_err(|_| Fail::Unreadable)?;
+                if !is_regular(before.st_mode) {
+                    return Err(Fail::Unreadable);
+                }
+                replace_regular(&dir, &child, before.st_dev, before.st_ino, |out| {
+                    out.write_all(bytes).map_err(|_| Fail::Unreadable)?;
+                    out.sync_all().map_err(|_| Fail::Unreadable)
+                })
+            }
             Kind::Missing => {
                 note_before_create();
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC
+                let mut out = dir
+                    .open_at(
+                        &child,
+                        libc::O_WRONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                    )
+                    .map_err(classify_open)?;
+                out.write_all(bytes).map_err(|_| Fail::Unreadable)?;
+                out.sync_all().map_err(|_| Fail::Unreadable)
             }
-        };
-        let mut out = dir.open_at(&child, flags).map_err(classify_open)?;
-        out.write_all(bytes).map_err(|_| Fail::Unreadable)
+        }
     }
 
     fn write_from_unix(&self, steps: &[RelStep], input: &mut File) -> Result<(), Fail> {
@@ -2333,22 +2534,29 @@ impl PinSession {
         } else {
             None
         };
-        let flags = if exists {
-            libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
-        } else {
-            note_before_create();
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        let mut write_body = |out: &mut File| -> Result<(), Fail> {
+            if let Some(bytes) = &buffered {
+                out.write_all(bytes).map_err(|_| Fail::Unreadable)?;
+            } else {
+                std::io::copy(input, out).map_err(|_| Fail::Unreadable)?;
+            }
+            out.sync_all().map_err(|_| Fail::Unreadable)
         };
-        let mut out = dir.open_at(&child, flags).map_err(classify_open)?;
         if exists {
-            out.set_len(0).map_err(|_| Fail::Unreadable)?;
+            let before = dir.stat(&child).map_err(|_| Fail::Unreadable)?;
+            if !is_regular(before.st_mode) {
+                return Err(Fail::Unreadable);
+            }
+            return replace_regular(&dir, &child, before.st_dev, before.st_ino, write_body);
         }
-        if let Some(bytes) = buffered {
-            out.write_all(&bytes).map_err(|_| Fail::Unreadable)?;
-        } else {
-            std::io::copy(input, &mut out).map_err(|_| Fail::Unreadable)?;
-        }
-        Ok(())
+        note_before_create();
+        let mut out = dir
+            .open_at(
+                &child,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+            .map_err(classify_open)?;
+        write_body(&mut out)
     }
 
     fn place_file_unix(&self, source: &Path, steps: &[RelStep], is_move: bool) -> Result<(), Fail> {
@@ -2668,6 +2876,11 @@ impl PinSession {
             }
             Listed::File { id } => {
                 if is_move {
+                    let Some(id) = id else {
+                        return Err(Fail::Unreadable);
+                    };
+                    let checked = reopen_for_rename(&dir, &name, false, id)?;
+                    drop(checked);
                     rename_into(&dir, &name, source, &display, true)
                 } else {
                     copy_over(&dir, &dir_path, &name, id, source, &display)
@@ -2725,7 +2938,7 @@ impl PinSession {
                 // sentinel or a different id is `Unreadable`. The open
                 // itself failing stays a copy error.
                 let dest = dir_path.join(&name);
-                let mut out = match reopen_checked(
+                let out = match reopen_checked(
                     &dir,
                     &name,
                     false,
@@ -2743,13 +2956,30 @@ impl PinSession {
                 } else {
                     None
                 };
-                out.set_len(0).map_err(|_| Fail::Unreadable)?;
-                if let Some(bytes) = buffered {
-                    out.write_all(&bytes).map_err(|_| Fail::Unreadable)?;
-                } else {
-                    std::io::copy(input, &mut out).map_err(|_| Fail::Unreadable)?;
+                let before = windows_file_id(&out);
+                let tmp = temp_beside(&dest).map_err(|_| Fail::Unreadable)?;
+                let staged = (|| -> Result<(), Fail> {
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .open(&tmp)
+                        .map_err(|_| Fail::Unreadable)?;
+                    if let Some(bytes) = &buffered {
+                        file.write_all(bytes).map_err(|_| Fail::Unreadable)?;
+                    } else {
+                        std::io::copy(input, &mut file).map_err(|_| Fail::Unreadable)?;
+                    }
+                    file.sync_all().map_err(|_| Fail::Unreadable)
+                })();
+                if let Err(err) = staged {
+                    return Err(remove_staged(&tmp, err));
                 }
-                Ok(())
+                if windows_file_id(&out) != before {
+                    return Err(remove_staged(&tmp, Fail::Unreadable));
+                }
+                match replace_move(&tmp, &dest) {
+                    Ok(()) => Ok(()),
+                    Err(err) => Err(remove_staged(&tmp, copy_err(source, &dest, err))),
+                }
             }
             Listed::Missing => {
                 note_before_create();
@@ -3542,8 +3772,8 @@ mod rename_tests {
         assert!(reopen_for_rename(&src, OsStr::new("note.txt"), false, bogus).is_err());
         assert_eq!(fs::read(&note).unwrap(), b"second");
         if now == id {
-            eprintln!(
-                "skipped: this environment reused the file index after the name was replaced"
+            crate::fs_safe::skip_environment(
+                "skipped: this environment reused the file index after the name was replaced",
             );
             return;
         }

@@ -101,7 +101,9 @@ pub fn readonly_dir_or_skip(dir: &Path, test: &str) -> Option<ReadonlyDir> {
     match ReadonlyDir::lock_if_unlink_blocked(dir) {
         Some(guard) => Some(guard),
         None => {
-            eprintln!("skipping {test}: mode 0o555 did not stop unlink");
+            crate::fs_safe::skip_environment(&format!(
+                "skipping {test}: mode 0o555 did not stop unlink"
+            ));
             None
         }
     }
@@ -135,7 +137,7 @@ pub fn skip_unless_unreadable(path: &Path, test: &str) -> bool {
     if read_is_blocked(path) {
         true
     } else {
-        eprintln!("skipping {test}: mode 0o000 did not stop read");
+        crate::fs_safe::skip_environment(&format!("skipping {test}: mode 0o000 did not stop read"));
         false
     }
 }
@@ -145,7 +147,9 @@ pub fn skip_unless_unwritable(path: &Path, test: &str) -> bool {
     if write_is_blocked(path) {
         true
     } else {
-        eprintln!("skipping {test}: mode 0o444 did not stop write");
+        crate::fs_safe::skip_environment(&format!(
+            "skipping {test}: mode 0o444 did not stop write"
+        ));
         false
     }
 }

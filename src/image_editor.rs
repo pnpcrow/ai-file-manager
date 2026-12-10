@@ -75,23 +75,20 @@ pub fn apply_image_operation(
     op: &ImageEditOp,
     save_mode: SaveTargetMode,
 ) -> Result<PathBuf, String> {
-    apply_image_operation_inner(source_path, op, save_mode, true)
+    if preview_path_is_link(source_path) {
+        return Err(format!("refused a link: {}", source_path.display()));
+    }
+    apply_image_operation_inner(source_path, op, save_mode)
 }
 
-/// The preview overlay's edit. A link is previewed read-only, so every
-/// operation (in place, copy, or format conversion) is refused before a write
-/// when `source_path` is a symlink, a junction, or any other link component.
-/// Bytes that do get written go through [`crate::nofollow::overwrite`].
-/// The file-list context menu keeps [`apply_image_operation`].
+/// The preview overlay's edit. Same path as the file-list menu: a link is
+/// refused, and the bytes are written to a temporary file before the name changes.
 pub fn apply_preview_image_operation(
     source_path: &Path,
     op: &ImageEditOp,
     save_mode: SaveTargetMode,
 ) -> Result<PathBuf, String> {
-    if preview_path_is_link(source_path) {
-        return Err(format!("refused a link: {}", source_path.display()));
-    }
-    apply_image_operation_inner(source_path, op, save_mode, false)
+    apply_image_operation(source_path, op, save_mode)
 }
 
 /// True when the preview path is a name-surrogate reparse point, or the walk
@@ -104,9 +101,16 @@ fn apply_image_operation_inner(
     source_path: &Path,
     op: &ImageEditOp,
     save_mode: SaveTargetMode,
-    follow_links: bool,
 ) -> Result<PathBuf, String> {
-    let img = image::open(source_path)
+    let capped =
+        crate::fs_safe::read_capped(source_path, crate::fs_safe::PREVIEW_BINARY_LIMIT, false)?;
+    if capped.truncated {
+        return Err(format!(
+            "image is larger than the limit: {}",
+            source_path.display()
+        ));
+    }
+    let img = image::load_from_memory(&capped.bytes)
         .map_err(|e| format!("Failed to decode image {}: {}", source_path.display(), e))?;
     let (orig_w, orig_h) = img.dimensions();
 
@@ -175,14 +179,14 @@ fn apply_image_operation_inner(
                         return save_transformed(
                             &transformed,
                             &parent.join(format!("{stem}_{p}pct.{orig_ext}")),
-                            follow_links,
+                            false,
                         );
                     }
                     ImageEditOp::ResizeExact { width, height, .. } => {
                         return save_transformed(
                             &transformed,
                             &parent.join(format!("{stem}_{width}x{height}.{orig_ext}")),
-                            follow_links,
+                            false,
                         );
                     }
                     ImageEditOp::Grayscale => "gray",
@@ -196,32 +200,18 @@ fn apply_image_operation_inner(
         },
     };
 
-    save_transformed(&transformed, &out_path, follow_links)
+    let in_place = matches!(save_mode, SaveTargetMode::OverwriteInPlace) && out_path == source_path;
+    save_transformed(&transformed, &out_path, in_place)
 }
 
+/// Encode in memory. An in-place save replaces the name only after the new
+/// bytes are durable. A copy never overwrites a name that already exists.
 fn save_transformed(
     img: &DynamicImage,
     out_path: &Path,
-    follow_links: bool,
+    in_place: bool,
 ) -> Result<PathBuf, String> {
-    if follow_links {
-        save_image_to_disk(img, out_path)
-    } else {
-        save_image_nofollow(img, out_path)
-    }
-}
-
-fn save_image_to_disk(img: &DynamicImage, out_path: &Path) -> Result<PathBuf, String> {
-    img.save(out_path)
-        .map_err(|e| format!("Failed to save image to {}: {}", out_path.display(), e))?;
-    Ok(out_path.to_path_buf())
-}
-
-/// Encode in memory, then write only through a nofollow handle.
-/// `O_NOFOLLOW` / `FILE_OPEN_REPARSE_POINT` refuses a link that appears
-/// after the check, and nothing is truncated until that handle is a file.
-fn save_image_nofollow(img: &DynamicImage, out_path: &Path) -> Result<PathBuf, String> {
-    if crate::nofollow::is_name_surrogate(out_path) || crate::nofollow::contains_link(out_path) {
+    if preview_path_is_link(out_path) {
         return Err(format!("refused a link: {}", out_path.display()));
     }
     let format = image::ImageFormat::from_path(out_path)
@@ -230,37 +220,23 @@ fn save_image_nofollow(img: &DynamicImage, out_path: &Path) -> Result<PathBuf, S
     img.write_to(&mut encoded, format)
         .map_err(|err| format!("Failed to save image to {}: {err}", out_path.display()))?;
     let bytes = encoded.into_inner();
-    match crate::nofollow::overwrite(out_path, &bytes) {
-        Ok(()) => Ok(out_path.to_path_buf()),
-        Err(crate::nofollow::OpenError::Link(_)) => {
-            Err(format!("refused a link: {}", out_path.display()))
-        }
-        Err(crate::nofollow::OpenError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-            write_new_nofollow(out_path, &bytes)
-        }
-        Err(crate::nofollow::OpenError::Io(err)) => Err(format!(
-            "Failed to save image to {}: {err}",
-            out_path.display()
-        )),
-    }
-}
-
-fn write_new_nofollow(out_path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
-    let mut file = match crate::nofollow::create_new(out_path) {
-        Ok(file) => file,
-        Err(crate::nofollow::OpenError::Link(_)) => {
-            return Err(format!("refused a link: {}", out_path.display()));
-        }
-        Err(crate::nofollow::OpenError::Io(err)) => {
-            return Err(format!(
-                "Failed to save image to {}: {err}",
-                out_path.display()
-            ));
-        }
+    let dest = if in_place {
+        out_path.to_path_buf()
+    } else if std::fs::symlink_metadata(out_path).is_ok() {
+        crate::fs_safe::unused_copy_name(out_path)?
+    } else {
+        out_path.to_path_buf()
     };
-    std::io::Write::write_all(&mut file, bytes)
-        .map_err(|err| format!("Failed to save image to {}: {err}", out_path.display()))?;
-    Ok(out_path.to_path_buf())
+    if in_place {
+        crate::fs_safe::replace_or_create(&dest, &bytes)?;
+    } else {
+        let mut file = crate::nofollow::create_new(&dest)
+            .map_err(|err| format!("Failed to save image to {}: {err}", dest.display()))?;
+        std::io::Write::write_all(&mut file, &bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|err| format!("Failed to save image to {}: {err}", dest.display()))?;
+    }
+    Ok(dest)
 }
 
 /// Renders the Image Quick Edit submenu inside a right-click Context Menu
