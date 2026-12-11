@@ -517,7 +517,7 @@ mod tests {
     #[test]
     fn dictionary_words_match_forms_with_particles() {
         let Some(dict) = super::super::tokenize::test_dictionary() else {
-            eprintln!("AIFM_KO_DIC not set; skipped");
+            crate::fs_safe::skip_environment("AIFM_KO_DIC not set");
             return;
         };
         let dir = tempfile::tempdir().unwrap();

@@ -187,6 +187,7 @@ mod tests {
         #[cfg(windows)]
         {
             if std::os::windows::fs::symlink_dir(&real, &link).is_err() {
+                crate::fs_safe::skip_link("directory symlink");
                 return;
             }
         }

@@ -5923,7 +5923,7 @@ mod tests {
     #[test]
     fn a_trash_plan_with_app_data_on_another_drive_cannot_be_approved() {
         let Some(other) = crate::script_runs::other_volume_dir() else {
-            eprintln!("no second volume; skipped");
+            crate::fs_safe::skip_environment("no second volume");
             return;
         };
         let tmp = tempfile::tempdir().unwrap();
@@ -5954,7 +5954,7 @@ mod tests {
     #[test]
     fn the_review_warns_that_new_items_stay_when_app_data_is_on_another_drive() {
         let Some(other) = crate::script_runs::other_volume_dir() else {
-            eprintln!("no second volume; skipped");
+            crate::fs_safe::skip_environment("no second volume");
             return;
         };
         let tmp = tempfile::tempdir().unwrap();
@@ -6145,7 +6145,7 @@ mod tests {
     #[test]
     fn an_undo_left_on_another_drive_does_not_say_try_again() {
         let Some(other) = crate::script_runs::other_volume_dir() else {
-            eprintln!("no second volume; skipped");
+            crate::fs_safe::skip_environment("no second volume");
             return;
         };
         let tmp = tempfile::tempdir().unwrap();

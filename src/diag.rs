@@ -126,6 +126,7 @@ pub fn report_line(path: &Path) -> String {
     let ctx = egui::Context::default();
     let mut preview = QuickLookPreview::default();
     preview.load_entry(&ctx, &entry, true);
+    preview.finish_read(&ctx);
     if crate::exe_meta::is_candidate(&entry) {
         let started = std::time::Instant::now();
         while started.elapsed() < Duration::from_secs(3) && crate::exe_meta::pending(&entry.path) {

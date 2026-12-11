@@ -296,11 +296,19 @@ fn from_fetch(err: FetchError) -> Fail {
 /// One download at a time. The second caller is told, and does not open the URL.
 /// The guard is the open file, so a pause that returns from `download_pinned`
 /// releases it.
+fn refuse_blocked(path: &Path) -> Result<(), Fail> {
+    match crate::nofollow::walk(path) {
+        crate::nofollow::Walk::Clear => Ok(()),
+        crate::nofollow::Walk::Link => Err(Fail::Archive("refused a link".into())),
+        crate::nofollow::Walk::Io(err) => {
+            Err(Fail::Archive(format!("could not open the path: {err}")))
+        }
+    }
+}
+
 fn hold_download_lock(root: &Path) -> Result<File, Fail> {
     let path = root.join("ffmpeg.lock");
-    if crate::nofollow::contains_link(&path) {
-        return Err(Fail::Archive("refused a link".into()));
-    }
+    refuse_blocked(&path)?;
     match crate::llm::lock::try_lock_path(&path) {
         Ok(Some(file)) => Ok(file),
         Ok(None) => Err(Fail::Busy),
@@ -309,9 +317,7 @@ fn hold_download_lock(root: &Path) -> Result<File, Fail> {
 }
 
 fn ensure_dir(root: &Path) -> Result<(), Fail> {
-    if crate::nofollow::contains_link(root) {
-        return Err(Fail::Archive("refused a link".into()));
-    }
+    refuse_blocked(root)?;
     match fs::symlink_metadata(root) {
         Ok(meta) if meta.is_dir() => Ok(()),
         Ok(_) => Err(Fail::Archive("the data folder is not a directory".into())),
@@ -320,9 +326,7 @@ fn ensure_dir(root: &Path) -> Result<(), Fail> {
 }
 
 fn hash_nofollow(path: &Path) -> Result<String, Fail> {
-    if crate::nofollow::contains_link(path) {
-        return Err(Fail::Archive("refused a link".into()));
-    }
+    refuse_blocked(path)?;
     let mut file =
         crate::nofollow::open_read(path).map_err(|err| Fail::Archive(err.to_string()))?;
     let mut hasher = Sha256::new();
@@ -343,9 +347,7 @@ fn hash_nofollow(path: &Path) -> Result<String, Fail> {
 /// any link entry rejects the whole archive. Nothing is written until the
 /// scan finishes.
 pub fn extract_ffmpeg(archive: &Path, spec: &Spec, dest: &Path) -> Result<(), Fail> {
-    if crate::nofollow::contains_link(archive) {
-        return Err(Fail::Archive("refused a link".into()));
-    }
+    refuse_blocked(archive)?;
     let bytes = match spec.packed {
         Packed::Zip => extract_zip(archive, spec)?,
         Packed::TarGz => extract_tar(archive, spec, TarKind::Gz)?,
@@ -479,9 +481,7 @@ fn read_limited<R: Read>(reader: &mut R, limit: u64) -> Result<Vec<u8>, Fail> {
 }
 
 fn write_exe(dest: &Path, bytes: &[u8]) -> Result<(), Fail> {
-    if crate::nofollow::contains_link(dest) {
-        return Err(Fail::Archive("refused a link".into()));
-    }
+    refuse_blocked(dest)?;
     let temp_name = format!(
         ".{}.extract",
         dest.file_name()
@@ -489,9 +489,7 @@ fn write_exe(dest: &Path, bytes: &[u8]) -> Result<(), Fail> {
             .unwrap_or("ffmpeg")
     );
     let temp = dest.with_file_name(temp_name);
-    if crate::nofollow::contains_link(&temp) {
-        return Err(Fail::Archive("refused a link".into()));
-    }
+    refuse_blocked(&temp)?;
     if fs::symlink_metadata(&temp).is_ok() {
         fs::remove_file(&temp).map_err(|err| Fail::Archive(err.to_string()))?;
     }

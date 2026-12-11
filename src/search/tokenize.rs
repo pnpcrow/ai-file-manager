@@ -284,7 +284,7 @@ mod tests {
     #[test]
     fn the_dictionary_drops_particles_when_it_is_installed() {
         let Some(dir) = test_dictionary() else {
-            eprintln!("AIFM_KO_DIC not set; skipped");
+            crate::fs_safe::skip_environment("AIFM_KO_DIC not set");
             return;
         };
         let m = Morph::load(&dir).unwrap();

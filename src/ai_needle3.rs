@@ -7170,15 +7170,15 @@ mod tests {
         match status {
             Ok(status) if status.success() && fs::symlink_metadata(link).is_ok() => true,
             Ok(status) if status.success() => {
-                eprintln!("skipped: junction lstat failed right after mklink");
+                crate::fs_safe::skip_link("skipped: junction lstat failed right after mklink");
                 false
             }
             Ok(status) => {
-                eprintln!("skipped: mklink /J exited {status}");
+                crate::fs_safe::skip_link(&format!("skipped: mklink /J exited {status}"));
                 false
             }
             Err(err) => {
-                eprintln!("skipped: mklink /J could not start: {err}");
+                crate::fs_safe::skip_link(&format!("skipped: mklink /J could not start: {err}"));
                 false
             }
         }
@@ -7232,9 +7232,13 @@ mod tests {
         let created = make_dir_link(&folder, &link);
         if !created || fs::symlink_metadata(&link).is_err() {
             if created {
-                eprintln!("skipped: directory symlink lstat failed right after create");
+                crate::fs_safe::skip_link(
+                    "skipped: directory symlink lstat failed right after create",
+                );
             } else {
-                eprintln!("skipped: this environment cannot create a directory symlink");
+                crate::fs_safe::skip_link(
+                    "skipped: this environment cannot create a directory symlink",
+                );
             }
         } else {
             assert_opened_as_link(&link, "directory symlink");
@@ -7245,7 +7249,7 @@ mod tests {
         {
             let junction = dir.path().join("junction");
             if !make_junction(&junction, &folder) {
-                eprintln!("skipped: this environment cannot create a junction");
+                crate::fs_safe::skip_link("skipped: this environment cannot create a junction");
             } else {
                 assert_opened_as_link(&junction, "junction");
                 assert_eq!(fs::read(folder.join("note.txt")).unwrap(), b"keep");
@@ -7425,7 +7429,7 @@ mod tests {
         let dst = pin.join("b.txt");
         fs::write(&src, b"kept-bytes").unwrap();
         if fs::hard_link(&src, &dst).is_err() {
-            eprintln!("skipped: hard links are not available");
+            crate::fs_safe::skip_link("skipped: hard links are not available");
             return;
         }
         let mut item = Needle3Engine::analyze_conflict(&src, &dst, false, Language::Korean);
@@ -7509,7 +7513,9 @@ mod tests {
             .map(|meta| meta.file_type().is_symlink())
             .unwrap_or(false);
         if !linked {
-            eprintln!("skipped: a directory symlink could not replace the pin folder");
+            crate::fs_safe::skip_link(
+                "skipped: a directory symlink could not replace the pin folder",
+            );
             return;
         }
         assert_eq!(
@@ -7565,7 +7571,9 @@ mod tests {
         );
         #[cfg(windows)]
         if fs::read(&inside).ok().as_deref() != Some(&b"NEW"[..]) {
-            eprintln!("skipped: the pin handle could not create the conflicts directory");
+            crate::fs_safe::skip_environment(
+                "skipped: the pin handle could not create the conflicts directory",
+            );
             return;
         }
         let moved = pin.join("sub-real");
@@ -7589,7 +7597,9 @@ mod tests {
                 .map(|meta| meta.file_type().is_symlink())
                 .unwrap_or(false)
         {
-            eprintln!("skipped: a directory symlink could not replace the pin folder");
+            crate::fs_safe::skip_link(
+                "skipped: a directory symlink could not replace the pin folder",
+            );
             return;
         }
         // Same bytes as the file inside the pin. A no-op that rewrites the
@@ -7689,7 +7699,7 @@ mod tests {
             let probe = dir.path().join("probe-link");
             if !make_dir_link(&outside, &probe) {
                 let _ = fs::rename(pin.join("sub-real"), &sub);
-                eprintln!("skipped: a directory link could not be planted");
+                crate::fs_safe::skip_link("skipped: a directory link could not be planted");
                 return;
             }
             let visible = fs::symlink_metadata(&probe).is_ok_and(|meta| {
@@ -7705,7 +7715,7 @@ mod tests {
             });
             let _ = fs::remove_file(&probe);
             if !visible {
-                eprintln!("skipped: the planted directory link was not visible");
+                crate::fs_safe::skip_link("skipped: the planted directory link was not visible");
                 return;
             }
             let mut item = Needle3Engine::analyze_conflict(&src, &dest, is_move, Language::Korean);

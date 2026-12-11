@@ -68,8 +68,14 @@ pub fn bundled_ffmpeg() -> Result<PathBuf, String> {
 /// Refuse a missing file and a path that contains a symlink. This does not
 /// search PATH and does not download a binary.
 pub fn accept_decoder_path(path: &Path) -> Result<(), String> {
-    if crate::nofollow::contains_link(path) {
-        return Err("the bundled ffmpeg path is a link".into());
+    match crate::nofollow::walk(path) {
+        crate::nofollow::Walk::Link => return Err("the bundled ffmpeg path is a link".into()),
+        crate::nofollow::Walk::Io(err) => {
+            return Err(format!(
+                "the bundled ffmpeg path could not be opened: {err}"
+            ));
+        }
+        crate::nofollow::Walk::Clear => {}
     }
     match crate::nofollow::open_read(path) {
         Ok(_) => Ok(()),

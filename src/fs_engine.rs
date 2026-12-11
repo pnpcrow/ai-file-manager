@@ -4840,7 +4840,7 @@ pub(crate) fn clear_noreplace_hook() {
 }
 
 pub fn move_path(src: &Path, dst: &Path) -> Result<(), CopyReport> {
-    if !src.exists() {
+    if fs::symlink_metadata(src).is_err() {
         return Err(CopyReport::plain(format!(
             "Source does not exist: {}",
             src.display()
@@ -4849,12 +4849,24 @@ pub fn move_path(src: &Path, dst: &Path) -> Result<(), CopyReport> {
     if destination_is_inside_source(src, dst) {
         return Err(CopyReport::plain(COPIED_INTO_ITSELF));
     }
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
+    match crate::nofollow::rename_replacing(src, dst) {
+        Ok(()) => Ok(()),
+        Err(crate::nofollow::OpenError::Link(path)) => Err(CopyReport::plain(format!(
+            "refused a link: {}",
+            path.display()
+        ))),
+        Err(crate::nofollow::OpenError::Special(path))
+        | Err(crate::nofollow::OpenError::Reparse(path)) => Err(CopyReport::plain(format!(
+            "refused a special file: {}",
+            path.display()
+        ))),
+        // Cross-volume rename fails. Copy, then delete the source. A link
+        // error above does not take this path.
+        Err(_) => {
+            copy_path_recursive(src, dst)?;
+            delete_path(src).map(|_| ()).map_err(CopyReport::from)
+        }
     }
-    // Fallback for cross-volume moves
-    copy_path_recursive(src, dst)?;
-    delete_path(src).map(|_| ()).map_err(CopyReport::from)
 }
 
 /// Why the rename dialog cannot use a new name.
@@ -5175,6 +5187,28 @@ impl EntryStamp {
             now.modified,
         )
     }
+
+    /// Same file id. Size and modified time are not part of this, so an edit
+    /// of the confirmed file is still that file.
+    #[cfg(windows)]
+    pub(crate) fn same_identity(&self, other: &Self) -> bool {
+        self.same_key(other)
+    }
+
+    /// The open handle is this file. The path is not looked up again.
+    #[cfg(windows)]
+    pub(crate) fn same_open_file(&self, file: &fs::File) -> bool {
+        match Self::from_open_file(file) {
+            Some(now) => self.same_key(&now),
+            None => false,
+        }
+    }
+
+    /// Unix device and inode from an `fstatat` that did not follow a link.
+    #[cfg(unix)]
+    pub(crate) fn matches_dev_ino(&self, dev: u64, ino: u64) -> bool {
+        self.same_dev_ino(dev, ino)
+    }
 }
 
 /// Whether two recorded ids are one file.
@@ -5351,39 +5385,55 @@ fn remove_symlink(path: &Path, meta: &fs::Metadata) -> Result<(), String> {
 }
 
 /// `Ok(true)` is a file this call removed. `Ok(false)` means it was already gone.
-/// A symlink is removed as the link. `exists` follows, so a link whose target
-/// is gone would otherwise be reported as already missing and left in place.
+/// A symlink is removed as the link. The directory is unlinked from the open
+/// handle, so a name that was swapped for another directory is not the one removed.
 pub fn delete_path(target: &Path) -> Result<bool, String> {
-    let meta = match fs::symlink_metadata(target) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("Failed to remove {}: {e}", target.display())),
+    match crate::fs_safe::delete_verified(target, None)? {
+        crate::fs_safe::Removed::Gone => Ok(true),
+        crate::fs_safe::Removed::Missing => Ok(false),
+        crate::fs_safe::Removed::NotTheSame => Ok(false),
+    }
+}
+
+/// Deletes `target` only when the open handle is still `expect`.
+///
+/// No id, or a different file at the same path, is [`crate::fs_safe::Removed::NotTheSame`]
+/// and the path is left in place.
+pub fn delete_path_if_same(
+    target: &Path,
+    expect: Option<&EntryStamp>,
+) -> Result<crate::fs_safe::Removed, String> {
+    let Some(expect) = expect.filter(|stamp| stamp.has_identity()) else {
+        return if path_present(target) {
+            Ok(crate::fs_safe::Removed::NotTheSame)
+        } else {
+            Ok(crate::fs_safe::Removed::Missing)
+        };
     };
-    if is_link(&meta) {
-        remove_symlink(target, &meta)?;
-        return Ok(true);
-    }
-    if meta.is_dir() {
-        fs::remove_dir_all(target)
-            .map_err(|e| format!("Failed to remove dir {}: {}", target.display(), e))?;
-    } else {
-        fs::remove_file(target)
-            .map_err(|e| format!("Failed to remove file {}: {}", target.display(), e))?;
-    }
-    Ok(true)
+    crate::fs_safe::delete_verified(target, Some(expect))
 }
 
 pub fn create_directory(dir_path: &Path) -> Result<(), String> {
-    fs::create_dir_all(dir_path)
+    if dir_path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err("name escapes the folder".into());
+    }
+    let parent = match dir_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    crate::nofollow::open_read(parent).map_err(|err| err.to_string())?;
+    fs::create_dir(dir_path)
         .map_err(|e| format!("Failed to create folder {}: {}", dir_path.display(), e))
 }
 
-pub fn create_empty_or_text_file(file_path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = file_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    fs::write(file_path, content)
-        .map_err(|e| format!("Failed to write file {}: {}", file_path.display(), e))
+pub fn create_empty_or_text_file(
+    file_path: &Path,
+    content: &str,
+) -> Result<crate::fs_safe::Placed, String> {
+    crate::fs_safe::create_at(file_path, content.as_bytes())
 }
 
 // Checksums & File Comparison
@@ -5396,7 +5446,7 @@ pub struct FileChecksumInfo {
 }
 
 pub fn compute_checksums(path: &Path) -> Result<FileChecksumInfo, String> {
-    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut file = crate::fs_safe::open_regular(path, false)?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     let mut sha256_hasher = Sha256::new();
     let mut md5_hasher = Md5::new();
@@ -5765,14 +5815,37 @@ fn zip_failure(err: &dyn std::error::Error) -> String {
     }
 }
 
-fn with_remove_error(err: String, remove: Result<(), String>) -> Result<usize, String> {
+fn explain_remove(err: String, remove: Result<(), String>) -> String {
     match remove {
-        Ok(()) => Err(err),
-        Err(remove_err) => Err(format!("{err}; {remove_err}")),
+        Ok(()) => err,
+        Err(remove_err) => format!("{err}; {remove_err}"),
     }
 }
 
-pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String> {
+/// Files stored in the archive, and names skipped because they were links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackReport {
+    pub files: usize,
+    pub skipped_links: usize,
+}
+
+fn stream_into_zip<W: Write + Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    path: &Path,
+) -> Result<(), String> {
+    let mut file = crate::fs_safe::open_regular(path, false)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|err| err.to_string())?;
+        if n == 0 {
+            break;
+        }
+        zip.write_all(&buf[..n]).map_err(|err| zip_failure(&err))?;
+    }
+    Ok(())
+}
+
+pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<PackReport, String> {
     // An early return must not leave the finish hook armed for the next call.
     #[cfg(test)]
     struct ResetZipFail;
@@ -5795,10 +5868,7 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String
     if let Some(bytes) = ZIP_OCCUPY_BEFORE_CREATE.with(|slot| slot.borrow_mut().take()) {
         let _ = fs::write(dest_zip, bytes);
     }
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest_zip)
+    let file = crate::nofollow::create_new(dest_zip)
         .map_err(|err| format!("{}: {err}", dest_zip.display()))?;
     // The clone keeps the inode alive until the identity-checked delete
     // finishes. The guard owns it from here, including when a later `?`
@@ -5807,7 +5877,10 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String
         Ok(held) => held,
         Err(err) => {
             let remove = discard_held_zip(dest_zip, file);
-            return with_remove_error(format!("{}: {err}", dest_zip.display()), remove);
+            return Err(explain_remove(
+                format!("{}: {err}", dest_zip.display()),
+                remove,
+            ));
         }
     };
     let mut guard = PartialZip {
@@ -5817,39 +5890,53 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String
     let mut zip = zip::ZipWriter::new(ZipSink { file });
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
-    let packed = (|| -> Result<usize, String> {
-        let mut count = 0;
+    let packed = (|| -> Result<PackReport, String> {
+        let mut count = 0usize;
+        let mut skipped_links = 0usize;
         for src in sources {
-            if src.is_dir() {
+            let meta =
+                fs::symlink_metadata(src).map_err(|err| format!("{}: {err}", src.display()))?;
+            if is_link(&meta) {
+                skipped_links += 1;
+                continue;
+            }
+            if meta.is_dir() {
                 let base = src.parent().unwrap_or(src);
-                for entry in WalkDir::new(src).into_iter().flatten() {
+                for entry in WalkDir::new(src).follow_links(false) {
+                    let entry = entry.map_err(|err| err.to_string())?;
                     let path = entry.path();
                     let rel = path.strip_prefix(base).unwrap_or(path);
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    if path.is_dir() {
-                        let _ = zip.add_directory(rel_str, options);
-                    } else {
+                    let meta = fs::symlink_metadata(path)
+                        .map_err(|err| format!("{}: {err}", path.display()))?;
+                    if is_link(&meta) {
+                        skipped_links += 1;
+                        continue;
+                    }
+                    if meta.is_dir() {
+                        zip.add_directory(rel_str, options)
+                            .map_err(|err| zip_failure(&err))?;
+                    } else if meta.is_file() {
                         zip.start_file(rel_str, options)
-                            .map_err(|e| zip_failure(&e))?;
-                        let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
-                        let mut buf = Vec::new();
-                        f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-                        zip.write_all(&buf).map_err(|e| zip_failure(&e))?;
+                            .map_err(|err| zip_failure(&err))?;
+                        stream_into_zip(&mut zip, path)?;
                         count += 1;
+                    } else {
+                        return Err(format!("refused a special file: {}", path.display()));
                     }
                 }
-            } else if src.is_file() {
+            } else if meta.is_file() {
                 let name = src
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("file")
                     .to_string();
-                zip.start_file(name, options).map_err(|e| zip_failure(&e))?;
-                let mut f = fs::File::open(src).map_err(|e| e.to_string())?;
-                let mut buf = Vec::new();
-                f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-                zip.write_all(&buf).map_err(|e| zip_failure(&e))?;
+                zip.start_file(name, options)
+                    .map_err(|err| zip_failure(&err))?;
+                stream_into_zip(&mut zip, src)?;
                 count += 1;
+            } else {
+                return Err(format!("refused a special file: {}", src.display()));
             }
         }
 
@@ -5875,7 +5962,10 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String
         #[cfg(test)]
         ZIP_SINK_FAILS.with(|slot| slot.set(false));
         match finished {
-            Ok(_) => Ok(count),
+            Ok(_) => Ok(PackReport {
+                files: count,
+                skipped_links,
+            }),
             // zip 2.6.1 finishes again from Drop when the writer is still
             // open. A failure after the compressor switch lets that second
             // finalize write a complete archive. This still returns the
@@ -5894,36 +5984,24 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String
             if let Some(hook) = ZIP_BEFORE_DISCARD.with(|slot| slot.take()) {
                 hook(dest_zip);
             }
-            with_remove_error(err, guard.discard())
+            Err(explain_remove(err, guard.discard()))
         }
     }
 }
 
-pub fn unpack_zip(zip_path: &Path, dest_dir: &Path) -> Result<usize, String> {
-    let file = fs::File::open(zip_path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
-    let mut extracted = 0;
+pub fn unpack_zip(
+    zip_path: &Path,
+    dest_dir: &Path,
+) -> Result<crate::fs_safe::UnpackOutcome, String> {
+    crate::fs_safe::unpack_zip(zip_path, dest_dir)
+}
 
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let Some(safe_rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            continue;
-        };
-        let out_path = dest_dir.join(safe_rel);
-        if entry.is_dir() {
-            fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
-        } else {
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut out_file = fs::File::create(&out_path).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
-            extracted += 1;
-        }
-    }
-
-    Ok(extracted)
+pub fn unpack_zip_choice(
+    zip_path: &Path,
+    dest_dir: &Path,
+    choice: crate::fs_safe::PlaceChoice,
+) -> Result<crate::fs_safe::UnpackOutcome, String> {
+    crate::fs_safe::unpack_choosing(zip_path, dest_dir, choice)
 }
 
 // Directory Synchronization / Compare Panes
@@ -6104,36 +6182,62 @@ pub fn search_files_recursive(
 }
 
 // File Split & Combine (Commander Split/Combine)
+/// Bytes written, and the path that received them. An existing name is not overwritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CombineReport {
+    pub bytes: u64,
+    pub path: PathBuf,
+    pub renamed: bool,
+}
+
 pub fn split_file_into_parts(source: &Path, chunk_size: u64) -> Result<Vec<PathBuf>, String> {
     if chunk_size < 1024 {
         return Err("Chunk size must be at least 1024 bytes".to_string());
     }
-    let mut file = fs::File::open(source).map_err(|e| e.to_string())?;
+    let mut file = crate::fs_safe::open_regular(source, true)?;
+    let base = split_series_base(source)?;
     let mut part_num = 1usize;
     let mut created_parts = Vec::new();
     let mut buf = vec![0u8; 65536];
 
     loop {
         let mut remaining_in_part = chunk_size;
-        let part_path = PathBuf::from(format!("{}.{:03}", source.display(), part_num));
+        let part_path = PathBuf::from(format!("{}.{:03}", base.display(), part_num));
         let mut part_file: Option<fs::File> = None;
 
         while remaining_in_part > 0 {
             let to_read = (remaining_in_part as usize).min(buf.len());
-            let n = file.read(&mut buf[..to_read]).map_err(|e| e.to_string())?;
+            let n = match file.read(&mut buf[..to_read]) {
+                Ok(n) => n,
+                Err(err) => {
+                    drop(part_file);
+                    return Err(discard_parts(&created_parts, &part_path, err.to_string()));
+                }
+            };
             if n == 0 {
                 break;
             }
             if part_file.is_none() {
-                part_file = Some(fs::File::create(&part_path).map_err(|e| e.to_string())?);
+                match crate::nofollow::create_new(&part_path) {
+                    Ok(created) => part_file = Some(created),
+                    Err(err) => {
+                        return Err(discard_parts(&created_parts, &part_path, err.to_string()));
+                    }
+                }
             }
             if let Some(pf) = part_file.as_mut() {
-                pf.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                if let Err(err) = pf.write_all(&buf[..n]) {
+                    drop(part_file);
+                    return Err(discard_parts(&created_parts, &part_path, err.to_string()));
+                }
             }
             remaining_in_part -= n as u64;
         }
 
-        if part_file.is_some() {
+        if let Some(part_file) = part_file {
+            if let Err(err) = part_file.sync_all() {
+                return Err(discard_parts(&created_parts, &part_path, err.to_string()));
+            }
             created_parts.push(part_path);
             part_num += 1;
         } else {
@@ -6144,28 +6248,268 @@ pub fn split_file_into_parts(source: &Path, chunk_size: u64) -> Result<Vec<PathB
     Ok(created_parts)
 }
 
-pub fn combine_file_parts(first_part: &Path, output_path: &Path) -> Result<u64, String> {
+fn split_series_base(source: &Path) -> Result<PathBuf, String> {
+    let direct = PathBuf::from(format!("{}.001", source.display()));
+    if fs::symlink_metadata(&direct).is_err() {
+        return Ok(source.to_path_buf());
+    }
+    for n in 1..10_000 {
+        let candidate = PathBuf::from(format!("{}_{n}.001", source.display()));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(PathBuf::from(format!("{}_{n}", source.display())));
+        }
+    }
+    Err(format!("No free name beside {}", source.display()))
+}
+
+fn discard_parts(created: &[PathBuf], current: &Path, err: String) -> String {
+    let mut note = err;
+    let current = current.to_path_buf();
+    for path in created.iter().chain(std::iter::once(&current)) {
+        if fs::symlink_metadata(path).is_err() {
+            continue;
+        }
+        if let Err(remove) = crate::fs_safe::delete_verified(path, None) {
+            note = format!("{note}; {remove}");
+        }
+    }
+    note
+}
+
+/// A combine finished, or the output name already exists and nothing was written.
+#[derive(Debug)]
+pub enum CombineOutcome {
+    Done(CombineReport),
+    Clash {
+        path: PathBuf,
+    },
+    Skipped {
+        path: PathBuf,
+    },
+    HardLink {
+        path: PathBuf,
+        hold: crate::nofollow::HardLinkHold,
+    },
+}
+
+pub fn combine_file_parts(first_part: &Path, output_path: &Path) -> Result<CombineOutcome, String> {
+    combine_file_parts_choice(first_part, output_path, crate::fs_safe::PlaceChoice::Ask)
+}
+
+pub fn combine_file_parts_choice(
+    first_part: &Path,
+    output_path: &Path,
+    choice: crate::fs_safe::PlaceChoice,
+) -> Result<CombineOutcome, String> {
     let first_str = first_part.to_string_lossy();
     let Some(base_str) = first_str.strip_suffix(".001") else {
         return Err("Select a .001 file to combine parts".to_string());
     };
-
-    let mut out = fs::File::create(output_path).map_err(|e| e.to_string())?;
+    let exists = fs::symlink_metadata(output_path).is_ok();
+    let output = if exists {
+        match choice {
+            crate::fs_safe::PlaceChoice::Ask => {
+                return Ok(CombineOutcome::Clash {
+                    path: output_path.to_path_buf(),
+                });
+            }
+            crate::fs_safe::PlaceChoice::Skip => {
+                return Ok(CombineOutcome::Skipped {
+                    path: output_path.to_path_buf(),
+                });
+            }
+            crate::fs_safe::PlaceChoice::NewName => crate::fs_safe::unused_copy_name(output_path)?,
+            crate::fs_safe::PlaceChoice::Overwrite => {
+                match crate::nofollow::classify_replace(output_path) {
+                    Ok(crate::nofollow::ReplaceKind::HardLink(hold)) => {
+                        return Ok(CombineOutcome::HardLink {
+                            path: output_path.to_path_buf(),
+                            hold,
+                        });
+                    }
+                    Ok(crate::nofollow::ReplaceKind::ReadOnly) => {
+                        return Err(format!("read-only file: {}", output_path.display()));
+                    }
+                    Ok(crate::nofollow::ReplaceKind::Link) => {
+                        return Err(format!("refused a link: {}", output_path.display()));
+                    }
+                    Ok(crate::nofollow::ReplaceKind::Special) => {
+                        return Err(format!("refused a special file: {}", output_path.display()));
+                    }
+                    Ok(crate::nofollow::ReplaceKind::Ready)
+                    | Ok(crate::nofollow::ReplaceKind::Missing)
+                    | Err(_) => output_path.to_path_buf(),
+                }
+            }
+        }
+    } else {
+        output_path.to_path_buf()
+    };
+    let renamed = exists && choice == crate::fs_safe::PlaceChoice::NewName;
+    if exists && choice == crate::fs_safe::PlaceChoice::Overwrite {
+        return combine_over(output_path, base_str, None);
+    }
+    let mut out = match crate::nofollow::create_new(&output) {
+        Ok(file) => file,
+        Err(err) => return Err(err.to_string()),
+    };
     let mut total_written = 0u64;
     let mut part_num = 1usize;
-
-    loop {
-        let part_path = PathBuf::from(format!("{base_str}.{part_num:03}"));
-        if !part_path.exists() {
-            break;
+    let copied = (|| -> Result<(), String> {
+        loop {
+            let part_path = PathBuf::from(format!("{base_str}.{part_num:03}"));
+            if fs::symlink_metadata(&part_path).is_err() {
+                if part_num == 1 {
+                    return Err(format!("missing {}", part_path.display()));
+                }
+                break;
+            }
+            let mut pf = crate::fs_safe::open_regular(&part_path, false)?;
+            let bytes = std::io::copy(&mut pf, &mut out).map_err(|err| err.to_string())?;
+            total_written += bytes;
+            part_num += 1;
         }
-        let mut pf = fs::File::open(&part_path).map_err(|e| e.to_string())?;
-        let bytes = std::io::copy(&mut pf, &mut out).map_err(|e| e.to_string())?;
-        total_written += bytes;
-        part_num += 1;
+        out.sync_all().map_err(|err| err.to_string())
+    })();
+    if let Err(err) = copied {
+        drop(out);
+        return Err(match crate::fs_safe::delete_verified(&output, None) {
+            Ok(_) => err,
+            Err(remove) => format!("{err}; {remove}"),
+        });
     }
+    Ok(CombineOutcome::Done(CombineReport {
+        bytes: total_written,
+        path: output,
+        renamed,
+    }))
+}
 
-    Ok(total_written)
+pub fn combine_detach(
+    first_part: &Path,
+    output_path: &Path,
+    hold: &crate::nofollow::HardLinkHold,
+) -> Result<CombineOutcome, String> {
+    let first_str = first_part.to_string_lossy();
+    let Some(base_str) = first_str.strip_suffix(".001") else {
+        return Err("Select a .001 file to combine parts".to_string());
+    };
+    match crate::nofollow::snapshot_matches(output_path, hold) {
+        Ok(true) => {}
+        _ => return Err(format!("the file changed: {}", output_path.display())),
+    }
+    combine_over(output_path, base_str, Some(hold))
+}
+
+#[cfg(unix)]
+fn copy_unix_mode(from: &Path, file: &fs::File) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
+    let meta = match fs::symlink_metadata(from) {
+        Ok(meta) if meta.is_file() => meta,
+        _ => return Ok(()),
+    };
+    let mode = meta.permissions().mode() & 0o777;
+    let rc = unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) };
+    if rc != 0 {
+        Err(std::io::Error::last_os_error().to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn combine_over(
+    output_path: &Path,
+    base_str: &str,
+    allow: Option<&crate::nofollow::HardLinkHold>,
+) -> Result<CombineOutcome, String> {
+    let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".aifm-combine-{}-{}.partial",
+        std::process::id(),
+        output_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("out")
+    ));
+    let mut out = match crate::nofollow::create_new(&tmp) {
+        Ok(file) => file,
+        Err(err) => return Err(err.to_string()),
+    };
+    #[cfg(unix)]
+    if let Err(err) = copy_unix_mode(output_path, &out) {
+        drop(out);
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let mut total_written = 0u64;
+    let mut part_num = 1usize;
+    let copied = (|| -> Result<(), String> {
+        loop {
+            let part_path = PathBuf::from(format!("{base_str}.{part_num:03}"));
+            if fs::symlink_metadata(&part_path).is_err() {
+                if part_num == 1 {
+                    return Err(format!("missing {}", part_path.display()));
+                }
+                break;
+            }
+            let mut pf = crate::fs_safe::open_regular(&part_path, false)?;
+            let bytes = std::io::copy(&mut pf, &mut out).map_err(|err| err.to_string())?;
+            total_written += bytes;
+            part_num += 1;
+        }
+        out.sync_all().map_err(|err| err.to_string())
+    })();
+    if let Err(err) = copied {
+        drop(out);
+        return Err(match fs::remove_file(&tmp) {
+            Ok(()) => err,
+            Err(remove) => format!("{err}; {remove}"),
+        });
+    }
+    drop(out);
+    // The id is checked again immediately before the replacing rename.
+    if let Some(hold) = allow {
+        match crate::nofollow::snapshot_matches(output_path, hold) {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("the file changed: {}", output_path.display()));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.to_string());
+            }
+        }
+    }
+    match crate::nofollow::classify_replace(output_path) {
+        Ok(crate::nofollow::ReplaceKind::Ready) | Ok(crate::nofollow::ReplaceKind::Missing)
+            if allow.is_none() => {}
+        Ok(crate::nofollow::ReplaceKind::HardLink(_)) if allow.is_some() => {}
+        Ok(crate::nofollow::ReplaceKind::Ready) | Ok(crate::nofollow::ReplaceKind::Missing) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("the file changed: {}", output_path.display()));
+        }
+        other => {
+            let _ = fs::remove_file(&tmp);
+            return Err(match other {
+                Ok(kind) => format!("the file changed: {kind:?}"),
+                Err(err) => err.to_string(),
+            });
+        }
+    }
+    if let Err(err) = crate::nofollow::rename_replacing(&tmp, output_path) {
+        let remove = fs::remove_file(&tmp);
+        return Err(match remove {
+            Ok(()) => err.to_string(),
+            Err(gone) => format!("{err}; {gone}"),
+        });
+    }
+    Ok(CombineOutcome::Done(CombineReport {
+        bytes: total_written,
+        path: output_path.to_path_buf(),
+        renamed: false,
+    }))
 }
 
 #[cfg(test)]
@@ -7007,6 +7351,26 @@ mod listed_entry_tests {
         assert_eq!(fs::read(&dst).unwrap(), b"new");
     }
 
+    /// An intermediate directory is a symlink. `rename` would follow it and
+    /// replace the file outside. The outside file must stay.
+    #[cfg(unix)]
+    #[test]
+    fn move_path_does_not_follow_a_directory_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let victim = outside.join("dst.txt");
+        fs::write(&victim, b"keep").unwrap();
+        let link = tmp.path().join("via");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let src = tmp.path().join("src.txt");
+        fs::write(&src, b"moved").unwrap();
+        let err = move_path(&src, &link.join("dst.txt")).unwrap_err();
+        assert!(err.to_string().contains("link"), "{err}");
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(fs::read(&src).unwrap(), b"moved");
+    }
+
     /// A folder copied or moved into itself is refused. The depth cap stops
     /// the test if that check is removed and the copy starts nesting.
     #[test]
@@ -7092,17 +7456,15 @@ mod listed_entry_tests {
             .expect("cmd mklink");
         // Wine can report success and still leave a junction that does not
         // resolve. That is a skip, not a passed refusal: the copy check does
-        // not run, and the line starts with `ignored:`.
+        // not run. The skip is an `AIFM_SKIP` line, not a passed check.
         if !status.success() {
-            eprintln!(
+            crate::fs_safe::skip_link(&format!(
                 "ignored: mklink /J failed ({status}); a_junction_dotdot_into_the_target_is_refused skipped"
-            );
+            ));
             return;
         }
         if dunce::canonicalize(&link).ok().as_ref() != Some(&secret) {
-            eprintln!(
-                "ignored: junction did not resolve to the target; a_junction_dotdot_into_the_target_is_refused skipped"
-            );
+            crate::fs_safe::skip_link("ignored: junction did not resolve to the target; a_junction_dotdot_into_the_target_is_refused skipped");
             return;
         }
         let dest = link.join("..").join("secret").join("nested");
@@ -7147,11 +7509,11 @@ mod listed_entry_tests {
         // of that pair only. `ß` does not need the mapping, so it is not
         // inside the skip. Returning here used to skip `ß` as well.
         if !ordinal_eq_ignore_case("\u{212A}", "K") {
-            eprintln!(
+            crate::fs_safe::skip_environment(&format!(
                 "ignored: CompareStringOrdinal(U+212A, K) = {}, (U+212A, k) = {}; kelvin pair skipped",
                 ordinal_compare("\u{212A}", "K"),
                 ordinal_compare("\u{212A}", "k")
-            );
+            ));
         } else {
             assert!(ordinal_eq_ignore_case("\u{212A}", "K"));
             assert!(
@@ -7247,9 +7609,7 @@ mod listed_entry_tests {
             let created = std::os::windows::fs::symlink_file(&real, &link).is_ok()
                 && fs::symlink_metadata(&link).is_ok_and(|meta| is_link(&meta));
             if !created {
-                eprintln!(
-                    "ignored: symlink_file did not leave a symlink; copying_a_symlink_onto_a_hard_link_of_its_target_keeps_the_bytes skipped"
-                );
+                crate::fs_safe::skip_link("ignored: symlink_file did not leave a symlink; copying_a_symlink_onto_a_hard_link_of_its_target_keeps_the_bytes skipped");
                 return;
             }
         }
@@ -7281,9 +7641,7 @@ mod listed_entry_tests {
             let created = std::os::windows::fs::symlink_file(&real, &link).is_ok()
                 && fs::symlink_metadata(&link).is_ok_and(|meta| is_link(&meta));
             if !created {
-                eprintln!(
-                    "ignored: symlink_file did not leave a symlink; a_missing_open_handle_id_does_not_truncate_a_followed_symlink skipped"
-                );
+                crate::fs_safe::skip_link("ignored: symlink_file did not leave a symlink; a_missing_open_handle_id_does_not_truncate_a_followed_symlink skipped");
                 return;
             }
         }
@@ -10864,6 +11222,62 @@ mod zip_tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
     }
 
+    /// A symlink is not followed into the archive, and its target is unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn pack_to_zip_does_not_follow_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.txt");
+        std::fs::write(&real, b"REAL-BYTES").unwrap();
+        let secret = tmp.path().join("secret.txt");
+        std::fs::write(&secret, b"SECRET-BYTES-MUST-STAY").unwrap();
+        let link = tmp.path().join("link.txt");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let dest = tmp.path().join("out.zip");
+        let report = pack_to_zip(&[real, link], &dest).unwrap();
+        assert_eq!(report.files, 1);
+        assert_eq!(report.skipped_links, 1);
+        let file = std::fs::File::open(&dest).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut bodies = Vec::new();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let mut body = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut body).unwrap();
+            bodies.push((entry.name().to_string(), body));
+        }
+        assert!(
+            bodies
+                .iter()
+                .any(|(name, body)| name.ends_with("real.txt") && body == "REAL-BYTES"),
+            "{bodies:?}"
+        );
+        assert!(
+            bodies.iter().all(|(_, body)| !body.contains("SECRET")),
+            "{bodies:?}"
+        );
+        assert_eq!(std::fs::read(&secret).unwrap(), b"SECRET-BYTES-MUST-STAY");
+    }
+
+    /// The archive path goes through a symlink directory. The zip must not
+    /// appear in the directory that link points at.
+    #[cfg(unix)]
+    #[test]
+    fn pack_to_zip_does_not_create_through_a_directory_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let link = tmp.path().join("via");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let src = tmp.path().join("notes.txt");
+        std::fs::write(&src, b"notes").unwrap();
+        let dest = link.join("out.zip");
+        let err = pack_to_zip(&[src], &dest).unwrap_err();
+        assert!(err.contains("link"), "{err}");
+        assert!(!outside.join("out.zip").exists());
+        assert!(!dest.exists());
+    }
+
     #[test]
     fn unused_zip_path_skips_names_that_exist() {
         let tmp = tempfile::tempdir().unwrap();
@@ -10984,7 +11398,7 @@ mod zip_tests {
         let src = tmp.path().join("notes.txt");
         std::fs::write(&src, b"notes").unwrap();
         let dest = tmp.path().join("notes.txt.zip");
-        assert_eq!(pack_to_zip(&[src], &dest).unwrap(), 1);
+        assert_eq!(pack_to_zip(&[src], &dest).unwrap().files, 1);
         assert!(dest.is_file());
         assert!(dest.metadata().unwrap().len() > 0);
     }
@@ -11135,5 +11549,30 @@ mod zip_tests {
         std::io::Read::read_to_string(&mut entry, &mut body).unwrap();
         assert_eq!(body, "notes");
         DROP_NOTES_READS.with(|slot| slot.set(slot.get().saturating_add(1)));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod combine_mode_tests {
+    use super::combine_file_parts_choice;
+    use crate::fs_safe::PlaceChoice;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn combining_over_a_0600_file_keeps_that_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("bundle.001");
+        std::fs::write(&part, b"joined").unwrap();
+        let output = tmp.path().join("bundle");
+        std::fs::write(&output, b"old").unwrap();
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o600)).unwrap();
+        combine_file_parts_choice(&part, &output, PlaceChoice::Overwrite).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"joined");
+        let mode = std::fs::symlink_metadata(&output)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "combine widened 0600 to {mode:o}");
     }
 }

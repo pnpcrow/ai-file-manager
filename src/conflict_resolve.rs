@@ -1325,8 +1325,8 @@ mod tests {
         // The test stays enabled: a real Windows volume keeps the creation
         // time, and the comparison runs there.
         if !volume_keeps_creation_time(tmp.path()) {
-            eprintln!(
-                "skipped: this volume does not keep a creation time apart from the modified time"
+            crate::fs_safe::skip_environment(
+                "skipped: this volume does not keep a creation time apart from the modified time",
             );
             return;
         }
@@ -1419,8 +1419,8 @@ mod tests {
                 }
             );
         } else {
-            eprintln!(
-                "skipped: this volume does not keep a creation time apart from the modified time"
+            crate::fs_safe::skip_environment(
+                "skipped: this volume does not keep a creation time apart from the modified time",
             );
         }
         // Modified time was requested, so a missing creation time is not a
@@ -1678,7 +1678,7 @@ mod tests {
     #[test]
     fn move_across_volumes_checks_the_size_and_removes_the_source() {
         let Some(other) = crate::script_runs::other_volume_dir() else {
-            eprintln!("no second volume; skipped");
+            crate::fs_safe::skip_environment("no second volume");
             return;
         };
         let tmp = tempfile::tempdir().unwrap();
@@ -1701,7 +1701,7 @@ mod tests {
     #[test]
     fn a_failed_size_check_across_volumes_leaves_the_source() {
         let Some(other) = crate::script_runs::other_volume_dir() else {
-            eprintln!("no second volume; skipped");
+            crate::fs_safe::skip_environment("no second volume");
             return;
         };
         let _bad = ForceSizeMismatch::on();

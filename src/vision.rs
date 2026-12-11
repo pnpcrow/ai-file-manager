@@ -26,6 +26,11 @@ use unicode_general_category::{get_general_category, GeneralCategory};
 /// The longest side of the copy that is sent, in pixels.
 pub const THUMB_MAX: u32 = 512;
 
+/// Bytes read for a picture that will be reduced before it is sent.
+/// A preview stops at 32 MiB. An uncompressed photo is larger than that, and
+/// this cap still refuses a multi-gigabyte file.
+const VISION_READ_LIMIT: u64 = 128 * 1024 * 1024;
+
 /// The longest name stem kept from a model's answer, in characters.
 pub const NAME_MAX_CHARS: usize = 48;
 
@@ -65,9 +70,10 @@ pub fn thumbnail_jpeg(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
 
 /// The image at `path` reduced to fit [`THUMB_MAX`] and turned upright by its EXIF
 /// orientation (a phone photo is often stored sideways).
-fn upright_thumbnail(path: &Path) -> image::ImageResult<image::DynamicImage> {
+fn upright_from_bytes(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
     use image::ImageDecoder;
-    let mut decoder = image::ImageReader::open(path)?.into_decoder()?;
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut decoder = reader.into_decoder()?;
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -105,23 +111,64 @@ fn fill(lang: Language, texts: [&str; 6], args: &[impl AsRef<str>]) -> String {
     text
 }
 
+fn cannot_open(lang: Language, detail: &str) -> String {
+    fill(
+        lang,
+        [
+            "이미지를 열 수 없습니다: {}",
+            "Cannot open the image: {}",
+            "画像を開けません: {}",
+            "无法打开图片：{}",
+            "No se puede abrir la imagen: {}",
+            "Das Bild kann nicht geöffnet werden: {}",
+        ],
+        &[detail],
+    )
+}
+
 /// The `data:` URL of the reduced, upright copy of the image at `path`.
+///
+/// A symlink, a junction, or a link in an earlier component is refused before
+/// any byte is read, so that picture is not sent to a model.
 pub fn thumbnail_data_url(path: &Path, lang: Language) -> Result<String, String> {
-    let img = upright_thumbnail(path).map_err(|e| {
-        let detail = e.to_string();
-        fill(
+    match crate::nofollow::walk(path) {
+        crate::nofollow::Walk::Io(err) => return Err(cannot_open(lang, &err.to_string())),
+        crate::nofollow::Walk::Clear => {}
+        crate::nofollow::Walk::Link => {
+            return Err(fill(
+                lang,
+                [
+                    "링크의 그림은 보내지 않습니다: {}",
+                    "A link is not sent: {}",
+                    "リンクの画像は送りません: {}",
+                    "链接中的图片不会发送: {}",
+                    "Un enlace no se envía: {}",
+                    "Eine Verknüpfung wird nicht gesendet: {}",
+                ],
+                &[&path.display().to_string()],
+            ));
+        }
+    }
+    // Higher than the preview cap: an uncompressed photo is larger than 32 MiB,
+    // and reducing it is the stretch of time a revoked consent is checked against.
+    // The read still stops, so a multi-gigabyte file is not loaded whole.
+    let capped = crate::fs_safe::read_capped(path, VISION_READ_LIMIT, false)
+        .map_err(|detail| cannot_open(lang, &detail.to_string()))?;
+    if capped.truncated {
+        return Err(fill(
             lang,
             [
-                "이미지를 열 수 없습니다: {}",
-                "Cannot open the image: {}",
-                "画像を開けません: {}",
-                "无法打开图片：{}",
-                "No se puede abrir la imagen: {}",
-                "Das Bild kann nicht geöffnet werden: {}",
+                "이미지가 제한보다 큽니다: {}",
+                "The image is larger than the limit: {}",
+                "画像が制限より大きいです: {}",
+                "图片超过大小限制: {}",
+                "La imagen supera el límite: {}",
+                "Das Bild ist größer als das Limit: {}",
             ],
-            &[&detail],
-        )
-    })?;
+            &[&path.display().to_string()],
+        ));
+    }
+    let img = upright_from_bytes(&capped.bytes).map_err(|e| cannot_open(lang, &e.to_string()))?;
     let jpeg = thumbnail_jpeg(&img)?;
     Ok(format!("data:image/jpeg;base64,{}", base64(&jpeg)))
 }
@@ -840,6 +887,10 @@ impl Running {
 
 #[cfg(test)]
 mod tests {
+    fn upright_thumbnail(path: &Path) -> image::ImageResult<image::DynamicImage> {
+        upright_from_bytes(&std::fs::read(path)?)
+    }
+
     use super::*;
 
     #[test]
@@ -896,6 +947,23 @@ mod tests {
                 .unwrap_err()
                 .contains("이미지를 열 수 없습니다")
         );
+    }
+
+    /// A symlink is refused before any byte of the target is read. Following
+    /// the link would return a data URL and this test would fail.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_image_is_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("photo.png");
+        image::RgbImage::new(8, 8).save(&real).unwrap();
+        let before = std::fs::read(&real).unwrap();
+        let link = dir.path().join("link.png");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = thumbnail_data_url(&link, Language::Korean).unwrap_err();
+        assert!(err.contains("링크의 그림은 보내지 않습니다"), "{err}");
+        assert!(!err.contains("data:image"), "{err}");
+        assert_eq!(std::fs::read(&real).unwrap(), before);
     }
 
     /// A JPEG of `img` at `path`, with an EXIF Orientation tag when `orientation` is set.

@@ -146,6 +146,9 @@ pub struct QuickLookPreview {
     speaker: Option<crate::wav_play::Speaker>,
     /// Video frames decoded off this thread. Empty until the worker finishes.
     video_rx: Option<std::sync::mpsc::Receiver<Result<Vec<crate::video_play::VideoFrame>, String>>>,
+    /// Bytes read off the UI thread. Applied by [`QuickLookPreview::poll_read`].
+    read_rx: Option<std::sync::mpsc::Receiver<PreviewRead>>,
+    read_gen: u64,
     /// Language of banners built while loading. The window copies it from the
     /// app before a file is read.
     pub(crate) lang: crate::config::Language,
@@ -335,6 +338,8 @@ impl Default for QuickLookPreview {
             wav: None,
             speaker: None,
             video_rx: None,
+            read_rx: None,
+            read_gen: 0,
             lang: crate::config::Language::Korean,
             ffmpeg: FfmpegOffer::Idle,
             meta_gen: 0,
@@ -429,6 +434,89 @@ impl QuickLookPreview {
             return;
         }
 
+        self.start_file_read(ctx, entry);
+    }
+
+    /// Reads the file on a worker. The window applies the bytes on a later frame.
+    fn start_file_read(&mut self, ctx: &egui::Context, entry: &FileEntry) {
+        self.read_gen = self.read_gen.wrapping_add(1);
+        let gen = self.read_gen;
+        let path = entry.path.clone();
+        let limit = preview_read_limit(entry.category, entry.size);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.read_rx = Some(rx);
+        ctx.request_repaint();
+        match std::thread::Builder::new()
+            .name("preview-read".into())
+            .spawn(move || {
+                let body =
+                    crate::fs_safe::read_capped(&path, limit, true).map_err(|err| err.to_string());
+                let _ = tx.send(PreviewRead { gen, body });
+            }) {
+            Ok(_) => {}
+            Err(err) => {
+                self.read_rx = None;
+                self.status_banner = Some(err.to_string());
+                self.content = hex_reason(&err.to_string());
+                self.note_diag();
+            }
+        }
+    }
+
+    /// Blocks until the worker started by [`Self::load_entry`] has been applied.
+    /// Tests use this. The window uses [`Self::poll_read`] and does not block.
+    pub fn finish_read(&mut self, ctx: &egui::Context) {
+        self.poll_read(ctx, true);
+    }
+
+    fn poll_read(&mut self, ctx: &egui::Context, block: bool) {
+        let Some(rx) = self.read_rx.take() else {
+            return;
+        };
+        let message = if block {
+            rx.recv().ok()
+        } else {
+            match rx.try_recv() {
+                Ok(message) => Some(message),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.read_rx = Some(rx);
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+            }
+        };
+        let Some(message) = message else {
+            self.status_banner = Some("preview read stopped".into());
+            self.content = hex_reason("preview read stopped");
+            self.note_diag();
+            return;
+        };
+        if message.gen != self.read_gen {
+            return;
+        }
+        let Some(entry) = self.current_entry.clone() else {
+            return;
+        };
+        match message.body {
+            Ok(capped) => {
+                if capped.truncated {
+                    self.status_banner =
+                        Some(I18n::new(self.lang).status_preview_limited().to_string());
+                }
+                stage_preview(capped.bytes);
+                self.show_file(ctx, &entry);
+                let _ = take_staged_preview();
+            }
+            Err(err) => {
+                self.status_banner =
+                    Some(unopenable_notice(self.lang, &io::Error::other(err.clone())));
+                self.content = hex_reason(&err);
+            }
+        }
+        self.note_diag();
+    }
+
+    fn show_file(&mut self, ctx: &egui::Context, entry: &FileEntry) {
         match entry.category {
             FileCategory::Image => {
                 self.load_image_preview(ctx, &entry.path);
@@ -464,7 +552,6 @@ impl QuickLookPreview {
                 self.content = load_directory_preview(&entry.path);
             }
         }
-        self.note_diag();
     }
 
     /// Append one decision line when `AIFM_DIAG_LOG` is set. Unset, this
@@ -1055,7 +1142,7 @@ impl QuickLookPreview {
     }
 
     fn load_archive_preview(&mut self, path: &Path) {
-        let bytes = match preview_bytes(path) {
+        let bytes = match preview_bytes(path, crate::fs_safe::PREVIEW_BINARY_LIMIT) {
             Ok(bytes) => bytes,
             Err(err) => {
                 self.status_banner = Some(unopenable_notice(self.lang, &err));
@@ -1108,6 +1195,7 @@ impl QuickLookPreview {
             self.describe.keep_only(None);
             return false;
         }
+        self.poll_read(ctx, false);
         self.describe.keep_only(self.current_path.as_deref());
         self.describe.poll(ai);
         let image = self.current_path.clone().filter(|p| vision::is_image(p));
@@ -1115,6 +1203,18 @@ impl QuickLookPreview {
         self.describe.blocked = route.as_ref().and_then(|r| r.as_ref().err().cloned());
 
         let mut disk_modified = false;
+        if text_save_pending() {
+            ctx.request_repaint();
+        }
+        if let Some(result) = poll_text_save() {
+            match result {
+                Ok(()) => {
+                    self.status_banner = Some(i18n.preview_saved().to_string());
+                    disk_modified = true;
+                }
+                Err(message) => self.status_banner = Some(format!("❌ {message}")),
+            }
+        }
         let mut win_open = self.open;
         let title = if let Some(entry) = &self.current_entry {
             format!(
@@ -1569,8 +1669,8 @@ impl QuickLookPreview {
             PreviewContent::TextOrCode {
                 text,
                 line_count,
-                word_count,
-                char_count,
+                word_count: _,
+                char_count: _,
                 editable_buffer,
                 is_editing,
             } => {
@@ -1585,23 +1685,17 @@ impl QuickLookPreview {
                     );
                     // A followed read can show a link's target as text. Editing
                     // and saving that buffer must not be offered for a link.
-                    if preview_save_allowed(&entry.path) {
+                    if let Some(names) = crate::nofollow::hard_link_count(&entry.path) {
+                        ui.separator();
+                        ui.small(i18n.dlg_hard_link(names, &entry.path.display().to_string()));
+                    } else if preview_save_allowed(&entry.path) {
                         ui.separator();
                         ui.checkbox(is_editing, i18n.preview_edit());
                         if *is_editing && ui.small_button(i18n.preview_save()).clicked() {
-                            match save_preview_text(&entry.path, editable_buffer.as_bytes(), i18n) {
-                                Ok(()) => {
-                                    *text = editable_buffer.clone();
-                                    *line_count = text.lines().count();
-                                    *word_count = text.split_whitespace().count();
-                                    *char_count = text.chars().count();
-                                    new_status = Some(i18n.preview_saved().to_string());
-                                    disk_modified = true;
-                                }
-                                Err(message) => {
-                                    new_status = Some(format!("❌ {message}"));
-                                }
-                            }
+                            let lang = i18n.lang;
+                            let path = entry.path.clone();
+                            let bytes = editable_buffer.as_bytes().to_vec();
+                            start_text_save(path, bytes, lang);
                         }
                     }
                 });
@@ -1807,7 +1901,7 @@ fn load_directory_preview(dir: &Path) -> PreviewContent {
 }
 
 fn load_text_or_doc_preview(path: &Path) -> PreviewContent {
-    let mut buf = match preview_bytes(path) {
+    let mut buf = match preview_bytes(path, crate::fs_safe::PREVIEW_TEXT_LIMIT) {
         Ok(bytes) => bytes,
         Err(err) => return hex_reason(&err.to_string()),
     };
@@ -1834,7 +1928,11 @@ fn load_pdf_preview(path: &Path, lang: Language) -> PreviewContent {
     let mut pages_text = Vec::new();
     let mut metadata = Vec::new();
 
-    if let Ok(doc) = lopdf::Document::load(path) {
+    let bytes = match preview_bytes(path, crate::fs_safe::PREVIEW_BINARY_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(err) => return hex_reason(&err.to_string()),
+    };
+    if let Ok(doc) = lopdf::Document::load_mem(&bytes) {
         version = doc.version.clone();
         let pages = doc.get_pages();
         let page_numbers: Vec<u32> = pages.keys().copied().collect();
@@ -1861,7 +1959,7 @@ fn load_pdf_preview(path: &Path, lang: Language) -> PreviewContent {
         }
 
         if pages_text.is_empty() {
-            pages_text.push(extract_fallback_pdf_strings(path, lang));
+            pages_text.push(extract_fallback_pdf_strings(&bytes, lang));
         }
 
         return PreviewContent::PdfDocument {
@@ -1874,7 +1972,7 @@ fn load_pdf_preview(path: &Path, lang: Language) -> PreviewContent {
     }
 
     // Fallback raw PDF parser if lopdf encounters non-standard xref
-    let raw_text = extract_fallback_pdf_strings(path, lang);
+    let raw_text = extract_fallback_pdf_strings(&bytes, lang);
     metadata.push(("Parser".to_string(), "Raw Stream Extractor".to_string()));
     pages_text.push(raw_text);
     PreviewContent::PdfDocument {
@@ -1886,12 +1984,12 @@ fn load_pdf_preview(path: &Path, lang: Language) -> PreviewContent {
     }
 }
 
-fn extract_fallback_pdf_strings(path: &Path, lang: Language) -> String {
+fn extract_fallback_pdf_strings(bytes: &[u8], lang: Language) -> String {
     let text = I18n::new(lang);
-    let Ok(bytes) = fs::read(path) else {
+    if bytes.is_empty() {
         return text.preview_pdf_unreadable().to_string();
-    };
-    let lossy = String::from_utf8_lossy(&bytes);
+    }
+    let lossy = String::from_utf8_lossy(bytes);
     let mut lines = Vec::new();
     for segment in lossy.split('(').skip(1).take(300) {
         if let Some(end) = segment.find(')') {
@@ -1951,7 +2049,7 @@ fn load_media_preview(
     let text = I18n::new(lang);
     let within_cap = file_size <= 32 * 1024 * 1024;
     let bytes = if within_cap {
-        match preview_bytes(path) {
+        match preview_bytes(path, crate::fs_safe::PREVIEW_BINARY_LIMIT) {
             Ok(bytes) => bytes,
             Err(err) => {
                 return (
@@ -2093,7 +2191,9 @@ fn load_hex_preview(path: &Path) -> PreviewContent {
 /// name-surrogate reparse point, or a path the walk cannot prove is free of
 /// links. [`save_preview_text`] refuses the same paths before it writes.
 fn preview_save_allowed(path: &Path) -> bool {
-    !crate::nofollow::is_name_surrogate(path) && !crate::nofollow::contains_link(path)
+    matches!(crate::nofollow::walk(path), crate::nofollow::Walk::Clear)
+        && !crate::nofollow::is_name_surrogate(path)
+        && crate::nofollow::hard_link_count(path).is_none()
 }
 
 /// Write edited preview text.
@@ -2103,39 +2203,120 @@ fn preview_save_allowed(path: &Path) -> bool {
 /// uses a nofollow handle, so a link swapped in after the check is not
 /// followed either. Reading a preview may still follow a link.
 fn save_preview_text(path: &Path, bytes: &[u8], i18n: &I18n) -> Result<(), String> {
+    if let Some(names) = crate::nofollow::hard_link_count(path) {
+        return Err(i18n.dlg_hard_link(names, &path.display().to_string()));
+    }
+    match crate::nofollow::walk(path) {
+        crate::nofollow::Walk::Link => {
+            return Err(fill_in(i18n.preview_refused_link(), &[&path.display()]));
+        }
+        crate::nofollow::Walk::Io(_) => {
+            return Err(fill_in(i18n.preview_file_unopenable(), &[&path.display()]));
+        }
+        crate::nofollow::Walk::Clear => {}
+    }
     if crate::nofollow::is_name_surrogate(path) {
         return Err(fill_in(i18n.preview_refused_link(), &[&path.display()]));
     }
-    // `contains_link` is also true when the walk cannot be sure. Fail closed
-    // without writing. That case is an open error, not a confirmed link.
-    if crate::nofollow::contains_link(path) {
-        return Err(fill_in(i18n.preview_file_unopenable(), &[&path.display()]));
-    }
-    match crate::nofollow::overwrite(path, bytes) {
+    match crate::fs_safe::replace_or_create(path, bytes) {
         Ok(()) => Ok(()),
-        Err(crate::nofollow::OpenError::Link(_)) => {
+        Err(err) if err.contains("link") || err.contains("링크") => {
             Err(fill_in(i18n.preview_refused_link(), &[&path.display()]))
         }
-        Err(crate::nofollow::OpenError::Io(err)) => Err(err.to_string()),
+        Err(err) => Err(err),
     }
 }
 
-/// Bytes for a read-only preview. A link is followed. A nofollow failure falls
-/// back to the ordinary open, which is the open that works when `NtCreateFile`
-/// rejects a parameter. Write paths do not call this.
-fn preview_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    match crate::nofollow::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(_) => fs::read(path),
+struct PreviewRead {
+    gen: u64,
+    body: Result<crate::fs_safe::Capped, String>,
+}
+
+std::thread_local! {
+    static STAGED_PREVIEW: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+std::thread_local! {
+    static TEXT_SAVE: std::cell::RefCell<Option<std::sync::mpsc::Receiver<Result<(), String>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn start_text_save(path: PathBuf, bytes: Vec<u8>, lang: crate::config::Language) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("preview-save".into())
+        .spawn(move || {
+            let result = save_preview_text(&path, &bytes, &I18n::new(lang));
+            let _ = tx.send(result);
+        });
+    if spawned.is_err() {
+        return;
+    }
+    TEXT_SAVE.with(|slot| *slot.borrow_mut() = Some(rx));
+}
+
+fn text_save_pending() -> bool {
+    TEXT_SAVE.with(|slot| slot.borrow().is_some())
+}
+
+fn poll_text_save() -> Option<Result<(), String>> {
+    TEXT_SAVE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let rx = slot.as_ref()?;
+        match rx.try_recv() {
+            Ok(result) => {
+                *slot = None;
+                Some(result)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                *slot = None;
+                Some(Err("the save stopped before it finished".into()))
+            }
+        }
+    })
+}
+
+fn stage_preview(bytes: Vec<u8>) {
+    STAGED_PREVIEW.with(|slot| *slot.borrow_mut() = Some(bytes));
+}
+
+fn take_staged_preview() -> Option<Vec<u8>> {
+    STAGED_PREVIEW.with(|slot| slot.borrow_mut().take())
+}
+
+fn preview_read_limit(category: FileCategory, size: u64) -> u64 {
+    match category {
+        FileCategory::Text | FileCategory::Code | FileCategory::Document => {
+            crate::fs_safe::PREVIEW_TEXT_LIMIT
+        }
+        FileCategory::Executable | FileCategory::Binary => HEX_PREVIEW_BYTES as u64,
+        FileCategory::Video | FileCategory::Audio
+            if size > crate::fs_safe::PREVIEW_BINARY_LIMIT =>
+        {
+            65_536
+        }
+        _ => crate::fs_safe::PREVIEW_BINARY_LIMIT,
+    }
+}
+
+/// Bytes for a read-only preview, never more than `limit`.
+///
+/// A symlink may be followed. A FIFO, a device, or any other open error is
+/// returned. It is not opened a second time.
+fn preview_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    if let Some(bytes) = take_staged_preview() {
+        return Ok(bytes);
+    }
+    match crate::fs_safe::read_capped(path, limit, true) {
+        Ok(capped) => Ok(capped.bytes),
+        Err(err) => Err(io::Error::other(err.to_string())),
     }
 }
 
 fn preview_head(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    let mut file = match crate::nofollow::open_read(path) {
-        Ok(file) => file,
-        Err(_) => fs::File::open(path)?,
-    };
-    read_prefix(&mut file, limit)
+    let bytes = preview_bytes(path, limit as u64)?;
+    read_prefix(&mut std::io::Cursor::new(bytes), limit)
 }
 
 /// Read at most `limit` bytes. A longer source is left unread.
@@ -2210,7 +2391,7 @@ impl QuickLookPreview {
     /// Bytes of `path` for a read-only preview. A link is followed. An open
     /// failure leaves a hex body and the unopenable notice, not an empty one.
     fn read_for_preview(&mut self, path: &Path) -> Option<Vec<u8>> {
-        match preview_bytes(path) {
+        match preview_bytes(path, crate::fs_safe::PREVIEW_BINARY_LIMIT) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
                 self.status_banner = Some(unopenable_notice(self.lang, &err));
@@ -2240,6 +2421,34 @@ fn archive_notice(lang: Language, path: &Path, err: &crate::archive_list::ListEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_a_hard_link_leaves_both_names_and_explains_in_every_language() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("notes.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let other = tmp.path().join("other.txt");
+        if std::fs::hard_link(&path, &other).is_err() {
+            crate::fs_safe::skip_link("hard link");
+            return;
+        }
+        let names = crate::nofollow::hard_link_count(&path).unwrap();
+        for lang in [
+            crate::config::Language::Korean,
+            crate::config::Language::English,
+            crate::config::Language::Japanese,
+            crate::config::Language::ChineseSimplified,
+            crate::config::Language::Spanish,
+            crate::config::Language::German,
+        ] {
+            let i18n = I18n::new(lang);
+            let err = save_preview_text(&path, b"changed", &i18n).unwrap_err();
+            assert_eq!(err, i18n.dlg_hard_link(names, &path.display().to_string()));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read(&other).unwrap(), b"original");
+    }
+
     use crate::ai_connection::AiFeature;
     use crate::config::{AppConfig, ConnectionPreset, FeatureRoute};
     use std::sync::atomic::Ordering;
@@ -2446,6 +2655,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &entry(&path), true);
+        preview.finish_read(&ctx);
         assert_eq!(preview.frames.len(), 2, "the gif was shown as one still");
         assert_ne!(preview.frames[0].rgba, preview.frames[1].rgba);
         assert_eq!(preview.shown_frame, 0);
@@ -2472,6 +2682,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &entry(&path), true);
+        preview.finish_read(&ctx);
         assert!(preview.svg_source.is_some(), "the svg was not drawn");
         let start = crate::svg_draw::raster_at(preview.svg_source.as_ref().unwrap(), 0).unwrap();
         preview.tick_motion(&ctx, 1000);
@@ -2491,6 +2702,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &entry(&path), true);
+        preview.finish_read(&ctx);
         assert!(preview.refused_still);
         assert!(preview.image_texture.is_none());
         assert!(preview.frames.is_empty());
@@ -2509,6 +2721,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &entry(&path), true);
+        preview.finish_read(&ctx);
         let lines = crate::markdown_view::visible_lines(preview.markdown.as_ref().unwrap());
         assert!(lines.iter().any(|line| line == "Title"), "{lines:?}");
         assert!(
@@ -2534,6 +2747,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &entry(&tar_path), true);
+        preview.finish_read(&ctx);
         match &preview.content {
             PreviewContent::Archive { entries, .. } => {
                 assert!(
@@ -2546,6 +2760,7 @@ mod tests {
         let seven = tmp.path().join("pack.7z");
         std::fs::write(&seven, b"7z not really").unwrap();
         preview.load_entry(&ctx, &entry(&seven), true);
+        preview.finish_read(&ctx);
         assert!(
             matches!(preview.content, PreviewContent::BinaryHex { .. }),
             "a broken 7z was not shown as hex: {:?}",
@@ -2570,6 +2785,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &entry(&wav_path), true);
+        preview.finish_read(&ctx);
         match &preview.content {
             PreviewContent::Media {
                 estimated_duration_secs,
@@ -2602,6 +2818,7 @@ mod tests {
         let caller = std::thread::current().id();
         let before = crate::video_play::last_decode_thread();
         preview.load_entry(&ctx, &entry(&movie), true);
+        preview.finish_read(&ctx);
         assert!(
             matches!(preview.content, PreviewContent::BinaryHex { .. }),
             "an undecoded video was not hex: {:?}",
@@ -2645,6 +2862,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &entry(&link), true);
+        preview.finish_read(&ctx);
         assert!(
             preview.frames.len() >= 2,
             "the preview did not follow the gif link"
@@ -2720,13 +2938,18 @@ mod tests {
             "a directory we cannot search is not a symlink"
         );
         assert!(
-            crate::nofollow::contains_link(&photo),
+            !crate::nofollow::contains_link(&photo),
+            "an open error is not a link"
+        );
+        assert!(
+            crate::nofollow::refuse_link_overwrite(&photo),
             "writes still fail closed when the walk cannot be sure"
         );
 
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &manual_entry(&photo, FileCategory::Image), true);
+        preview.finish_read(&ctx);
         let photo_body = shown_body(&preview);
         let unavailable = I18n::new(preview.lang).preview_unavailable();
         assert_ne!(
@@ -2748,6 +2971,7 @@ mod tests {
         );
 
         preview.load_entry(&ctx, &manual_entry(&archive, FileCategory::Archive), true);
+        preview.finish_read(&ctx);
         let archive_body = shown_body(&preview);
         assert_eq!(
             photo_body, archive_body,
@@ -2770,6 +2994,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &entry(&link), true);
+        preview.finish_read(&ctx);
         let banner = preview.status_banner.as_deref().unwrap_or("");
         assert!(
             !banner.contains("거부") && !banner.contains("refused"),
@@ -2787,6 +3012,7 @@ mod tests {
         let seven = tmp.path().join("pack.7z");
         std::fs::write(&seven, b"7z not really").unwrap();
         preview.load_entry(&ctx, &entry(&seven), true);
+        preview.finish_read(&ctx);
         let body = shown_body(&preview);
         assert!(
             !body.contains("열 수 없습니다"),
@@ -2803,6 +3029,7 @@ mod tests {
         let note_link = tmp.path().join("link.md");
         std::os::unix::fs::symlink(&note, &note_link).unwrap();
         preview.load_entry(&ctx, &entry(&note_link), true);
+        preview.finish_read(&ctx);
         assert!(
             preview.markdown.is_some(),
             "the markdown link was not followed"
@@ -2835,8 +3062,10 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &manual_entry(&photo, FileCategory::Image), true);
+        preview.finish_read(&ctx);
         let photo_body = shown_body(&preview);
         preview.load_entry(&ctx, &manual_entry(&archive, FileCategory::Archive), true);
+        preview.finish_read(&ctx);
         let archive_body = shown_body(&preview);
         assert_eq!(photo_body, archive_body);
         assert!(
@@ -2862,8 +3091,10 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &manual_entry(&photo, FileCategory::Image), true);
+        preview.finish_read(&ctx);
         let photo_body = shown_body(&preview);
         preview.load_entry(&ctx, &manual_entry(&archive, FileCategory::Archive), true);
+        preview.finish_read(&ctx);
         assert_eq!(photo_body, shown_body(&preview));
         assert!(photo_body.contains("열 수 없습니다"), "{photo_body}");
         assert!(!photo_body.contains("거부"), "{photo_body}");
@@ -2911,6 +3142,7 @@ mod tests {
         target: &Path,
     ) {
         preview.load_entry(ctx, &entry(link), true);
+        preview.finish_read(ctx);
         let marker = std::str::from_utf8(original).unwrap();
         match &preview.content {
             PreviewContent::TextOrCode { text, .. } => {
@@ -2954,6 +3186,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &entry(&plain), true);
+        preview.finish_read(&ctx);
         match &preview.content {
             PreviewContent::TextOrCode { text, .. } => assert!(text.contains("old-contents")),
             other => panic!("the plain file was not text: {other:?}"),
@@ -3000,6 +3233,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &entry(link), true);
+        preview.finish_read(&ctx);
         assert!(
             matches!(preview.content, PreviewContent::Image { .. }),
             "the link was not shown as an image: {:?}",
@@ -3027,6 +3261,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut preview = QuickLookPreview::default();
         preview.load_entry(&ctx, &entry(&plain), true);
+        preview.finish_read(&ctx);
         assert!(
             matches!(preview.content, PreviewContent::Image { .. }),
             "the plain png was not an image: {:?}",
@@ -3122,7 +3357,7 @@ mod tests {
             assert_previewed_image_rotate_refused(&link, &real, &original);
             assert_preview_copy_and_convert_refused(&link, &real, &original);
         } else {
-            eprintln!("skipped: this environment cannot create a file symlink");
+            crate::fs_safe::skip_link("skipped: this environment cannot create a file symlink");
         }
 
         let dir = tmp.path().join("real-dir");
@@ -3140,7 +3375,9 @@ mod tests {
             assert!(!dir.join("pic_rot90cw.png").exists());
             assert!(!dir.join("pic_converted.png").exists());
         } else {
-            eprintln!("skipped: this environment cannot create a directory symlink");
+            crate::fs_safe::skip_link(
+                "skipped: this environment cannot create a directory symlink",
+            );
         }
 
         let junction_target = tmp.path().join("junction-target");
@@ -3157,9 +3394,9 @@ mod tests {
                 assert!(!junction_target.join("pic_rot90cw.png").exists());
                 assert!(!junction_target.join("pic_converted.png").exists());
             }
-            Ok(()) => eprintln!("skipped: the junction was not a name surrogate"),
+            Ok(()) => crate::fs_safe::skip_link("skipped: the junction was not a name surrogate"),
             Err(err) if err.raw_os_error() == Some(50) => {
-                eprintln!("skipped: this environment cannot create a junction");
+                crate::fs_safe::skip_link("skipped: this environment cannot create a junction");
             }
             Err(err) => panic!("junction: {err}"),
         }
@@ -3202,6 +3439,7 @@ mod tests {
         let plain = tmp.path().join("plain.txt");
         std::fs::write(&plain, b"old-contents").unwrap();
         preview.load_entry(&ctx, &entry(&plain), true);
+        preview.finish_read(&ctx);
         assert!(preview_save_allowed(&plain));
         save_preview_text(&plain, b"saved-body", &I18n::new(preview.lang)).unwrap();
         assert_eq!(std::fs::read(&plain).unwrap(), b"saved-body");
@@ -3229,7 +3467,7 @@ mod tests {
                 .file_type()
                 .is_symlink());
         } else {
-            eprintln!("skipped: this environment cannot create a file symlink");
+            crate::fs_safe::skip_link("skipped: this environment cannot create a file symlink");
         }
 
         let dir = tmp.path().join("real-dir");
@@ -3248,7 +3486,9 @@ mod tests {
                 &note,
             );
         } else {
-            eprintln!("skipped: this environment cannot create a directory symlink");
+            crate::fs_safe::skip_link(
+                "skipped: this environment cannot create a directory symlink",
+            );
         }
 
         let junction_target = tmp.path().join("junction-target");
@@ -3266,9 +3506,9 @@ mod tests {
                     &secret,
                 );
             }
-            Ok(()) => eprintln!("skipped: the junction was not a name surrogate"),
+            Ok(()) => crate::fs_safe::skip_link("skipped: the junction was not a name surrogate"),
             Err(err) if err.raw_os_error() == Some(50) => {
-                eprintln!("skipped: this environment cannot create a junction");
+                crate::fs_safe::skip_link("skipped: this environment cannot create a junction");
             }
             Err(err) => panic!("junction: {err}"),
         }
@@ -3276,6 +3516,7 @@ mod tests {
         let plain = tmp.path().join("plain.txt");
         std::fs::write(&plain, b"old-contents").unwrap();
         preview.load_entry(&ctx, &entry(&plain), true);
+        preview.finish_read(&ctx);
         assert!(preview_save_allowed(&plain));
         save_preview_text(&plain, b"saved-body", &I18n::new(preview.lang)).unwrap();
         assert_eq!(std::fs::read(&plain).unwrap(), b"saved-body");

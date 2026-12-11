@@ -70,20 +70,50 @@ impl ImageQuickEditState {
     }
 }
 
-pub fn apply_image_operation(
-    source_path: &Path,
-    op: &ImageEditOp,
-    save_mode: SaveTargetMode,
-) -> Result<PathBuf, String> {
-    apply_image_operation_inner(source_path, op, save_mode, true)
+std::thread_local! {
+    static IMAGE_JOB: std::cell::RefCell<Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// The preview overlay's edit. A link is previewed read-only, so every
-/// operation (in place, copy, or format conversion) is refused before a write
-/// when `source_path` is a symlink, a junction, or any other link component.
-/// Bytes that do get written go through [`crate::nofollow::overwrite`].
-/// The file-list context menu keeps [`apply_image_operation`].
-pub fn apply_preview_image_operation(
+fn queue_image_edit(source: &Path, op: &ImageEditOp, mode: SaveTargetMode) {
+    let source = source.to_path_buf();
+    let op = op.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("image-save".into())
+        .spawn(move || {
+            let result = apply_image_operation(&source, &op, mode);
+            let _ = tx.send(result);
+        });
+    if spawned.is_ok() {
+        IMAGE_JOB.with(|slot| *slot.borrow_mut() = Some(rx));
+    }
+}
+
+pub fn image_edit_pending() -> bool {
+    IMAGE_JOB.with(|slot| slot.borrow().is_some())
+}
+
+/// The image edit started from the context menu, if it has finished.
+pub fn poll_image_edit() -> Option<Result<PathBuf, String>> {
+    IMAGE_JOB.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let rx = slot.as_ref()?;
+        match rx.try_recv() {
+            Ok(result) => {
+                *slot = None;
+                Some(result)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                *slot = None;
+                Some(Err("the image save stopped before it finished".into()))
+            }
+        }
+    })
+}
+
+pub fn apply_image_operation(
     source_path: &Path,
     op: &ImageEditOp,
     save_mode: SaveTargetMode,
@@ -91,7 +121,17 @@ pub fn apply_preview_image_operation(
     if preview_path_is_link(source_path) {
         return Err(format!("refused a link: {}", source_path.display()));
     }
-    apply_image_operation_inner(source_path, op, save_mode, false)
+    apply_image_operation_inner(source_path, op, save_mode)
+}
+
+/// The preview overlay's edit. Same path as the file-list menu: a link is
+/// refused, and the bytes are written to a temporary file before the name changes.
+pub fn apply_preview_image_operation(
+    source_path: &Path,
+    op: &ImageEditOp,
+    save_mode: SaveTargetMode,
+) -> Result<PathBuf, String> {
+    apply_image_operation(source_path, op, save_mode)
 }
 
 /// True when the preview path is a name-surrogate reparse point, or the walk
@@ -104,9 +144,16 @@ fn apply_image_operation_inner(
     source_path: &Path,
     op: &ImageEditOp,
     save_mode: SaveTargetMode,
-    follow_links: bool,
 ) -> Result<PathBuf, String> {
-    let img = image::open(source_path)
+    let capped =
+        crate::fs_safe::read_capped(source_path, crate::fs_safe::PREVIEW_BINARY_LIMIT, false)?;
+    if capped.truncated {
+        return Err(format!(
+            "image is larger than the limit: {}",
+            source_path.display()
+        ));
+    }
+    let img = image::load_from_memory(&capped.bytes)
         .map_err(|e| format!("Failed to decode image {}: {}", source_path.display(), e))?;
     let (orig_w, orig_h) = img.dimensions();
 
@@ -175,14 +222,14 @@ fn apply_image_operation_inner(
                         return save_transformed(
                             &transformed,
                             &parent.join(format!("{stem}_{p}pct.{orig_ext}")),
-                            follow_links,
+                            false,
                         );
                     }
                     ImageEditOp::ResizeExact { width, height, .. } => {
                         return save_transformed(
                             &transformed,
                             &parent.join(format!("{stem}_{width}x{height}.{orig_ext}")),
-                            follow_links,
+                            false,
                         );
                     }
                     ImageEditOp::Grayscale => "gray",
@@ -196,33 +243,31 @@ fn apply_image_operation_inner(
         },
     };
 
-    save_transformed(&transformed, &out_path, follow_links)
+    let in_place = matches!(save_mode, SaveTargetMode::OverwriteInPlace) && out_path == source_path;
+    save_transformed(&transformed, &out_path, in_place)
 }
 
+/// Encode in memory. An in-place save replaces the name only after the new
+/// bytes are durable. A copy never overwrites a name that already exists.
 fn save_transformed(
     img: &DynamicImage,
     out_path: &Path,
-    follow_links: bool,
+    in_place: bool,
 ) -> Result<PathBuf, String> {
-    if follow_links {
-        save_image_to_disk(img, out_path)
-    } else {
-        save_image_nofollow(img, out_path)
+    match crate::nofollow::walk(out_path) {
+        crate::nofollow::Walk::Link => {
+            return Err(format!("refused a link: {}", out_path.display()));
+        }
+        crate::nofollow::Walk::Io(err) => {
+            return Err(format!("could not open {}: {err}", out_path.display()));
+        }
+        crate::nofollow::Walk::Clear => {}
     }
-}
-
-fn save_image_to_disk(img: &DynamicImage, out_path: &Path) -> Result<PathBuf, String> {
-    img.save(out_path)
-        .map_err(|e| format!("Failed to save image to {}: {}", out_path.display(), e))?;
-    Ok(out_path.to_path_buf())
-}
-
-/// Encode in memory, then write only through a nofollow handle.
-/// `O_NOFOLLOW` / `FILE_OPEN_REPARSE_POINT` refuses a link that appears
-/// after the check, and nothing is truncated until that handle is a file.
-fn save_image_nofollow(img: &DynamicImage, out_path: &Path) -> Result<PathBuf, String> {
-    if crate::nofollow::is_name_surrogate(out_path) || crate::nofollow::contains_link(out_path) {
-        return Err(format!("refused a link: {}", out_path.display()));
+    if in_place {
+        if let Some(names) = crate::nofollow::hard_link_count(out_path) {
+            return Err(crate::i18n::I18n::new(crate::config::Language::English)
+                .dlg_hard_link(names, &out_path.display().to_string()));
+        }
     }
     let format = image::ImageFormat::from_path(out_path)
         .map_err(|err| format!("Failed to save image to {}: {err}", out_path.display()))?;
@@ -230,37 +275,31 @@ fn save_image_nofollow(img: &DynamicImage, out_path: &Path) -> Result<PathBuf, S
     img.write_to(&mut encoded, format)
         .map_err(|err| format!("Failed to save image to {}: {err}", out_path.display()))?;
     let bytes = encoded.into_inner();
-    match crate::nofollow::overwrite(out_path, &bytes) {
-        Ok(()) => Ok(out_path.to_path_buf()),
-        Err(crate::nofollow::OpenError::Link(_)) => {
-            Err(format!("refused a link: {}", out_path.display()))
-        }
-        Err(crate::nofollow::OpenError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-            write_new_nofollow(out_path, &bytes)
-        }
-        Err(crate::nofollow::OpenError::Io(err)) => Err(format!(
-            "Failed to save image to {}: {err}",
-            out_path.display()
-        )),
-    }
-}
-
-fn write_new_nofollow(out_path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
-    let mut file = match crate::nofollow::create_new(out_path) {
-        Ok(file) => file,
-        Err(crate::nofollow::OpenError::Link(_)) => {
-            return Err(format!("refused a link: {}", out_path.display()));
-        }
-        Err(crate::nofollow::OpenError::Io(err)) => {
-            return Err(format!(
-                "Failed to save image to {}: {err}",
-                out_path.display()
-            ));
-        }
+    let dest = if in_place {
+        out_path.to_path_buf()
+    } else if std::fs::symlink_metadata(out_path).is_ok() {
+        crate::fs_safe::unused_copy_name(out_path)?
+    } else {
+        out_path.to_path_buf()
     };
-    std::io::Write::write_all(&mut file, bytes)
-        .map_err(|err| format!("Failed to save image to {}: {err}", out_path.display()))?;
-    Ok(out_path.to_path_buf())
+    if in_place {
+        crate::fs_safe::replace_or_create(&dest, &bytes)?;
+    } else {
+        let mut file = crate::nofollow::create_new(&dest)
+            .map_err(|err| format!("Failed to save image to {}: {err}", dest.display()))?;
+        if let Err(err) = std::io::Write::write_all(&mut file, &bytes).and_then(|_| file.sync_all())
+        {
+            drop(file);
+            let remove = std::fs::remove_file(&dest);
+            return Err(match remove {
+                Ok(()) => format!("Failed to save image to {}: {err}", dest.display()),
+                Err(gone) => {
+                    format!("Failed to save image to {}: {err}; {gone}", dest.display())
+                }
+            });
+        }
+    }
+    Ok(dest)
 }
 
 /// Renders the Image Quick Edit submenu inside a right-click Context Menu
@@ -269,9 +308,13 @@ pub fn render_image_context_menu(
     image_path: &Path,
     i18n: &I18n,
 ) -> Option<Result<PathBuf, String>> {
-    let mut result = None;
+    let result = None;
 
     ui.menu_button(format!("🎨 {}", i18n.image_quick_edit()), |ui| {
+        if let Some(names) = crate::nofollow::hard_link_count(image_path) {
+            ui.label(i18n.dlg_hard_link(names, &image_path.display().to_string()));
+            return;
+        }
         ui.label(
             egui::RichText::new(i18n.pick([
                 "즉시 회전 및 반전 (원본 저장)",
@@ -285,43 +328,43 @@ pub fn render_image_context_menu(
             .strong(),
         );
         if ui.button(i18n.rotate_cw()).clicked() {
-            result = Some(apply_image_operation(
+            queue_image_edit(
                 image_path,
                 &ImageEditOp::Rotate90Cw,
                 SaveTargetMode::OverwriteInPlace,
-            ));
+            );
             ui.close_menu();
         }
         if ui.button(i18n.rotate_ccw()).clicked() {
-            result = Some(apply_image_operation(
+            queue_image_edit(
                 image_path,
                 &ImageEditOp::Rotate90Ccw,
                 SaveTargetMode::OverwriteInPlace,
-            ));
+            );
             ui.close_menu();
         }
         if ui.button(i18n.rotate_180()).clicked() {
-            result = Some(apply_image_operation(
+            queue_image_edit(
                 image_path,
                 &ImageEditOp::Rotate180,
                 SaveTargetMode::OverwriteInPlace,
-            ));
+            );
             ui.close_menu();
         }
         if ui.button(i18n.flip_horizontal()).clicked() {
-            result = Some(apply_image_operation(
+            queue_image_edit(
                 image_path,
                 &ImageEditOp::FlipHorizontal,
                 SaveTargetMode::OverwriteInPlace,
-            ));
+            );
             ui.close_menu();
         }
         if ui.button(i18n.flip_vertical()).clicked() {
-            result = Some(apply_image_operation(
+            queue_image_edit(
                 image_path,
                 &ImageEditOp::FlipVertical,
                 SaveTargetMode::OverwriteInPlace,
-            ));
+            );
             ui.close_menu();
         }
 
@@ -360,11 +403,11 @@ pub fn render_image_context_menu(
                 ]),
             );
             if ui.button(label).clicked() {
-                result = Some(apply_image_operation(
+                queue_image_edit(
                     image_path,
                     &ImageEditOp::ResizePercent(pct),
                     SaveTargetMode::SaveAsCopy,
-                ));
+                );
                 ui.close_menu();
             }
         }
@@ -375,7 +418,7 @@ pub fn render_image_context_menu(
             (512, 512, "Icon 512x512"),
         ] {
             if ui.button(format!("📐 {tag}")).clicked() {
-                result = Some(apply_image_operation(
+                queue_image_edit(
                     image_path,
                     &ImageEditOp::ResizeExact {
                         width: w,
@@ -383,7 +426,7 @@ pub fn render_image_context_menu(
                         preserve_aspect: true,
                     },
                     SaveTargetMode::SaveAsCopy,
-                ));
+                );
                 ui.close_menu();
             }
         }
@@ -412,11 +455,11 @@ pub fn render_image_context_menu(
             ]))
             .clicked()
         {
-            result = Some(apply_image_operation(
+            queue_image_edit(
                 image_path,
                 &ImageEditOp::Grayscale,
                 SaveTargetMode::SaveAsCopy,
-            ));
+            );
             ui.close_menu();
         }
         if ui
@@ -430,11 +473,7 @@ pub fn render_image_context_menu(
             ]))
             .clicked()
         {
-            result = Some(apply_image_operation(
-                image_path,
-                &ImageEditOp::Invert,
-                SaveTargetMode::SaveAsCopy,
-            ));
+            queue_image_edit(image_path, &ImageEditOp::Invert, SaveTargetMode::SaveAsCopy);
             ui.close_menu();
         }
         for fmt in ["png", "jpg", "webp", "bmp"] {
@@ -442,11 +481,11 @@ pub fn render_image_context_menu(
                 .button(format!("🔄 Convert -> .{}", fmt.to_uppercase()))
                 .clicked()
             {
-                result = Some(apply_image_operation(
+                queue_image_edit(
                     image_path,
                     &ImageEditOp::ConvertFormat(fmt.to_string()),
                     SaveTargetMode::SaveAsCopy,
-                ));
+                );
                 ui.close_menu();
             }
         }
@@ -848,6 +887,51 @@ pub fn render_preview_image_overlay(
         });
 
     triggered
+}
+
+#[cfg(test)]
+mod hard_link_tests {
+    use super::*;
+    use crate::config::Language;
+
+    #[test]
+    fn an_in_place_edit_of_a_hard_link_does_not_change_either_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("picture.png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]))
+            .save(&path)
+            .unwrap();
+        let other = tmp.path().join("other.png");
+        if std::fs::hard_link(&path, &other).is_err() {
+            crate::fs_safe::skip_link("hard link");
+            return;
+        }
+        let before = std::fs::read(&path).unwrap();
+        let err = apply_image_operation(
+            &path,
+            &ImageEditOp::Rotate90Cw,
+            SaveTargetMode::OverwriteInPlace,
+        )
+        .unwrap_err();
+        let names = crate::nofollow::hard_link_count(&path).unwrap();
+        assert_eq!(
+            err,
+            I18n::new(Language::English).dlg_hard_link(names, &path.display().to_string())
+        );
+        for lang in [
+            Language::Korean,
+            Language::English,
+            Language::Japanese,
+            Language::ChineseSimplified,
+            Language::Spanish,
+            Language::German,
+        ] {
+            let sentence = I18n::new(lang).dlg_hard_link(names, &path.display().to_string());
+            assert!(sentence.contains(&path.display().to_string()), "{sentence}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read(&other).unwrap(), before);
+    }
 }
 
 #[cfg(test)]
