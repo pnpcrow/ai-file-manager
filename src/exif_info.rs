@@ -174,7 +174,17 @@ fn parse_tiff(buf: &[u8]) -> Option<PhotoInfo> {
     };
     let mut seen = Vec::new();
     let root = cur.u32(4)? as usize;
-    walk_ifd(&cur, root, &mut seen, &mut facts, false)?;
+    walk_ifd(&cur, root, &mut seen, &mut facts, false, true);
+    if facts.taken.is_none()
+        && facts.make.is_none()
+        && facts.model.is_none()
+        && facts.width.is_none()
+        && facts.height.is_none()
+        && facts.lat.is_none()
+        && facts.lon.is_none()
+    {
+        return None;
+    }
     let camera = match (facts.make.as_deref(), facts.model.as_deref()) {
         (Some(make), Some(model)) => Some(format!("{make} {model}")),
         (Some(make), None) => Some(make.to_string()),
@@ -209,60 +219,106 @@ fn parse_tiff(buf: &[u8]) -> Option<PhotoInfo> {
     })
 }
 
-/// `false` when the chain is hostile. A finished chain returns `true`.
+/// One IFD. A broken IFD is skipped. Facts already gathered stay.
+/// `main` is IFD0 and the Exif IFD. The next IFD (the thumbnail) is not main,
+/// so its width and height are not the photo's resolution.
 fn walk_ifd(
     cur: &Cursor<'_>,
     at: usize,
     seen: &mut Vec<usize>,
     facts: &mut Facts,
     gps: bool,
-) -> Option<()> {
+    main: bool,
+) {
     if at >= cur.buf.len() || seen.len() >= MAX_IFDS || seen.contains(&at) {
-        return None;
+        return;
     }
     seen.push(at);
-    let count = cur.u16(at)? as usize;
+    let Some(count) = cur.u16(at) else {
+        return;
+    };
+    let count = count as usize;
     if count > MAX_ENTRIES {
-        return None;
+        return;
     }
-    let table = at.checked_add(2)?;
-    let bytes = count.checked_mul(12)?;
-    let next_at = table.checked_add(bytes)?;
-    if next_at.checked_add(4)? > cur.buf.len() {
-        return None;
+    let Some(table) = at.checked_add(2) else {
+        return;
+    };
+    let Some(bytes) = count.checked_mul(12) else {
+        return;
+    };
+    let Some(next_at) = table.checked_add(bytes) else {
+        return;
+    };
+    if next_at
+        .checked_add(4)
+        .map(|end| end > cur.buf.len())
+        .unwrap_or(true)
+    {
+        return;
     }
     let mut nested = Vec::new();
     for i in 0..count {
         let entry = table + i * 12;
-        let tag = cur.u16(entry)?;
-        let kind = cur.u16(entry + 2)?;
-        let n = cur.u32(entry + 4)?;
-        let raw = cur.u32(entry + 8)?;
+        let Some(tag) = cur.u16(entry) else {
+            return;
+        };
+        let Some(kind) = cur.u16(entry + 2) else {
+            return;
+        };
+        let Some(n) = cur.u32(entry + 4) else {
+            return;
+        };
+        let Some(raw) = cur.u32(entry + 8) else {
+            return;
+        };
         if gps {
             read_gps(cur, tag, kind, n, raw, facts);
         } else {
-            read_main(cur, tag, kind, n, raw, facts, &mut nested);
+            read_main(
+                cur,
+                IfdEntry {
+                    tag,
+                    kind,
+                    count: n,
+                    raw,
+                },
+                facts,
+                main,
+                &mut nested,
+            );
         }
     }
     for (off, is_gps) in nested {
-        walk_ifd(cur, off, seen, facts, is_gps)?;
+        walk_ifd(cur, off, seen, facts, is_gps, main && !is_gps);
     }
-    let next = cur.u32(next_at)? as usize;
-    if next != 0 {
-        walk_ifd(cur, next, seen, facts, gps)?;
+    if main {
+        if let Some(next) = cur.u32(next_at).filter(|next| *next != 0) {
+            walk_ifd(cur, next as usize, seen, facts, false, false);
+        }
     }
-    Some(())
+}
+
+struct IfdEntry {
+    tag: u16,
+    kind: u16,
+    count: u32,
+    raw: u32,
 }
 
 fn read_main(
     cur: &Cursor<'_>,
-    tag: u16,
-    kind: u16,
-    n: u32,
-    raw: u32,
+    entry: IfdEntry,
     facts: &mut Facts,
+    main: bool,
     nested: &mut Vec<(usize, bool)>,
 ) {
+    let IfdEntry {
+        tag,
+        kind,
+        count: n,
+        raw,
+    } = entry;
     match tag {
         MAKE => facts.make = ascii_value(cur, kind, n, raw),
         MODEL => facts.model = ascii_value(cur, kind, n, raw),
@@ -270,8 +326,12 @@ fn read_main(
         DATE_DIGITIZED | DATE_TIME if facts.taken.is_none() => {
             facts.taken = ascii_value(cur, kind, n, raw);
         }
-        WIDTH | PIXEL_X => facts.width = facts.width.or_else(|| int_value(cur, kind, n, raw)),
-        HEIGHT | PIXEL_Y => facts.height = facts.height.or_else(|| int_value(cur, kind, n, raw)),
+        WIDTH | PIXEL_X if main => {
+            facts.width = facts.width.or_else(|| int_value(cur, kind, n, raw));
+        }
+        HEIGHT | PIXEL_Y if main => {
+            facts.height = facts.height.or_else(|| int_value(cur, kind, n, raw));
+        }
         EXIF_IFD | GPS_IFD => {
             if kind == 4 && n == 1 {
                 nested.push((raw as usize, tag == GPS_IFD));
@@ -531,5 +591,63 @@ mod tests {
         let info = read_photo(&path).expect("photo");
         assert_eq!(info.camera.as_deref(), Some("Canon EOS R"));
         assert!(info.location.is_some());
+    }
+
+    fn tiff_with_ifd0(entries: &[(u16, u16, u32, u32)], next: u32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II*\0");
+        put_u32(&mut buf, 8, false);
+        put_u16(&mut buf, entries.len() as u16, false);
+        for (tag, kind, n, value) in entries {
+            entry(&mut buf, *tag, *kind, *n, *value, false);
+        }
+        put_u32(&mut buf, next, false);
+        buf
+    }
+
+    #[test]
+    fn a_broken_later_ifd_keeps_the_main_facts() {
+        let make = u32::from_le_bytes(*b"Can\0");
+        let mut buf = tiff_with_ifd0(&[(MAKE, 2, 4, make)], 0);
+        let next = buf.len() as u32;
+        let next_at = buf.len() - 4;
+        buf[next_at..next_at + 4].copy_from_slice(&next.to_le_bytes());
+        put_u16(&mut buf, 40, false);
+        let info = parse_exif(&buf).expect("main facts");
+        assert_eq!(info.camera.as_deref(), Some("Can"));
+    }
+
+    #[test]
+    fn a_thumbnail_ifd_does_not_supply_the_resolution() {
+        let make = u32::from_le_bytes(*b"Can\0");
+        let mut buf = tiff_with_ifd0(&[(MAKE, 2, 4, make)], 0);
+        let thumb = buf.len() as u32;
+        let next_at = buf.len() - 4;
+        buf[next_at..next_at + 4].copy_from_slice(&thumb.to_le_bytes());
+        put_u16(&mut buf, 2, false);
+        entry(&mut buf, WIDTH, 4, 1, 160, false);
+        entry(&mut buf, HEIGHT, 4, 1, 120, false);
+        put_u32(&mut buf, 0, false);
+        let info = parse_exif(&buf).expect("camera");
+        assert_eq!(info.camera.as_deref(), Some("Can"));
+        assert!(info.resolution.is_none(), "{info:?}");
+    }
+
+    #[test]
+    fn an_ifd_over_the_entry_cap_is_not_read() {
+        let make = u32::from_le_bytes(*b"Can\0");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II*\0");
+        put_u32(&mut buf, 8, false);
+        put_u16(&mut buf, (MAX_ENTRIES + 1) as u16, false);
+        entry(&mut buf, MAKE, 2, 4, make, false);
+        for _ in 1..=MAX_ENTRIES {
+            entry(&mut buf, 0, 0, 0, 0, false);
+        }
+        put_u32(&mut buf, 0, false);
+        assert!(
+            parse_exif(&buf).is_none(),
+            "MAX_ENTRIES no longer stops the IFD"
+        );
     }
 }

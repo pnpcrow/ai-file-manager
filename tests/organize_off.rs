@@ -1,6 +1,6 @@
-//! With classification off, "Organize" gives exactly the plan it gave before AI
-//! classification existed: `fixtures/organize_off.txt` was written by this test on
-//! main at 70b603d (`AIFM_WRITE_FIXTURE=1`).
+//! With classification off, "Organize" gives the same folders it gave before AI
+//! classification existed. A kind rule names the translated file kind.
+//! `fixtures/organize_off.txt` locks that plan.
 
 use ai_file_manager::ai_needle3::{Needle3Engine, OrganizeStrategy};
 use ai_file_manager::ai_runtime::builtin_organize_templates;

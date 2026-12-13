@@ -223,13 +223,7 @@ impl ExeMeta {
 
     pub fn brief(&self, i18n: &I18n) -> ExeBrief {
         let publisher = self.rows.iter().find_map(|(row, value)| {
-            (*row == ExeLabel::Signer).then(|| {
-                if value.is_empty() {
-                    i18n.exe_label(ExeLabel::CouldNotRead).to_string()
-                } else {
-                    value.clone()
-                }
-            })
+            (*row == ExeLabel::Signer && !value.is_empty()).then(|| value.clone())
         });
         ExeBrief {
             app_name: self.app_name(i18n.lang),

@@ -892,6 +892,28 @@ impl I18n {
         ])
     }
 
+    pub fn status_settings_not_a_folder(&self) -> &'static str {
+        self.pick([
+            "설정 탭에는 파일을 두거나 새로 만들 수 없습니다",
+            "The settings tab cannot receive or create files",
+            "設定タブにはファイルを置いたり作ったりできません",
+            "无法在设置标签页放置或新建文件",
+            "La pestaña de ajustes no puede recibir ni crear archivos",
+            "Auf dem Einstellungen-Tab können keine Dateien abgelegt oder erstellt werden",
+        ])
+    }
+
+    pub fn status_dest_not_absolute(&self) -> &'static str {
+        self.pick([
+            "도착지가 절대 경로가 아니라 파일을 두지 않았습니다",
+            "The destination is not an absolute path, so nothing was written",
+            "移動先が絶対パスではないため、ファイルは置きませんでした",
+            "目标不是绝对路径，因此未写入文件",
+            "El destino no es una ruta absoluta, así que no se escribió nada",
+            "Das Ziel ist kein absoluter Pfad, daher wurde nichts geschrieben",
+        ])
+    }
+
     pub fn status_clipboard_empty(&self) -> &'static str {
         self.pick([
             "클립보드에 붙여넣을 파일이 없습니다",

@@ -112,6 +112,8 @@ pub enum Refuse {
     /// The path could not be stated. This is not a link.
     Unreadable(PathBuf),
     Empty,
+    /// Empty, `.`, or any other path that is not absolute.
+    NotAbsolute,
 }
 
 /// One file the drop will copy, move, or link.
@@ -124,6 +126,9 @@ pub struct Job {
 
 /// The jobs for dropping `sources` onto `dest_dir`.
 pub fn plan(sources: &[PathBuf], dest_dir: &Path, mods: Mods) -> Result<Vec<Job>, Refuse> {
+    if !dest_dir.is_absolute() {
+        return Err(Refuse::NotAbsolute);
+    }
     if sources.is_empty() {
         return Err(Refuse::Empty);
     }
@@ -433,6 +438,19 @@ mod tests {
             let err = plan(&[source], &link, Mods::default()).unwrap_err();
             assert!(matches!(err, Refuse::Link(_)));
             assert!(std::fs::read_dir(&real).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn a_drop_onto_an_empty_or_dot_folder_is_refused() {
+        let source = if cfg!(windows) {
+            PathBuf::from(r"C:\notes.txt")
+        } else {
+            PathBuf::from("/tmp/notes.txt")
+        };
+        for dest in [Path::new(""), Path::new("."), Path::new("right")] {
+            let err = plan(&[source.clone()], dest, Mods::default()).unwrap_err();
+            assert!(matches!(err, Refuse::NotAbsolute), "{dest:?} {err:?}");
         }
     }
 

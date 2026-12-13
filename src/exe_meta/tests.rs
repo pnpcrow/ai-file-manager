@@ -661,6 +661,9 @@ fn an_empty_certificate_table_parses_and_stays_unreadable() {
     assert_eq!(must(&meta, ExeLabel::Architecture), "x86-64");
     assert!(value(&meta, ExeLabel::Signer).is_none());
     assert!(meta.brief(&ko()).publisher.is_none());
+    let mut empty_signer = ExeMeta::new(Format::Pe32, Signature::None, Verify::NoEmbedded);
+    empty_signer.unread(ExeLabel::Signer);
+    assert!(empty_signer.brief(&ko()).publisher.is_none());
     let verify = must(&meta, ExeLabel::Verify);
     assert!(verify.contains("인증서 폐기 여부는 확인 안 함"));
     #[cfg(not(windows))]

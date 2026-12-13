@@ -156,11 +156,19 @@ pub struct PasteTarget {
 pub struct PastePlan {
     pub jobs: Vec<PasteTarget>,
     pub same_place: Vec<PathBuf>,
+    /// The destination was empty, `.`, or another relative path. Nothing was planned.
+    pub refused: bool,
 }
 
 /// `dest_dir` joined with each source's file name. A source with no file
 /// name is dropped. A source that already is that path is `same_place`.
 pub fn paste_plan(sources: &[PathBuf], dest_dir: &Path) -> PastePlan {
+    if !dest_dir.is_absolute() {
+        return PastePlan {
+            refused: true,
+            ..PastePlan::default()
+        };
+    }
     let mut plan = PastePlan::default();
     for source in sources {
         let Some(name) = source.file_name() else {
@@ -1004,22 +1012,24 @@ mod tests {
 
     #[test]
     fn paste_joins_the_folder_and_skips_the_same_path() {
-        let sources = [
-            PathBuf::from("left").join("notes.txt"),
-            PathBuf::from("left").join("pics"),
-        ];
-        let dest = PathBuf::from("right");
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let dest = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        let sources = [left.join("notes.txt"), left.join("pics")];
         let plan = paste_plan(&sources, &dest);
+        assert!(!plan.refused);
         assert_eq!(
             plan.jobs,
             vec![
                 PasteTarget {
-                    source: PathBuf::from("left").join("notes.txt"),
-                    dest: PathBuf::from("right").join("notes.txt"),
+                    source: left.join("notes.txt"),
+                    dest: dest.join("notes.txt"),
                 },
                 PasteTarget {
-                    source: PathBuf::from("left").join("pics"),
-                    dest: PathBuf::from("right").join("pics"),
+                    source: left.join("pics"),
+                    dest: dest.join("pics"),
                 },
             ]
         );
@@ -1034,10 +1044,25 @@ mod tests {
         assert_eq!(plan.jobs, Vec::<PasteTarget>::new());
         assert_eq!(plan.same_place, Vec::<PathBuf>::new());
 
-        let dotted = PathBuf::from("left").join(".").join("notes.txt");
-        let plan = paste_plan(&[dotted.clone()], &PathBuf::from("left"));
+        let dotted = left.join(".").join("notes.txt");
+        let plan = paste_plan(&[dotted.clone()], &left);
+        assert!(!plan.refused);
         assert_eq!(plan.jobs, Vec::<PasteTarget>::new());
         assert_eq!(plan.same_place, vec![dotted]);
+    }
+
+    #[test]
+    fn paste_refuses_an_empty_or_relative_destination() {
+        let source = if cfg!(windows) {
+            PathBuf::from(r"C:\notes.txt")
+        } else {
+            PathBuf::from("/tmp/notes.txt")
+        };
+        for dest in [PathBuf::new(), PathBuf::from("."), PathBuf::from("right")] {
+            let plan = paste_plan(&[source.clone()], &dest);
+            assert!(plan.refused, "{}", dest.display());
+            assert!(plan.jobs.is_empty(), "{}", dest.display());
+        }
     }
 
     #[test]

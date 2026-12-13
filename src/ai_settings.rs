@@ -96,6 +96,12 @@ pub struct AiSettingsWindow {
     reports: HashMap<String, TestReport>,
     status: Option<String>,
     unsaved: bool,
+    /// A change is waiting to be saved. Keystrokes share one save.
+    dirty: bool,
+    dirty_at: Option<Instant>,
+    /// Set while the settings page is drawn this frame.
+    seen_this_frame: bool,
+    last_focus: Option<egui::Id>,
     /// A message for the app's status bar; the app takes it.
     pub notice: Option<String>,
     /// Which settings section is showing. `None` is the AI connection page.
@@ -178,8 +184,33 @@ impl AiSettingsWindow {
         changed
     }
 
-    /// The settings page inside a main-window tab. A change is saved at once.
-    /// A failed save is left in [`Self::notice`] for the status line.
+    /// Clears the "drawn this frame" flag. The frame calls this before any window.
+    pub fn begin_frame(&mut self) {
+        self.seen_this_frame = false;
+    }
+
+    /// Saves a batched edit once the pause has passed, or at once when the
+    /// settings page was not drawn. A failed save stays in [`Self::notice`].
+    pub fn tick_save(&mut self, cfg: &mut AppConfig, ctx: &egui::Context) {
+        if !self.dirty {
+            return;
+        }
+        let due = self
+            .dirty_at
+            .is_some_and(|at| at.elapsed() >= Duration::from_millis(400));
+        if due || !self.seen_this_frame {
+            let i18n = I18n::new(cfg.language);
+            self.persist(cfg, &i18n);
+            self.dirty = false;
+            self.dirty_at = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
+    /// The settings page inside a main-window tab. Edits are saved when the
+    /// field loses focus or after a short pause. A failed save is left in
+    /// [`Self::notice`] for the status line.
     pub fn render_page(
         &mut self,
         ui: &mut egui::Ui,
@@ -187,6 +218,13 @@ impl AiSettingsWindow {
         nav_delta: i8,
     ) -> Option<SettingsEvent> {
         let i18n = I18n::new(data.lang);
+        self.seen_this_frame = true;
+        let focused = data.ctx.memory(|mem| mem.focused());
+        if self.dirty && self.last_focus.is_some() && focused != self.last_focus {
+            self.persist(data.cfg, &i18n);
+            self.dirty = false;
+            self.dirty_at = None;
+        }
         let mut changed = self.poll_tests(data.cfg, data.health);
         if !self.running.is_empty() {
             data.ctx.request_repaint_after(Duration::from_millis(100));
@@ -211,36 +249,45 @@ impl AiSettingsWindow {
         });
         let mut event = None;
         let mut picked = current;
-        ui.horizontal(|ui| {
-            ui.set_min_width(200.0);
-            for index in &shown {
-                let (title, subtitle) = i18n.settings_section(*index);
-                let on = *index == current;
-                let name = if *index == 3 {
-                    i18n.ai_connections_button()
-                } else {
-                    title
-                };
-                let button = ui.selectable_label(on, title).on_hover_text(subtitle);
-                crate::ui_kit::speak_as(&button, egui::WidgetType::Button, name, Some(on));
-                if button.clicked() {
-                    picked = *index;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(196.0);
+                for index in &shown {
+                    let (title, subtitle) = i18n.settings_section(*index);
+                    let on = *index == current;
+                    let name = if *index == 3 {
+                        i18n.ai_connections_button()
+                    } else {
+                        title
+                    };
+                    let button = ui.selectable_label(on, title).on_hover_text(subtitle);
+                    crate::ui_kit::speak_as(&button, egui::WidgetType::Button, name, Some(on));
+                    if button.clicked() {
+                        picked = *index;
+                    }
                 }
-            }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("settings_section")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let (body_changed, body_event) = self.section_body(ui, data, current);
+                    changed |= body_changed;
+                    if body_event.is_some() {
+                        event = body_event;
+                    }
+                });
         });
         current = picked;
         self.section = Some(current);
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let (body_changed, body_event) = self.section_body(ui, data, current);
-                changed |= body_changed;
-                if body_event.is_some() {
-                    event = body_event;
-                }
-            });
         if changed {
-            self.persist(data.cfg, &i18n);
+            self.dirty = true;
+            self.dirty_at = Some(Instant::now());
+        }
+        self.last_focus = ui.ctx().memory(|mem| mem.focused());
+        if self.dirty {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
         event
     }

@@ -166,6 +166,7 @@ impl Walk<'_> {
         let listing = self.dir_bytes(inode)?;
         let entries = dir_entries(&listing, self.superblock.be)?;
         let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+        let mut skipped: Option<MetaError> = None;
         for (entry, name) in entries.iter().zip(names.iter()) {
             if !interesting(path, name) || !matches!(entry.kind, 1 | 2 | 3 | 8 | 9 | 10) {
                 continue;
@@ -174,33 +175,59 @@ impl Walk<'_> {
             if self.seen > MAX_INODES {
                 return Err(MetaError::limit());
             }
-            let mut child = self.inode_at(entry.block, entry.offset)?;
+            let mut child = match self.inode_at(entry.block, entry.offset) {
+                Ok(inode) => inode,
+                Err(err) => {
+                    skipped = Some(err);
+                    continue;
+                }
+            };
             if matches!(child.kind, 3 | 10) {
                 let mut hops = Vec::new();
-                child = self.resolve_link(&child, path, &mut hops)?;
+                match self.resolve_link(&child, path, &mut hops) {
+                    Ok(resolved) => child = resolved,
+                    Err(err) => {
+                        skipped = Some(err);
+                        continue;
+                    }
+                }
             }
             if matches!(child.kind, 2 | 9) {
+                let bytes = match self.file_bytes(&child, TEXT_CAP) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        skipped = Some(err);
+                        continue;
+                    }
+                };
                 if path.is_empty() && name.ends_with(".desktop") && found.desktop.is_none() {
-                    found.desktop = Some(self.file_bytes(&child, TEXT_CAP)?);
-                }
-                if path == ["usr", "share", "metainfo"]
+                    found.desktop = Some(bytes);
+                } else if path == ["usr", "share", "metainfo"]
                     && name.ends_with(".xml")
                     && found.metainfo.is_none()
                 {
-                    found.metainfo = Some(self.file_bytes(&child, TEXT_CAP)?);
+                    found.metainfo = Some(bytes);
                 }
             } else if matches!(child.kind, 1 | 8) {
                 let mut next = [""; 8];
                 let next_len = path.len() + 1;
                 if next_len > MAX_DEPTH {
-                    return Err(MetaError::limit());
+                    continue;
                 }
                 next[..path.len()].copy_from_slice(path);
                 next[path.len()] = name;
-                self.directory(&child, depth + 1, found, &next[..next_len])?;
+                if let Err(err) = self.directory(&child, depth + 1, found, &next[..next_len]) {
+                    skipped = Some(err);
+                    continue;
+                }
             }
             if found.desktop.is_some() && found.metainfo.is_some() {
                 return Ok(());
+            }
+        }
+        if found.desktop.is_none() && found.metainfo.is_none() {
+            if let Some(err) = skipped {
+                return Err(err);
             }
         }
         Ok(())

@@ -667,6 +667,9 @@ impl TtySession {
     }
 
     pub fn set_cwd(&mut self, new_dir: &Path) {
+        if !new_dir.is_absolute() {
+            return;
+        }
         if new_dir.exists() && new_dir.is_dir() {
             let clean = strip_windows_unc_prefix(
                 std::fs::canonicalize(new_dir).unwrap_or_else(|_| new_dir.to_path_buf()),
@@ -1021,6 +1024,9 @@ impl TtyManager {
     }
 
     pub fn open_new_session_in_dir(&mut self, dir: PathBuf) -> usize {
+        if !dir.is_absolute() {
+            return self.active_session;
+        }
         let shell = self
             .sessions
             .get(self.active_session)
@@ -1636,6 +1642,21 @@ mod colour_tests {
         assert_eq!(TermColor::Ansi(1).resolve(&DARK), DARK.danger);
         assert_eq!(TermColor::Ansi(2).resolve(&LIGHT), LIGHT.success);
         assert_eq!(TermColor::Ansi(7).resolve(&LIGHT), LIGHT.text);
+    }
+
+    #[test]
+    fn a_relative_directory_does_not_become_the_shell_folder() {
+        let dir = std::env::temp_dir();
+        let mut mgr = TtyManager::new(dir);
+        let before = mgr.sessions[0].cwd.clone();
+        mgr.sessions[0].set_cwd(Path::new(""));
+        mgr.sessions[0].set_cwd(Path::new("."));
+        assert_eq!(mgr.sessions[0].cwd, before);
+        assert_eq!(mgr.sessions.len(), 1);
+        mgr.open_new_session_in_dir(PathBuf::new());
+        mgr.open_new_session_in_dir(PathBuf::from("."));
+        assert_eq!(mgr.sessions.len(), 1);
+        assert_eq!(mgr.active_session, 0);
     }
 
     #[test]

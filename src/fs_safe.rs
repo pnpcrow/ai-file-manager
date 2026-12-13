@@ -18,7 +18,7 @@ use crate::nofollow::{self, OpenError};
 pub const PREVIEW_TEXT_LIMIT: u64 = 256 * 1024;
 /// Images, archives, and media previews stop here.
 pub const PREVIEW_BINARY_LIMIT: u64 = 32 * 1024 * 1024;
-/// Hex preview page. Matches the historical 4 KiB page.
+/// Hex preview page. The only 4 KiB cap: preview reads and the hex dump share it.
 pub const HEX_PREVIEW_LIMIT: u64 = 4096;
 /// Unpacked entries, files and directories together.
 pub const UNPACK_MAX_FILES: u64 = 100_000;
@@ -326,6 +326,9 @@ pub fn create_named_choice(
     bytes: &[u8],
     choice: PlaceChoice,
 ) -> Result<Placed, String> {
+    if !dir.is_absolute() {
+        return Err("destination is not an absolute path".into());
+    }
     let name = leaf_name(name)?;
     let requested = dir.join(&name);
     if requested.parent() != Some(dir) {
@@ -1444,6 +1447,16 @@ fn finish_windows_remove(path: &Path, directory: bool) -> Result<Removed, String
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn create_named_refuses_an_empty_or_relative_directory() {
+        let name = format!("aifm-named-{}", std::process::id());
+        for dir in [Path::new(""), Path::new("."), Path::new("right")] {
+            let err = create_named(dir, &name, b"new").unwrap_err();
+            assert!(err.contains("absolute"), "{dir:?} {err}");
+        }
+        assert!(!std::env::current_dir().unwrap().join(&name).exists());
+    }
 
     #[test]
     fn a_parent_name_and_an_absolute_name_are_refused() {

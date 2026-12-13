@@ -1606,6 +1606,58 @@ impl AiCommanderApp {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
+    fn active_is_settings(&self, win_idx: usize) -> bool {
+        self.window_mgr
+            .windows
+            .get(win_idx)
+            .is_some_and(|win| win.active_pane().active_tab().settings)
+    }
+
+    fn note_refused_dest(&mut self, settings: bool) {
+        let i18n = I18n::new(self.config.language);
+        self.status_text = if settings {
+            i18n.status_settings_not_a_folder().to_string()
+        } else {
+            i18n.status_dest_not_absolute().to_string()
+        };
+    }
+
+    /// The active folder when it can receive a file. A settings tab, an empty
+    /// path, `.`, and any other relative path are refused on the status line.
+    fn destination_dir(&mut self, win_idx: usize) -> Option<PathBuf> {
+        if self.active_is_settings(win_idx) {
+            self.note_refused_dest(true);
+            return None;
+        }
+        let dir = self.active_dir(win_idx);
+        if !dir.is_absolute() {
+            self.note_refused_dest(false);
+            return None;
+        }
+        Some(dir)
+    }
+
+    fn open_new_folder(&mut self, win_idx: usize) {
+        let Some(parent_dir) = self.destination_dir(win_idx) else {
+            return;
+        };
+        self.modal = ModalDialog::CreateFolder {
+            parent_dir,
+            folder_name: "New_Folder".to_string(),
+        };
+    }
+
+    fn open_new_file(&mut self, win_idx: usize) {
+        let Some(parent_dir) = self.destination_dir(win_idx) else {
+            return;
+        };
+        self.modal = ModalDialog::CreateFile {
+            parent_dir,
+            file_name: "notes.txt".to_string(),
+            initial_content: String::new(),
+        };
+    }
+
     /// The other pane's folder, for a new window and the AI panel.
     /// One pane returns None: the folder that is not on screen is not a target,
     /// and it is not written into the prompt as an opposite folder.
@@ -1944,21 +1996,19 @@ impl AiCommanderApp {
     /// `sources` is the set captured when the gesture started, not a later read.
     fn copy_or_move_sources(&mut self, win_idx: usize, is_move: bool, sources: Vec<PathBuf>) {
         let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
-        let Some(dst_dir) = self
-            .window_mgr
-            .windows
-            .get(win_idx)
-            .and_then(|win| win.target_pane(single))
-            .map(|pane| pane.active_tab().current_dir.clone())
-        else {
+        let plan = self.window_mgr.windows.get(win_idx).and_then(|win| {
+            let pane = win.target_pane(single)?;
+            let tab = pane.active_tab();
+            Some((tab.settings, tab.current_dir.clone(), win.window_id))
+        });
+        let Some((settings, dst_dir, opener)) = plan else {
             return;
         };
-        let opener = self
-            .window_mgr
-            .windows
-            .get(win_idx)
-            .map(|win| win.window_id);
-        let _ = self.transfer_into(is_move, sources, dst_dir, opener, false);
+        if settings || !dst_dir.is_absolute() {
+            self.note_refused_dest(settings);
+            return;
+        }
+        let _ = self.transfer_into(is_move, sources, dst_dir, Some(opener), false);
     }
 
     /// F5 / Ctrl+C, or F6 / Ctrl+X. An empty selection leaves the clipboard as it is.
@@ -1988,18 +2038,22 @@ impl AiCommanderApp {
 
     /// Ctrl+V. Files land in the active pane's folder.
     fn paste_into_active(&mut self, win_idx: usize) {
-        let Some((dest, opener)) = self.window_mgr.windows.get(win_idx).map(|win| {
-            (
-                win.active_pane().active_tab().current_dir.clone(),
-                win.window_id,
-            )
-        }) else {
+        let Some(dest) = self.destination_dir(win_idx) else {
             return;
         };
-        self.paste_into(dest, Some(opener));
+        let opener = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .map(|win| win.window_id);
+        self.paste_into(dest, opener);
     }
 
     fn paste_into(&mut self, dest: PathBuf, opener: Option<usize>) {
+        if !dest.is_absolute() {
+            self.note_refused_dest(dest.as_os_str().is_empty());
+            return;
+        }
         let i18n = I18n::new(self.config.language);
         let files = match file_clipboard::files() {
             Ok(Some(files)) => files,
@@ -2144,16 +2198,40 @@ impl AiCommanderApp {
     /// folder is known; popping it and then returning used to throw the files
     /// away for the rest of the session.
     fn take_os_file_drop(&mut self, ctx: &egui::Context) {
-        let spot = self.drop_target(ctx).map(|spot| spot.dest.clone());
-        let active = if self.window_mgr.windows.is_empty() {
+        let index = if self.window_mgr.windows.is_empty() {
             None
         } else {
-            let index = self
-                .last_active
-                .min(self.window_mgr.windows.len().saturating_sub(1));
-            Some(self.active_dir(index))
+            Some(
+                self.last_active
+                    .min(self.window_mgr.windows.len().saturating_sub(1)),
+            )
         };
+        if index.is_some_and(|index| self.active_is_settings(index)) {
+            let dropped = ctx.input(|input| !input.raw.dropped_files.is_empty());
+            #[cfg(windows)]
+            let incoming = crate::ole_drag::take_incoming().is_some();
+            #[cfg(not(windows))]
+            let incoming = false;
+            if dropped || incoming {
+                let _ = ctx.input(|input| input.raw.dropped_files.clone());
+                self.note_refused_dest(true);
+            }
+            return;
+        }
+        let spot = self.drop_target(ctx).map(|spot| spot.dest.clone());
+        let active = index.map(|index| self.active_dir(index));
         let dest = crate::file_drag::destination_for_os_drop(spot, active);
+        if dest.as_ref().is_some_and(|dir| !dir.is_absolute()) {
+            let dropped = ctx.input(|input| !input.raw.dropped_files.is_empty());
+            #[cfg(windows)]
+            let queued = crate::ole_drag::take_incoming().is_some() || dropped;
+            #[cfg(not(windows))]
+            let queued = dropped;
+            if queued {
+                self.note_refused_dest(false);
+            }
+            return;
+        }
         #[cfg(windows)]
         {
             match crate::file_drag::accept_queued(
@@ -2212,6 +2290,10 @@ impl AiCommanderApp {
                 return;
             }
             Err(crate::file_drag::Refuse::Empty) => return,
+            Err(crate::file_drag::Refuse::NotAbsolute) => {
+                self.note_refused_dest(dest.as_os_str().is_empty());
+                return;
+            }
         };
         let effect = jobs[0].effect;
         match effect {
@@ -2253,7 +2335,15 @@ impl AiCommanderApp {
         opener: Option<usize>,
         force_conflict: bool,
     ) -> file_clipboard::TransferCounts {
+        if !dst_dir.is_absolute() {
+            self.note_refused_dest(dst_dir.as_os_str().is_empty());
+            return file_clipboard::TransferCounts::default();
+        }
         let plan = file_clipboard::paste_plan(&sources, &dst_dir);
+        if plan.refused {
+            self.note_refused_dest(false);
+            return file_clipboard::TransferCounts::default();
+        }
         let mut conflicts = Vec::new();
         let mut completed = 0usize;
         let mut failed = 0usize;
@@ -3624,10 +3714,7 @@ impl AiCommanderApp {
             None => {}
         }
         if trigger_mkdir {
-            self.modal = ModalDialog::CreateFolder {
-                parent_dir: self.active_dir(win_idx),
-                folder_name: "New_Folder".to_string(),
-            };
+            self.open_new_folder(win_idx);
         }
         if trigger_new_file {
             self.execute_toolbar_action(ToolbarActionKind::NewFile, ctx, win_idx);
@@ -3768,17 +3855,10 @@ impl AiCommanderApp {
 
         match action {
             ToolbarActionKind::NewFolder => {
-                self.modal = ModalDialog::CreateFolder {
-                    parent_dir: self.active_dir(win_idx),
-                    folder_name: "New_Folder".to_string(),
-                };
+                self.open_new_folder(win_idx);
             }
             ToolbarActionKind::NewFile => {
-                self.modal = ModalDialog::CreateFile {
-                    parent_dir: self.active_dir(win_idx),
-                    file_name: "notes.txt".to_string(),
-                    initial_content: String::new(),
-                };
+                self.open_new_file(win_idx);
             }
             ToolbarActionKind::Copy => {
                 self.put_selection_on_clipboard(win_idx, ClipboardOp::Copy);
@@ -3807,7 +3887,10 @@ impl AiCommanderApp {
                     .active_tab()
                     .actionable_paths();
                 if !paths.is_empty() {
-                    let out_zip = unused_zip_path(&self.active_dir(win_idx), "archive");
+                    let Some(dir) = self.destination_dir(win_idx) else {
+                        return;
+                    };
+                    let out_zip = unused_zip_path(&dir, "archive");
                     let i18n = I18n::new(self.config.language);
                     match pack_to_zip(&paths, &out_zip) {
                         Ok(report) => {
@@ -3928,10 +4011,11 @@ impl AiCommanderApp {
                 }
             }
             ToolbarActionKind::OpenTerminal => {
-                let dir = self.active_dir(win_idx);
-                self.terminal_mut(win_idx)
-                    .active_session_mut()
-                    .set_cwd(&dir);
+                if let Some(dir) = self.destination_dir(win_idx) {
+                    self.terminal_mut(win_idx)
+                        .active_session_mut()
+                        .set_cwd(&dir);
+                }
                 self.config.layout.tty_position = match self.config.layout.tty_position {
                     DockPosition::Hidden => DockPosition::Bottom,
                     _ => DockPosition::Hidden,
@@ -3972,7 +4056,9 @@ impl AiCommanderApp {
                 }
             }
             CustomMenuCommandType::ShellCommand(shell_cmd) => {
-                let dir = self.active_dir(win_idx);
+                let Some(dir) = self.destination_dir(win_idx) else {
+                    return;
+                };
                 self.terminal_mut(win_idx)
                     .active_session_mut()
                     .set_cwd(&dir);
@@ -4569,18 +4655,20 @@ impl AiCommanderApp {
                         ui.menu_button(sec_item.section.name(&i18n), |ui| {
                             ui.set_min_width(210.0);
                             if ui.button(i18n.tty_new_in_current_dir()).clicked() {
-                                let dir = self.active_dir(win_idx);
-                                self.terminal_mut(win_idx).open_new_session_in_dir(dir);
+                                if let Some(dir) = self.destination_dir(win_idx) {
+                                    self.terminal_mut(win_idx).open_new_session_in_dir(dir);
+                                }
                                 if self.config.layout.tty_position == DockPosition::Hidden {
                                     self.config.layout.tty_position = DockPosition::Bottom;
                                 }
                                 ui.close_menu();
                             }
                             if ui.button(i18n.tty_sync_dir()).clicked() {
-                                let dir = self.active_dir(win_idx);
-                                self.terminal_mut(win_idx)
-                                    .active_session_mut()
-                                    .set_cwd(&dir);
+                                if let Some(dir) = self.destination_dir(win_idx) {
+                                    self.terminal_mut(win_idx)
+                                        .active_session_mut()
+                                        .set_cwd(&dir);
+                                }
                                 ui.close_menu();
                             }
                             if ui
@@ -5012,10 +5100,7 @@ impl AiCommanderApp {
                     .add_sized([btn_w, 24.0], egui::Button::new(i18n.fn_f7_mkdir()))
                     .clicked()
                 {
-                    self.modal = ModalDialog::CreateFolder {
-                        parent_dir: self.active_dir(win_idx),
-                        folder_name: "New_Folder".to_string(),
-                    };
+                    self.open_new_folder(win_idx);
                 }
                 if ui
                     .add_sized([btn_w, 24.0], egui::Button::new(i18n.fn_f8_delete()))
@@ -5548,9 +5633,13 @@ impl AiCommanderApp {
         }
         if entry.as_ref().is_some_and(|entry| !entry.is_dir) {
             lines.show_class = true;
-            if let Some(Ok((folder, reason))) = self.pane_facts.class() {
-                lines.class_folder = Some(folder.to_string());
-                lines.class_reason = Some(reason.to_string());
+            match self.pane_facts.class() {
+                Some(Ok((folder, reason))) => {
+                    lines.class_folder = Some(folder.to_string());
+                    lines.class_reason = Some(reason.to_string());
+                }
+                Some(Err(())) => {}
+                None => lines.class_pending = true,
             }
         }
         let action = egui::ScrollArea::vertical()
@@ -6974,9 +7063,13 @@ impl AiCommanderApp {
                     self.open_quick_look(ctx, win_idx, &entry, true);
                 }
                 DeferredPaneAction::OpenTtyInDir(dir) => {
-                    self.terminal_mut(win_idx).open_new_session_in_dir(dir);
-                    if self.config.layout.tty_position == DockPosition::Hidden {
-                        self.config.layout.tty_position = DockPosition::Bottom;
+                    if !dir.is_absolute() {
+                        self.note_refused_dest(dir.as_os_str().is_empty());
+                    } else {
+                        self.terminal_mut(win_idx).open_new_session_in_dir(dir);
+                        if self.config.layout.tty_position == DockPosition::Hidden {
+                            self.config.layout.tty_position = DockPosition::Bottom;
+                        }
                     }
                 }
                 DeferredPaneAction::CopyToOpposite { win, pane, sources } => {
@@ -7012,12 +7105,16 @@ impl AiCommanderApp {
                 }
                 DeferredPaneAction::PackZip(out_zip, sources) => {
                     let i18n = I18n::new(self.config.language);
-                    match pack_to_zip(&sources, &out_zip) {
-                        Ok(report) => {
-                            self.status_text = pack_status(&i18n, &report, &out_zip);
-                            self.window_mgr.refresh_all_windows(show_hidden);
+                    if !out_zip.is_absolute() {
+                        self.note_refused_dest(false);
+                    } else {
+                        match pack_to_zip(&sources, &out_zip) {
+                            Ok(report) => {
+                                self.status_text = pack_status(&i18n, &report, &out_zip);
+                                self.window_mgr.refresh_all_windows(show_hidden);
+                            }
+                            Err(err) => self.status_text = fail_status(&i18n, &err),
                         }
-                        Err(err) => self.status_text = fail_status(&i18n, &err),
                     }
                 }
                 DeferredPaneAction::UnpackZip(zip_file, dest) => {
@@ -7113,10 +7210,14 @@ impl AiCommanderApp {
                     }
                 }
                 DeferredPaneAction::CreateFolder { parent } => {
-                    self.modal = ModalDialog::CreateFolder {
-                        parent_dir: parent,
-                        folder_name: "New_Folder".to_string(),
-                    };
+                    if !parent.is_absolute() {
+                        self.note_refused_dest(parent.as_os_str().is_empty());
+                    } else {
+                        self.modal = ModalDialog::CreateFolder {
+                            parent_dir: parent,
+                            folder_name: "New_Folder".to_string(),
+                        };
+                    }
                 }
                 DeferredPaneAction::RefreshAll => {
                     self.window_mgr.refresh_all_windows(show_hidden);
@@ -7241,16 +7342,25 @@ impl AiCommanderApp {
                     _ => {}
                 }
                 if create_folder {
-                    match crate::fs_safe::leaf_name(folder_name.trim())
-                        .and_then(|name| create_directory(&parent_dir.join(name)))
-                    {
-                        Ok(()) => {
-                            let target = parent_dir.join(folder_name.trim());
-                            self.status_text = i18n.status_created(&target.display().to_string());
-                            self.window_mgr.refresh_all_windows(show_hidden);
-                            close_modal = true;
+                    if !parent_dir.is_absolute() {
+                        self.status_text = if parent_dir.as_os_str().is_empty() {
+                            i18n.status_settings_not_a_folder().to_string()
+                        } else {
+                            i18n.status_dest_not_absolute().to_string()
+                        };
+                    } else {
+                        match crate::fs_safe::leaf_name(folder_name.trim())
+                            .and_then(|name| create_directory(&parent_dir.join(name)))
+                        {
+                            Ok(()) => {
+                                let target = parent_dir.join(folder_name.trim());
+                                self.status_text =
+                                    i18n.status_created(&target.display().to_string());
+                                self.window_mgr.refresh_all_windows(show_hidden);
+                                close_modal = true;
+                            }
+                            Err(err) => self.status_text = fail_status(&i18n, &err),
                         }
-                        Err(err) => self.status_text = fail_status(&i18n, &err),
                     }
                 }
                 if shown.dismissed {
@@ -9872,6 +9982,7 @@ impl AiCommanderApp {
     }
 
     fn frame(&mut self, ctx: &egui::Context) {
+        self.ai_settings.begin_frame();
         self.preview.lang = self.config.language;
         self.drop_spots.clear();
         self.note_pointer_press_times(ctx);
@@ -10046,6 +10157,10 @@ impl AiCommanderApp {
 
         // Secondary Multi-Window Viewports
         self.render_secondary_windows(ctx);
+        self.ai_settings.tick_save(&mut self.config, ctx);
+        if let Some(notice) = self.ai_settings.notice.take() {
+            self.status_text = notice;
+        }
         // A child pass copies this value for itself. Put the root's back, so
         // the next root pass does not keep the child's delay.
         self.sync_touch_menu_delay(ctx);
@@ -32704,5 +32819,103 @@ mod window_terminal_tests {
         assert!((app.config.layout.tty_height - 230.0).abs() < 0.1);
         assert!(app.child_terminals.is_empty());
         let _ = folders.tmp;
+    }
+}
+
+#[cfg(test)]
+mod settings_destination_tests {
+    use super::AiCommanderApp;
+    use crate::config::AppConfig;
+    use crate::config::PaneOrientation;
+    use crate::file_clipboard::{self, ClipboardOp};
+    use crate::tabs_windows::TabState;
+    use eframe::egui;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_settings_tab_refuses_drop_paste_move_and_new_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let file = src.join("note.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        let mut app = AiCommanderApp::with_config(src.clone(), config);
+        app.window_mgr.windows[0].single_pane = false;
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(other.clone(), false);
+        app.open_settings_tab(0);
+        assert!(
+            app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .settings
+        );
+
+        file_clipboard::set_files(&[file.clone()], ClipboardOp::Copy).unwrap();
+        app.paste_into_active(0);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(
+            app.status_text.contains("설정"),
+            "paste: {}",
+            app.status_text
+        );
+        assert!(matches!(app.modal, super::ModalDialog::None));
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(file.clone()),
+                name: "note.txt".into(),
+                mime: String::new(),
+                last_modified: None,
+                bytes: None,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.take_os_file_drop(ctx));
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(
+            app.status_text.contains("설정"),
+            "drop: {}",
+            app.status_text
+        );
+
+        app.open_new_folder(0);
+        assert!(matches!(app.modal, super::ModalDialog::None));
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(!std::env::current_dir().unwrap().join("New_Folder").exists());
+
+        app.last_active = 0;
+        app.window_mgr.windows[0].active_pane = 1;
+        {
+            let pane = &mut app.window_mgr.windows[0].panes[0];
+            let id = pane.active_tab().id;
+            let idx = pane.active_tab;
+            pane.tabs[idx] = TabState::settings_page(id);
+        }
+        app.copy_or_move_sources(0, true, vec![file.clone()]);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(
+            app.status_text.contains("설정"),
+            "move: {}",
+            app.status_text
+        );
+        assert!(!other.join("note.txt").exists());
+
+        let moved = app.transfer_into(true, vec![file.clone()], PathBuf::new(), None, false);
+        assert_eq!(moved.completed, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        let moved = app.transfer_into(true, vec![file.clone()], PathBuf::from("."), None, false);
+        assert_eq!(moved.completed, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
     }
 }

@@ -933,6 +933,7 @@ pub struct PaneLines {
     pub class_folder: Option<String>,
     pub class_reason: Option<String>,
     pub show_class: bool,
+    pub class_pending: bool,
 }
 
 /// The docked preview pane for `entry` (the selected file).
@@ -1076,6 +1077,9 @@ pub fn preview_pane(
             (Some(folder), Some(reason)) => {
                 info_line(ui, i18n.preview_class_section(), folder);
                 ui.label(egui::RichText::new(reason).small().color(p.text_2));
+            }
+            _ if lines.class_pending => {
+                ui.label(egui::RichText::new(i18n.preview_counting()).color(p.text_2));
             }
             _ => {
                 ui.label(egui::RichText::new(i18n.preview_class_none()).color(p.text_2));

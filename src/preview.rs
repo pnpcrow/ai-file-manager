@@ -565,6 +565,7 @@ impl QuickLookPreview {
                 crate::folder_scan::Msg::Started(_) => {
                     if !block {
                         self.folder_rx = Some(rx);
+                        ctx.request_repaint();
                         return;
                     }
                 }
@@ -1341,18 +1342,24 @@ impl QuickLookPreview {
     }
 
     fn load_unknown_preview(&mut self, path: &Path) {
-        let bytes = match preview_bytes(path, crate::fs_safe::PREVIEW_TEXT_LIMIT) {
+        let head = match preview_bytes(path, crate::fs_safe::HEX_PREVIEW_LIMIT) {
             Ok(bytes) => bytes,
             Err(err) => {
                 self.mark_unopenable(err);
                 return;
             }
         };
-        let head = &bytes[..bytes.len().min(HEX_PREVIEW_BYTES)];
-        if looks_like_text(head) {
+        if looks_like_text(&head) {
+            let bytes = match preview_bytes(path, crate::fs_safe::PREVIEW_TEXT_LIMIT) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.mark_unopenable(err);
+                    return;
+                }
+            };
             self.content = text_content(crate::search::extract::decode_text(&bytes));
         } else {
-            self.content = hex_content(&bytes);
+            self.content = hex_content(&head);
         }
     }
 
@@ -2338,10 +2345,12 @@ fn sample_bars(samples: &[i16]) -> Vec<f32> {
 }
 
 /// How many leading bytes a hex preview shows. The rest of the file is not read.
-const HEX_PREVIEW_BYTES: usize = 4096;
+fn hex_page() -> usize {
+    crate::fs_safe::HEX_PREVIEW_LIMIT as usize
+}
 
 fn load_hex_preview(path: &Path) -> io::Result<PreviewContent> {
-    preview_head(path, HEX_PREVIEW_BYTES).map(|bytes| hex_content(&bytes))
+    preview_head(path, hex_page()).map(|bytes| hex_content(&bytes))
 }
 
 /// The save control is hidden when the path is a symlink, a junction, another
@@ -2444,24 +2453,22 @@ fn take_staged_preview() -> Option<Vec<u8>> {
 
 fn preview_read_limit(entry: &FileEntry) -> u64 {
     let ext = entry.extension.to_ascii_lowercase();
+    let hex = crate::fs_safe::HEX_PREVIEW_LIMIT;
     match ext.as_str() {
         "bat" | "cmd" | "csv" | "rtf" => crate::fs_safe::PREVIEW_TEXT_LIMIT,
         "docx" => crate::fs_safe::PREVIEW_BINARY_LIMIT,
-        "doc" | "xls" | "xlsx" | "ppt" | "pptx" | "hwp" | "hwpx" | "odt" | "ods" => {
-            HEX_PREVIEW_BYTES as u64
-        }
+        "doc" | "xls" | "xlsx" | "ppt" | "pptx" | "hwp" | "hwpx" | "odt" | "ods" => hex,
         _ => match entry.category {
             FileCategory::Text | FileCategory::Code | FileCategory::Document => {
                 crate::fs_safe::PREVIEW_TEXT_LIMIT
             }
-            FileCategory::Executable => HEX_PREVIEW_BYTES as u64,
-            FileCategory::Binary => crate::fs_safe::PREVIEW_TEXT_LIMIT,
-            FileCategory::Video | FileCategory::Audio
-                if entry.size > crate::fs_safe::PREVIEW_BINARY_LIMIT =>
-            {
-                65_536
-            }
-            _ => crate::fs_safe::PREVIEW_BINARY_LIMIT,
+            FileCategory::Executable | FileCategory::Binary | FileCategory::Video => hex,
+            FileCategory::Audio if entry.size > crate::fs_safe::PREVIEW_BINARY_LIMIT => 65_536,
+            FileCategory::Image
+            | FileCategory::Pdf
+            | FileCategory::Archive
+            | FileCategory::Audio => crate::fs_safe::PREVIEW_BINARY_LIMIT,
+            FileCategory::ParentDir | FileCategory::Directory => hex,
         },
     }
 }
@@ -2494,7 +2501,7 @@ fn read_prefix(input: &mut impl std::io::Read, limit: usize) -> io::Result<Vec<u
 }
 
 fn hex_content(buf: &[u8]) -> PreviewContent {
-    let head = buf.len().min(HEX_PREVIEW_BYTES);
+    let head = buf.len().min(hex_page());
     PreviewContent::BinaryHex {
         hex_dump: hex_dump(&buf[..head]),
         head_bytes: head,
@@ -2690,10 +2697,10 @@ mod tests {
     fn a_hex_preview_reads_only_the_first_page() {
         let total = 8 * 1024 * 1024;
         let mut source = CountingSource { served: 0, total };
-        let got = read_prefix(&mut source, HEX_PREVIEW_BYTES).unwrap();
-        assert_eq!(source.served, HEX_PREVIEW_BYTES);
-        assert_eq!(got.len(), HEX_PREVIEW_BYTES);
-        let expected: Vec<u8> = (0..HEX_PREVIEW_BYTES).map(|i| (i % 251) as u8).collect();
+        let got = read_prefix(&mut source, 4096).unwrap();
+        assert_eq!(source.served, 4096);
+        assert_eq!(got.len(), 4096);
+        let expected: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
         assert_eq!(got, expected);
         let page = hex_content(&expected);
         match hex_content(&got) {
@@ -2701,7 +2708,7 @@ mod tests {
                 hex_dump,
                 head_bytes,
             } => {
-                assert_eq!(head_bytes, HEX_PREVIEW_BYTES);
+                assert_eq!(head_bytes, 4096);
                 match &page {
                     PreviewContent::BinaryHex { hex_dump: want, .. } => assert_eq!(&hex_dump, want),
                     other => panic!("page was not hex: {other:?}"),
@@ -2716,7 +2723,7 @@ mod tests {
         file.set_len(64 * 1024 * 1024).unwrap();
         use std::io::{Seek, Write};
         file.write_all(&expected).unwrap();
-        file.seek(std::io::SeekFrom::Start(HEX_PREVIEW_BYTES as u64))
+        file.seek(std::io::SeekFrom::Start(hex_page() as u64))
             .unwrap();
         file.write_all(&[0xFF]).unwrap();
         drop(file);
@@ -2725,7 +2732,7 @@ mod tests {
                 hex_dump,
                 head_bytes,
             } => {
-                assert_eq!(head_bytes, HEX_PREVIEW_BYTES);
+                assert_eq!(head_bytes, 4096);
                 match &page {
                     PreviewContent::BinaryHex { hex_dump: want, .. } => assert_eq!(&hex_dump, want),
                     other => panic!("page was not hex: {other:?}"),
@@ -3563,10 +3570,40 @@ mod tests {
                 hex_dump,
                 head_bytes,
             } => {
-                assert_eq!(head_bytes, HEX_PREVIEW_BYTES);
-                assert!(hex_dump.len() <= HEX_PREVIEW_BYTES / 16 * 90);
+                assert_eq!(head_bytes, 4096);
+                assert!(hex_dump.len() <= 4096 / 16 * 90);
             }
             other => panic!("a long buffer was not hex: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_binary_and_a_video_are_read_as_4096_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        let blob = tmp.path().join("blob.zzz");
+        std::fs::write(&blob, vec![0xFFu8; 200_000]).unwrap();
+        let blob_entry = entry(&blob);
+        assert_eq!(preview_read_limit(&blob_entry), 4096);
+        preview.load_entry(&ctx, &blob_entry, true);
+        preview.finish_read(&ctx);
+        match &preview.content {
+            PreviewContent::BinaryHex { head_bytes, .. } => assert_eq!(*head_bytes, 4096),
+            other => panic!("the unknown bytes were not hex: {other:?}"),
+        }
+        let video = tmp.path().join("clip.mp4");
+        std::fs::File::create(&video)
+            .unwrap()
+            .set_len(6 * 1024 * 1024)
+            .unwrap();
+        let video_entry = entry(&video);
+        assert_eq!(preview_read_limit(&video_entry), 4096);
+        preview.load_entry(&ctx, &video_entry, true);
+        preview.finish_read(&ctx);
+        match &preview.content {
+            PreviewContent::BinaryHex { head_bytes, .. } => assert_eq!(*head_bytes, 4096),
+            other => panic!("the video was not one hex page: {other:?}"),
         }
     }
 
@@ -3586,8 +3623,8 @@ mod tests {
                 hex_dump,
                 head_bytes,
             } => {
-                assert!(*head_bytes <= HEX_PREVIEW_BYTES);
-                assert!(hex_dump.len() <= HEX_PREVIEW_BYTES / 16 * 90);
+                assert!(*head_bytes <= hex_page());
+                assert!(hex_dump.len() <= hex_page() / 16 * 90);
             }
             other => panic!("the video was not one hex page: {other:?}"),
         }
@@ -3598,7 +3635,7 @@ mod tests {
         preview.finish_read(&ctx);
         match &preview.content {
             PreviewContent::BinaryHex { head_bytes, .. } => {
-                assert!(*head_bytes <= HEX_PREVIEW_BYTES);
+                assert!(*head_bytes <= hex_page());
             }
             other => panic!("the broken archive was not hex: {other:?}"),
         }
@@ -3608,7 +3645,7 @@ mod tests {
         preview.load_entry(&ctx, &entry(&wav), true);
         preview.finish_read(&ctx);
         assert!(
-            matches!(preview.content, PreviewContent::BinaryHex { head_bytes, .. } if head_bytes <= HEX_PREVIEW_BYTES),
+            matches!(preview.content, PreviewContent::BinaryHex { head_bytes, .. } if head_bytes <= hex_page()),
             "{:?}",
             preview.content
         );
