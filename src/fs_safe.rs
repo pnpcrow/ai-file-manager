@@ -1733,9 +1733,14 @@ mod tests {
         record_skip(SkipClass::Link, "unit-test cannot create a symlink");
         let lines = skip_lines();
         assert!(lines.len() > before);
-        let last = lines.last().unwrap();
-        assert!(last.starts_with("AIFM_SKIP\tlink\t"), "{last}");
-        assert!(last.contains("unit-test cannot create a symlink"), "{last}");
+        let recorded = &lines[before..];
+        assert!(
+            recorded
+                .iter()
+                .any(|line| line.starts_with("AIFM_SKIP\tlink\t")
+                    && line.contains("unit-test cannot create a symlink")),
+            "{recorded:?}"
+        );
         let log = fs::read_to_string(skip_log_path()).unwrap_or_default();
         assert!(
             log.contains("unit-test cannot create a symlink"),

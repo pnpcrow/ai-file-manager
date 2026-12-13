@@ -5422,6 +5422,14 @@ fn template_rule_match(
     None
 }
 
+/// The first built-in template's rule for `entry`, without an AI call and without
+/// moving the file. `None` means no rule matched (the pane says there is no class).
+pub fn rule_preview(entry: &FileEntry, lang: Language) -> Option<(String, String)> {
+    let templates = crate::ai_runtime::builtin_organize_templates();
+    let template = templates.first()?;
+    template_rule_match(template, entry, lang).map(|(folder, _, reason)| (folder, reason))
+}
+
 fn classify_single_file(
     entry: &FileEntry,
     strategy: OrganizeStrategy,

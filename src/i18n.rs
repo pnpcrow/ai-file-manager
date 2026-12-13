@@ -4028,6 +4028,309 @@ impl I18n {
         ])
     }
 
+    pub fn preview_reading(&self) -> &'static str {
+        self.pick([
+            "읽는 중…",
+            "Reading…",
+            "読み込み中…",
+            "正在读取…",
+            "Leyendo…",
+            "Wird gelesen…",
+        ])
+    }
+
+    pub fn preview_counting(&self) -> &'static str {
+        self.pick([
+            "계산 중…",
+            "Calculating…",
+            "計算中…",
+            "正在计算…",
+            "Calculando…",
+            "Wird berechnet…",
+        ])
+    }
+
+    pub fn preview_unread_dirs(&self) -> &'static str {
+        self.pick([
+            "일부 폴더를 읽지 못함({}개)",
+            "Some folders could not be read ({})",
+            "一部のフォルダーを読めませんでした（{}個）",
+            "有些文件夹未能读取（{}个）",
+            "No se pudieron leer algunas carpetas ({})",
+            "Einige Ordner konnten nicht gelesen werden ({})",
+        ])
+    }
+
+    pub fn preview_class_section(&self) -> &'static str {
+        self.pick([
+            "분류",
+            "Classification",
+            "分類",
+            "分类",
+            "Clasificación",
+            "Klassifizierung",
+        ])
+    }
+
+    pub fn preview_class_none(&self) -> &'static str {
+        self.pick([
+            "분류 없음",
+            "No classification",
+            "分類なし",
+            "无分类",
+            "Sin clasificación",
+            "Keine Klassifizierung",
+        ])
+    }
+
+    pub fn preview_taken(&self) -> &'static str {
+        self.pick([
+            "찍은 날짜",
+            "Taken",
+            "撮影日",
+            "拍摄日期",
+            "Fecha",
+            "Aufnahmedatum",
+        ])
+    }
+
+    pub fn preview_camera(&self) -> &'static str {
+        self.pick(["카메라", "Camera", "カメラ", "相机", "Cámara", "Kamera"])
+    }
+
+    pub fn preview_resolution(&self) -> &'static str {
+        self.pick([
+            "해상도",
+            "Resolution",
+            "解像度",
+            "分辨率",
+            "Resolución",
+            "Auflösung",
+        ])
+    }
+
+    pub fn preview_gps(&self) -> &'static str {
+        self.pick(["위치", "Location", "位置", "位置", "Ubicación", "Ort"])
+    }
+
+    pub fn drive_free(&self) -> &'static str {
+        self.pick([
+            "{} · {} 남음",
+            "{} · {} free",
+            "{} · 残り {}",
+            "{} · 剩余 {}",
+            "{} · {} libres",
+            "{} · {} frei",
+        ])
+    }
+
+    pub fn status_free(&self) -> &'static str {
+        self.pick([
+            "{} 남음",
+            "{} free",
+            "残り {}",
+            "剩余 {}",
+            "{} libres",
+            "{} frei",
+        ])
+    }
+
+    pub fn status_receiving(&self) -> &'static str {
+        self.pick([
+            "받는 중 {}%",
+            "Receiving {}%",
+            "受信中 {}%",
+            "正在接收 {}%",
+            "Recibiendo {}%",
+            "Empfang {}%",
+        ])
+    }
+
+    pub fn settings_tab(&self) -> &'static str {
+        self.pick([
+            "설정",
+            "Settings",
+            "設定",
+            "设置",
+            "Ajustes",
+            "Einstellungen",
+        ])
+    }
+
+    pub fn settings_find(&self) -> &'static str {
+        self.pick([
+            "설정 찾기",
+            "Find a setting",
+            "設定を探す",
+            "查找设置",
+            "Buscar un ajuste",
+            "Einstellung suchen",
+        ])
+    }
+
+    pub fn settings_save_failed(&self) -> &'static str {
+        self.pick([
+            "설정을 저장하지 못했습니다: {}",
+            "Could not save settings: {}",
+            "設定を保存できませんでした: {}",
+            "未能保存设置：{}",
+            "No se pudieron guardar los ajustes: {}",
+            "Einstellungen konnten nicht gespeichert werden: {}",
+        ])
+    }
+
+    /// Title and subtitle of one settings section, in nav order.
+    pub fn settings_section(&self, index: u8) -> (&'static str, &'static str) {
+        match index {
+            0 => (
+                self.pick(["일반", "General", "一般", "常规", "General", "Allgemein"]),
+                self.pick([
+                    "언어, 숨김 파일, 상태 표시줄",
+                    "Language, hidden files, status bar",
+                    "言語、隠しファイル、ステータスバー",
+                    "语言、隐藏文件、状态栏",
+                    "Idioma, archivos ocultos, barra de estado",
+                    "Sprache, versteckte Dateien, Statusleiste",
+                ]),
+            ),
+            1 => (
+                self.pick([
+                    "모양",
+                    "Appearance",
+                    "外観",
+                    "外观",
+                    "Apariencia",
+                    "Darstellung",
+                ]),
+                self.pick([
+                    "밝은 테마와 어두운 테마",
+                    "Light and dark theme",
+                    "ライトテーマとダークテーマ",
+                    "浅色主题和深色主题",
+                    "Tema claro y oscuro",
+                    "Helles und dunkles Design",
+                ]),
+            ),
+            2 => (
+                self.pick(["검색", "Search", "検索", "搜索", "Búsqueda", "Suche"]),
+                self.pick([
+                    "내용 검색과 의미 검색",
+                    "Content and meaning search",
+                    "内容検索と意味検索",
+                    "内容搜索和语义搜索",
+                    "Búsqueda de contenido y de significado",
+                    "Inhalts- und Bedeutungssuche",
+                ]),
+            ),
+            3 => (
+                self.ai_connections_button(),
+                self.pick([
+                    "기능과 외부 연결",
+                    "Features and connections",
+                    "機能と外部接続",
+                    "功能和外部连接",
+                    "Funciones y conexiones",
+                    "Funktionen und Verbindungen",
+                ]),
+            ),
+            4 => (
+                self.pick([
+                    "로컬 AI 모델",
+                    "Local AI models",
+                    "ローカル AI モデル",
+                    "本地 AI 模型",
+                    "Modelos de AI locales",
+                    "Lokale AI-Modelle",
+                ]),
+                self.pick([
+                    "이 컴퓨터의 모델",
+                    "Models on this computer",
+                    "このコンピューターのモデル",
+                    "这台电脑上的模型",
+                    "Modelos de este equipo",
+                    "Modelle auf diesem Computer",
+                ]),
+            ),
+            5 => (
+                self.pick([
+                    "단축키",
+                    "Shortcuts",
+                    "ショートカット",
+                    "快捷键",
+                    "Atajos",
+                    "Kurzbefehle",
+                ]),
+                self.pick([
+                    "이미 있는 키",
+                    "Keys that already exist",
+                    "既にあるキー",
+                    "已有的按键",
+                    "Teclas que ya existen",
+                    "Tasten, die es schon gibt",
+                ]),
+            ),
+            _ => (
+                self.pick([
+                    "정보·오픈소스 고지",
+                    "About and notices",
+                    "情報とオープンソース表示",
+                    "关于与开源声明",
+                    "Información y avisos",
+                    "Info und Hinweise",
+                ]),
+                self.pick([
+                    "버전과 라이선스 고지",
+                    "Version and license notices",
+                    "バージョンとライセンス表示",
+                    "版本和许可证声明",
+                    "Versión y avisos de licencia",
+                    "Version und Lizenzhinweise",
+                ]),
+            ),
+        }
+    }
+
+    pub fn settings_hidden(&self) -> &'static str {
+        self.pick([
+            "숨김 파일 표시",
+            "Show hidden files",
+            "隠しファイルを表示",
+            "显示隐藏文件",
+            "Mostrar archivos ocultos",
+            "Versteckte Dateien anzeigen",
+        ])
+    }
+
+    pub fn settings_status_bar(&self) -> &'static str {
+        self.pick([
+            "상태 표시줄",
+            "Status bar",
+            "ステータスバー",
+            "状态栏",
+            "Barra de estado",
+            "Statusleiste",
+        ])
+    }
+
+    pub fn settings_sidebar(&self) -> &'static str {
+        self.pick([
+            "탐색 사이드바",
+            "Navigation sidebar",
+            "ナビゲーションのサイドバー",
+            "导航侧栏",
+            "Barra de navegación",
+            "Navigationsleiste",
+        ])
+    }
+
+    pub fn settings_light(&self) -> &'static str {
+        self.pick(["밝게", "Light", "ライト", "浅色", "Claro", "Hell"])
+    }
+
+    pub fn settings_dark(&self) -> &'static str {
+        self.pick(["어둡게", "Dark", "ダーク", "深色", "Oscuro", "Dunkel"])
+    }
+
     pub fn preview_xz_no_decoder(&self) -> &'static str {
         self.pick([
             "xz 압축을 열 디코더가 없습니다.",

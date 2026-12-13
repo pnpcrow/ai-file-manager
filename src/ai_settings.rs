@@ -59,6 +59,35 @@ impl TestedSettings {
     }
 }
 
+/// The pieces of the app the settings page reads and writes.
+pub struct SettingsData<'a> {
+    pub ctx: &'a egui::Context,
+    pub cfg: &'a mut AppConfig,
+    pub health: &'a ConnectionHealth,
+    pub hub: &'a mut ModelInstallerHub,
+    pub lang: Language,
+}
+
+/// Something the settings page asks the window to do after it has saved.
+pub enum SettingsEvent {
+    ApplyTheme,
+    Notices,
+}
+
+/// Sections whose title or subtitle contains `query`. An empty query shows all seven.
+pub(crate) fn visible_sections(i18n: &I18n, query: &str) -> Vec<u8> {
+    let query = query.trim().to_lowercase();
+    (0..7)
+        .filter(|index| {
+            if query.is_empty() {
+                return true;
+            }
+            let (title, subtitle) = i18n.settings_section(*index);
+            title.to_lowercase().contains(&query) || subtitle.to_lowercase().contains(&query)
+        })
+        .collect()
+}
+
 #[derive(Default)]
 pub struct AiSettingsWindow {
     pub open: bool,
@@ -69,6 +98,10 @@ pub struct AiSettingsWindow {
     unsaved: bool,
     /// A message for the app's status bar; the app takes it.
     pub notice: Option<String>,
+    /// Which settings section is showing. `None` is the AI connection page.
+    pub section: Option<u8>,
+    /// Filters the left navigation by title or subtitle.
+    pub query: String,
     /// The connection shown in the editor; the first one when `None`.
     selected: Option<String>,
     /// Content and meaning search: model, dictionary and question reader.
@@ -145,121 +178,188 @@ impl AiSettingsWindow {
         changed
     }
 
-    pub fn render(
+    /// The settings page inside a main-window tab. A change is saved at once.
+    /// A failed save is left in [`Self::notice`] for the status line.
+    pub fn render_page(
         &mut self,
-        ctx: &egui::Context,
-        cfg: &mut AppConfig,
-        health: &ConnectionHealth,
-        hub: &mut ModelInstallerHub,
-        lang: Language,
-        inert: bool,
-    ) {
-        if !self.open {
-            return;
-        }
-        let i18n = I18n::new(lang);
-        self.unsaved |= self.poll_tests(cfg, health);
+        ui: &mut egui::Ui,
+        data: &mut SettingsData<'_>,
+        nav_delta: i8,
+    ) -> Option<SettingsEvent> {
+        let i18n = I18n::new(data.lang);
+        let mut changed = self.poll_tests(data.cfg, data.health);
         if !self.running.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            data.ctx.request_repaint_after(Duration::from_millis(100));
         }
-        let mut open = self.open;
-        let mut save = false;
-        egui::Window::new(i18n.pick([
-            "AI 연결 설정",
-            "AI Connection Settings",
-            "AI 接続設定",
-            "AI 连接设置",
-            "Ajustes de conexión de AI",
-            "AI-Verbindungseinstellungen",
-        ]))
-        .open(&mut open)
-        .default_width(960.0)
-        .enabled(!inert)
-        .show(ctx, |ui| {
-            // The footer with [Save] stays in view; the two columns scroll.
-            let height = (ctx.screen_rect().height() - 200.0).max(240.0);
-            egui::ScrollArea::vertical()
-                .max_height(height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.columns(2, |cols| {
-                        self.unsaved |= self.features_ui(&mut cols[0], cfg, hub, lang);
-                        self.unsaved |= self.connections_ui(&mut cols[1], cfg, health, lang);
-                    });
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.heading(i18n.pick([
-                        "로컬 AI 모델",
-                        "Local AI models",
-                        "ローカル AI モデル",
-                        "本地 AI 模型",
-                        "Modelos de AI locales",
-                        "Lokale AI-Modelle",
-                    ]));
-                    ui.add_space(6.0);
-                    hub.render(ui, ctx, &i18n, &mut cfg.ai, &mut cfg.search);
-                });
-            ui.add_space(8.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui_kit::hint(
-                    ui,
-                    i18n.pick([
-                        "API 키는 설정 파일에 남기지 않습니다",
-                        "API keys are never written to the settings file",
-                        "API キーは設定ファイルには残しません",
-                        "API 密钥不会留在设置文件中",
-                        "Las claves de API nunca se escriben en el archivo de ajustes",
-                        "API-Schlüssel werden nie in die Einstellungsdatei geschrieben",
-                    ]),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui_kit::primary_button(
-                        ui,
-                        true,
-                        i18n.pick(["저장", "Save", "保存", "保存", "Guardar", "Speichern"]),
-                    )
-                    .clicked()
-                    {
-                        save = true;
-                    }
-                    if self.unsaved {
-                        ui_kit::hint(
-                            ui,
-                            i18n.pick([
-                                "저장 안 된 변경이 있습니다 (창을 닫으면 저장)",
-                                "Unsaved changes (saved when the window closes)",
-                                "未保存の変更があります（ウィンドウを閉じると保存されます）",
-                                "有未保存的更改（关闭窗口时会保存）",
-                                "Hay cambios sin guardar (se guardan al cerrar la ventana)",
-                                "Es gibt ungespeicherte Änderungen (werden beim Schließen des Fensters gespeichert)",
-                            ]),
-                        );
-                    } else if let Some(s) = &self.status {
-                        ui_kit::hint(ui, s.as_str());
-                    }
-                });
-            });
-        });
-        // Closing the window keeps the changes.
-        if save || (self.open && !open) {
-            self.status = Some(match cfg.save() {
-                Ok(()) => {
-                    self.unsaved = false;
-                    i18n.pick([
-                        "저장했습니다.",
-                        "Saved.",
-                        "保存しました。",
-                        "已保存。",
-                        "Guardado.",
-                        "Gespeichert.",
-                    ])
-                    .to_string()
+        let shown = visible_sections(&i18n, &self.query);
+        let mut current = self.section.unwrap_or(3);
+        if !shown.contains(&current) {
+            current = shown.first().copied().unwrap_or(current);
+        }
+        if nav_delta != 0 && !data.ctx.wants_keyboard_input() {
+            if let Some(pos) = shown.iter().position(|item| *item == current) {
+                let next = pos as isize + isize::from(nav_delta);
+                if let Some(item) = shown.get(next.clamp(0, shown.len() as isize - 1) as usize) {
+                    current = *item;
                 }
-                Err(e) => e,
-            });
+            }
         }
-        self.open = open;
+        self.section = Some(current);
+        ui.horizontal(|ui| {
+            ui.label(i18n.settings_find());
+            ui.add(egui::TextEdit::singleline(&mut self.query).hint_text(i18n.settings_find()));
+        });
+        let mut event = None;
+        let mut picked = current;
+        ui.horizontal(|ui| {
+            ui.set_min_width(200.0);
+            for index in &shown {
+                let (title, subtitle) = i18n.settings_section(*index);
+                let on = *index == current;
+                let name = if *index == 3 {
+                    i18n.ai_connections_button()
+                } else {
+                    title
+                };
+                let button = ui.selectable_label(on, title).on_hover_text(subtitle);
+                crate::ui_kit::speak_as(&button, egui::WidgetType::Button, name, Some(on));
+                if button.clicked() {
+                    picked = *index;
+                }
+            }
+        });
+        current = picked;
+        self.section = Some(current);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let (body_changed, body_event) = self.section_body(ui, data, current);
+                changed |= body_changed;
+                if body_event.is_some() {
+                    event = body_event;
+                }
+            });
+        if changed {
+            self.persist(data.cfg, &i18n);
+        }
+        event
+    }
+
+    pub(crate) fn persist(&mut self, cfg: &mut AppConfig, i18n: &I18n) {
+        match cfg.save() {
+            Ok(()) => self.unsaved = false,
+            Err(err) => {
+                self.unsaved = true;
+                self.notice = Some(crate::config::fill_in(i18n.settings_save_failed(), &[&err]));
+            }
+        }
+    }
+
+    fn section_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &mut SettingsData<'_>,
+        section: u8,
+    ) -> (bool, Option<SettingsEvent>) {
+        let i18n = I18n::new(data.lang);
+        let mut changed = false;
+        let mut event = None;
+        match section {
+            0 => {
+                ui.label(i18n.menu_language());
+                for choice in Language::all() {
+                    if ui
+                        .selectable_label(data.cfg.language == *choice, choice.display_name())
+                        .clicked()
+                    {
+                        data.cfg.language = *choice;
+                        changed = true;
+                    }
+                }
+                changed |= ui
+                    .checkbox(
+                        &mut data.cfg.layout.show_hidden_files,
+                        i18n.settings_hidden(),
+                    )
+                    .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut data.cfg.layout.show_status_bar,
+                        i18n.settings_status_bar(),
+                    )
+                    .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut data.cfg.layout.show_nav_sidebar,
+                        i18n.settings_sidebar(),
+                    )
+                    .changed();
+            }
+            1 => {
+                if ui
+                    .selectable_label(data.cfg.theme_follows_system, i18n.theme_follow_system())
+                    .clicked()
+                {
+                    data.cfg.theme_follows_system = true;
+                    changed = true;
+                    event = Some(SettingsEvent::ApplyTheme);
+                }
+                let light = !data.cfg.theme.is_dark && !data.cfg.theme_follows_system;
+                let dark = data.cfg.theme.is_dark && !data.cfg.theme_follows_system;
+                if ui.selectable_label(light, i18n.settings_light()).clicked() {
+                    data.cfg.theme = crate::config::ThemeColors::default_light();
+                    data.cfg.theme_follows_system = false;
+                    changed = true;
+                    event = Some(SettingsEvent::ApplyTheme);
+                }
+                if ui.selectable_label(dark, i18n.settings_dark()).clicked() {
+                    data.cfg.theme = crate::config::ThemeColors::default_dark();
+                    data.cfg.theme_follows_system = false;
+                    changed = true;
+                    event = Some(SettingsEvent::ApplyTheme);
+                }
+            }
+            2 => changed |= self.search.ui(ui, data.cfg, data.hub, &i18n),
+            3 => {
+                ui.columns(2, |cols| {
+                    changed |= self.features_ui(&mut cols[0], data.cfg, data.hub, data.lang);
+                    changed |= self.connections_ui(&mut cols[1], data.cfg, data.health, data.lang);
+                });
+            }
+            4 => data
+                .hub
+                .render(ui, data.ctx, &i18n, &mut data.cfg.ai, &mut data.cfg.search),
+            5 => {
+                for line in [
+                    i18n.fn_preview(),
+                    i18n.fn_f5_copy(),
+                    i18n.fn_f6_cut(),
+                    i18n.fn_f7_mkdir(),
+                    i18n.fn_f8_delete(),
+                    i18n.menu_new_tab(),
+                ] {
+                    ui.label(line);
+                }
+            }
+            _ => {
+                ui.label(format!(
+                    "{} {}",
+                    i18n.pick([
+                        "버전",
+                        "Version",
+                        "バージョン",
+                        "版本",
+                        "Versión",
+                        "Version"
+                    ]),
+                    env!("CARGO_PKG_VERSION")
+                ));
+                if ui.button(i18n.notices_menu()).clicked() {
+                    event = Some(SettingsEvent::Notices);
+                }
+            }
+        }
+        (changed, event)
     }
 
     /// The left column: per feature, off, the built-in local model or a connection.
@@ -1645,6 +1745,12 @@ mod tests {
                 connection_row(ui, false, "OpenAI", "https://api.openai.com", &[]);
             });
         });
+        assert_eq!(
+            visible_sections(&I18n::new(Language::Korean), "모양"),
+            vec![1]
+        );
+        assert_eq!(visible_sections(&I18n::new(Language::English), "").len(), 7);
+        assert!(visible_sections(&I18n::new(Language::German), "kein-treffer").is_empty());
         for (name, on) in [("Ollama", Toggled::True), ("OpenAI", Toggled::False)] {
             assert!(
                 heard.contains(&(Role::Button, name.to_string(), Some(on))),

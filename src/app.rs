@@ -737,6 +737,12 @@ pub struct AiCommanderApp {
     pub ai_panel_open: bool,
     /// The preview pane's picture of the selected file.
     pub thumbnails: crate::explorer_ui::Thumbnails,
+    /// Folder totals, photo rows and the rule class for the docked pane.
+    pane_facts: crate::pane_facts::PaneFacts,
+    /// Free space for the sidebar and the status bar. Probes never block a frame.
+    space: crate::drive_space::SpaceWatch,
+    /// Up or down for the settings list, consumed while that tab is drawn.
+    settings_nav: i8,
     /// Searching folders by contents and meaning.
     pub content_search: crate::search_ui::ContentSearch,
     /// Why the font file of the settings is not used, after [`Self::apply_fonts`].
@@ -1185,6 +1191,9 @@ impl AiCommanderApp {
             fonts_initialized: false,
             ai_panel_open: false,
             thumbnails: Default::default(),
+            pane_facts: crate::pane_facts::PaneFacts::default(),
+            space: crate::drive_space::SpaceWatch::default(),
+            settings_nav: 0,
             content_search: Default::default(),
             font_error: None,
             legacy_key_prompt_open,
@@ -3472,7 +3481,25 @@ impl AiCommanderApp {
                 let land = |tab: &mut crate::tabs_windows::TabState, end: usize| {
                     tab.move_selection(end, shift, primary);
                 };
-                if i.key_pressed(egui::Key::ArrowDown) {
+                if tab.settings
+                    && !shift
+                    && !primary
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::ArrowDown)
+                {
+                    self.settings_nav = 1;
+                } else if tab.settings
+                    && !shift
+                    && !primary
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::ArrowUp)
+                {
+                    self.settings_nav = -1;
+                } else if tab.settings {
+                    // The settings page owns the movement keys.
+                } else if i.key_pressed(egui::Key::ArrowDown) {
                     land(tab, step(1));
                     revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::ArrowUp) {
@@ -3896,7 +3923,8 @@ impl AiCommanderApp {
                     self.ai_panel_open = !self.ai_panel_open;
                 } else {
                     // Nothing to show yet: the AI settings say how to turn it on.
-                    self.ai_settings.open = true;
+                    self.ai_settings.section = Some(3);
+                    self.open_settings_tab(win_idx);
                 }
             }
             ToolbarActionKind::OpenTerminal => {
@@ -4483,7 +4511,8 @@ impl AiCommanderApp {
                                 .button(i18n.pick(["AI 연결 설정...", "AI Connection Settings...", "AI 接続設定...", "AI 连接设置...", "Ajustes de conexión de IA...", "KI-Verbindungseinstellungen..."]))
                                 .clicked()
                             {
-                                self.ai_settings.open = true;
+                                self.ai_settings.section = Some(3);
+                                self.open_settings_tab(win_idx);
                                 ui.close_menu();
                             }
                         });
@@ -5072,6 +5101,48 @@ impl AiCommanderApp {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let dark = self.config.theme.is_dark;
+                    if let Some(job) = &self.needle3.runtime.job {
+                        let downloaded = job
+                            .control
+                            .downloaded
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let total = job.control.total.load(std::sync::atomic::Ordering::Relaxed);
+                        if total > 0 {
+                            let pct =
+                                u64::try_from((u128::from(downloaded) * 100) / u128::from(total))
+                                    .unwrap_or(100)
+                                    .min(100);
+                            ui.label(
+                                egui::RichText::new(crate::config::fill_in(
+                                    i18n.status_receiving(),
+                                    &[&pct],
+                                ))
+                                .small()
+                                .color(p.text_2),
+                            );
+                            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                        }
+                    }
+                    if let Some(dir) = self
+                        .window_mgr
+                        .windows
+                        .get(win_idx)
+                        .map(|w| w.active_pane().active_tab().current_dir.clone())
+                    {
+                        self.space.request(&dir);
+                        self.space.poll();
+                        if let Some(volume) = self.space.volume(&dir) {
+                            let label = format!(
+                                "{} {}",
+                                crate::llm::disk::drive_label(&dir),
+                                crate::config::fill_in(
+                                    i18n.status_free(),
+                                    &[&crate::llm::disk::compact_bytes(volume.free)],
+                                )
+                            );
+                            ui.label(egui::RichText::new(label).small().color(p.text_2));
+                        }
+                    }
                     let toggle = crate::ui_icons::icon(
                         ui,
                         if dark {
@@ -5191,13 +5262,31 @@ impl AiCommanderApp {
                     }
                 }
                 section_title(ui, i18n.nav_drives());
-                for drive in &self.available_drives {
-                    let label = if drive.as_path() == std::path::Path::new("/") {
+                let drives = self.available_drives.clone();
+                self.space.poll();
+                if self.space.waiting() {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                for drive in &drives {
+                    self.space.request(drive);
+                    let name = if drive.as_path() == std::path::Path::new("/") {
                         i18n.root_folder().to_string()
                     } else {
                         drive.display().to_string()
                     };
-                    if nav_item(ui, VectorIcon::DriveDisk, &label, &current == drive, None)
+                    let volume = self.space.volume(drive);
+                    let label = if let Some(volume) = volume {
+                        crate::config::fill_in(
+                            i18n.drive_free(),
+                            &[&name, &crate::llm::disk::compact_bytes(volume.free)],
+                        )
+                    } else {
+                        name.clone()
+                    };
+                    let used = volume
+                        .map(|volume| crate::llm::disk::used_fraction(volume.total, volume.free));
+                    if crate::explorer_ui::nav_drive(ui, &name, &label, &current == drive, used)
                         .clicked()
                     {
                         go = Some(drive.clone());
@@ -5309,11 +5398,85 @@ impl AiCommanderApp {
             self.window_mgr.refresh_all_windows(show_hidden);
         }
         if std::mem::take(&mut self.large_ai.show_settings_panel) {
-            self.ai_settings.open = true;
+            self.ai_settings.section = Some(3);
+            self.open_settings_tab(0);
         }
         if std::mem::take(&mut self.large_ai.save_requested) {
             if let Err(e) = self.config.save() {
                 self.status_text = e;
+            }
+        }
+    }
+
+    fn any_settings_tab(&self) -> bool {
+        self.window_mgr.windows.iter().any(|win| {
+            win.panes
+                .iter()
+                .any(|pane| pane.tabs.iter().any(|tab| tab.settings))
+        })
+    }
+
+    /// Opens the settings tab in `win_idx`, or switches to the one already there.
+    fn open_settings_tab(&mut self, win_idx: usize) {
+        self.ai_settings.open = true;
+        self.ensure_settings_tab(win_idx, true);
+    }
+
+    /// Window 0 grows a settings tab while [`AiSettingsWindow::open`] is set, and
+    /// loses it when that flag is cleared. An existing tab is not activated again.
+    fn sync_settings_tab(&mut self) {
+        if self.ai_settings.open {
+            let has = self.window_mgr.windows.first().is_some_and(|win| {
+                win.panes
+                    .iter()
+                    .any(|pane| pane.tabs.iter().any(|tab| tab.settings))
+            });
+            if !has {
+                self.ensure_settings_tab(0, true);
+            }
+        } else {
+            self.close_settings_tabs();
+        }
+    }
+
+    fn ensure_settings_tab(&mut self, win_idx: usize, activate: bool) {
+        let found = self.window_mgr.windows.get(win_idx).and_then(|win| {
+            win.panes.iter().enumerate().find_map(|(pane_idx, pane)| {
+                pane.tabs
+                    .iter()
+                    .position(|tab| tab.settings)
+                    .map(|tab_idx| (pane_idx, tab_idx))
+            })
+        });
+        if let Some((pane_idx, tab_idx)) = found {
+            if activate {
+                if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+                    win.active_pane = pane_idx;
+                    win.panes[pane_idx].active_tab = tab_idx;
+                }
+            }
+            return;
+        }
+        let id = self.window_mgr.alloc_tab_id();
+        if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+            let pane_idx = win.active_pane.min(win.panes.len().saturating_sub(1));
+            win.panes[pane_idx].add_tab(crate::tabs_windows::TabState::settings_page(id));
+        }
+    }
+
+    fn close_settings_tabs(&mut self) {
+        for win in &mut self.window_mgr.windows {
+            for pane in &mut win.panes {
+                let mut idx = 0;
+                while idx < pane.tabs.len() {
+                    if pane.tabs[idx].settings {
+                        if pane.close_tab(idx).is_none() {
+                            idx += 1;
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
             }
         }
     }
@@ -5343,6 +5506,53 @@ impl AiCommanderApp {
                 }
                 crate::exe_meta::Poll::Failed | crate::exe_meta::Poll::Skip => None,
             });
+        let stored = entry.as_ref().and_then(|entry| {
+            self.needle3
+                .organize_proposals
+                .iter()
+                .find(|proposal| proposal.source_path == entry.path)
+                .map(|proposal| (proposal.target_subfolder.clone(), proposal.reason.clone()))
+        });
+        self.pane_facts
+            .sync(entry.as_ref(), self.config.language, stored);
+        self.pane_facts.poll();
+        if self.pane_facts.scanning()
+            || self.pane_facts.class().is_none() && entry.as_ref().is_some_and(|e| !e.is_dir)
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        let mut lines = crate::explorer_ui::PaneLines::default();
+        if let Some(entry) = entry.as_ref().filter(|entry| entry.is_dir) {
+            if let Some(tally) = self.pane_facts.tally() {
+                lines.folder = Some(crate::preview::folder_summary(
+                    &i18n,
+                    &crate::preview::FolderLine {
+                        folders: tally.folders,
+                        files: tally.files,
+                        bytes: tally.bytes,
+                        modified: &entry.modified_str,
+                        unread: tally.unread,
+                        scanning: self.pane_facts.scanning(),
+                        error: tally.error.as_deref(),
+                    },
+                ));
+            } else if self.pane_facts.scanning() {
+                lines.folder = Some(i18n.preview_counting().to_string());
+            }
+        }
+        if let Some(photo) = self.pane_facts.photo() {
+            lines.taken = photo.taken.clone();
+            lines.camera = photo.camera.clone();
+            lines.resolution = photo.resolution.clone();
+            lines.location = photo.location.clone();
+        }
+        if entry.as_ref().is_some_and(|entry| !entry.is_dir) {
+            lines.show_class = true;
+            if let Some(Ok((folder, reason))) = self.pane_facts.class() {
+                lines.class_folder = Some(folder.to_string());
+                lines.class_reason = Some(reason.to_string());
+            }
+        }
         let action = egui::ScrollArea::vertical()
             .id_salt(chrome_id("preview_scroll", window_id))
             .auto_shrink([false, false])
@@ -5354,6 +5564,7 @@ impl AiCommanderApp {
                     kind,
                     &i18n,
                     exe.as_ref(),
+                    &lines,
                 )
             })
             .inner;
@@ -5575,18 +5786,30 @@ impl AiCommanderApp {
                 let num_tabs = pane.tabs.len();
                 for (t_idx, tab) in pane.tabs.iter_mut().enumerate() {
                     let is_cur_tab = t_idx == pane.active_tab;
-                    let tab_text = if is_cur_tab {
-                        egui::RichText::new(tab.title()).strong()
+                    let label = if tab.settings {
+                        i18n.settings_tab().to_string()
                     } else {
-                        egui::RichText::new(tab.title())
+                        tab.title()
+                    };
+                    let tab_text = if is_cur_tab {
+                        egui::RichText::new(label).strong()
+                    } else {
+                        egui::RichText::new(label)
+                    };
+                    let hover = if tab.settings {
+                        i18n.settings_tab().to_string()
+                    } else {
+                        tab.current_dir.display().to_string()
                     };
                     let resp = ui
                         .selectable_label(is_cur_tab, tab_text)
-                        .on_hover_text(tab.current_dir.display().to_string());
-                    self.drop_spots.push(crate::file_drag::Spot {
-                        rect: resp.rect,
-                        dest: tab.current_dir.clone(),
-                    });
+                        .on_hover_text(hover);
+                    if !tab.settings {
+                        self.drop_spots.push(crate::file_drag::Spot {
+                            rect: resp.rect,
+                            dest: tab.current_dir.clone(),
+                        });
+                    }
                     if is_cur_tab {
                         // Material 3 Active Tab Bottom Indicator Pill
                         let r = resp.rect;
@@ -5693,6 +5916,9 @@ impl AiCommanderApp {
                     self.window_mgr.windows[win_idx].panes[pane_idx].close_tab(c_idx)
                 {
                     self.content_search.end_tab(closed.id);
+                    if closed.settings && !self.any_settings_tab() {
+                        self.ai_settings.open = false;
+                    }
                 }
             }
             if let Some(dup_dir) = tab_to_duplicate {
@@ -5723,6 +5949,30 @@ impl AiCommanderApp {
             if let Some(t_idx) = detach_tab_new_win {
                 self.window_mgr
                     .detach_tab_to_new_window(win_idx, pane_idx, t_idx, show_hidden);
+            }
+
+            if self.window_mgr.windows[win_idx].panes[pane_idx]
+                .active_tab()
+                .settings
+            {
+                let delta = self.settings_nav;
+                self.settings_nav = 0;
+                let lang = self.config.language;
+                let mut data = crate::ai_settings::SettingsData {
+                    ctx,
+                    cfg: &mut self.config,
+                    health: &self.large_ai.health,
+                    hub: &mut self.needle3.runtime,
+                    lang,
+                };
+                let event = self.ai_settings.render_page(ui, &mut data, delta);
+                if matches!(event, Some(crate::ai_settings::SettingsEvent::ApplyTheme)) {
+                    crate::theme::ThemeEngine::apply_theme(ctx, &self.config.theme);
+                }
+                if matches!(event, Some(crate::ai_settings::SettingsEvent::Notices)) {
+                    self.modal = ModalDialog::OpenSourceNotices;
+                }
+                return;
             }
 
             // 3. Navigation, Breadcrumbs & Filter Bar
@@ -6708,7 +6958,10 @@ impl AiCommanderApp {
                         tab.select_only(i);
                     }
                 }
-                DeferredPaneAction::OpenAiSettings => self.ai_settings.open = true,
+                DeferredPaneAction::OpenAiSettings => {
+                    self.ai_settings.section = Some(2);
+                    self.open_settings_tab(win_idx);
+                }
                 DeferredPaneAction::Navigate(w, p, target) => {
                     self.window_mgr.windows[w].panes[p]
                         .active_tab_mut()
@@ -9707,24 +9960,17 @@ impl AiCommanderApp {
         // (only while an AI task is open) and the preview of the selected file.
         self.render_side_panels(ctx, 0, inert);
 
-        let lang = self.config.language;
-        self.ai_settings.render(
-            ctx,
-            &mut self.config,
-            &self.large_ai.health,
-            &mut self.needle3.runtime,
-            lang,
-            inert,
-        );
-        if let Some(notice) = self.ai_settings.notice.take() {
-            self.status_text = notice;
-        }
+        self.sync_settings_tab();
 
         // Central Commander Panes
         egui::CentralPanel::default().show(ctx, |ui| {
             crate::ui_kit::inert_behind_modal(ui, inert);
             self.render_commander_panes(ui, ctx, 0);
         });
+
+        if let Some(notice) = self.ai_settings.notice.take() {
+            self.status_text = notice;
+        }
 
         // macOS Finder-Style Quick Look Preview in a separate native OS Window (toggled via Space)
         if self.preview.render_window(
@@ -11498,12 +11744,58 @@ mod modal_focus_tests {
         ));
     }
 
+    #[test]
+    fn opening_settings_twice_keeps_one_tab() {
+        let (_tmp, mut app) = app();
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        let count = settings_tabs(&app);
+        assert_eq!(count, 1, "{count}");
+        app.open_settings_tab(0);
+        run(&mut app, &ctx, &[]);
+        assert_eq!(settings_tabs(&app), 1);
+        assert!(app.window_mgr.windows[0].panes.iter().any(|pane| {
+            pane.tabs
+                .get(pane.active_tab)
+                .is_some_and(|tab| tab.settings)
+        }));
+    }
+
+    #[test]
+    fn a_failed_settings_save_is_reported_on_the_status_line() {
+        let (_tmp, mut app) = app();
+        app.config.save_blocked_for = Some(crate::config::AppConfig::config_file_path());
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        app.config.layout.show_hidden_files = !app.config.layout.show_hidden_files;
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        app.ai_settings.persist(&mut app.config, &i18n);
+        run(&mut app, &ctx, &[]);
+        assert!(
+            app.status_text.contains("저장하지 못했습니다"),
+            "{}",
+            app.status_text
+        );
+    }
+
+    fn settings_tabs(app: &AiCommanderApp) -> usize {
+        app.window_mgr
+            .windows
+            .iter()
+            .flat_map(|win| win.panes.iter())
+            .flat_map(|pane| pane.tabs.iter())
+            .filter(|tab| tab.settings)
+            .count()
+    }
+
     /// One frame of the running app: painted rows, the icon toolbar, window
     /// glyphs and the terminal's size buttons all have names.
     #[test]
     fn one_frame_names_the_explorer_for_a_screen_reader() {
         use egui::accesskit::Role;
         let (_tmp, mut app) = app();
+        app.ai_settings.open = false;
         let ctx = egui::Context::default();
         run_at(&mut app, &ctx, &[], 1280.0);
         run_at(&mut app, &ctx, &[], 1280.0);

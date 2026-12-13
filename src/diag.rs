@@ -335,6 +335,9 @@ fn rule_gap(
     if body == "none" && facts.name_surrogate {
         return "link_refused";
     }
+    if body == "none" && preview.open_failed {
+        return "ok";
+    }
     if body == "none"
         && matches!(
             category,

@@ -37,6 +37,8 @@ pub struct TabState {
     /// different order. A refresh that reads the same items in the same order
     /// leaves it alone, so a drag in progress can continue.
     pub(crate) listing_epoch: u64,
+    /// This tab is the settings page. It does not list a directory.
+    pub settings: bool,
 }
 
 /// Selection at the moment a list press starts, before a drag changes it.
@@ -76,9 +78,34 @@ impl TabState {
             last_error: None,
             link_copy_note: None,
             listing_epoch: 0,
+            settings: false,
         };
         tab.refresh(show_hidden);
         tab
+    }
+
+    /// A settings tab. It does not read a directory.
+    pub fn settings_page(id: u64) -> Self {
+        Self {
+            id,
+            current_dir: PathBuf::new(),
+            path_input: String::new(),
+            entries: Vec::new(),
+            selected_idx: 0,
+            marked_paths: HashSet::new(),
+            selection_anchor: None,
+            shift_range_end: None,
+            shift_range_additive: false,
+            sort: SortSpec::default(),
+            filter_query: String::new(),
+            history_back: Vec::new(),
+            history_forward: Vec::new(),
+            locked: false,
+            last_error: None,
+            link_copy_note: None,
+            listing_epoch: 0,
+            settings: true,
+        }
     }
 
     pub fn title(&self) -> String {

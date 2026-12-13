@@ -210,6 +210,72 @@ pub fn nav_item(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// A drive row with an optional 4px usage bar. No volume hides the bar and the
+/// free-space words, and leaves the drive itself.
+pub fn nav_drive(
+    ui: &mut egui::Ui,
+    spoken: &str,
+    label: &str,
+    active: bool,
+    used: Option<f32>,
+) -> egui::Response {
+    let p = Palette::of(ui);
+    let width = ui.available_width();
+    let height = if used.is_some() {
+        NAV_ROW + 8.0
+    } else {
+        NAV_ROW
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    crate::ui_kit::speak_as(
+        &response,
+        egui::WidgetType::SelectableLabel,
+        spoken,
+        Some(active),
+    );
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if active {
+            painter.rect_filled(rect, 6.0, p.bg_selected);
+        } else if response.hovered() {
+            painter.rect_filled(rect, 6.0, p.bg_hover);
+        }
+        let color = if active { p.accent_text } else { p.text_2 };
+        paint_vector_icon(
+            painter,
+            Pos2::new(rect.left() + 10.0 + ICON / 2.0, rect.top() + NAV_ROW / 2.0),
+            ICON,
+            VectorIcon::DriveDisk,
+            color,
+        );
+        let text_left = rect.left() + 10.0 + ICON + 10.0;
+        let g = painter.layout_no_wrap(label.to_string(), font(ui, egui::TextStyle::Body), p.text);
+        painter.galley(
+            Pos2::new(text_left, rect.top() + (NAV_ROW - g.size().y) / 2.0),
+            g,
+            p.text,
+        );
+        if let Some(used) = used {
+            let bar = Rect::from_min_max(
+                Pos2::new(text_left, rect.bottom() - 6.0),
+                Pos2::new(rect.right() - 8.0, rect.bottom() - 2.0),
+            );
+            painter.rect_filled(bar, 2.0, p.bg_subtle);
+            painter.rect_stroke(bar, 2.0, Stroke::new(1.0, p.border));
+            let fill = bar.shrink(1.0);
+            let filled = Rect::from_min_max(
+                fill.min,
+                Pos2::new(
+                    fill.left() + fill.width() * used.clamp(0.0, 1.0),
+                    fill.bottom(),
+                ),
+            );
+            painter.rect_filled(filled, 1.0, p.accent);
+        }
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Which columns the file list shows after the name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Columns {
@@ -856,6 +922,19 @@ fn info_line(ui: &mut egui::Ui, key: &str, value: &str) {
     });
 }
 
+/// Extra rows for the docked pane. Empty options are omitted.
+#[derive(Default)]
+pub struct PaneLines {
+    pub folder: Option<String>,
+    pub taken: Option<String>,
+    pub camera: Option<String>,
+    pub resolution: Option<String>,
+    pub location: Option<String>,
+    pub class_folder: Option<String>,
+    pub class_reason: Option<String>,
+    pub show_class: bool,
+}
+
 /// The docked preview pane for `entry` (the selected file).
 pub fn preview_pane(
     ui: &mut egui::Ui,
@@ -864,6 +943,7 @@ pub fn preview_pane(
     kind_label: &str,
     i18n: &I18n,
     exe: Option<&crate::exe_meta::ExeBrief>,
+    lines: &PaneLines,
 ) -> Option<PreviewAction> {
     let p = Palette::of(ui);
     section_title(ui, i18n.preview_pane());
@@ -963,6 +1043,44 @@ pub fn preview_pane(
             i18n.exe_label(crate::i18n::ExeLabel::Verify),
             &exe.verify,
         );
+        if let Some(publisher) = &exe.publisher {
+            info_line(ui, i18n.exe_label(crate::i18n::ExeLabel::Signer), publisher);
+        }
+    }
+    if let Some(folder) = &lines.folder {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(folder).color(p.text));
+    }
+    if lines.taken.is_some()
+        || lines.camera.is_some()
+        || lines.resolution.is_some()
+        || lines.location.is_some()
+    {
+        if let Some(taken) = &lines.taken {
+            info_line(ui, i18n.preview_taken(), taken);
+        }
+        if let Some(camera) = &lines.camera {
+            info_line(ui, i18n.preview_camera(), camera);
+        }
+        if let Some(resolution) = &lines.resolution {
+            info_line(ui, i18n.preview_resolution(), resolution);
+        }
+        if let Some(location) = &lines.location {
+            info_line(ui, i18n.preview_gps(), location);
+        }
+    }
+    if lines.show_class {
+        ui.add_space(6.0);
+        section_title(ui, i18n.preview_class_section());
+        match (&lines.class_folder, &lines.class_reason) {
+            (Some(folder), Some(reason)) => {
+                info_line(ui, i18n.preview_class_section(), folder);
+                ui.label(egui::RichText::new(reason).small().color(p.text_2));
+            }
+            _ => {
+                ui.label(egui::RichText::new(i18n.preview_class_none()).color(p.text_2));
+            }
+        }
     }
     action
 }
