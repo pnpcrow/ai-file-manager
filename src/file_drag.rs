@@ -348,6 +348,29 @@ pub fn in_window_target_name(target: InWindowTarget) -> &'static str {
     }
 }
 
+/// `DROPEFFECT_NONE`. A refused drop tells the source nothing was done.
+pub const OLE_DROPEFFECT_NONE: u32 = 0;
+/// `DROPEFFECT_COPY`. The source keeps the file. The app copies or moves later.
+pub const OLE_DROPEFFECT_COPY: u32 = 1;
+/// `DROPEFFECT_MOVE`. Explorer may delete the source when a drop returns this.
+pub const OLE_DROPEFFECT_MOVE: u32 = 2;
+
+/// The effect `IDropTarget::Drop` reports to the source.
+///
+/// The app moves or copies on a later frame, after the destination folder is
+/// known. Reporting move here would let Explorer delete the source first.
+/// An accepted drop is therefore always copy. A drop the window will not
+/// handle is none. `keys` still travel with the queued drop; they do not
+/// change this value.
+pub fn ole_drop_effect_out(keys: u32, accepted: bool) -> u32 {
+    let _ = keys;
+    if accepted {
+        OLE_DROPEFFECT_COPY
+    } else {
+        OLE_DROPEFFECT_NONE
+    }
+}
+
 /// `DROPEFFECT` bits in the form `0x80000002(scroll+move)`.
 pub fn ole_effect_text(effect: u32) -> String {
     let mut parts = Vec::new();
@@ -376,21 +399,102 @@ pub fn copy_beside_leaf(file_name: &std::ffi::OsStr) -> std::ffi::OsString {
     std::ffi::OsString::from(format!("{stem} - 복사본{ext}"))
 }
 
+/// How many `이름 - 복사본 (n)` spellings to try after the unmarked name.
+/// `2` tries only `이름 - 복사본`. Tests lower this so a full list is small.
+const COPY_BESIDE_LIMIT: u32 = 10_000;
+
+#[cfg(test)]
+std::thread_local! {
+    static COPY_BESIDE_LIMIT_OVERRIDE: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Puts the copy-name search back to [`COPY_BESIDE_LIMIT`] when dropped.
+#[cfg(test)]
+pub struct CopyBesideLimitGuard;
+
+/// Tries copy names only up to `limit`, exclusive, until this value is dropped.
+#[cfg(test)]
+pub fn set_copy_beside_limit(limit: u32) -> CopyBesideLimitGuard {
+    COPY_BESIDE_LIMIT_OVERRIDE.with(|cell| cell.set(Some(limit)));
+    CopyBesideLimitGuard
+}
+
+#[cfg(test)]
+impl Drop for CopyBesideLimitGuard {
+    fn drop(&mut self) {
+        COPY_BESIDE_LIMIT_OVERRIDE.with(|cell| cell.set(None));
+    }
+}
+
+fn copy_beside_limit() -> u32 {
+    #[cfg(test)]
+    {
+        COPY_BESIDE_LIMIT_OVERRIDE.with(|cell| cell.get().unwrap_or(COPY_BESIDE_LIMIT))
+    }
+    #[cfg(not(test))]
+    {
+        COPY_BESIDE_LIMIT
+    }
+}
+
 /// A free `이름 - 복사본` path in `dir`. The next free name is `이름 - 복사본 (2)`.
-pub fn unused_copy_beside(dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
+///
+/// `None` when every name through the limit is already there. The caller does
+/// not copy, so the existing file is left as it is.
+pub fn unused_copy_beside(dir: &Path, file_name: &std::ffi::OsStr) -> Option<PathBuf> {
+    unused_copy_beside_within(dir, file_name, copy_beside_limit())
+}
+
+/// Same search as [`unused_copy_beside`], with an exclusive end on the `(n)` suffix.
+pub fn unused_copy_beside_within(
+    dir: &Path,
+    file_name: &std::ffi::OsStr,
+    limit: u32,
+) -> Option<PathBuf> {
     let text = file_name.to_string_lossy();
     let (stem, ext) = leaf_stem_ext(&text);
     let first = dir.join(format!("{stem} - 복사본{ext}"));
     if std::fs::symlink_metadata(&first).is_err() {
-        return first;
+        return Some(first);
     }
-    for n in 2..10_000 {
+    let last = limit.max(2);
+    for n in 2..last {
         let candidate = dir.join(format!("{stem} - 복사본 ({n}){ext}"));
         if std::fs::symlink_metadata(&candidate).is_err() {
-            return candidate;
+            return Some(candidate);
         }
     }
-    first
+    None
+}
+
+/// Copies `src` onto a name that must not exist yet.
+///
+/// A regular file is created with [`crate::nofollow::create_new`], so a name
+/// that appears after the search is not truncated. Anything else uses the
+/// recursive copy, and only when the destination is still absent.
+pub fn copy_beside_exclusive(src: &Path, dst: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(dst).is_ok() {
+        return Err(format!("name is taken: {}", dst.display()));
+    }
+    let meta = std::fs::symlink_metadata(src).map_err(|err| err.to_string())?;
+    if meta.is_file() {
+        let mut input = crate::nofollow::open_read(src).map_err(|err| err.to_string())?;
+        let mut output = crate::nofollow::create_new(dst).map_err(|err| err.to_string())?;
+        if let Err(err) = std::io::copy(&mut input, &mut output) {
+            drop(output);
+            let _ = std::fs::remove_file(dst);
+            return Err(err.to_string());
+        }
+        let _ = output.sync_all();
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(dst).is_ok() {
+        return Err(format!("name is taken: {}", dst.display()));
+    }
+    crate::fs_engine::copy_path_recursive(src, dst)
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
 fn leaf_stem_ext(text: &str) -> (&str, &str) {
@@ -906,6 +1010,72 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_ole_drop_never_tells_the_source_to_move() {
+        let cases = [
+            (0u32, true, OLE_DROPEFFECT_COPY),
+            (0x0004, true, OLE_DROPEFFECT_COPY),
+            (0x0008, true, OLE_DROPEFFECT_COPY),
+            (0, false, OLE_DROPEFFECT_NONE),
+            (0x0004, false, OLE_DROPEFFECT_NONE),
+            (0x0008, false, OLE_DROPEFFECT_NONE),
+        ];
+        for (keys, accepted, want) in cases {
+            let got = ole_drop_effect_out(keys, accepted);
+            assert_ne!(
+                got, OLE_DROPEFFECT_MOVE,
+                "keys={keys:#x} accepted={accepted}"
+            );
+            assert_eq!(got, want, "keys={keys:#x} accepted={accepted}");
+        }
+    }
+
+    #[test]
+    fn a_drop_onto_another_volume_is_a_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("note.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let foreign = ["/proc", "/sys", "/dev", "/dev/shm"]
+            .into_iter()
+            .map(Path::new)
+            .find(|dir| dir.is_dir() && !same_volume(&file, dir));
+        let Some(foreign) = foreign else {
+            crate::fs_safe::skip_environment("this host has only one volume");
+            return;
+        };
+        let jobs = plan(&[file.clone()], foreign, Mods::default()).expect("plan");
+        assert_eq!(jobs[0].effect, Effect::Copy);
+        let shifted = plan(
+            &[file],
+            foreign,
+            Mods {
+                ctrl: false,
+                shift: true,
+                alt: false,
+            },
+        )
+        .expect("shift plan");
+        assert_eq!(shifted[0].effect, Effect::Move);
+    }
+
+    #[test]
+    fn a_full_copy_name_list_is_not_reused() {
+        use std::ffi::OsStr;
+        let tmp = tempfile::tempdir().unwrap();
+        let kept = tmp.path().join("note - 복사본.txt");
+        std::fs::write(&kept, b"old").unwrap();
+        std::fs::write(tmp.path().join("note - 복사본 (2).txt"), b"old-2").unwrap();
+        assert_eq!(
+            unused_copy_beside_within(tmp.path(), OsStr::new("note.txt"), 3),
+            None
+        );
+        assert_eq!(std::fs::read(&kept).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read(tmp.path().join("note - 복사본 (2).txt")).unwrap(),
+            b"old-2"
+        );
+    }
+
+    #[test]
     fn an_ole_effect_names_scroll_and_move() {
         assert_eq!(ole_effect_text(0x8000_0002), "0x80000002(scroll+move)");
         assert_eq!(ole_effect_text(1), "0x1(copy)");
@@ -926,11 +1096,9 @@ mod tests {
             mods,
             screen_px: Some((3, 4)),
         };
-        let applied = accept_queued(Some(item.clone()), None, |item| {
-            crate::ole_drag::restore_incoming(item)
-        });
+        let applied = accept_queued(Some(item.clone()), None, restore_queued_drop);
         assert_eq!(applied, Accepted::Kept);
-        let got = crate::ole_drag::take_incoming().expect("the drop was not restored");
+        let got = take_queued_drop().expect("the drop was not restored");
         assert_eq!(got.paths, vec![path]);
         assert_eq!(got.mods, mods);
         assert_eq!(got.screen_px, Some((3, 4)));

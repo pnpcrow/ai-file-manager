@@ -2431,18 +2431,6 @@ impl AiCommanderApp {
         }
     }
 
-    /// Puts a drop back on the queue the window reads.
-    fn restore_platform_queued_drop(drop: crate::file_drag::QueuedDrop) {
-        #[cfg(windows)]
-        {
-            crate::ole_drag::restore_incoming(drop);
-        }
-        #[cfg(not(windows))]
-        {
-            crate::file_drag::restore_queued_drop(drop);
-        }
-    }
-
     /// Files the operating system dropped on the root window.
     ///
     /// A folder row or a tab is the destination. Anywhere else in the window
@@ -2516,7 +2504,16 @@ impl AiCommanderApp {
         };
         let dest = crate::file_drag::destination_for_os_drop(spot, active);
         let Some(dest) = dest else {
-            Self::restore_platform_queued_drop(queued);
+            let empty = self.active_dir(0).as_os_str().is_empty();
+            self.note_refused_drop(
+                if empty {
+                    "settings-tab"
+                } else {
+                    "not-absolute"
+                },
+                "ole",
+                window_id,
+            );
             return true;
         };
         if !dest.is_absolute() {
@@ -2703,22 +2700,26 @@ impl AiCommanderApp {
             }
         }
         if !is_move {
+            let mut names_full = false;
             for source in &plan.same_place {
                 let Some(name) = source.file_name() else {
                     continue;
                 };
-                let dest = crate::file_drag::unused_copy_beside(&dst_dir, name);
-                match copy_path_recursive(source, &dest) {
-                    Ok(_) => completed += 1,
+                let Some(dest) = crate::file_drag::unused_copy_beside(&dst_dir, name) else {
+                    failed += 1;
+                    names_full = true;
+                    continue;
+                };
+                match crate::file_drag::copy_beside_exclusive(source, &dest) {
+                    Ok(()) => completed += 1,
                     Err(err) => {
                         failed += 1;
-                        if link_copy_status_text(&i18n, &err, &[]).is_some() {
-                            link_errs.push(err);
-                        } else {
-                            plain_errs.push(i18n.copy_error(&err));
-                        }
+                        plain_errs.push(err);
                     }
                 }
+            }
+            if names_full {
+                plain_errs.push(i18n.status_copy_names_full().to_string());
             }
         }
 
@@ -33795,6 +33796,80 @@ mod settings_destination_tests {
         assert!(
             app.status_text.contains("절대"),
             "relative drop: {}",
+            app.status_text
+        );
+    }
+
+    #[test]
+    fn a_queued_drop_on_a_relative_folder_is_refused_and_dropped() {
+        let _lease = crate::file_drag::lease_drop_queue();
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let file = src.join("note.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let mut app = AiCommanderApp::with_config(src.clone(), AppConfig::default());
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .current_dir = PathBuf::from(".");
+        crate::file_drag::push_queued_drop(crate::file_drag::QueuedDrop {
+            paths: vec![file.clone()],
+            mods: crate::file_drag::Mods::default(),
+            screen_px: None,
+        });
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.take_os_file_drop(ctx));
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(
+            app.status_text.contains("절대"),
+            "queued relative drop: {}",
+            app.status_text
+        );
+        assert!(crate::file_drag::take_queued_drop().is_none());
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .current_dir = src;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.take_os_file_drop(ctx));
+        assert!(!tmp.path().join("note.txt").exists());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_full_copy_name_list_is_not_overwritten() {
+        let _limit = crate::file_drag::set_copy_beside_limit(2);
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("note.txt");
+        std::fs::write(&file, b"source").unwrap();
+        let kept = tmp.path().join("note - 복사본.txt");
+        std::fs::write(&kept, b"old").unwrap();
+        let mut app = AiCommanderApp::with_config(tmp.path().to_path_buf(), AppConfig::default());
+        let copied = app.transfer_into(
+            false,
+            vec![file.clone()],
+            tmp.path().to_path_buf(),
+            None,
+            true,
+        );
+        assert_eq!(copied.completed, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), b"source");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"old");
+        assert!(
+            app.status_text.contains("비어 있는"),
+            "full copy names: {}",
             app.status_text
         );
     }

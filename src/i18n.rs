@@ -925,6 +925,17 @@ impl I18n {
         ])
     }
 
+    pub fn status_copy_names_full(&self) -> &'static str {
+        self.pick([
+            "비어 있는 복사본 이름이 없어 복사하지 않았습니다",
+            "Every copy name is taken, so nothing was copied",
+            "空いているコピー名がないため、コピーしませんでした",
+            "没有空闲的副本名称，因此未复制",
+            "No queda ningún nombre de copia libre, así que no se copió nada",
+            "Es ist kein freier Kopiename mehr übrig, daher wurde nichts kopiert",
+        ])
+    }
+
     pub fn status_clipboard_empty(&self) -> &'static str {
         self.pick([
             "클립보드에 붙여넣을 파일이 없습니다",

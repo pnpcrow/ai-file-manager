@@ -40,12 +40,6 @@ pub fn take_incoming() -> Option<crate::file_drag::QueuedDrop> {
     crate::file_drag::take_queued_drop()
 }
 
-/// Puts a drop back. [`take_incoming`] pops from the back, so this is the
-/// next drop the window will see.
-pub fn restore_incoming(drop: crate::file_drag::QueuedDrop) {
-    crate::file_drag::restore_queued_drop(drop);
-}
-
 fn installed_hwnd() -> &'static std::sync::atomic::AtomicIsize {
     static HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     &HWND
@@ -898,8 +892,8 @@ unsafe extern "system" fn target_drop(
     effect: *mut DROPEFFECT,
 ) -> windows::core::HRESULT {
     match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
-        write_effect(effect, keys);
         if data.is_null() {
+            finish_drop(effect, keys, pt, 0, None, false);
             return S_OK;
         }
         let data = unsafe { IDataObject::from_raw(data) };
@@ -907,6 +901,7 @@ unsafe extern "system" fn target_drop(
         // `from_raw` took a reference the caller still owns.
         std::mem::forget(data);
         if paths.is_empty() {
+            finish_drop(effect, keys, pt, 0, None, false);
             return S_OK;
         }
         let mods = Mods {
@@ -914,22 +909,15 @@ unsafe extern "system" fn target_drop(
             shift: keys.0 & 0x0004 != 0,
             alt: keys.0 & 0x0020 != 0,
         };
-        if crate::diag::enabled() {
-            let count = paths.len();
-            let first = paths
-                .first()
-                .map(|path| crate::diag::path_text(path))
-                .unwrap_or_else(|| "-".to_string());
-            let bits = keys.0;
-            let x = pt.x;
-            let y = pt.y;
-            let hwnd = installed_hwnd().load(Ordering::Relaxed);
-            crate::diag::record(move || {
-                format!(
-                    "Drop via=ole hwnd={hwnd} keys=0x{bits:x} pt={x},{y} paths={count} first={first}"
-                )
-            });
-        }
+        let count = paths.len();
+        finish_drop(
+            effect,
+            keys,
+            pt,
+            count,
+            paths.first().map(PathBuf::as_path),
+            true,
+        );
         file_drag::push_queued_drop(file_drag::QueuedDrop {
             paths,
             mods,
@@ -943,6 +931,9 @@ unsafe extern "system" fn target_drop(
     }
 }
 
+/// The cursor while the pointer is still over the window. The destination
+/// folder is not known yet, so this assumes the same volume and may show
+/// move. [`finish_drop`] does not use it: a finished drop never reports move.
 fn write_effect(slot: *mut DROPEFFECT, keys: MODIFIERKEYS_FLAGS) {
     if slot.is_null() {
         return;
@@ -955,6 +946,41 @@ fn write_effect(slot: *mut DROPEFFECT, keys: MODIFIERKEYS_FLAGS) {
     unsafe {
         *slot = effect;
     }
+}
+
+/// Tells the source the drop is copy, or none when it will not be handled.
+/// Never move: Explorer would delete the source before this app moves it.
+fn finish_drop(
+    slot: *mut DROPEFFECT,
+    keys: MODIFIERKEYS_FLAGS,
+    pt: POINTL,
+    count: usize,
+    first: Option<&std::path::Path>,
+    accepted: bool,
+) {
+    if !slot.is_null() {
+        let bits = file_drag::ole_drop_effect_out(keys.0, accepted);
+        unsafe {
+            *slot = DROPEFFECT(bits);
+        }
+    }
+    if !crate::diag::enabled() {
+        return;
+    }
+    let reported = file_drag::ole_drop_effect_out(keys.0, accepted);
+    let text = file_drag::ole_effect_text(reported);
+    let bits = keys.0;
+    let x = pt.x;
+    let y = pt.y;
+    let hwnd = installed_hwnd().load(Ordering::Relaxed);
+    let first = first
+        .map(crate::diag::path_text)
+        .unwrap_or_else(|| "-".to_string());
+    crate::diag::record(move || {
+        format!(
+            "Drop via=ole hwnd={hwnd} keys=0x{bits:x} pt={x},{y} paths={count} first={first} effect_out={text}"
+        )
+    });
 }
 
 fn paths_of(data: &IDataObject) -> Vec<PathBuf> {
