@@ -1034,12 +1034,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("note.txt");
         std::fs::write(&file, b"x").unwrap();
+        // Wine lists /proc as a directory on another volume, but Windows does
+        // not treat a path without a drive letter as absolute. `plan` then
+        // refuses it. Skip those candidates and, when none remain, the host.
         let foreign = ["/proc", "/sys", "/dev", "/dev/shm"]
             .into_iter()
             .map(Path::new)
-            .find(|dir| dir.is_dir() && !same_volume(&file, dir));
+            .find(|dir| dir.is_absolute() && dir.is_dir() && !same_volume(&file, dir));
         let Some(foreign) = foreign else {
-            crate::fs_safe::skip_environment("this host has only one volume");
+            crate::fs_safe::skip_environment("no absolute directory on another volume");
             return;
         };
         let jobs = plan(&[file.clone()], foreign, Mods::default()).expect("plan");
