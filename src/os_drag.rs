@@ -34,6 +34,64 @@ pub fn drop_data(source: u32, time: u32) -> [u32; 5] {
     [source, 0, time, 0, 0]
 }
 
+/// What [`offer`] did with the gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offered {
+    /// `DoDragDrop` returned. The gesture is over, even if Explorer cancelled it.
+    Finished,
+    /// An X11 drag is running on another thread.
+    Running,
+    /// Nothing was started.
+    Skipped,
+}
+
+#[cfg(test)]
+thread_local! {
+    static OFFER_OVERRIDE: std::cell::Cell<Option<Offered>> = const { std::cell::Cell::new(None) };
+    static OFFER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The next [`offer`] returns `next` and does not start a real drag.
+/// `None` clears the override. Tests only.
+#[cfg(test)]
+pub fn force_next_offer(next: Option<Offered>) {
+    OFFER_OVERRIDE.with(|slot| slot.set(next));
+}
+
+/// How many times [`offer`] was entered on this thread.
+#[cfg(test)]
+pub fn offer_calls() -> usize {
+    OFFER_CALLS.with(|slot| slot.get())
+}
+
+/// Zero the per-thread offer count.
+#[cfg(test)]
+pub fn reset_offer_calls() {
+    OFFER_CALLS.with(|slot| slot.set(0));
+}
+
+fn drag_generation() -> &'static std::sync::atomic::AtomicU64 {
+    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &GEN
+}
+
+fn log_offer(phase: &str, paths: &[PathBuf], effect: Effect, bump: bool) {
+    if !crate::diag::enabled() {
+        return;
+    }
+    let gen = if bump {
+        drag_generation().fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    } else {
+        drag_generation().load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let count = paths.len();
+    let effect = format!("{effect:?}");
+    let phase = phase.to_string();
+    crate::diag::record_on_change(&format!("drag_offer {gen} {phase}"), move || {
+        format!("drag_offer gen={gen} phase={phase} paths={count} effect={effect}")
+    });
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 static OFFERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -47,17 +105,32 @@ pub fn pick_xdnd_target(leaf_to_root: &[(u32, bool)]) -> Option<u32> {
         .map(|(id, _)| *id)
 }
 
-/// Start one X11 drag for `paths`. A second call while that drag is running
+/// Start one drag for `paths`. A second call while that drag is running
 /// does nothing. [`finish`] lets the next gesture start.
-pub fn offer(paths: Vec<PathBuf>, effect: Effect) {
+///
+/// Windows returns [`Offered::Finished`] when `DoDragDrop` returns. The call
+/// is synchronous, and Explorer keeps its own copy/move rule: the `effect`
+/// hint is not advertised as a preferred drop effect. X11 returns
+/// [`Offered::Running`] and uses `effect` as the action atom.
+pub fn offer(paths: Vec<PathBuf>, effect: Effect) -> Offered {
+    #[cfg(test)]
+    {
+        OFFER_CALLS.with(|slot| slot.set(slot.get() + 1));
+        if let Some(forced) = OFFER_OVERRIDE.with(|slot| slot.take()) {
+            return forced;
+        }
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if std::env::var_os("DISPLAY").is_none() || paths.is_empty() {
-            return;
+            log_offer("skip", &paths, effect, false);
+            return Offered::Skipped;
         }
         if OFFERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return;
+            log_offer("skip", &paths, effect, false);
+            return Offered::Skipped;
         }
+        log_offer("begin", &paths, effect, true);
         STOP.store(false, std::sync::atomic::Ordering::SeqCst);
         std::thread::spawn(move || {
             if let Err(err) = session(&paths, effect) {
@@ -66,15 +139,28 @@ pub fn offer(paths: Vec<PathBuf>, effect: Effect) {
             OFFERED.store(false, std::sync::atomic::Ordering::SeqCst);
             STOP.store(false, std::sync::atomic::Ordering::SeqCst);
         });
+        Offered::Running
     }
     #[cfg(windows)]
     {
-        let _ = effect;
-        crate::ole_drag::start(&paths);
+        if paths.is_empty() {
+            log_offer("skip", &paths, effect, false);
+            return Offered::Skipped;
+        }
+        log_offer("begin", &paths, effect, true);
+        let finished = crate::ole_drag::start(&paths);
+        log_offer("end", &paths, effect, false);
+        if finished {
+            Offered::Finished
+        } else {
+            Offered::Skipped
+        }
     }
     #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
     {
-        let _ = (paths, effect);
+        let _ = effect;
+        log_offer("skip", &paths, effect, false);
+        Offered::Skipped
     }
 }
 

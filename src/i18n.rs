@@ -914,6 +914,17 @@ impl I18n {
         ])
     }
 
+    pub fn status_same_folder_move(&self) -> &'static str {
+        self.pick([
+            "같은 폴더라 옮기지 않았습니다",
+            "Already in this folder, so nothing was moved",
+            "同じフォルダーなので移動しませんでした",
+            "已在此文件夹中，因此未移动",
+            "Ya está en esta carpeta, así que no se movió nada",
+            "Bereits in diesem Ordner, daher wurde nichts verschoben",
+        ])
+    }
+
     pub fn status_clipboard_empty(&self) -> &'static str {
         self.pick([
             "클립보드에 붙여넣을 파일이 없습니다",

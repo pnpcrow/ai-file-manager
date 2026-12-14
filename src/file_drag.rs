@@ -254,15 +254,261 @@ pub fn shell_link_target(bytes: &[u8]) -> Option<PathBuf> {
     Some(PathBuf::from(text))
 }
 
-/// Where a drag may land inside the window.
+/// Where a drag may land inside one window.
+///
+/// `window_id` keeps a row from another window out of the hit test. Both
+/// windows number their coordinates from their own top-left, so a rect alone
+/// can belong to the wrong window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spot {
     pub rect: egui::Rect,
     pub dest: PathBuf,
+    pub window_id: usize,
 }
 
-pub fn spot_at(spots: &[Spot], pos: egui::Pos2) -> Option<&Spot> {
-    spots.iter().rev().find(|spot| spot.rect.contains(pos))
+pub fn spot_at(spots: &[Spot], window_id: usize, pos: egui::Pos2) -> Option<&Spot> {
+    spots
+        .iter()
+        .rev()
+        .find(|spot| spot.window_id == window_id && spot.rect.contains(pos))
+}
+
+/// Screen pixels (`POINTL`) into this viewport's points.
+///
+/// `origin` is the viewport's top-left in points. `pixels_per_point` is egui's
+/// scale. A scale that is not a positive finite number is treated as 1.
+pub fn client_point(px: (i32, i32), origin: egui::Pos2, pixels_per_point: f32) -> egui::Pos2 {
+    let scale = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    egui::pos2(
+        px.0 as f32 / scale - origin.x,
+        px.1 as f32 / scale - origin.y,
+    )
+}
+
+/// Where an in-window drag would land if the button came up now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InWindowTarget {
+    /// Not over a folder row or a tab. Releasing changes nothing.
+    Empty,
+    /// A settings tab, a path that is not absolute, or another refusal.
+    Refused,
+    /// Over a folder. `same_folder` means every source already lives there,
+    /// so a move would leave the files where they are and a copy would write
+    /// `이름 - 복사본`.
+    Folder { same_folder: bool },
+}
+
+/// The cursor for a drag that is still inside the window that started it.
+///
+/// The icon is the operation [`effect`] would perform. A release that changes
+/// nothing is [`egui::CursorIcon::NoDrop`]: empty space, a refused target, or
+/// a move into the folder the files already occupy. A copy into that folder
+/// writes a new name, so it stays [`egui::CursorIcon::Copy`].
+pub fn in_window_drag_cursor(
+    target: InWindowTarget,
+    mods: Mods,
+    same_volume: bool,
+) -> egui::CursorIcon {
+    let InWindowTarget::Folder { same_folder } = target else {
+        return egui::CursorIcon::NoDrop;
+    };
+    let effect = effect(mods, same_volume);
+    if same_folder && effect == Effect::Move {
+        return egui::CursorIcon::NoDrop;
+    }
+    match effect {
+        Effect::Copy => egui::CursorIcon::Copy,
+        Effect::Move => egui::CursorIcon::Move,
+        Effect::Link => egui::CursorIcon::Alias,
+    }
+}
+
+/// A short name for a diagnostic `drag_cursor` line.
+pub fn cursor_name(icon: egui::CursorIcon) -> &'static str {
+    match icon {
+        egui::CursorIcon::Move => "Move",
+        egui::CursorIcon::Copy => "Copy",
+        egui::CursorIcon::Alias => "Alias",
+        egui::CursorIcon::NoDrop => "NoDrop",
+        _ => "Other",
+    }
+}
+
+/// A short name for a diagnostic `drag_cursor` line.
+pub fn in_window_target_name(target: InWindowTarget) -> &'static str {
+    match target {
+        InWindowTarget::Empty => "empty",
+        InWindowTarget::Refused => "refused",
+        InWindowTarget::Folder { same_folder: true } => "same-folder",
+        InWindowTarget::Folder { same_folder: false } => "folder",
+    }
+}
+
+/// `DROPEFFECT` bits in the form `0x80000002(scroll+move)`.
+pub fn ole_effect_text(effect: u32) -> String {
+    let mut parts = Vec::new();
+    if effect & 0x8000_0000 != 0 {
+        parts.push("scroll");
+    }
+    if effect & 1 != 0 {
+        parts.push("copy");
+    }
+    if effect & 2 != 0 {
+        parts.push("move");
+    }
+    if effect & 4 != 0 {
+        parts.push("link");
+    }
+    if parts.is_empty() {
+        parts.push("none");
+    }
+    format!("0x{effect:x}({})", parts.join("+"))
+}
+
+/// `notes.txt` becomes `notes - 복사본.txt`.
+pub fn copy_beside_leaf(file_name: &std::ffi::OsStr) -> std::ffi::OsString {
+    let text = file_name.to_string_lossy();
+    let (stem, ext) = leaf_stem_ext(&text);
+    std::ffi::OsString::from(format!("{stem} - 복사본{ext}"))
+}
+
+/// A free `이름 - 복사본` path in `dir`. The next free name is `이름 - 복사본 (2)`.
+pub fn unused_copy_beside(dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
+    let text = file_name.to_string_lossy();
+    let (stem, ext) = leaf_stem_ext(&text);
+    let first = dir.join(format!("{stem} - 복사본{ext}"));
+    if std::fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    for n in 2..10_000 {
+        let candidate = dir.join(format!("{stem} - 복사본 ({n}){ext}"));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    first
+}
+
+fn leaf_stem_ext(text: &str) -> (&str, &str) {
+    const MULTI: &[&str] = &[".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"];
+    for ext in MULTI {
+        if let Some(stem) = text.strip_suffix(ext) {
+            if !stem.is_empty() {
+                return (stem, ext);
+            }
+        }
+    }
+    match text.rfind('.') {
+        Some(idx) if idx > 0 => (&text[..idx], &text[idx..]),
+        _ => (text, ""),
+    }
+}
+
+/// One operating-system drop waiting for a window that can receive it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedDrop {
+    pub paths: Vec<PathBuf>,
+    pub mods: Mods,
+    /// Screen pixels. `None` when the drop did not carry a point.
+    pub screen_px: Option<(i32, i32)>,
+}
+
+fn queued_drops() -> &'static std::sync::Mutex<Vec<QueuedDrop>> {
+    static QUEUE: std::sync::OnceLock<std::sync::Mutex<Vec<QueuedDrop>>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+#[cfg(test)]
+fn queue_owner() -> &'static std::sync::Mutex<Option<std::thread::ThreadId>> {
+    static OWNER: std::sync::OnceLock<std::sync::Mutex<Option<std::thread::ThreadId>>> =
+        std::sync::OnceLock::new();
+    OWNER.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Holds the process-wide drop queue so another test's frame cannot take it.
+#[cfg(test)]
+pub struct QueueLease;
+
+/// Other threads wait in [`take_queued_drop`] until this value is dropped.
+#[cfg(test)]
+pub fn lease_drop_queue() -> QueueLease {
+    loop {
+        let mut owner = queue_owner().lock().unwrap_or_else(|err| err.into_inner());
+        if owner.is_none() {
+            *owner = Some(std::thread::current().id());
+            return QueueLease;
+        }
+        drop(owner);
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(test)]
+impl Drop for QueueLease {
+    fn drop(&mut self) {
+        let mut owner = queue_owner().lock().unwrap_or_else(|err| err.into_inner());
+        if *owner == Some(std::thread::current().id()) {
+            *owner = None;
+        }
+    }
+}
+
+fn queue_gate() {
+    #[cfg(test)]
+    loop {
+        let owner = queue_owner().lock().unwrap_or_else(|err| err.into_inner());
+        match *owner {
+            None => return,
+            Some(id) if id == std::thread::current().id() => return,
+            Some(_) => {
+                drop(owner);
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+/// Puts `drop` at the back. [`take_queued_drop`] pops from the back, so this
+/// is the next drop a window will see.
+pub fn push_queued_drop(drop: QueuedDrop) {
+    queue_gate();
+    let mut queue = queued_drops().lock().unwrap_or_else(|err| err.into_inner());
+    queue.push(drop);
+}
+
+/// The newest queued drop, if one is waiting.
+pub fn take_queued_drop() -> Option<QueuedDrop> {
+    queue_gate();
+    let mut queue = queued_drops().lock().unwrap_or_else(|err| err.into_inner());
+    queue.pop()
+}
+
+/// Puts a drop back. [`take_queued_drop`] pops from the back, so this is the
+/// next drop the window will see.
+pub fn restore_queued_drop(drop: QueuedDrop) {
+    push_queued_drop(drop);
+}
+
+fn repaint_slot() -> &'static std::sync::OnceLock<egui::Context> {
+    static CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+    &CTX
+}
+
+/// Remember the app context so an OLE drop can ask for another frame.
+pub fn remember_repaint_context(ctx: &egui::Context) {
+    let _ = repaint_slot().set(ctx.clone());
+}
+
+/// Ask the UI to run again after a drop landed on the OLE thread's call.
+pub fn request_drop_repaint() {
+    if let Some(ctx) = repaint_slot().get() {
+        ctx.request_repaint();
+    }
 }
 
 /// One queued operating-system drop, after it has been taken off the queue.
@@ -506,17 +752,164 @@ mod tests {
             Spot {
                 rect: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(40.0, 20.0)),
                 dest: PathBuf::from("/inbox"),
+                window_id: 1,
             },
             Spot {
                 rect: egui::Rect::from_min_max(egui::pos2(0.0, 20.0), egui::pos2(40.0, 40.0)),
                 dest: PathBuf::from("/later"),
+                window_id: 1,
             },
         ];
         assert_eq!(
-            spot_at(&spots, egui::pos2(10.0, 30.0)).unwrap().dest,
+            spot_at(&spots, 1, egui::pos2(10.0, 30.0)).unwrap().dest,
             PathBuf::from("/later")
         );
-        assert!(spot_at(&spots, egui::pos2(80.0, 30.0)).is_none());
+        assert!(spot_at(&spots, 1, egui::pos2(80.0, 30.0)).is_none());
+    }
+
+    #[test]
+    fn a_drop_spot_from_another_window_is_not_used() {
+        let spots = vec![
+            Spot {
+                rect: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(40.0, 40.0)),
+                dest: PathBuf::from("/other-window"),
+                window_id: 2,
+            },
+            Spot {
+                rect: egui::Rect::from_min_max(egui::pos2(0.0, 20.0), egui::pos2(40.0, 40.0)),
+                dest: PathBuf::from("/this-window"),
+                window_id: 1,
+            },
+        ];
+        let pos = egui::pos2(10.0, 30.0);
+        assert_eq!(
+            spot_at(&spots, 1, pos).unwrap().dest,
+            PathBuf::from("/this-window")
+        );
+        assert_eq!(
+            spot_at(&spots, 2, pos).unwrap().dest,
+            PathBuf::from("/other-window")
+        );
+    }
+
+    #[test]
+    fn client_point_converts_screen_pixels_at_one_and_one_and_a_half() {
+        let at_one = client_point((110, 70), egui::pos2(10.0, 20.0), 1.0);
+        assert_eq!(at_one, egui::pos2(100.0, 50.0));
+        let at_half = client_point((150, 75), egui::pos2(0.0, 0.0), 1.5);
+        assert_eq!(at_half, egui::pos2(100.0, 50.0));
+        let negative = client_point((-15, 30), egui::pos2(0.0, 0.0), 1.5);
+        assert_eq!(negative, egui::pos2(-10.0, 20.0));
+    }
+
+    #[test]
+    fn an_in_window_drag_cursor_matches_the_drop_that_would_happen() {
+        let folder = InWindowTarget::Folder { same_folder: false };
+        let same = InWindowTarget::Folder { same_folder: true };
+        let ctrl = Mods {
+            ctrl: true,
+            shift: false,
+            alt: false,
+        };
+        let alt = Mods {
+            ctrl: false,
+            shift: false,
+            alt: true,
+        };
+        let shift = Mods {
+            ctrl: false,
+            shift: true,
+            alt: false,
+        };
+        let link = Mods {
+            ctrl: true,
+            shift: true,
+            alt: false,
+        };
+        assert_eq!(
+            in_window_drag_cursor(folder, Mods::default(), true),
+            egui::CursorIcon::Move
+        );
+        assert_eq!(
+            in_window_drag_cursor(folder, ctrl, true),
+            egui::CursorIcon::Copy
+        );
+        assert_eq!(
+            in_window_drag_cursor(folder, alt, true),
+            egui::CursorIcon::Alias
+        );
+        assert_eq!(
+            in_window_drag_cursor(folder, shift, false),
+            egui::CursorIcon::Move
+        );
+        assert_eq!(
+            in_window_drag_cursor(folder, link, true),
+            egui::CursorIcon::Alias
+        );
+        assert_eq!(
+            in_window_drag_cursor(folder, Mods::default(), false),
+            egui::CursorIcon::Copy
+        );
+        assert_eq!(
+            in_window_drag_cursor(InWindowTarget::Empty, Mods::default(), true),
+            egui::CursorIcon::NoDrop
+        );
+        assert_eq!(
+            in_window_drag_cursor(InWindowTarget::Empty, ctrl, true),
+            egui::CursorIcon::NoDrop
+        );
+        assert_eq!(
+            in_window_drag_cursor(InWindowTarget::Refused, shift, true),
+            egui::CursorIcon::NoDrop
+        );
+        assert_eq!(
+            in_window_drag_cursor(same, Mods::default(), true),
+            egui::CursorIcon::NoDrop
+        );
+        assert_eq!(
+            in_window_drag_cursor(same, shift, false),
+            egui::CursorIcon::NoDrop
+        );
+        assert_eq!(
+            in_window_drag_cursor(same, ctrl, true),
+            egui::CursorIcon::Copy
+        );
+        assert_eq!(
+            in_window_drag_cursor(same, alt, true),
+            egui::CursorIcon::Alias
+        );
+        assert_eq!(
+            in_window_drag_cursor(same, Mods::default(), false),
+            egui::CursorIcon::Copy
+        );
+        assert_ne!(
+            in_window_drag_cursor(folder, Mods::default(), true),
+            egui::CursorIcon::Grabbing
+        );
+    }
+
+    #[test]
+    fn a_same_folder_copy_is_named_with_the_copy_mark() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            copy_beside_leaf(OsStr::new("note.txt")),
+            OsStr::new("note - 복사본.txt")
+        );
+        assert_eq!(
+            copy_beside_leaf(OsStr::new("photos")),
+            OsStr::new("photos - 복사본")
+        );
+        assert_eq!(
+            copy_beside_leaf(OsStr::new("notes.tar.gz")),
+            OsStr::new("notes - 복사본.tar.gz")
+        );
+    }
+
+    #[test]
+    fn an_ole_effect_names_scroll_and_move() {
+        assert_eq!(ole_effect_text(0x8000_0002), "0x80000002(scroll+move)");
+        assert_eq!(ole_effect_text(1), "0x1(copy)");
+        assert_eq!(ole_effect_text(0), "0x0(none)");
     }
 
     #[cfg(windows)]
@@ -528,12 +921,18 @@ mod tests {
             shift: false,
             alt: true,
         };
-        let applied = accept_queued(Some((vec![path.clone()], mods)), None, |(paths, mods)| {
-            crate::ole_drag::restore_incoming(paths, mods)
+        let item = QueuedDrop {
+            paths: vec![path.clone()],
+            mods,
+            screen_px: Some((3, 4)),
+        };
+        let applied = accept_queued(Some(item.clone()), None, |item| {
+            crate::ole_drag::restore_incoming(item)
         });
         assert_eq!(applied, Accepted::Kept);
-        let (got, got_mods) = crate::ole_drag::take_incoming().expect("the drop was not restored");
-        assert_eq!(got, vec![path]);
-        assert_eq!(got_mods, mods);
+        let got = crate::ole_drag::take_incoming().expect("the drop was not restored");
+        assert_eq!(got.paths, vec![path]);
+        assert_eq!(got.mods, mods);
+        assert_eq!(got.screen_px, Some((3, 4)));
     }
 }
