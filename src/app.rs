@@ -2453,6 +2453,22 @@ impl AiCommanderApp {
         press || drag
     }
 
+    /// An open window still has the press or the drag. A closed window's id,
+    /// and a listing change that already dropped both, do not count.
+    fn gesture_held_by_open_window(&self) -> bool {
+        let window_id = if let Some(press) = &self.list_press {
+            press.place.window_id
+        } else if let Some(drag) = &self.list_drag {
+            Self::gesture_window(drag)
+        } else {
+            return false;
+        };
+        self.window_mgr
+            .windows
+            .iter()
+            .any(|win| win.open && win.window_id == window_id)
+    }
+
     fn clear_list_gesture(&mut self) {
         self.list_drag = None;
         self.list_press = None;
@@ -2465,6 +2481,12 @@ impl AiCommanderApp {
     /// The cursor is set only while the drag is still inside the window that
     /// started it. A finished `DoDragDrop` clears the gesture before the next
     /// frame, so the in-window cursor does not stay up.
+    ///
+    /// The in-window drop runs only for this window, and only when the gesture
+    /// was not handed to an OS drag. Releasing the button always clears the
+    /// gesture, including after the root window is handed over or the listing
+    /// change already dropped the drag. A drag another open window is still
+    /// holding is left for that window.
     fn end_list_gesture(&mut self, ctx: &egui::Context, win_idx: usize) {
         let Some(window_id) = self
             .window_mgr
@@ -2474,7 +2496,8 @@ impl AiCommanderApp {
         else {
             return;
         };
-        if self.gesture_belongs_to(window_id) {
+        let mine = self.gesture_belongs_to(window_id);
+        if mine {
             self.paint_in_window_drag_cursor(ctx, win_idx, window_id);
             let offered = self.note_external_drag(ctx, win_idx);
             if offered == crate::os_drag::Offered::Running {
@@ -2491,20 +2514,21 @@ impl AiCommanderApp {
                 }
                 return;
             }
-            let down = ctx.input(|input| input.pointer.primary_down());
-            if !down {
-                // A gesture already given to the OS drag must not also move
-                // or copy onto the last point inside this window.
-                if ctx.input(|input| input.pointer.primary_released())
-                    && !self.external_drag_running
-                {
-                    self.finish_name_drag(ctx, win_idx);
-                }
-                if crate::diag::enabled() && self.list_drag.is_some() {
-                    crate::diag::record(move || {
-                        format!("drag_end window={window_id} offered=release")
-                    });
-                }
+        }
+        let down = ctx.input(|input| input.pointer.primary_down());
+        if !down {
+            // A gesture already given to the OS drag must not also move
+            // or copy onto the last point inside this window.
+            if mine
+                && ctx.input(|input| input.pointer.primary_released())
+                && !self.external_drag_running
+            {
+                self.finish_name_drag(ctx, win_idx);
+            }
+            if crate::diag::enabled() && mine && self.list_drag.is_some() {
+                crate::diag::record(move || format!("drag_end window={window_id} offered=release"));
+            }
+            if mine || !self.gesture_held_by_open_window() {
                 self.clear_list_gesture();
                 crate::os_drag::finish();
             }
@@ -24129,9 +24153,9 @@ mod drag_selection_tests {
         let mut time = ctx.input(|i| i.time);
         let mut deliver = |events: Vec<egui::Event>, dt: f64| {
             time += dt;
-            let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
                 app.frame(ctx)
-            });
+            })
         };
         let mut approach = vec![egui::Event::PointerMoved(from)];
         if touch {
@@ -24276,9 +24300,9 @@ mod drag_selection_tests {
         let mut time = ctx.input(|i| i.time);
         let mut deliver = |events: Vec<egui::Event>, dt: f64| {
             time += dt;
-            let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
                 app.frame(ctx)
-            });
+            })
         };
         deliver(vec![egui::Event::PointerMoved(name)], 0.5);
         deliver(vec![primary_button(name, true)], 0.05);
@@ -28132,9 +28156,9 @@ mod drag_selection_tests {
 
         let mut root_time = 1.0;
         let root = |app: &mut AiCommanderApp, events: Vec<egui::Event>, time: f64| {
-            let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
                 app.frame(ctx)
-            });
+            })
         };
         for _ in 0..3 {
             feed.lock().expect("child feed").time = root_time;
@@ -28522,6 +28546,213 @@ mod drag_selection_tests {
                 .iter()
                 .any(|name| name.contains("복사본") || name.ends_with(".lnk")),
             "the release created a file inside the window: {names:?}"
+        );
+    }
+
+    fn release_without_offering(
+        deliver: &mut dyn FnMut(&mut AiCommanderApp, Vec<egui::Event>) -> egui::FullOutput,
+        app: &mut AiCommanderApp,
+        at: egui::Pos2,
+    ) {
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Skipped));
+        let calls = crate::os_drag::offer_calls();
+        let _ = deliver(app, vec![primary_button(at, false)]);
+        if crate::os_drag::offer_calls() == calls {
+            crate::os_drag::force_next_offer(None);
+        }
+    }
+
+    fn gesture_is_clear(app: &AiCommanderApp) -> bool {
+        app.list_drag.is_none()
+            && app.list_press.is_none()
+            && !app.list_drag_cancelled
+            && !app.external_drag_running
+    }
+
+    /// Handing the root to another window during `Running` leaves the drag on
+    /// the closed window's id. Releasing must clear it, and the next drop in
+    /// the window that remains must still move the file.
+    #[test]
+    fn a_root_handover_during_a_running_drag_still_drops_inside_afterwards() {
+        let (_tmp, dir, mut app) = two_files();
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        warm(&mut app, &ctx);
+        let old_root = app.window_mgr.windows[0].window_id;
+        app.open_window(0, None);
+        let name = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        let moved = egui::pos2(name.x + 20.0, name.y);
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+        };
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(name)]);
+        let _ = deliver(&mut app, vec![primary_button(name, true)]);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        assert!(matches!(app.list_drag, Some(super::ListDrag::Row { .. })));
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Running));
+        let _ = deliver(&mut app, vec![egui::Event::PointerGone]);
+        assert!(app.external_drag_running);
+        let closed_at = ctx.input(|i| i.time) + 0.05;
+        let _ = ctx.run(input(Vec::new(), egui::Modifiers::NONE, closed_at), |ctx| {
+            app.close_root(ctx)
+        });
+        assert_ne!(app.window_mgr.windows[0].window_id, old_root);
+        let _ = deliver(&mut app, Vec::new());
+        assert!(
+            app.external_drag_running && app.list_drag.is_some() && app.list_press.is_some(),
+            "the handover cleared the drag while the button was still down"
+        );
+        let inbox = row_rect(&mut app, &ctx, "inbox").center();
+        release_without_offering(&mut deliver, &mut app, inbox);
+        assert!(
+            gesture_is_clear(&app),
+            "releasing after the handover left drag={:?} press={} cancelled={} running={}",
+            app.list_drag.is_some(),
+            app.list_press.is_some(),
+            app.list_drag_cancelled,
+            app.external_drag_running
+        );
+        assert!(
+            dir.join("note.txt").is_file(),
+            "releasing after the handover moved the file"
+        );
+        warm(&mut app, &ctx);
+        let from = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        let to = name_point(row_rect(&mut app, &ctx, "inbox"));
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert_eq!(
+            std::fs::read(dir.join("inbox").join("note.txt")).unwrap(),
+            b"hello",
+            "the next in-window drop did not move the file"
+        );
+        assert!(!dir.join("note.txt").exists());
+    }
+
+    /// A listing change during `Running` drops the drag and leaves the cancel
+    /// flag. Releasing must clear that too, and the next drop must move.
+    #[test]
+    fn a_listing_change_during_a_running_drag_still_drops_inside_afterwards() {
+        let (_tmp, dir, mut app) = two_files();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let name = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        let moved = egui::pos2(name.x + 20.0, name.y);
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+        };
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(name)]);
+        let _ = deliver(&mut app, vec![primary_button(name, true)]);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Running));
+        let _ = deliver(&mut app, vec![egui::Event::PointerGone]);
+        assert!(app.external_drag_running);
+        std::fs::write(dir.join("extra.txt"), b"e").unwrap();
+        app.window_mgr
+            .refresh_all_windows(app.config.layout.show_hidden_files);
+        let _ = deliver(&mut app, Vec::new());
+        assert!(
+            app.list_drag.is_none() && app.list_press.is_none() && app.list_drag_cancelled,
+            "the changed listing did not cancel the drag"
+        );
+        assert!(
+            app.external_drag_running,
+            "the listing change forgot that the OS drag is still running"
+        );
+        let inbox = row_rect(&mut app, &ctx, "inbox").center();
+        release_without_offering(&mut deliver, &mut app, inbox);
+        assert!(
+            gesture_is_clear(&app),
+            "releasing after the listing change left the gesture"
+        );
+        assert!(
+            dir.join("note.txt").is_file(),
+            "releasing after the listing change moved the file"
+        );
+        warm(&mut app, &ctx);
+        let from = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        let to = name_point(row_rect(&mut app, &ctx, "inbox"));
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert_eq!(
+            std::fs::read(dir.join("inbox").join("note.txt")).unwrap(),
+            b"hello",
+            "the next in-window drop did not move the file"
+        );
+        assert!(!dir.join("note.txt").exists());
+    }
+
+    /// A plain in-window drag cancelled by a listing change used to leave
+    /// `list_drag_cancelled` set, so the next name drag and rubber band never
+    /// started.
+    #[test]
+    fn a_cancelled_drag_can_start_a_name_drag_and_a_rubber_band() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let name = name_point(row_rect(&mut app, &ctx, "0000.txt"));
+        let moved = egui::pos2(name.x + 20.0, name.y);
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+        };
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(name)]);
+        let _ = deliver(&mut app, vec![primary_button(name, true)]);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        assert!(matches!(app.list_drag, Some(super::ListDrag::Row { .. })));
+        let dir = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        std::fs::write(dir.join("extra.txt"), b"e").unwrap();
+        app.window_mgr
+            .refresh_all_windows(app.config.layout.show_hidden_files);
+        let _ = deliver(&mut app, Vec::new());
+        assert!(
+            app.list_drag.is_none() && app.list_drag_cancelled && !app.external_drag_running,
+            "the changed listing did not cancel the in-window drag"
+        );
+        release_without_offering(&mut deliver, &mut app, moved);
+        assert!(
+            gesture_is_clear(&app),
+            "releasing the cancelled drag left the gesture"
+        );
+        let again = name_point(row_rect(&mut app, &ctx, "0000.txt"));
+        let again_moved = egui::pos2(again.x + 20.0, again.y);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(again)]);
+        let _ = deliver(&mut app, vec![primary_button(again, true)]);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(again_moved)]);
+        assert!(
+            matches!(app.list_drag, Some(super::ListDrag::Row { .. })),
+            "the next name drag did not start"
+        );
+        release_without_offering(&mut deliver, &mut app, again_moved);
+        assert!(gesture_is_clear(&app));
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"],
+            "the next rubber band did not select the rows"
         );
     }
 
