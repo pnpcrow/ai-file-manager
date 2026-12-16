@@ -782,6 +782,9 @@ pub struct AiCommanderApp {
     /// A name drag carries the selection. Releasing it on a folder or a tab
     /// copies, moves, or writes a shortcut. A rubber band selects rows.
     list_drag: Option<ListDrag>,
+    /// This gesture was handed to an OS drag that is still running.
+    /// Releasing the button must not also copy, move, or link inside the window.
+    external_drag_running: bool,
     /// Folder rows and tabs that can receive `list_drag` this frame.
     drop_spots: Vec<crate::file_drag::Spot>,
     /// The press that may become `list_drag`, or a touch scroll.
@@ -1113,30 +1116,92 @@ struct AiUiFlight {
     rx: std::sync::mpsc::Receiver<AiScreen>,
 }
 
+/// Whether two tab labels sit on the same wrapped row.
+fn same_tab_row(label: egui::Rect, other: egui::Rect) -> bool {
+    (other.center().y - label.center().y).abs() <= 1.0
+}
+
+/// Vertical span of the row `label` is on: the labels on that row, plus the
+/// padding above and below them, split halfway with the next wrapped row.
+///
+/// The span stays on this row. A later tab on the next line does not cover
+/// the label above it. `spot_at` keeps the last match, and the default drop
+/// on the same volume is a move, so a shared x would otherwise move the file
+/// into the other folder.
+fn tab_row_band(strip: egui::Rect, labels: &[egui::Rect], label: egui::Rect) -> (f32, f32) {
+    let mut row_top = label.top();
+    let mut row_bottom = label.bottom();
+    let mut above: Option<egui::Rect> = None;
+    let mut below: Option<egui::Rect> = None;
+    for other in labels.iter().copied() {
+        if same_tab_row(label, other) {
+            row_top = row_top.min(other.top());
+            row_bottom = row_bottom.max(other.bottom());
+            continue;
+        }
+        if other.center().y < label.center().y {
+            let closer = above.is_none_or(|row| other.center().y > row.center().y);
+            if closer {
+                above = Some(other);
+            }
+        } else {
+            let closer = below.is_none_or(|row| other.center().y < row.center().y);
+            if closer {
+                below = Some(other);
+            }
+        }
+    }
+    let above_bottom = above.map(|row| {
+        labels
+            .iter()
+            .copied()
+            .filter(|other| same_tab_row(row, *other))
+            .map(|other| other.bottom())
+            .fold(row.bottom(), f32::max)
+    });
+    let below_top = below.map(|row| {
+        labels
+            .iter()
+            .copied()
+            .filter(|other| same_tab_row(row, *other))
+            .map(|other| other.top())
+            .fold(row.top(), f32::min)
+    });
+    let top = match above_bottom {
+        Some(bottom) => (bottom + row_top) * 0.5,
+        None => strip.top().min(row_top),
+    };
+    let bottom = match below_top {
+        Some(next_top) => (row_bottom + next_top) * 0.5,
+        None => strip.bottom().max(row_bottom),
+    };
+    (top, bottom.max(top))
+}
+
 /// The drop rectangle of one tab.
 ///
-/// The label is vertically centered in the strip, so the padding above and
+/// The label is vertically centered in its row, so the padding above and
 /// below the text is not part of the label. A drop on that padding, or in
-/// the gap before the next tab, still belongs to this tab. The last tab does
-/// not cover the button that follows it.
+/// the gap before the next tab on the same row, still belongs to this tab.
+/// `labels` includes tabs that are not folders, such as settings, so they
+/// keep the neighbors from covering them. The last tab does not cover the
+/// button that follows it.
 fn tab_drop_rect(strip: egui::Rect, labels: &[egui::Rect], index: usize) -> egui::Rect {
     let Some(label) = labels.get(index).copied() else {
         return egui::Rect::NOTHING;
     };
-    let same_row = |other: &egui::Rect| (other.center().y - label.center().y).abs() <= 1.0;
     let left = labels[..index]
         .iter()
         .rev()
-        .find(|other| same_row(other))
+        .find(|other| same_tab_row(label, **other))
         .map(|other| (other.right() + label.left()) * 0.5)
         .unwrap_or_else(|| strip.left().min(label.left()));
     let right = labels[index + 1..]
         .iter()
-        .find(|other| same_row(other))
+        .find(|other| same_tab_row(label, **other))
         .map(|other| (label.right() + other.left()) * 0.5)
         .unwrap_or(label.right());
-    let top = strip.top().min(label.top());
-    let bottom = strip.bottom().max(label.bottom());
+    let (top, bottom) = tab_row_band(strip, labels, label);
     egui::Rect::from_min_max(
         egui::pos2(left, top),
         egui::pos2(right.max(left), bottom.max(top)),
@@ -1308,6 +1373,7 @@ impl AiCommanderApp {
             pane_list_view: HashMap::new(),
             cut_clear_after_apply: None,
             list_drag: None,
+            external_drag_running: false,
             drop_spots: Vec::new(),
             list_press: None,
             primary_press_at: HashMap::new(),
@@ -2391,6 +2457,7 @@ impl AiCommanderApp {
         self.list_drag = None;
         self.list_press = None;
         self.list_drag_cancelled = false;
+        self.external_drag_running = false;
     }
 
     /// End the drag that belongs to `win_idx`, using that window's pointer.
@@ -2410,6 +2477,11 @@ impl AiCommanderApp {
         if self.gesture_belongs_to(window_id) {
             self.paint_in_window_drag_cursor(ctx, win_idx, window_id);
             let offered = self.note_external_drag(ctx, win_idx);
+            if offered == crate::os_drag::Offered::Running {
+                // X11 returns while the pointer is still down. The release
+                // frame no longer asks to offer, so remember the handoff.
+                self.external_drag_running = true;
+            }
             if offered == crate::os_drag::Offered::Finished {
                 self.clear_list_gesture();
                 if win_idx == 0 {
@@ -2421,7 +2493,11 @@ impl AiCommanderApp {
             }
             let down = ctx.input(|input| input.pointer.primary_down());
             if !down {
-                if ctx.input(|input| input.pointer.primary_released()) {
+                // A gesture already given to the OS drag must not also move
+                // or copy onto the last point inside this window.
+                if ctx.input(|input| input.pointer.primary_released())
+                    && !self.external_drag_running
+                {
                     self.finish_name_drag(ctx, win_idx);
                 }
                 if crate::diag::enabled() && self.list_drag.is_some() {
@@ -6399,7 +6475,7 @@ impl AiCommanderApp {
 
             ui.horizontal_wrapped(|ui| {
                 ui.set_min_height(crate::explorer_ui::TAB_STRIP_HEIGHT);
-                let mut tab_labels: Vec<(egui::Rect, PathBuf)> = Vec::new();
+                let mut tab_labels: Vec<(egui::Rect, Option<PathBuf>)> = Vec::new();
                 let pane = &mut self.window_mgr.windows[win_idx].panes[pane_idx];
                 let num_tabs = pane.tabs.len();
                 for (t_idx, tab) in pane.tabs.iter_mut().enumerate() {
@@ -6422,9 +6498,16 @@ impl AiCommanderApp {
                     let resp = ui
                         .selectable_label(is_cur_tab, tab_text)
                         .on_hover_text(hover);
-                    if !tab.settings {
-                        tab_labels.push((resp.rect, tab.current_dir.clone()));
-                    }
+                    // A settings tab is not a destination. It still bounds the
+                    // tabs beside it, so its label is not part of their drop.
+                    tab_labels.push((
+                        resp.rect,
+                        if tab.settings {
+                            None
+                        } else {
+                            Some(tab.current_dir.clone())
+                        },
+                    ));
                     if is_cur_tab {
                         // Material 3 Active Tab Bottom Indicator Pill
                         let r = resp.rect;
@@ -6504,6 +6587,9 @@ impl AiCommanderApp {
                 let strip = ui.min_rect();
                 let labels: Vec<egui::Rect> = tab_labels.iter().map(|(rect, _)| *rect).collect();
                 for (index, (_, dest)) in tab_labels.iter().enumerate() {
+                    let Some(dest) = dest else {
+                        continue;
+                    };
                     let rect = tab_drop_rect(strip, &labels, index);
                     if rect.width() <= 0.0 || rect.height() <= 0.0 {
                         continue;
@@ -28359,6 +28445,86 @@ mod drag_selection_tests {
         assert!(app.list_drag.is_none());
     }
 
+    /// X11 returns [`crate::os_drag::Offered::Running`] and can still send
+    /// `XdndDrop` when the button comes up. The release must not also move or
+    /// copy onto the last point inside this window.
+    #[test]
+    fn a_running_os_drag_does_not_also_drop_inside_the_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), b"keep").unwrap();
+        std::fs::create_dir(dir.join("inbox")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.theme.row_height = 30.0;
+        cfg.layout.pane_orientation = crate::config::PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        let mut app = AiCommanderApp::with_config(dir.clone(), cfg);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let inbox = row_rect(&mut app, &ctx, "inbox").center();
+        let name = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        assert!(
+            app.drop_spots
+                .iter()
+                .any(|spot| spot.rect.contains(inbox) && spot.dest.ends_with("inbox")),
+            "the release point is not the other folder, spots={:?}",
+            app.drop_spots
+                .iter()
+                .map(|spot| (spot.rect, spot.dest.display().to_string()))
+                .collect::<Vec<_>>()
+        );
+        let moved = egui::pos2(name.x + 20.0, name.y);
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+        };
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(name)]);
+        let _ = deliver(&mut app, vec![primary_button(name, true)]);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        assert!(matches!(app.list_drag, Some(super::ListDrag::Row { .. })));
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Running));
+        let _ = deliver(&mut app, vec![egui::Event::PointerGone]);
+        assert_eq!(crate::os_drag::offer_calls(), 1);
+        assert!(
+            matches!(app.list_drag, Some(super::ListDrag::Row { .. })),
+            "Running cleared the gesture while the button was still down"
+        );
+        // The release frame does not offer again. Force a skip anyway so a
+        // second offer cannot start a real X11 drag, then drop the unused force.
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Skipped));
+        let calls = crate::os_drag::offer_calls();
+        let _ = deliver(&mut app, vec![primary_button(inbox, false)]);
+        if crate::os_drag::offer_calls() == calls {
+            crate::os_drag::force_next_offer(None);
+        }
+        assert!(app.list_drag.is_none());
+        assert!(
+            dir.join("note.txt").is_file(),
+            "the release moved the file inside the window"
+        );
+        assert!(
+            !dir.join("inbox").join("note.txt").exists(),
+            "the release moved the file onto the other folder"
+        );
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.contains("복사본") || name.ends_with(".lnk")),
+            "the release created a file inside the window: {names:?}"
+        );
+    }
+
     #[test]
     fn a_pointer_gone_while_unfocused_does_not_start_the_os_drag() {
         let (_tmp, mut app) = files();
@@ -28498,6 +28664,105 @@ mod drag_selection_tests {
         assert!(!labels[0].contains(gap) && !labels[1].contains(gap));
         assert!(super::tab_drop_rect(strip, &labels, 1).contains(gap));
         assert!(first.right() <= super::tab_drop_rect(strip, &labels, 1).left() + 0.1);
+    }
+
+    /// Last matching rectangle wins, the same rule as [`crate::file_drag::spot_at`].
+    /// A tab that is not a destination, such as settings, is not a candidate.
+    fn tab_drop_owner(
+        strip: egui::Rect,
+        labels: &[egui::Rect],
+        destination: &[bool],
+        pos: egui::Pos2,
+    ) -> Option<usize> {
+        let mut found = None;
+        for (index, is_dest) in destination.iter().copied().enumerate() {
+            if !is_dest {
+                continue;
+            }
+            if super::tab_drop_rect(strip, labels, index).contains(pos) {
+                found = Some(index);
+            }
+        }
+        found
+    }
+
+    /// Two wrapped rows share an x. The point above each label belongs to that
+    /// row's tab, not to the later tab that `spot_at` would otherwise keep.
+    #[test]
+    fn a_wrapped_tab_keeps_its_own_row() {
+        let strip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 80.0));
+        let labels = [
+            egui::Rect::from_min_max(egui::pos2(8.0, 8.0), egui::pos2(40.0, 28.0)),
+            egui::Rect::from_min_max(egui::pos2(8.0, 44.0), egui::pos2(40.0, 64.0)),
+        ];
+        let destination = [true, true];
+        let above_first = egui::pos2(20.0, 2.0);
+        assert!(
+            !labels[0].contains(above_first),
+            "the fixture label should not already cover the row padding"
+        );
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, above_first),
+            Some(0),
+            "the point above the first label belonged to the later tab"
+        );
+        let above_second = egui::pos2(20.0, 40.0);
+        assert!(
+            !labels[1].contains(above_second),
+            "the fixture label should not already cover the row padding"
+        );
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, above_second),
+            Some(1),
+            "the point above the second label belonged to the first tab"
+        );
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, egui::pos2(20.0, 18.0)),
+            Some(0)
+        );
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, egui::pos2(20.0, 54.0)),
+            Some(1)
+        );
+    }
+
+    /// Folder, settings, folder. The settings label and the padding above it
+    /// are not a destination, and they are not part of either folder tab.
+    #[test]
+    fn a_settings_tab_between_folders_is_not_a_drop() {
+        let strip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(200.0, 36.0));
+        let labels = [
+            egui::Rect::from_min_max(egui::pos2(8.0, 8.0), egui::pos2(40.0, 28.0)),
+            egui::Rect::from_min_max(egui::pos2(48.0, 8.0), egui::pos2(90.0, 28.0)),
+            egui::Rect::from_min_max(egui::pos2(98.0, 8.0), egui::pos2(130.0, 28.0)),
+        ];
+        let destination = [true, false, true];
+        let on_settings = egui::pos2(69.0, 18.0);
+        assert!(labels[1].contains(on_settings));
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, on_settings),
+            None,
+            "the settings label was a folder drop"
+        );
+        let above_settings = egui::pos2(69.0, 2.0);
+        assert!(!labels[1].contains(above_settings));
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, above_settings),
+            None,
+            "the padding above settings belonged to a folder tab"
+        );
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, egui::pos2(20.0, 18.0)),
+            Some(0)
+        );
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, egui::pos2(110.0, 18.0)),
+            Some(2)
+        );
+        let left = super::tab_drop_rect(strip, &labels, 0);
+        let right = super::tab_drop_rect(strip, &labels, 2);
+        assert!(!left.contains(egui::pos2(110.0, 18.0)));
+        assert!(!right.contains(egui::pos2(20.0, 18.0)));
     }
 
     fn same_folder_app() -> (tempfile::TempDir, AiCommanderApp, std::path::PathBuf) {
