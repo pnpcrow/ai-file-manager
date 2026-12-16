@@ -272,9 +272,10 @@ impl TabState {
     /// A drag that starts on a file name.
     ///
     /// This is the place a later OS drag-and-drop should start. It only
-    /// chooses the selection: a plain drag on a file that is already selected
-    /// keeps that set and moves the focus here, and every other drag is the
-    /// same as a click. Nothing on disk is moved.
+    /// chooses the selection: a drag on a file that is already selected keeps
+    /// that set, including when Ctrl or Shift is down, and moves the focus
+    /// here. A drag on a file that is not selected is the same as a click.
+    /// Nothing on disk is moved.
     pub fn begin_row_drag(&mut self, index: usize, shift: bool, primary: bool) {
         if index >= self.entries.len() {
             return;
@@ -1090,6 +1091,28 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"x");
         assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"x");
         assert_eq!(std::fs::read(dir.join("c.txt")).unwrap(), b"x");
+    }
+
+    /// Ctrl held on the way down must not toggle the grabbed file off.
+    /// A Ctrl click that never becomes a drag still toggles.
+    #[test]
+    fn a_ctrl_drag_keeps_every_selected_file_and_a_ctrl_click_toggles() {
+        let (_tmp, mut tab) = folder_with(&["a.txt", "b.txt", "c.txt"]);
+        tab.click_row(index_of(&tab, "a.txt"), false, false);
+        tab.click_row(index_of(&tab, "c.txt"), false, true);
+        tab.begin_row_drag(index_of(&tab, "a.txt"), false, true);
+        assert_eq!(marked_names(&tab), ["a.txt", "c.txt"]);
+        assert_eq!(tab.actionable_paths().len(), 2);
+        assert!(tab
+            .actionable_paths()
+            .iter()
+            .any(|path| { path.file_name().is_some_and(|name| name == "a.txt") }));
+        assert!(tab
+            .actionable_paths()
+            .iter()
+            .any(|path| { path.file_name().is_some_and(|name| name == "c.txt") }));
+        tab.click_row(index_of(&tab, "a.txt"), false, true);
+        assert_eq!(marked_names(&tab), ["c.txt"]);
     }
 
     /// Name order b..=d, then size sort. `d` stays at the same index.

@@ -410,11 +410,13 @@ impl Marquee {
     }
 }
 
-/// Plain drag on a name that is already selected keeps the set and only
-/// moves the focus. A later OS drag-and-drop needs that set intact.
-/// Modifiers, and a name that is not selected, follow a click instead.
-pub fn row_drag_keeps_selection(already_selected: bool, mods: Mods) -> bool {
-    already_selected && !mods.shift && !mods.primary
+/// A drag that starts on a name already in the set keeps every selected file.
+///
+/// Ctrl and Shift still change a click, but they must not drop the grabbed
+/// file out of the set while the pointer is going down. A release that never
+/// moved far enough is [`Selection::click`], so a Ctrl click still toggles.
+pub fn row_drag_keeps_selection(already_selected: bool, _mods: Mods) -> bool {
+    already_selected
 }
 
 /// The rectangle from the press to the pointer, in content space.
@@ -877,9 +879,10 @@ mod tests {
     fn a_plain_drag_on_a_selected_name_keeps_the_set() {
         assert!(row_drag_keeps_selection(true, Mods::plain()));
         assert!(!row_drag_keeps_selection(false, Mods::plain()));
-        assert!(!row_drag_keeps_selection(true, Mods::primary()));
-        assert!(!row_drag_keeps_selection(true, Mods::shift()));
-        assert!(!row_drag_keeps_selection(true, Mods::primary_shift()));
+        assert!(row_drag_keeps_selection(true, Mods::primary()));
+        assert!(row_drag_keeps_selection(true, Mods::shift()));
+        assert!(row_drag_keeps_selection(true, Mods::primary_shift()));
+        assert!(!row_drag_keeps_selection(false, Mods::primary()));
     }
 
     /// Band y 15..42 over rows of height 10 touches rows 1, 2, 3 and 4.

@@ -936,6 +936,17 @@ impl I18n {
         ])
     }
 
+    pub fn status_shortcut_names_full(&self) -> &'static str {
+        self.pick([
+            "비어 있는 바로 가기 이름이 없어 만들지 않았습니다",
+            "Every shortcut name is taken, so nothing was created",
+            "空いているショートカット名がないため、作りませんでした",
+            "没有空闲的快捷方式名称，因此未创建",
+            "No queda ningún nombre de acceso directo libre, así que no se creó nada",
+            "Es ist kein freier Verknüpfungsname mehr übrig, daher wurde nichts erstellt",
+        ])
+    }
+
     pub fn status_clipboard_empty(&self) -> &'static str {
         self.pick([
             "클립보드에 붙여넣을 파일이 없습니다",
