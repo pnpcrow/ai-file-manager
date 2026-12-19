@@ -1,10 +1,12 @@
 //! Windows in-window Copy and Alias cursors.
 //!
 //! winit maps [`egui::CursorIcon::Copy`] and [`egui::CursorIcon::Alias`] to
-//! `IDC_ARROW`, and `WM_SETCURSOR` puts that arrow back. Each app window is
-//! subclassed with `SetWindowLongPtrW`. While this window's drag cursor is
-//! Copy or Alias and the hit test is the client area, the procedure sets the
-//! matching cursor and returns true so the arrow is not restored.
+//! `IDC_ARROW`. After `App::update` returns, egui-winit calls
+//! `window.set_cursor`, and winit's Windows `set_cursor` calls `SetCursor`
+//! directly, without `WM_SETCURSOR`. Each app window is subclassed with
+//! `SetWindowLongPtrW`. While this window's drag cursor is Copy or Alias,
+//! `WM_SETCURSOR` sets the matching cursor, and a posted `WM_APP` message
+//! sets it again after that direct `SetCursor` has run.
 //!
 //! The cursors are 32×32 images built here. `CreateIconIndirect` needs the
 //! GDI feature, which this crate does not enable, so the image is passed to
@@ -256,11 +258,14 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, CreateIconFromResourceEx, DestroyCursor, EnumThreadWindows, GetClassNameW,
         GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-        SendMessageW, SetCursor, SetWindowLongPtrW, GWLP_WNDPROC, HCURSOR, HTCLIENT,
-        LR_DEFAULTCOLOR, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WNDPROC,
+        PostMessageW, SendMessageW, SetCursor, SetWindowLongPtrW, GWLP_WNDPROC, HCURSOR, HTCLIENT,
+        LR_DEFAULTCOLOR, WM_APP, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WNDPROC,
     };
 
     const WINIT_CLASS: &str = "Window Class";
+
+    /// Queued so the cursor is set again after egui-winit's `set_cursor`.
+    const WM_REAPPLY_CURSOR: u32 = WM_APP + 0x41;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Kind {
@@ -272,6 +277,8 @@ mod imp {
         prev: isize,
         window_id: usize,
         kind: Option<Kind>,
+        /// A `WM_REAPPLY_CURSOR` is already in the queue for this window.
+        reapply_posted: bool,
     }
 
     struct Cursors {
@@ -284,6 +291,7 @@ mod imp {
     static BY_WINDOW: LazyLock<Mutex<HashMap<usize, isize>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     static CURSORS: Mutex<Cursors> = Mutex::new(Cursors { copy: 0, alias: 0 });
+    static CURSORS_LOGGED: Mutex<bool> = Mutex::new(false);
 
     pub fn sync(frame: &eframe::Frame, windows: &[(usize, &str)]) {
         let root = root_hwnd(frame);
@@ -327,20 +335,45 @@ mod imp {
         let Some(hwnd) = hwnd else {
             return;
         };
-        let changed = {
+        let (changed, post) = {
             let mut slots = SLOTS.lock().unwrap_or_else(|err| err.into_inner());
             let Some(slot) = slots.get_mut(&hwnd) else {
                 return;
             };
-            if slot.kind == kind {
+            let changed = if slot.kind == kind {
                 false
             } else {
                 slot.kind = kind;
                 true
+            };
+            // winit writes IDC_ARROW after this frame returns, and only when
+            // the egui icon changes. Post again whenever Copy or Alias is
+            // still the drag cursor and no reapply is already queued.
+            let post = kind.is_some() && !slot.reapply_posted;
+            if post {
+                slot.reapply_posted = true;
             }
+            if kind.is_none() {
+                slot.reapply_posted = false;
+            }
+            (changed, post)
         };
         if changed {
             apply_now(hwnd as HWND, kind);
+        }
+        if post {
+            // Safety: `hwnd` is a window of this thread. The message is
+            // handled by `cursor_proc` after the current frame returns.
+            let queued = unsafe { PostMessageW(hwnd as HWND, WM_REAPPLY_CURSOR, 0, 0) };
+            if queued == 0 {
+                if let Some(slot) = SLOTS
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .get_mut(&hwnd)
+                {
+                    slot.reapply_posted = false;
+                }
+            }
         }
     }
 
@@ -386,6 +419,7 @@ mod imp {
                 prev,
                 window_id,
                 kind: None,
+                reapply_posted: false,
             },
         );
         BY_WINDOW
@@ -441,18 +475,41 @@ mod imp {
     }
 
     fn cursor_handle(kind: Kind) -> Option<HCURSOR> {
-        let mut cursors = CURSORS.lock().unwrap_or_else(|err| err.into_inner());
-        let slot = match kind {
-            Kind::Copy => &mut cursors.copy,
-            Kind::Alias => &mut cursors.alias,
+        ensure_cursors();
+        let cursors = CURSORS.lock().unwrap_or_else(|err| err.into_inner());
+        let handle = match kind {
+            Kind::Copy => cursors.copy,
+            Kind::Alias => cursors.alias,
         };
-        if *slot == 0 {
-            *slot = create_cursor(kind == Kind::Alias) as isize;
-        }
-        if *slot == 0 {
+        if handle == 0 {
             None
         } else {
-            Some(*slot as HCURSOR)
+            Some(handle as HCURSOR)
+        }
+    }
+
+    /// Create both cursors on the first use and, when the diagnostic log is
+    /// on, record the handles once. A failed create is recorded as 0.
+    fn ensure_cursors() {
+        let (copy, alias, first) = {
+            let mut cursors = CURSORS.lock().unwrap_or_else(|err| err.into_inner());
+            let mut logged = CURSORS_LOGGED.lock().unwrap_or_else(|err| err.into_inner());
+            let first = !*logged;
+            if cursors.copy == 0 {
+                cursors.copy = create_cursor(false) as isize;
+            }
+            if cursors.alias == 0 {
+                cursors.alias = create_cursor(true) as isize;
+            }
+            if first {
+                *logged = true;
+            }
+            (cursors.copy, cursors.alias, first)
+        };
+        if first && crate::diag::enabled() {
+            crate::diag::record(move || {
+                format!("win_drag_cursor create copy=0x{copy:x} alias=0x{alias:x}")
+            });
         }
     }
 
@@ -595,6 +652,29 @@ mod imp {
                 destroy_cursors_if_idle();
                 return call_prev(slot.prev, hwnd, msg, wparam, lparam);
             }
+        }
+        if msg == WM_REAPPLY_CURSOR {
+            let kind = {
+                let mut slots = SLOTS.lock().unwrap_or_else(|err| err.into_inner());
+                match slots.get_mut(&key) {
+                    Some(slot) => {
+                        slot.reapply_posted = false;
+                        slot.kind
+                    }
+                    None => None,
+                }
+            };
+            if let Some(kind) = kind {
+                if pointer_in_client(hwnd) {
+                    if let Some(cursor) = cursor_handle(kind) {
+                        // Safety: `cursor` is a live cursor created by this process.
+                        unsafe {
+                            SetCursor(cursor);
+                        }
+                    }
+                }
+            }
+            return 0;
         }
         let (prev, kind) = {
             let slots = SLOTS.lock().unwrap_or_else(|err| err.into_inner());
