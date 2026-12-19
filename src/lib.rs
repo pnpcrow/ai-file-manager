@@ -75,4 +75,5 @@ pub mod ui_kit;
 mod video_play;
 pub mod vision;
 pub mod wav_play;
+mod win_drag_cursor;
 mod xz_decode;
