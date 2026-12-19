@@ -10,9 +10,12 @@
 use crate::fs_engine::{FileCategory, FileEntry};
 use crate::preview::{PreviewContent, QuickLookPreview};
 use eframe::egui;
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -47,12 +50,87 @@ fn log_file() -> &'static Mutex<LogFile> {
     })
 }
 
+/// Milliseconds since the unix epoch. A clock that cannot answer is `0`.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn thread_number() -> u64 {
+    thread_local! {
+        static ID: Cell<u64> = const { Cell::new(0) };
+    }
+    ID.with(|id| {
+        let current = id.get();
+        if current != 0 {
+            return current;
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let assigned = NEXT.fetch_add(1, Ordering::Relaxed);
+        id.set(assigned);
+        assigned
+    })
+}
+
+/// `t=<ms> tid=<n> <line>`. The clock and the thread are the caller's numbers,
+/// so a test can lock the shape without reading the clock.
+pub fn stamp_line(ms: u64, tid: u64, line: &str) -> String {
+    format!("t={ms} tid={tid} {line}")
+}
+
+/// One path token. Spaces would split the diagnostic line.
+pub fn path_text(path: &Path) -> String {
+    one_line(&path.display().to_string())
+}
+
+/// Remembers the last line for each key. A repeat of the same text is not due.
+#[derive(Default)]
+pub struct ChangeGate {
+    last: HashMap<String, String>,
+}
+
+impl ChangeGate {
+    /// `true` the first time `key` is seen with `text`, and again when `text` changes.
+    pub fn due(&mut self, key: &str, text: &str) -> bool {
+        if self.last.get(key).is_some_and(|prev| prev == text) {
+            return false;
+        }
+        self.last.insert(key.to_string(), text.to_string());
+        true
+    }
+}
+
+fn change_gate() -> &'static Mutex<ChangeGate> {
+    static GATE: OnceLock<Mutex<ChangeGate>> = OnceLock::new();
+    GATE.get_or_init(|| Mutex::new(ChangeGate::default()))
+}
+
+/// Append `line` when the text for `key` changed. `line` is not built when the
+/// log is off, and a repeat of the same text is not written.
+pub fn record_on_change(key: &str, line: impl FnOnce() -> String) {
+    if !enabled() {
+        return;
+    }
+    let text = line();
+    let due = {
+        let mut gate = change_gate().lock().unwrap_or_else(|err| err.into_inner());
+        gate.due(key, &text)
+    };
+    if due {
+        let owned = text;
+        record(move || owned);
+    }
+}
+
 /// Append `line` when the diagnostic log is on. `line` is not built otherwise.
+/// Each line starts with `t=<ms> tid=<n>`.
 pub fn record(line: impl FnOnce() -> String) {
     let Some(path) = log_path() else {
         return;
     };
-    let text = line();
+    let text = stamp_line(now_ms(), thread_number(), &line());
     let mut guard = log_file().lock().unwrap_or_else(|err| err.into_inner());
     if guard.failed {
         return;
@@ -335,6 +413,9 @@ fn rule_gap(
     if body == "none" && facts.name_surrogate {
         return "link_refused";
     }
+    if body == "none" && preview.open_failed {
+        return "ok";
+    }
     if body == "none"
         && matches!(
             category,
@@ -581,6 +662,36 @@ mod tests {
     #[test]
     fn an_unset_log_does_not_create_a_file() {
         assert!(!enabled() || std::env::var_os("AIFM_DIAG_LOG").is_some());
+    }
+
+    #[test]
+    fn a_stamped_line_starts_with_the_clock_and_the_thread() {
+        assert_eq!(
+            stamp_line(12, 3, "drag_cursor icon=Move"),
+            "t=12 tid=3 drag_cursor icon=Move"
+        );
+    }
+
+    #[test]
+    fn a_change_is_recorded_once_until_the_text_changes() {
+        let mut gate = ChangeGate::default();
+        assert!(gate.due("drag_cursor", "icon=Move"));
+        assert!(!gate.due("drag_cursor", "icon=Move"));
+        assert!(gate.due("drag_cursor", "icon=Copy"));
+        assert!(gate.due("other", "icon=Move"));
+    }
+
+    #[test]
+    fn a_change_line_is_not_built_when_the_log_is_off() {
+        if enabled() {
+            return;
+        }
+        let mut built = false;
+        record_on_change("drag_cursor", || {
+            built = true;
+            "drag_cursor icon=Move".into()
+        });
+        assert!(!built);
     }
 
     #[test]

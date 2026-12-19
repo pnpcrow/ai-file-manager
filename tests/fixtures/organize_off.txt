@@ -143,13 +143,13 @@ mixed 한글 English 2026.jpeg | Images | Images/mixed 한글 English 2026.jpeg 
 font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | Rule: extension .ttf → Misc_Files | true
 tool.dll | Executables | Executables/tool.dll | 0.9800 | Rule: extension .dll → Executables | true
 ## TemplateRules 2 ko=true
-Screenshot 2026-10-01.png | Photos_CameraRoll | Photos_CameraRoll/Screenshot 2026-10-01.png | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 Image → Photos_CameraRoll | true
-스크린샷_캡처.jpg | Photos_CameraRoll | Photos_CameraRoll/스크린샷_캡처.jpg | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 Image → Photos_CameraRoll | true
+Screenshot 2026-10-01.png | Photos_CameraRoll | Photos_CameraRoll/Screenshot 2026-10-01.png | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 이미지 → Photos_CameraRoll | true
+스크린샷_캡처.jpg | Photos_CameraRoll | Photos_CameraRoll/스크린샷_캡처.jpg | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 이미지 → Photos_CameraRoll | true
 IMG_0001.HEIC | Photos_CameraRoll | Photos_CameraRoll/IMG_0001.HEIC | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 이름에 'img_' 포함 → Photos_CameraRoll | true
 DSC_1234.jpg | Photos_CameraRoll | Photos_CameraRoll/DSC_1234.jpg | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 이름에 'dsc_' 포함 → Photos_CameraRoll | true
 사진 모음.png | Photos_CameraRoll | Photos_CameraRoll/사진 모음.png | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 이름에 '사진' 포함 → Photos_CameraRoll | true
 invoice_2026_Q3.pdf | Audio_BGM_Voice | Audio_BGM_Voice/invoice_2026_Q3.pdf | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 이름에 'voice' 포함 → Audio_BGM_Voice | true
-영수증-스타벅스.jpg | Photos_CameraRoll | Photos_CameraRoll/영수증-스타벅스.jpg | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 Image → Photos_CameraRoll | true
+영수증-스타벅스.jpg | Photos_CameraRoll | Photos_CameraRoll/영수증-스타벅스.jpg | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 이미지 → Photos_CameraRoll | true
 세금계산서.xlsx | Documents | Documents/세금계산서.xlsx | 0.9800 | 규칙: 확장자 .xlsx → Documents | true
 견적서 v2.docx | Documents | Documents/견적서 v2.docx | 0.9800 | 규칙: 확장자 .docx → Documents | true
 계약서_최종.hwp | Documents | Documents/계약서_최종.hwp | 0.9800 | 규칙: 확장자 .hwp → Documents | true
@@ -172,10 +172,10 @@ paper.pdf | PDFs | PDFs/paper.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | t
 data.csv | Documents | Documents/data.csv | 0.9800 | 규칙: 확장자 .csv → Documents | true
 README | Misc_Files | Misc_Files/README | 0.9800 | 규칙: 확장자 없음 → Misc_Files | true
 proj-alpha_spec.docx | Documents | Documents/proj-alpha_spec.docx | 0.9800 | 규칙: 확장자 .docx → Documents | true
-proj-alpha_logo.png | Photos_CameraRoll | Photos_CameraRoll/proj-alpha_logo.png | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 Image → Photos_CameraRoll | true
+proj-alpha_logo.png | Photos_CameraRoll | Photos_CameraRoll/proj-alpha_logo.png | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 이미지 → Photos_CameraRoll | true
 naïve café menu.pdf | PDFs | PDFs/naïve café menu.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | true
 UPPER CASE REPORT.PDF | PDFs | PDFs/UPPER CASE REPORT.PDF | 0.9800 | 규칙: 확장자 .PDF → PDFs | true
-mixed 한글 English 2026.jpeg | Photos_CameraRoll | Photos_CameraRoll/mixed 한글 English 2026.jpeg | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 Image → Photos_CameraRoll | true
+mixed 한글 English 2026.jpeg | Photos_CameraRoll | Photos_CameraRoll/mixed 한글 English 2026.jpeg | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 이미지 → Photos_CameraRoll | true
 font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | 규칙: 확장자 .ttf → Misc_Files | true
 tool.dll | Executables | Executables/tool.dll | 0.9800 | 규칙: 확장자 .dll → Executables | true
 ## TemplateRules 2 ko=false
@@ -247,9 +247,9 @@ proj-alpha_spec.docx | Documents | Documents/proj-alpha_spec.docx | 0.9800 | 규
 proj-alpha_logo.png | Clean_04_Images_Media | Clean_04_Images_Media/proj-alpha_logo.png | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'png' 포함 → Clean_04_Images_Media | true
 naïve café menu.pdf | Clean_03_PDF_Manuals | Clean_03_PDF_Manuals/naïve café menu.pdf | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'pdf' 포함 → Clean_03_PDF_Manuals | true
 UPPER CASE REPORT.PDF | Clean_03_PDF_Manuals | Clean_03_PDF_Manuals/UPPER CASE REPORT.PDF | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'pdf' 포함 → Clean_03_PDF_Manuals | true
-mixed 한글 English 2026.jpeg | Clean_04_Images_Media | Clean_04_Images_Media/mixed 한글 English 2026.jpeg | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 파일 종류 Image → Clean_04_Images_Media | true
+mixed 한글 English 2026.jpeg | Clean_04_Images_Media | Clean_04_Images_Media/mixed 한글 English 2026.jpeg | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 파일 종류 이미지 → Clean_04_Images_Media | true
 font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | 규칙: 확장자 .ttf → Misc_Files | true
-tool.dll | Clean_01_Installers | Clean_01_Installers/tool.dll | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 파일 종류 Executable → Clean_01_Installers | true
+tool.dll | Clean_01_Installers | Clean_01_Installers/tool.dll | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 파일 종류 실행 파일 → Clean_01_Installers | true
 ## TemplateRules 3 ko=false
 Screenshot 2026-10-01.png | Clean_04_Images_Media | Clean_04_Images_Media/Screenshot 2026-10-01.png | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'png' → Clean_04_Images_Media | true
 스크린샷_캡처.jpg | Clean_04_Images_Media | Clean_04_Images_Media/스크린샷_캡처.jpg | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'jpg' → Clean_04_Images_Media | true
@@ -285,7 +285,7 @@ naïve café menu.pdf | Clean_03_PDF_Manuals | Clean_03_PDF_Manuals/naïve café
 UPPER CASE REPORT.PDF | Clean_03_PDF_Manuals | Clean_03_PDF_Manuals/UPPER CASE REPORT.PDF | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'pdf' → Clean_03_PDF_Manuals | true
 mixed 한글 English 2026.jpeg | Clean_04_Images_Media | Clean_04_Images_Media/mixed 한글 English 2026.jpeg | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: file kind Image → Clean_04_Images_Media | true
 font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | Rule: extension .ttf → Misc_Files | true
-tool.dll | Clean_01_Installers | Clean_01_Installers/tool.dll | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: file kind Executable → Clean_01_Installers | true
+tool.dll | Clean_01_Installers | Clean_01_Installers/tool.dll | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: file kind Program → Clean_01_Installers | true
 ## TemplateRules 4 ko=true
 Screenshot 2026-10-01.png | Images | Images/Screenshot 2026-10-01.png | 0.9800 | 규칙: 확장자 .png → Images | true
 스크린샷_캡처.jpg | Images | Images/스크린샷_캡처.jpg | 0.9800 | 규칙: 확장자 .jpg → Images | true
@@ -298,18 +298,18 @@ invoice_2026_Q3.pdf | PDFs | PDFs/invoice_2026_Q3.pdf | 0.9800 | 규칙: 확장�
 견적서 v2.docx | Dev_Documentation | Dev_Documentation/견적서 v2.docx | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 이름에 'doc' 포함 → Dev_Documentation | true
 계약서_최종.hwp | Documents | Documents/계약서_최종.hwp | 0.9800 | 규칙: 확장자 .hwp → Documents | true
 report final.pptx | Documents | Documents/report final.pptx | 0.9800 | 규칙: 확장자 .pptx → Documents | true
-회의록 10월.md | Dev_Documentation | Dev_Documentation/회의록 10월.md | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 Text → Dev_Documentation | true
-기획안 draft.txt | Dev_Documentation | Dev_Documentation/기획안 draft.txt | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 Text → Dev_Documentation | true
+회의록 10월.md | Dev_Documentation | Dev_Documentation/회의록 10월.md | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 텍스트 → Dev_Documentation | true
+기획안 draft.txt | Dev_Documentation | Dev_Documentation/기획안 draft.txt | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 텍스트 → Dev_Documentation | true
 setup_v1.2.exe | Executables | Executables/setup_v1.2.exe | 0.9800 | 규칙: 확장자 .exe → Executables | true
 installer.msi | Executables | Executables/installer.msi | 0.9800 | 규칙: 확장자 .msi → Executables | true
 patch.zip | Archives | Archives/patch.zip | 0.9800 | 규칙: 확장자 .zip → Archives | true
 backup-2026.tar.gz | Archives | Archives/backup-2026.tar.gz | 0.9800 | 규칙: 확장자 .gz → Archives | true
-db_dump.sql | Dev_SourceCode | Dev_SourceCode/db_dump.sql | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 Code → Dev_SourceCode | true
+db_dump.sql | Dev_SourceCode | Dev_SourceCode/db_dump.sql | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 소스 코드 → Dev_SourceCode | true
 archive.7z | Archives | Archives/archive.7z | 0.9800 | 규칙: 확장자 .7z → Archives | true
 main.rs | Dev_SourceCode | Dev_SourceCode/main.rs | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 이름에 'main' 포함 → Dev_SourceCode | true
-index.html | Dev_SourceCode | Dev_SourceCode/index.html | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 Code → Dev_SourceCode | true
-styles.css | Dev_SourceCode | Dev_SourceCode/styles.css | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 Code → Dev_SourceCode | true
-notes.txt | Dev_Documentation | Dev_Documentation/notes.txt | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 Text → Dev_Documentation | true
+index.html | Dev_SourceCode | Dev_SourceCode/index.html | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 소스 코드 → Dev_SourceCode | true
+styles.css | Dev_SourceCode | Dev_SourceCode/styles.css | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 소스 코드 → Dev_SourceCode | true
+notes.txt | Dev_Documentation | Dev_Documentation/notes.txt | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 텍스트 → Dev_Documentation | true
 song.mp3 | Audio | Audio/song.mp3 | 0.9800 | 규칙: 확장자 .mp3 → Audio | true
 movie.mkv | Videos | Videos/movie.mkv | 0.9800 | 규칙: 확장자 .mkv → Videos | true
 paper.pdf | PDFs | PDFs/paper.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | true
@@ -340,11 +340,11 @@ setup_v1.2.exe | Executables | Executables/setup_v1.2.exe | 0.9800 | Rule: exten
 installer.msi | Executables | Executables/installer.msi | 0.9800 | Rule: extension .msi → Executables | true
 patch.zip | Archives | Archives/patch.zip | 0.9800 | Rule: extension .zip → Archives | true
 backup-2026.tar.gz | Archives | Archives/backup-2026.tar.gz | 0.9800 | Rule: extension .gz → Archives | true
-db_dump.sql | Dev_SourceCode | Dev_SourceCode/db_dump.sql | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: file kind Code → Dev_SourceCode | true
+db_dump.sql | Dev_SourceCode | Dev_SourceCode/db_dump.sql | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: file kind Source code → Dev_SourceCode | true
 archive.7z | Archives | Archives/archive.7z | 0.9800 | Rule: extension .7z → Archives | true
 main.rs | Dev_SourceCode | Dev_SourceCode/main.rs | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: name contains 'main' → Dev_SourceCode | true
-index.html | Dev_SourceCode | Dev_SourceCode/index.html | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: file kind Code → Dev_SourceCode | true
-styles.css | Dev_SourceCode | Dev_SourceCode/styles.css | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: file kind Code → Dev_SourceCode | true
+index.html | Dev_SourceCode | Dev_SourceCode/index.html | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: file kind Source code → Dev_SourceCode | true
+styles.css | Dev_SourceCode | Dev_SourceCode/styles.css | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: file kind Source code → Dev_SourceCode | true
 notes.txt | Dev_Documentation | Dev_Documentation/notes.txt | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: file kind Text → Dev_Documentation | true
 song.mp3 | Audio | Audio/song.mp3 | 0.9800 | Rule: extension .mp3 → Audio | true
 movie.mkv | Videos | Videos/movie.mkv | 0.9800 | Rule: extension .mkv → Videos | true

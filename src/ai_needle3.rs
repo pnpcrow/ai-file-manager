@@ -5397,22 +5397,22 @@ fn template_rule_match(
                 Language::German => format!("[{tpl_name}] Regel: Name enthält '{k}' → {folder}"),
             }
         } else if t.id != "tpl_org_smart_standard" && *cat_filter == Some(entry.category) {
-            let kind = entry.category;
+            let kind = I18n::new(lang).file_kind(entry.category);
             match lang {
-                Language::Korean => format!("[{tpl_name}] 규칙: 파일 종류 {kind:?} → {folder}"),
+                Language::Korean => format!("[{tpl_name}] 규칙: 파일 종류 {kind} → {folder}"),
                 Language::English => {
-                    format!("[{tpl_name}] Rule: file kind {kind:?} → {folder}")
+                    format!("[{tpl_name}] Rule: file kind {kind} → {folder}")
                 }
                 Language::Japanese => {
-                    format!("[{tpl_name}] ルール: ファイルの種類 {kind:?} → {folder}")
+                    format!("[{tpl_name}] ルール: ファイルの種類 {kind} → {folder}")
                 }
                 Language::ChineseSimplified => {
-                    format!("[{tpl_name}] 规则: 文件类型 {kind:?} → {folder}")
+                    format!("[{tpl_name}] 规则: 文件类型 {kind} → {folder}")
                 }
                 Language::Spanish => {
-                    format!("[{tpl_name}] Regla: tipo de archivo {kind:?} → {folder}")
+                    format!("[{tpl_name}] Regla: tipo de archivo {kind} → {folder}")
                 }
-                Language::German => format!("[{tpl_name}] Regel: Dateiart {kind:?} → {folder}"),
+                Language::German => format!("[{tpl_name}] Regel: Dateiart {kind} → {folder}"),
             }
         } else {
             continue;
@@ -5420,6 +5420,14 @@ fn template_rule_match(
         return Some(((*folder).to_string(), 0.96, reason));
     }
     None
+}
+
+/// The first built-in template's rule for `entry`, without an AI call and without
+/// moving the file. `None` means no rule matched (the pane says there is no class).
+pub fn rule_preview(entry: &FileEntry, lang: Language) -> Option<(String, String)> {
+    let templates = crate::ai_runtime::builtin_organize_templates();
+    let template = templates.first()?;
+    template_rule_match(template, entry, lang).map(|(folder, _, reason)| (folder, reason))
 }
 
 fn classify_single_file(
@@ -7134,6 +7142,32 @@ fn free_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kind_rule_uses_the_translated_kind_name() {
+        use crate::ai_runtime::BuiltInOrganizeTemplate;
+        use crate::fs_engine::FileCategory;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.pdf");
+        std::fs::write(&path, b"%PDF").unwrap();
+        let entry = crate::fs_engine::FileEntry::from_path(path).unwrap();
+        let template = BuiltInOrganizeTemplate {
+            id: "tpl_kind",
+            name_ko: "분류",
+            name_en: "Class",
+            desc_ko: "",
+            desc_en: "",
+            folder_rules: vec![(
+                "Docs",
+                &[] as &'static [&'static str],
+                Some(FileCategory::Pdf),
+            )],
+        };
+        let (_folder, _score, reason) =
+            template_rule_match(&template, &entry, Language::Korean).expect("kind rule");
+        assert!(reason.contains("PDF 문서"), "{reason}");
+        assert!(!reason.contains("Pdf"), "{reason}");
+    }
 
     fn make_dir_link(target: &Path, link: &Path) -> bool {
         #[cfg(unix)]

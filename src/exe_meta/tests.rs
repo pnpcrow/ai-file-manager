@@ -471,7 +471,11 @@ fn a_script_stays_hex_and_an_app_keeps_the_folder_summary() {
         preview.tick_motion(&ctx, 20);
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(matches!(preview.content, PreviewContent::BinaryHex { .. }));
+    assert!(
+        matches!(preview.content, PreviewContent::TextOrCode { .. }),
+        "a text batch file stays text: {:?}",
+        preview.content
+    );
 
     let app = fixture("Sample.app");
     let entry = FileEntry::from_path(app).unwrap();
@@ -503,7 +507,8 @@ fn the_diagnostic_line_names_exe_meta_and_keeps_a_script_on_hex() {
     let script = tmp.path().join("tool.cmd");
     std::fs::write(&script, b"rem hello\r\n").unwrap();
     let line = diag::report_line(&script);
-    assert!(line.contains("body=hex"), "{line}");
+    assert!(line.contains("body=text"), "{line}");
+    assert!(line.contains("content=TextOrCode"), "{line}");
     assert!(line.contains("rule_gap=ok"), "{line}");
 }
 
@@ -524,6 +529,7 @@ fn the_same_cache_serves_the_docked_brief() {
     assert_eq!(brief.app_name.as_deref(), Some("한글 제품"));
     assert_eq!(brief.version.as_deref(), Some("1.2.3"));
     assert_eq!(brief.signature, "서명 있음(검증 아님)");
+    assert_eq!(brief.publisher.as_deref(), Some("CN=Example, O=Test Org"));
     assert!(brief.verify.contains("인증서 폐기 여부는 확인 안 함"));
     #[cfg(not(windows))]
     assert!(brief
@@ -654,6 +660,10 @@ fn an_empty_certificate_table_parses_and_stays_unreadable() {
     assert_eq!(must(&meta, ExeLabel::SignatureInfo), "읽지 못함");
     assert_eq!(must(&meta, ExeLabel::Architecture), "x86-64");
     assert!(value(&meta, ExeLabel::Signer).is_none());
+    assert!(meta.brief(&ko()).publisher.is_none());
+    let mut empty_signer = ExeMeta::new(Format::Pe32, Signature::None, Verify::NoEmbedded);
+    empty_signer.unread(ExeLabel::Signer);
+    assert!(empty_signer.brief(&ko()).publisher.is_none());
     let verify = must(&meta, ExeLabel::Verify);
     assert!(verify.contains("인증서 폐기 여부는 확인 안 함"));
     #[cfg(not(windows))]

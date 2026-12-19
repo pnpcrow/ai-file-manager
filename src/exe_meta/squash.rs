@@ -23,6 +23,7 @@ const XZ: u16 = 4;
 const LZ4: u16 = 5;
 const ZSTD: u16 = 6;
 
+#[derive(Debug)]
 pub struct Found {
     pub desktop: Option<Vec<u8>>,
     pub metainfo: Option<Vec<u8>>,
@@ -66,6 +67,7 @@ pub fn read_appimage(reader: &mut Reader, start: u64) -> Result<Found, MetaError
         reader,
         superblock,
         seen: 0,
+        follows: 0,
     };
     let root = walk.inode_from_ref(walk.superblock.root)?;
     let mut found = Found {
@@ -129,18 +131,22 @@ fn table_at(start: u64, offset: u64) -> Result<u64, MetaError> {
 
 struct Inode {
     kind: u16,
+    number: u32,
     start_block: u64,
     offset: u32,
     file_size: u64,
     fragment: u32,
     frag_offset: u32,
     blocks: Vec<u32>,
+    /// Target of a symlink inode. Empty for every other kind.
+    target: String,
 }
 
 struct Walk<'a> {
     reader: &'a mut Reader,
     superblock: Super,
     seen: usize,
+    follows: usize,
 }
 
 impl Walk<'_> {
@@ -160,37 +166,68 @@ impl Walk<'_> {
         let listing = self.dir_bytes(inode)?;
         let entries = dir_entries(&listing, self.superblock.be)?;
         let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+        let mut skipped: Option<MetaError> = None;
         for (entry, name) in entries.iter().zip(names.iter()) {
-            if !interesting(path, name) || !matches!(entry.kind, 1 | 2 | 8 | 9) {
+            if !interesting(path, name) || !matches!(entry.kind, 1 | 2 | 3 | 8 | 9 | 10) {
                 continue;
             }
             self.seen += 1;
             if self.seen > MAX_INODES {
                 return Err(MetaError::limit());
             }
-            let child = self.inode_at(entry.block, entry.offset)?;
-            if matches!(child.kind, 2 | 9) {
-                if path.is_empty() && name.ends_with(".desktop") && found.desktop.is_none() {
-                    found.desktop = Some(self.file_bytes(&child, TEXT_CAP)?);
+            let mut child = match self.inode_at(entry.block, entry.offset) {
+                Ok(inode) => inode,
+                Err(err) => {
+                    skipped = Some(err);
+                    continue;
                 }
-                if path == ["usr", "share", "metainfo"]
+            };
+            if matches!(child.kind, 3 | 10) {
+                let mut hops = Vec::new();
+                match self.resolve_link(&child, path, &mut hops) {
+                    Ok(resolved) => child = resolved,
+                    Err(err) => {
+                        skipped = Some(err);
+                        continue;
+                    }
+                }
+            }
+            if matches!(child.kind, 2 | 9) {
+                let bytes = match self.file_bytes(&child, TEXT_CAP) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        skipped = Some(err);
+                        continue;
+                    }
+                };
+                if path.is_empty() && name.ends_with(".desktop") && found.desktop.is_none() {
+                    found.desktop = Some(bytes);
+                } else if path == ["usr", "share", "metainfo"]
                     && name.ends_with(".xml")
                     && found.metainfo.is_none()
                 {
-                    found.metainfo = Some(self.file_bytes(&child, TEXT_CAP)?);
+                    found.metainfo = Some(bytes);
                 }
             } else if matches!(child.kind, 1 | 8) {
                 let mut next = [""; 8];
                 let next_len = path.len() + 1;
                 if next_len > MAX_DEPTH {
-                    return Err(MetaError::limit());
+                    continue;
                 }
                 next[..path.len()].copy_from_slice(path);
                 next[path.len()] = name;
-                self.directory(&child, depth + 1, found, &next[..next_len])?;
+                if let Err(err) = self.directory(&child, depth + 1, found, &next[..next_len]) {
+                    skipped = Some(err);
+                    continue;
+                }
             }
             if found.desktop.is_some() && found.metainfo.is_some() {
                 return Ok(());
+            }
+        }
+        if found.desktop.is_none() && found.metainfo.is_none() {
+            if let Some(err) = skipped {
+                return Err(err);
             }
         }
         Ok(())
@@ -216,12 +253,74 @@ impl Walk<'_> {
         self.inode_at(block, offset)
     }
 
+    fn resolve_link(
+        &mut self,
+        link: &Inode,
+        dir: &[&str],
+        hops: &mut Vec<u32>,
+    ) -> Result<Inode, MetaError> {
+        if self.follows >= 32 || hops.len() >= MAX_DEPTH || hops.contains(&link.number) {
+            return Err(MetaError::limit());
+        }
+        self.follows += 1;
+        hops.push(link.number);
+        let parts = resolve_components(dir, &link.target)?;
+        let mut inode = self.lookup(&parts, hops)?;
+        if matches!(inode.kind, 3 | 10) {
+            let mut parent = parts;
+            parent.pop();
+            let refs: Vec<&str> = parent.iter().map(String::as_str).collect();
+            inode = self.resolve_link(&inode, &refs, hops)?;
+        }
+        Ok(inode)
+    }
+
+    fn lookup(&mut self, parts: &[String], hops: &mut Vec<u32>) -> Result<Inode, MetaError> {
+        let mut inode = self.inode_from_ref(self.superblock.root)?;
+        if parts.is_empty() {
+            return Ok(inode);
+        }
+        if parts.len() > MAX_DEPTH {
+            return Err(MetaError::limit());
+        }
+        for (index, name) in parts.iter().enumerate() {
+            if !matches!(inode.kind, 1 | 8) {
+                return Err(MetaError::format());
+            }
+            let listing = self.dir_bytes(&inode)?;
+            let entries = dir_entries(&listing, self.superblock.be)?;
+            let Some(entry) = entries.iter().find(|entry| &entry.name == name) else {
+                return Err(MetaError::format());
+            };
+            self.seen += 1;
+            if self.seen > MAX_INODES {
+                return Err(MetaError::limit());
+            }
+            let mut child = self.inode_at(entry.block, entry.offset)?;
+            if matches!(child.kind, 3 | 10) {
+                let so_far: Vec<&str> = parts[..index].iter().map(String::as_str).collect();
+                child = self.resolve_link(&child, &so_far, hops)?;
+            }
+            inode = child;
+        }
+        Ok(inode)
+    }
+
     fn inode_at(&mut self, block: u64, offset: u32) -> Result<Inode, MetaError> {
         let be = self.superblock.be;
         let block_size = self.superblock.block_size;
         let table = self.superblock.inode_table;
         let head = self.meta_bytes(table, block, offset, 16)?;
         let kind = ru16(&head, 0, be)?;
+        if matches!(kind, 3 | 10) {
+            let head24 = self.meta_bytes(table, block, offset, 24)?;
+            let size = ru32(&head24, 20, be)? as usize;
+            if size > 4096 {
+                return Err(MetaError::limit());
+            }
+            let bytes = self.meta_bytes(table, block, offset, 24 + size)?;
+            return parse_inode(&bytes, be, block_size);
+        }
         let header = match kind {
             1 => 32,
             8 => 40,
@@ -492,12 +591,14 @@ fn parse_inode(buf: &[u8], be: bool, block_size: u32) -> Result<Inode, MetaError
             }
             Ok(Inode {
                 kind,
+                number: ru32(buf, 12, be)?,
                 start_block: u64::from(ru32(buf, 16, be)?),
                 offset: u32::from(ru16(buf, 26, be)?),
                 file_size: u64::from(ru16(buf, 24, be)?),
                 fragment: INVALID_FRAG,
                 frag_offset: 0,
                 blocks: Vec::new(),
+                target: String::new(),
             })
         }
         8 => {
@@ -506,12 +607,35 @@ fn parse_inode(buf: &[u8], be: bool, block_size: u32) -> Result<Inode, MetaError
             }
             Ok(Inode {
                 kind,
+                number: ru32(buf, 12, be)?,
                 start_block: u64::from(ru32(buf, 24, be)?),
                 offset: u32::from(ru16(buf, 34, be)?),
                 file_size: u64::from(ru32(buf, 20, be)?),
                 fragment: INVALID_FRAG,
                 frag_offset: 0,
                 blocks: Vec::new(),
+                target: String::new(),
+            })
+        }
+        3 | 10 => {
+            if buf.len() < 24 {
+                return Err(MetaError::truncated());
+            }
+            let size = ru32(buf, 20, be)? as usize;
+            let end = 24usize.checked_add(size).ok_or_else(MetaError::limit)?;
+            if end > buf.len() {
+                return Err(MetaError::truncated());
+            }
+            Ok(Inode {
+                kind,
+                number: ru32(buf, 12, be)?,
+                start_block: 0,
+                offset: 0,
+                file_size: 0,
+                fragment: INVALID_FRAG,
+                frag_offset: 0,
+                blocks: Vec::new(),
+                target: super::read::clean_bytes(&buf[24..end]),
             })
         }
         2 => reg_inode(buf, be, kind, false, block_size),
@@ -562,13 +686,45 @@ fn reg_inode(
     }
     Ok(Inode {
         kind,
+        number: ru32(buf, 12, be)?,
         start_block,
         offset: 0,
         file_size,
         fragment,
         frag_offset,
         blocks,
+        target: String::new(),
     })
+}
+
+fn resolve_components(dir: &[&str], target: &str) -> Result<Vec<String>, MetaError> {
+    if target.is_empty() || target.as_bytes().contains(&0) {
+        return Err(MetaError::limit());
+    }
+    let mut parts: Vec<String> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        dir.iter().map(|part| (*part).to_string()).collect()
+    };
+    for comp in target.split(['/', '\\']) {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            if parts.pop().is_none() {
+                return Err(MetaError::limit());
+            }
+            continue;
+        }
+        if comp.len() > 256 {
+            return Err(MetaError::limit());
+        }
+        parts.push(comp.to_string());
+        if parts.len() > MAX_DEPTH {
+            return Err(MetaError::limit());
+        }
+    }
+    Ok(parts)
 }
 
 fn block_count(file_size: u64, fragment: u32, block_size: u32) -> Result<usize, MetaError> {
@@ -635,5 +791,247 @@ fn read_capped(
             return Err(MetaError::limit());
         }
         out.extend_from_slice(&buf[..n]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn meta(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let hdr = (payload.len() as u16) | 0x8000;
+        out.extend_from_slice(&hdr.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn dir_inode(number: u32, offset: u16, listing_len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; 32];
+        buf[0..2].copy_from_slice(&1u16.to_le_bytes());
+        buf[12..16].copy_from_slice(&number.to_le_bytes());
+        buf[20..24].copy_from_slice(&2u32.to_le_bytes());
+        let size = (listing_len + 3) as u16;
+        buf[24..26].copy_from_slice(&size.to_le_bytes());
+        buf[26..28].copy_from_slice(&offset.to_le_bytes());
+        buf
+    }
+
+    fn file_inode(number: u32, size: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 36];
+        buf[0..2].copy_from_slice(&2u16.to_le_bytes());
+        buf[12..16].copy_from_slice(&number.to_le_bytes());
+        buf[20..24].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        buf[28..32].copy_from_slice(&size.to_le_bytes());
+        let block = (1u32 << 24) | size;
+        buf[32..36].copy_from_slice(&block.to_le_bytes());
+        buf
+    }
+
+    fn link_inode(number: u32, target: &str) -> Vec<u8> {
+        let mut buf = vec![0u8; 24 + target.len()];
+        buf[0..2].copy_from_slice(&3u16.to_le_bytes());
+        buf[12..16].copy_from_slice(&number.to_le_bytes());
+        buf[16..20].copy_from_slice(&1u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&(target.len() as u32).to_le_bytes());
+        buf[24..].copy_from_slice(target.as_bytes());
+        buf
+    }
+
+    struct Ent {
+        offset: u16,
+        number: u32,
+        kind: u16,
+        name: &'static str,
+    }
+
+    fn listing(entries: &[Ent]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(entries.len() as u32 - 1).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let base = entries.iter().map(|e| e.number).min().unwrap();
+        buf.extend_from_slice(&base.to_le_bytes());
+        for entry in entries {
+            buf.extend_from_slice(&entry.offset.to_le_bytes());
+            let delta = entry.number as i32 - base as i32;
+            buf.extend_from_slice(&(delta as i16).to_le_bytes());
+            buf.extend_from_slice(&entry.kind.to_le_bytes());
+            let name = entry.name.as_bytes();
+            buf.extend_from_slice(&((name.len() - 1) as u16).to_le_bytes());
+            buf.extend_from_slice(name);
+        }
+        buf
+    }
+
+    fn assemble(inodes: &[Vec<u8>], dirs: &[Vec<u8>], files: &[(usize, Vec<u8>)]) -> Vec<u8> {
+        let mut inodes = inodes.to_vec();
+        let inode_len: usize = inodes.iter().map(Vec::len).sum();
+        let dir_len: usize = dirs.iter().map(Vec::len).sum();
+        let mut data_at = (96 + 2 + inode_len + 2 + dir_len) as u32;
+        let mut data = Vec::new();
+        for (index, bytes) in files {
+            inodes[*index][16..20].copy_from_slice(&data_at.to_le_bytes());
+            data_at += bytes.len() as u32;
+            data.extend_from_slice(bytes);
+        }
+        let inode_meta = meta(&inodes.concat());
+        let dir_meta = meta(&dirs.concat());
+        let mut image = vec![0u8; 96];
+        image[0..4].copy_from_slice(b"hsqs");
+        image[4..8].copy_from_slice(&8u32.to_le_bytes());
+        image[12..16].copy_from_slice(&4096u32.to_le_bytes());
+        image[20..22].copy_from_slice(&1u16.to_le_bytes());
+        image[28..30].copy_from_slice(&4u16.to_le_bytes());
+        image[64..72].copy_from_slice(&96u64.to_le_bytes());
+        let dir_at = 96u64 + inode_meta.len() as u64;
+        image[72..80].copy_from_slice(&dir_at.to_le_bytes());
+        image[80..88].copy_from_slice(&u64::MAX.to_le_bytes());
+        image.extend_from_slice(&inode_meta);
+        image.extend_from_slice(&dir_meta);
+        image.extend_from_slice(&data);
+        image
+    }
+
+    fn read(bytes: &[u8]) -> Result<Found, MetaError> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.squash");
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader =
+            Reader::open(&path, false, Instant::now() + Duration::from_secs(3)).unwrap();
+        read_appimage(&mut reader, 0)
+    }
+
+    #[test]
+    fn a_symlink_desktop_and_metainfo_are_read_inside_the_image() {
+        let desktop = b"[Desktop Entry]\nName=Linked App\nVersion=1.2.3\n";
+        let xml = b"<component><releases><release version=\"9.9.9\"/></releases></component>";
+        let root = dir_inode(1, 0, 0);
+        let app = link_inode(2, "body.desktop");
+        let body = file_inode(3, desktop.len() as u32);
+        let usr = dir_inode(4, 0, 0);
+        let share = dir_inode(5, 0, 0);
+        let meta = dir_inode(6, 0, 0);
+        let xml_link = link_inode(7, "/body.xml");
+        let xml_file = file_inode(8, xml.len() as u32);
+        let mut inodes = vec![root, app, body, usr, share, meta, xml_link, xml_file];
+        let mut at = 0u16;
+        let mut offs = Vec::new();
+        for inode in &inodes {
+            offs.push(at);
+            at += inode.len() as u16;
+        }
+        let root_list = listing(&[
+            Ent {
+                offset: offs[1],
+                number: 2,
+                kind: 3,
+                name: "app.desktop",
+            },
+            Ent {
+                offset: offs[2],
+                number: 3,
+                kind: 2,
+                name: "body.desktop",
+            },
+            Ent {
+                offset: offs[3],
+                number: 4,
+                kind: 1,
+                name: "usr",
+            },
+            Ent {
+                offset: offs[7],
+                number: 8,
+                kind: 2,
+                name: "body.xml",
+            },
+        ]);
+        let usr_list = listing(&[Ent {
+            offset: offs[4],
+            number: 5,
+            kind: 1,
+            name: "share",
+        }]);
+        let share_list = listing(&[Ent {
+            offset: offs[5],
+            number: 6,
+            kind: 1,
+            name: "metainfo",
+        }]);
+        let meta_list = listing(&[Ent {
+            offset: offs[6],
+            number: 7,
+            kind: 3,
+            name: "app.xml",
+        }]);
+        let dirs = [root_list, usr_list, share_list, meta_list];
+        let mut dir_at = 0u16;
+        let mut dir_offs = Vec::new();
+        for dir in &dirs {
+            dir_offs.push(dir_at);
+            dir_at += dir.len() as u16;
+        }
+        // Dir inodes are 0, 3, 4, 5 in `inodes`.
+        for (slot, off, list) in [
+            (0, dir_offs[0], &dirs[0]),
+            (3, dir_offs[1], &dirs[1]),
+            (4, dir_offs[2], &dirs[2]),
+            (5, dir_offs[3], &dirs[3]),
+        ] {
+            let size = (list.len() + 3) as u16;
+            inodes[slot][24..26].copy_from_slice(&size.to_le_bytes());
+            inodes[slot][26..28].copy_from_slice(&off.to_le_bytes());
+        }
+        let image = assemble(&inodes, &dirs, &[(2, desktop.to_vec()), (7, xml.to_vec())]);
+        let found = read(&image).unwrap();
+        let parsed = super::super::desktop::parse_bytes(found.desktop.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed.name.plain.as_deref(), Some("Linked App"));
+        let stream = super::super::desktop::appstream(found.metainfo.as_deref().unwrap()).unwrap();
+        assert_eq!(stream.version.as_deref(), Some("9.9.9"));
+    }
+
+    #[test]
+    fn a_symlink_cycle_and_an_escape_are_limit_errors() {
+        let root = dir_inode(1, 0, 0);
+        let a = link_inode(2, "b.desktop");
+        let b = link_inode(3, "a.desktop");
+        let inodes = vec![root, a, b];
+        let list = listing(&[
+            Ent {
+                offset: 32,
+                number: 2,
+                kind: 3,
+                name: "a.desktop",
+            },
+            Ent {
+                offset: 32 + inodes[1].len() as u16,
+                number: 3,
+                kind: 3,
+                name: "b.desktop",
+            },
+        ]);
+        let mut inodes = inodes;
+        let size = (list.len() + 3) as u16;
+        inodes[0][24..26].copy_from_slice(&size.to_le_bytes());
+        let image = assemble(&inodes, &[list], &[]);
+        let err = read(&image).unwrap_err();
+        assert_eq!(err.fail, super::super::read::Fail::Limit);
+
+        let root = dir_inode(1, 0, 0);
+        let link = link_inode(2, "../outside");
+        let inodes = vec![root, link];
+        let list = listing(&[Ent {
+            offset: 32,
+            number: 2,
+            kind: 3,
+            name: "app.desktop",
+        }]);
+        let mut inodes = inodes;
+        let size = (list.len() + 3) as u16;
+        inodes[0][24..26].copy_from_slice(&size.to_le_bytes());
+        let image = assemble(&inodes, &[list], &[]);
+        let err = read(&image).unwrap_err();
+        assert_eq!(err.fail, super::super::read::Fail::Limit);
     }
 }

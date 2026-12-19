@@ -37,6 +37,8 @@ pub struct TabState {
     /// different order. A refresh that reads the same items in the same order
     /// leaves it alone, so a drag in progress can continue.
     pub(crate) listing_epoch: u64,
+    /// This tab is the settings page. It does not list a directory.
+    pub settings: bool,
 }
 
 /// Selection at the moment a list press starts, before a drag changes it.
@@ -76,9 +78,34 @@ impl TabState {
             last_error: None,
             link_copy_note: None,
             listing_epoch: 0,
+            settings: false,
         };
         tab.refresh(show_hidden);
         tab
+    }
+
+    /// A settings tab. It does not read a directory.
+    pub fn settings_page(id: u64) -> Self {
+        Self {
+            id,
+            current_dir: PathBuf::new(),
+            path_input: String::new(),
+            entries: Vec::new(),
+            selected_idx: 0,
+            marked_paths: HashSet::new(),
+            selection_anchor: None,
+            shift_range_end: None,
+            shift_range_additive: false,
+            sort: SortSpec::default(),
+            filter_query: String::new(),
+            history_back: Vec::new(),
+            history_forward: Vec::new(),
+            locked: false,
+            last_error: None,
+            link_copy_note: None,
+            listing_epoch: 0,
+            settings: true,
+        }
     }
 
     pub fn title(&self) -> String {
@@ -245,9 +272,10 @@ impl TabState {
     /// A drag that starts on a file name.
     ///
     /// This is the place a later OS drag-and-drop should start. It only
-    /// chooses the selection: a plain drag on a file that is already selected
-    /// keeps that set and moves the focus here, and every other drag is the
-    /// same as a click. Nothing on disk is moved.
+    /// chooses the selection: a drag on a file that is already selected keeps
+    /// that set, including when Ctrl or Shift is down, and moves the focus
+    /// here. A drag on a file that is not selected is the same as a click.
+    /// Nothing on disk is moved.
     pub fn begin_row_drag(&mut self, index: usize, shift: bool, primary: bool) {
         if index >= self.entries.len() {
             return;
@@ -1063,6 +1091,28 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"x");
         assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"x");
         assert_eq!(std::fs::read(dir.join("c.txt")).unwrap(), b"x");
+    }
+
+    /// Ctrl held on the way down must not toggle the grabbed file off.
+    /// A Ctrl click that never becomes a drag still toggles.
+    #[test]
+    fn a_ctrl_drag_keeps_every_selected_file_and_a_ctrl_click_toggles() {
+        let (_tmp, mut tab) = folder_with(&["a.txt", "b.txt", "c.txt"]);
+        tab.click_row(index_of(&tab, "a.txt"), false, false);
+        tab.click_row(index_of(&tab, "c.txt"), false, true);
+        tab.begin_row_drag(index_of(&tab, "a.txt"), false, true);
+        assert_eq!(marked_names(&tab), ["a.txt", "c.txt"]);
+        assert_eq!(tab.actionable_paths().len(), 2);
+        assert!(tab
+            .actionable_paths()
+            .iter()
+            .any(|path| { path.file_name().is_some_and(|name| name == "a.txt") }));
+        assert!(tab
+            .actionable_paths()
+            .iter()
+            .any(|path| { path.file_name().is_some_and(|name| name == "c.txt") }));
+        tab.click_row(index_of(&tab, "a.txt"), false, true);
+        assert_eq!(marked_names(&tab), ["c.txt"]);
     }
 
     /// Name order b..=d, then size sort. `d` stays at the same index.

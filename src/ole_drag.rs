@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::core::{Interface, PCWSTR};
+use windows::core::Interface;
 use windows::Win32::Foundation::GlobalFree;
 use windows::Win32::Foundation::{
     BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
@@ -25,7 +25,6 @@ use windows::Win32::System::Com::{
     CoInitializeEx, IDataObject, IDataObject_Vtbl, IEnumFORMATETC, IEnumFORMATETC_Vtbl,
     COINIT_APARTMENTTHREADED, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
-use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
@@ -36,27 +35,14 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 
-struct Incoming {
-    paths: Vec<PathBuf>,
-    mods: Mods,
+/// Files an OLE drop delivered, with the keys that were down and the screen point.
+pub fn take_incoming() -> Option<crate::file_drag::QueuedDrop> {
+    crate::file_drag::take_queued_drop()
 }
 
-fn queue() -> &'static Mutex<Vec<Incoming>> {
-    static QUEUE: OnceLock<Mutex<Vec<Incoming>>> = OnceLock::new();
-    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-/// Files an OLE drop delivered, with the keys that were down.
-pub fn take_incoming() -> Option<(Vec<PathBuf>, Mods)> {
-    let mut queue = queue().lock().unwrap_or_else(|err| err.into_inner());
-    queue.pop().map(|row| (row.paths, row.mods))
-}
-
-/// Puts a drop back. [`take_incoming`] pops from the back, so this is the
-/// next drop the window will see.
-pub fn restore_incoming(paths: Vec<PathBuf>, mods: Mods) {
-    let mut queue = queue().lock().unwrap_or_else(|err| err.into_inner());
-    queue.push(Incoming { paths, mods });
+fn installed_hwnd() -> &'static std::sync::atomic::AtomicIsize {
+    static HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    &HWND
 }
 
 fn log_ole(call: &str, place: &str, hr: u32, hwnd: isize) {
@@ -76,7 +62,12 @@ fn log_ole_result(call: &str, place: &str, result: &windows::core::Result<()>, h
     log_ole(call, place, hr, hwnd);
 }
 
-/// Register this process as the window's drop target. A second call does nothing.
+/// Register this process as the root window's drop target. A second call does nothing.
+///
+/// A secondary window keeps the target winit already registered. Drops there
+/// arrive as `dropped_files` and are copies. The first `RegisterDragDrop` on
+/// the root often returns `0x80040101` because winit registered first; that
+/// target is revoked and ours is registered in its place.
 pub fn install_from_frame(frame: &eframe::Frame) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = frame.window_handle() else {
@@ -112,16 +103,24 @@ fn install(hwnd: isize) {
         let target = drop_target();
         let first = RegisterDragDrop(window, &target);
         log_ole_result("RegisterDragDrop", "install", &first, hwnd);
-        let ready = if first.is_ok() {
-            true
-        } else {
-            let _ = RevokeDragDrop(window);
-            let target = drop_target();
-            let second = RegisterDragDrop(window, &target);
-            log_ole_result("RegisterDragDrop", "install-retry", &second, hwnd);
-            second.is_ok()
+        let ready = match &first {
+            Ok(()) => true,
+            Err(err) => {
+                let hr = err.code().0 as u32;
+                if hr == 0x8004_0101 && crate::diag::enabled() {
+                    crate::diag::record(move || {
+                        format!("ole install hwnd={hwnd} hr=0x{hr:08X} note=replacing-winit-target")
+                    });
+                }
+                let _ = RevokeDragDrop(window);
+                let target = drop_target();
+                let second = RegisterDragDrop(window, &target);
+                log_ole_result("RegisterDragDrop", "install-retry", &second, hwnd);
+                second.is_ok()
+            }
         };
         if ready {
+            installed_hwnd().store(hwnd, Ordering::Relaxed);
             let mut installed = installed_windows()
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
@@ -130,27 +129,33 @@ fn install(hwnd: isize) {
     }
 }
 
-/// Offer `paths` to Explorer. Copy, move, and link are all allowed.
-pub fn start(paths: &[PathBuf]) {
+/// Offer `paths` to Explorer. Copy, move, and link are all allowed, and
+/// Explorer picks from the keys. `true` when `DoDragDrop` returned.
+pub fn start(paths: &[PathBuf]) -> bool {
     if paths.is_empty() {
-        return;
+        return false;
     }
     static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if BUSY.swap(true, Ordering::SeqCst) {
-        return;
+        return false;
     }
     unsafe {
         let code = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         log_ole("CoInitializeEx", "drag-out", code.0 as u32, 0);
         if !file_drag::com_init_ready(code.0 as u32) {
             BUSY.store(false, Ordering::SeqCst);
-            return;
+            return false;
         }
         let data = file_data(encode_hdrop(paths));
         let source = drop_source();
         let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
         let mut chosen = DROPEFFECT_NONE;
         let dragged = DoDragDrop(&data, &source, allowed, &mut chosen);
+        if crate::diag::enabled() {
+            let effect = file_drag::ole_effect_text(chosen.0);
+            let hr = dragged.0 as u32;
+            crate::diag::record(move || format!("DoDragDrop end hr=0x{hr:08X} effect={effect}"));
+        }
         log_ole(
             "DoDragDrop",
             &format!("drag-out effect={}", chosen.0),
@@ -159,6 +164,7 @@ pub fn start(paths: &[PathBuf]) {
         );
     }
     BUSY.store(false, Ordering::SeqCst);
+    true
 }
 
 #[repr(C)]
@@ -416,13 +422,10 @@ struct FormatEnum {
 }
 
 fn format_enum() -> IEnumFORMATETC {
-    let preferred = unsafe {
-        let wide: Vec<u16> = crate::file_clipboard::PREFERRED_DROP_EFFECT
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        RegisterClipboardFormatW(PCWSTR(wide.as_ptr()))
-    };
+    // CF_HDROP only. Advertising Preferred DropEffect without serving it makes
+    // Explorer ask for a format we refuse, and serving a value would replace
+    // Explorer's own rule (same drive, no key, moves). The keys still travel
+    // with the drop.
     let row = |cf: u16| FORMATETC {
         cfFormat: cf,
         ptd: std::ptr::null_mut(),
@@ -430,10 +433,7 @@ fn format_enum() -> IEnumFORMATETC {
         lindex: -1,
         tymed: TYMED_HGLOBAL.0 as u32,
     };
-    let mut formats = vec![row(crate::file_clipboard::CF_HDROP as u16)];
-    if preferred != 0 {
-        formats.push(row(preferred as u16));
-    }
+    let formats = vec![row(crate::file_clipboard::CF_HDROP as u16)];
     let boxed = Box::new(FormatEnum {
         vtbl: &ENUM_VTBL,
         refs: AtomicU32::new(1),
@@ -697,6 +697,20 @@ unsafe extern "system" fn source_continue(
     keys: MODIFIERKEYS_FLAGS,
 ) -> windows::core::HRESULT {
     match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if crate::diag::enabled() {
+            let decision = if escape.0 != 0 {
+                "cancel"
+            } else if keys.0 & 1 == 0 {
+                "drop"
+            } else {
+                "continue"
+            };
+            let bits = keys.0;
+            let escape = escape.0;
+            crate::diag::record_on_change("query-continue", move || {
+                format!("QueryContinueDrag escape={escape} keys=0x{bits:x} decision={decision}")
+            });
+        }
         if escape.0 != 0 {
             return DRAGDROP_S_CANCEL;
         }
@@ -712,9 +726,15 @@ unsafe extern "system" fn source_continue(
 
 unsafe extern "system" fn source_feedback(
     _: *mut core::ffi::c_void,
-    _: DROPEFFECT,
+    effect: DROPEFFECT,
 ) -> windows::core::HRESULT {
     match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if crate::diag::enabled() {
+            let text = file_drag::ole_effect_text(effect.0);
+            crate::diag::record_on_change("give-feedback", move || {
+                format!("GiveFeedback effect={text}")
+            });
+        }
         DRAGDROP_S_USEDEFAULTCURSORS
     })) {
         Ok(value) => value,
@@ -807,11 +827,17 @@ unsafe extern "system" fn target_enter(
     _: *mut core::ffi::c_void,
     _: *mut core::ffi::c_void,
     keys: MODIFIERKEYS_FLAGS,
-    _: POINTL,
+    pt: POINTL,
     effect: *mut DROPEFFECT,
 ) -> windows::core::HRESULT {
     match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
         write_effect(effect, keys);
+        if crate::diag::enabled() {
+            let bits = keys.0;
+            let x = pt.x;
+            let y = pt.y;
+            crate::diag::record(move || format!("DragEnter via=ole keys=0x{bits:x} pt={x},{y}"));
+        }
         S_OK
     })) {
         Ok(value) => value,
@@ -827,6 +853,18 @@ unsafe extern "system" fn target_over(
 ) -> windows::core::HRESULT {
     match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
         write_effect(effect, keys);
+        if crate::diag::enabled() {
+            let written = if effect.is_null() {
+                0
+            } else {
+                unsafe { (*effect).0 }
+            };
+            let bits = keys.0;
+            let text = file_drag::ole_effect_text(written);
+            crate::diag::record_on_change("drag-over", move || {
+                format!("DragOver via=ole keys=0x{bits:x} effect={text}")
+            });
+        }
         S_OK
     })) {
         Ok(value) => value,
@@ -835,7 +873,12 @@ unsafe extern "system" fn target_over(
 }
 
 unsafe extern "system" fn target_leave(_: *mut core::ffi::c_void) -> windows::core::HRESULT {
-    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| S_OK)) {
+    match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
+        if crate::diag::enabled() {
+            crate::diag::record(|| "DragLeave via=ole".to_string());
+        }
+        S_OK
+    })) {
         Ok(value) => value,
         Err(()) => E_UNEXPECTED,
     }
@@ -845,12 +888,12 @@ unsafe extern "system" fn target_drop(
     _: *mut core::ffi::c_void,
     data: *mut core::ffi::c_void,
     keys: MODIFIERKEYS_FLAGS,
-    _: POINTL,
+    pt: POINTL,
     effect: *mut DROPEFFECT,
 ) -> windows::core::HRESULT {
     match crate::file_drag::catch_com(std::panic::AssertUnwindSafe(|| {
-        write_effect(effect, keys);
         if data.is_null() {
+            finish_drop(effect, keys, pt, 0, None, false);
             return S_OK;
         }
         let data = unsafe { IDataObject::from_raw(data) };
@@ -858,6 +901,7 @@ unsafe extern "system" fn target_drop(
         // `from_raw` took a reference the caller still owns.
         std::mem::forget(data);
         if paths.is_empty() {
+            finish_drop(effect, keys, pt, 0, None, false);
             return S_OK;
         }
         let mods = Mods {
@@ -865,9 +909,21 @@ unsafe extern "system" fn target_drop(
             shift: keys.0 & 0x0004 != 0,
             alt: keys.0 & 0x0020 != 0,
         };
-        if let Ok(mut queue) = queue().lock() {
-            queue.push(Incoming { paths, mods });
-        }
+        let count = paths.len();
+        finish_drop(
+            effect,
+            keys,
+            pt,
+            count,
+            paths.first().map(PathBuf::as_path),
+            true,
+        );
+        file_drag::push_queued_drop(file_drag::QueuedDrop {
+            paths,
+            mods,
+            screen_px: Some((pt.x, pt.y)),
+        });
+        file_drag::request_drop_repaint();
         S_OK
     })) {
         Ok(value) => value,
@@ -875,6 +931,9 @@ unsafe extern "system" fn target_drop(
     }
 }
 
+/// The cursor while the pointer is still over the window. The destination
+/// folder is not known yet, so this assumes the same volume and may show
+/// move. [`finish_drop`] does not use it: a finished drop never reports move.
 fn write_effect(slot: *mut DROPEFFECT, keys: MODIFIERKEYS_FLAGS) {
     if slot.is_null() {
         return;
@@ -887,6 +946,41 @@ fn write_effect(slot: *mut DROPEFFECT, keys: MODIFIERKEYS_FLAGS) {
     unsafe {
         *slot = effect;
     }
+}
+
+/// Tells the source the drop is copy, or none when it will not be handled.
+/// Never move: Explorer would delete the source before this app moves it.
+fn finish_drop(
+    slot: *mut DROPEFFECT,
+    keys: MODIFIERKEYS_FLAGS,
+    pt: POINTL,
+    count: usize,
+    first: Option<&std::path::Path>,
+    accepted: bool,
+) {
+    if !slot.is_null() {
+        let bits = file_drag::ole_drop_effect_out(keys.0, accepted);
+        unsafe {
+            *slot = DROPEFFECT(bits);
+        }
+    }
+    if !crate::diag::enabled() {
+        return;
+    }
+    let reported = file_drag::ole_drop_effect_out(keys.0, accepted);
+    let text = file_drag::ole_effect_text(reported);
+    let bits = keys.0;
+    let x = pt.x;
+    let y = pt.y;
+    let hwnd = installed_hwnd().load(Ordering::Relaxed);
+    let first = first
+        .map(crate::diag::path_text)
+        .unwrap_or_else(|| "-".to_string());
+    crate::diag::record(move || {
+        format!(
+            "Drop via=ole hwnd={hwnd} keys=0x{bits:x} pt={x},{y} paths={count} first={first} effect_out={text}"
+        )
+    });
 }
 
 fn paths_of(data: &IDataObject) -> Vec<PathBuf> {
@@ -933,16 +1027,15 @@ mod tests {
             let mut buf = [FORMATETC::default(); 4];
             let mut fetched = 0u32;
             let hr = enumerator.Next(&mut buf, Some(&mut fetched as *mut u32));
-            // The buffer has four slots and the enumerator has two formats.
-            // `Next` returns `S_FALSE` when it returns fewer items than asked.
+            // The buffer has four slots and the enumerator lists only CF_HDROP.
+            // Preferred DropEffect is not advertised, so Explorer keeps its own
+            // rule. `Next` returns `S_FALSE` when it returns fewer items than asked.
             assert_eq!(hr, S_FALSE, "{hr:?}");
-            assert_eq!(fetched, 2);
+            assert_eq!(fetched, 1);
             assert_eq!(buf[0].cfFormat, 15);
             assert_eq!(buf[0].tymed, TYMED_HGLOBAL.0 as u32);
             assert_eq!(buf[0].lindex, -1);
             assert_eq!(buf[0].dwAspect, DVASPECT_CONTENT.0);
-            assert_ne!(buf[1].cfFormat, 0);
-            assert_eq!(buf[1].tymed, TYMED_HGLOBAL.0 as u32);
             let hr = enumerator.Next(&mut buf[..1], Some(&mut fetched as *mut u32));
             assert_eq!(hr, S_FALSE);
             assert_eq!(fetched, 0);

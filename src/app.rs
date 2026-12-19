@@ -737,6 +737,12 @@ pub struct AiCommanderApp {
     pub ai_panel_open: bool,
     /// The preview pane's picture of the selected file.
     pub thumbnails: crate::explorer_ui::Thumbnails,
+    /// Folder totals, photo rows and the rule class for the docked pane.
+    pane_facts: crate::pane_facts::PaneFacts,
+    /// Free space for the sidebar and the status bar. Probes never block a frame.
+    space: crate::drive_space::SpaceWatch,
+    /// Up or down for the settings list, consumed while that tab is drawn.
+    settings_nav: i8,
     /// Searching folders by contents and meaning.
     pub content_search: crate::search_ui::ContentSearch,
     /// Why the font file of the settings is not used, after [`Self::apply_fonts`].
@@ -776,6 +782,9 @@ pub struct AiCommanderApp {
     /// A name drag carries the selection. Releasing it on a folder or a tab
     /// copies, moves, or writes a shortcut. A rubber band selects rows.
     list_drag: Option<ListDrag>,
+    /// This gesture was handed to an OS drag that is still running.
+    /// Releasing the button must not also copy, move, or link inside the window.
+    external_drag_running: bool,
     /// Folder rows and tabs that can receive `list_drag` this frame.
     drop_spots: Vec<crate::file_drag::Spot>,
     /// The press that may become `list_drag`, or a touch scroll.
@@ -1107,6 +1116,195 @@ struct AiUiFlight {
     rx: std::sync::mpsc::Receiver<AiScreen>,
 }
 
+/// Whether two tab labels sit on the same wrapped row.
+fn same_tab_row(label: egui::Rect, other: egui::Rect) -> bool {
+    (other.center().y - label.center().y).abs() <= 1.0
+}
+
+/// Vertical span of the row `label` is on: the labels on that row, plus the
+/// padding above and below them, split halfway with the next wrapped row.
+///
+/// The span stays on this row. A later tab on the next line does not cover
+/// the label above it. `spot_at` keeps the last match, and the default drop
+/// on the same volume is a move, so a shared x would otherwise move the file
+/// into the other folder.
+fn tab_row_band(strip: egui::Rect, labels: &[egui::Rect], label: egui::Rect) -> (f32, f32) {
+    let mut row_top = label.top();
+    let mut row_bottom = label.bottom();
+    let mut above: Option<egui::Rect> = None;
+    let mut below: Option<egui::Rect> = None;
+    for other in labels.iter().copied() {
+        if same_tab_row(label, other) {
+            row_top = row_top.min(other.top());
+            row_bottom = row_bottom.max(other.bottom());
+            continue;
+        }
+        if other.center().y < label.center().y {
+            let closer = above.is_none_or(|row| other.center().y > row.center().y);
+            if closer {
+                above = Some(other);
+            }
+        } else {
+            let closer = below.is_none_or(|row| other.center().y < row.center().y);
+            if closer {
+                below = Some(other);
+            }
+        }
+    }
+    let above_bottom = above.map(|row| {
+        labels
+            .iter()
+            .copied()
+            .filter(|other| same_tab_row(row, *other))
+            .map(|other| other.bottom())
+            .fold(row.bottom(), f32::max)
+    });
+    let below_top = below.map(|row| {
+        labels
+            .iter()
+            .copied()
+            .filter(|other| same_tab_row(row, *other))
+            .map(|other| other.top())
+            .fold(row.top(), f32::min)
+    });
+    let top = match above_bottom {
+        Some(bottom) => (bottom + row_top) * 0.5,
+        None => strip.top().min(row_top),
+    };
+    let bottom = match below_top {
+        Some(next_top) => (row_bottom + next_top) * 0.5,
+        None => strip.bottom().max(row_bottom),
+    };
+    (top, bottom.max(top))
+}
+
+/// The drop rectangle of one tab.
+///
+/// The label is vertically centered in its row, so the padding above and
+/// below the text is not part of the label. A drop on that padding, or in
+/// the gap before the next tab on the same row, still belongs to this tab.
+/// `labels` includes tabs that are not folders, such as settings, so they
+/// keep the neighbors from covering them. The last tab does not cover the
+/// button that follows it.
+///
+/// `droppable[i]` is false for a tab that is not a destination. The gap
+/// toward such a neighbor is split at the midpoint, and that midpoint pixel
+/// stays outside this rectangle: [`egui::Rect::contains`] includes both
+/// edges, and a settings tab has no rectangle of its own. A point at least
+/// one pixel toward this folder stays inside. Two folder tabs still share
+/// the midpoint.
+fn tab_drop_rect(
+    strip: egui::Rect,
+    labels: &[egui::Rect],
+    droppable: &[bool],
+    index: usize,
+) -> egui::Rect {
+    let Some(label) = labels.get(index).copied() else {
+        return egui::Rect::NOTHING;
+    };
+    let left_neighbor = (0..index)
+        .rev()
+        .find(|&other| same_tab_row(label, labels[other]));
+    let left = match left_neighbor {
+        Some(other) => {
+            let mid = (labels[other].right() + label.left()) * 0.5;
+            if droppable.get(other).copied() == Some(false) {
+                mid.next_up()
+            } else {
+                mid
+            }
+        }
+        None => strip.left().min(label.left()),
+    };
+    let right_neighbor =
+        (index + 1..labels.len()).find(|&other| same_tab_row(label, labels[other]));
+    let right = match right_neighbor {
+        Some(other) => {
+            let mid = (label.right() + labels[other].left()) * 0.5;
+            if droppable.get(other).copied() == Some(false) {
+                mid.next_down()
+            } else {
+                mid
+            }
+        }
+        None => label.right(),
+    };
+    let (top, bottom) = tab_row_band(strip, labels, label);
+    egui::Rect::from_min_max(
+        egui::pos2(left, top),
+        egui::pos2(right.max(left), bottom.max(top)),
+    )
+}
+
+/// Screen pixels of the cursor, from `GetCursorPos`. `None` when the call
+/// fails or this is not Windows. Cargo does not enable the Win32 cursor
+/// feature, so the symbol is linked directly.
+#[cfg(windows)]
+fn cursor_screen_px() -> Option<(i32, i32)> {
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetCursorPos(point: *mut Point) -> i32;
+    }
+    let mut point = Point { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut point) } == 0 {
+        return None;
+    }
+    Some((point.x, point.y))
+}
+
+/// `GetCursorPos` against this viewport. `None` when the point or the window
+/// rectangle is not available. `Some(true)` means the cursor is outside.
+fn screen_cursor_outside(ctx: &egui::Context) -> Option<bool> {
+    #[cfg(not(windows))]
+    {
+        let _ = ctx;
+        None
+    }
+    #[cfg(windows)]
+    {
+        let cursor = cursor_screen_px()?;
+        let (origin, size) = ctx.input(|input| {
+            let viewport = input.viewport();
+            let rect = viewport.inner_rect?;
+            let scale = viewport
+                .native_pixels_per_point
+                .filter(|scale| scale.is_finite() && *scale > 0.0)
+                .unwrap_or_else(|| input.pixels_per_point());
+            if !scale.is_finite() || scale <= 0.0 {
+                return None;
+            }
+            let left = px_round(rect.left() * scale);
+            let top = px_round(rect.top() * scale);
+            let right = px_round(rect.right() * scale);
+            let bottom = px_round(rect.bottom() * scale);
+            Some((
+                (left, top),
+                (right.saturating_sub(left), bottom.saturating_sub(top)),
+            ))
+        })?;
+        Some(crate::file_drag::screen_point_outside(cursor, origin, size))
+    }
+}
+
+#[cfg(windows)]
+fn px_round(value: f32) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    value.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32
+}
+
+/// The window has focus. A viewport that has not reported focus yet follows
+/// the root input flag. `Some(false)` is Alt+Tab or a minimized window.
+fn window_focused(ctx: &egui::Context) -> bool {
+    ctx.input(|input| input.focused && input.viewport().focused != Some(false))
+}
+
 /// The notice a secondary window shows while a dialog is open in the main window.
 fn handoff_notice(lang: Language) -> &'static str {
     I18n::new(lang).pick([
@@ -1185,6 +1383,9 @@ impl AiCommanderApp {
             fonts_initialized: false,
             ai_panel_open: false,
             thumbnails: Default::default(),
+            pane_facts: crate::pane_facts::PaneFacts::default(),
+            space: crate::drive_space::SpaceWatch::default(),
+            settings_nav: 0,
             content_search: Default::default(),
             font_error: None,
             legacy_key_prompt_open,
@@ -1200,6 +1401,7 @@ impl AiCommanderApp {
             pane_list_view: HashMap::new(),
             cut_clear_after_apply: None,
             list_drag: None,
+            external_drag_running: false,
             drop_spots: Vec::new(),
             list_press: None,
             primary_press_at: HashMap::new(),
@@ -1597,6 +1799,58 @@ impl AiCommanderApp {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
+    fn active_is_settings(&self, win_idx: usize) -> bool {
+        self.window_mgr
+            .windows
+            .get(win_idx)
+            .is_some_and(|win| win.active_pane().active_tab().settings)
+    }
+
+    fn note_refused_dest(&mut self, settings: bool) {
+        let i18n = I18n::new(self.config.language);
+        self.status_text = if settings {
+            i18n.status_settings_not_a_folder().to_string()
+        } else {
+            i18n.status_dest_not_absolute().to_string()
+        };
+    }
+
+    /// The active folder when it can receive a file. A settings tab, an empty
+    /// path, `.`, and any other relative path are refused on the status line.
+    fn destination_dir(&mut self, win_idx: usize) -> Option<PathBuf> {
+        if self.active_is_settings(win_idx) {
+            self.note_refused_dest(true);
+            return None;
+        }
+        let dir = self.active_dir(win_idx);
+        if !dir.is_absolute() {
+            self.note_refused_dest(false);
+            return None;
+        }
+        Some(dir)
+    }
+
+    fn open_new_folder(&mut self, win_idx: usize) {
+        let Some(parent_dir) = self.destination_dir(win_idx) else {
+            return;
+        };
+        self.modal = ModalDialog::CreateFolder {
+            parent_dir,
+            folder_name: "New_Folder".to_string(),
+        };
+    }
+
+    fn open_new_file(&mut self, win_idx: usize) {
+        let Some(parent_dir) = self.destination_dir(win_idx) else {
+            return;
+        };
+        self.modal = ModalDialog::CreateFile {
+            parent_dir,
+            file_name: "notes.txt".to_string(),
+            initial_content: String::new(),
+        };
+    }
+
     /// The other pane's folder, for a new window and the AI panel.
     /// One pane returns None: the folder that is not on screen is not a target,
     /// and it is not written into the prompt as an opposite folder.
@@ -1935,21 +2189,19 @@ impl AiCommanderApp {
     /// `sources` is the set captured when the gesture started, not a later read.
     fn copy_or_move_sources(&mut self, win_idx: usize, is_move: bool, sources: Vec<PathBuf>) {
         let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
-        let Some(dst_dir) = self
-            .window_mgr
-            .windows
-            .get(win_idx)
-            .and_then(|win| win.target_pane(single))
-            .map(|pane| pane.active_tab().current_dir.clone())
-        else {
+        let plan = self.window_mgr.windows.get(win_idx).and_then(|win| {
+            let pane = win.target_pane(single)?;
+            let tab = pane.active_tab();
+            Some((tab.settings, tab.current_dir.clone(), win.window_id))
+        });
+        let Some((settings, dst_dir, opener)) = plan else {
             return;
         };
-        let opener = self
-            .window_mgr
-            .windows
-            .get(win_idx)
-            .map(|win| win.window_id);
-        let _ = self.transfer_into(is_move, sources, dst_dir, opener, false);
+        if settings || !dst_dir.is_absolute() {
+            self.note_refused_dest(settings);
+            return;
+        }
+        let _ = self.transfer_into(is_move, sources, dst_dir, Some(opener), false);
     }
 
     /// F5 / Ctrl+C, or F6 / Ctrl+X. An empty selection leaves the clipboard as it is.
@@ -1979,18 +2231,22 @@ impl AiCommanderApp {
 
     /// Ctrl+V. Files land in the active pane's folder.
     fn paste_into_active(&mut self, win_idx: usize) {
-        let Some((dest, opener)) = self.window_mgr.windows.get(win_idx).map(|win| {
-            (
-                win.active_pane().active_tab().current_dir.clone(),
-                win.window_id,
-            )
-        }) else {
+        let Some(dest) = self.destination_dir(win_idx) else {
             return;
         };
-        self.paste_into(dest, Some(opener));
+        let opener = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .map(|win| win.window_id);
+        self.paste_into(dest, opener);
     }
 
     fn paste_into(&mut self, dest: PathBuf, opener: Option<usize>) {
+        if !dest.is_absolute() {
+            self.note_refused_dest(dest.as_os_str().is_empty());
+            return;
+        }
         let i18n = I18n::new(self.config.language);
         let files = match file_clipboard::files() {
             Ok(Some(files)) => files,
@@ -2064,105 +2320,490 @@ impl AiCommanderApp {
         }
     }
 
-    /// A name drag released over a folder or a tab. The modifier keys are
-    /// Explorer's: none moves on the same volume, Ctrl copies, Shift moves,
-    /// Alt or Ctrl+Shift writes a shortcut.
-    fn finish_name_drag(&mut self, ctx: &egui::Context) {
-        let Some(crate::file_drag::Spot { dest, .. }) = self.drop_target(ctx).cloned() else {
+    /// A name drag released over a folder, a tab, or the empty part of a list.
+    /// The modifier keys are Explorer's: none moves on the same volume, Ctrl
+    /// copies, Shift moves, Alt or Ctrl+Shift writes a shortcut. A move into
+    /// the folder the files already occupy only writes the status line.
+    fn finish_name_drag(&mut self, ctx: &egui::Context, win_idx: usize) {
+        let Some(window_id) = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .map(|win| win.window_id)
+        else {
             return;
         };
         let sources = match &self.list_drag {
-            Some(ListDrag::Row { sources, .. }) => sources.clone(),
+            Some(ListDrag::Row {
+                sources,
+                window_id: drag_window,
+                ..
+            }) if *drag_window == window_id => sources.clone(),
             _ => return,
         };
-        let mods = ctx.input(|input| input.modifiers);
-        self.apply_explorer_drop(
-            sources,
-            dest,
-            crate::file_drag::Mods {
-                ctrl: crate::file_drag::copy_key(mods.ctrl, mods.command),
-                shift: mods.shift,
-                alt: mods.alt,
-            },
-        );
-    }
-
-    fn note_external_drag(&self, ctx: &egui::Context) {
-        let Some(ListDrag::Row { sources, .. }) = &self.list_drag else {
+        let Some(dest) = self
+            .drop_target(ctx, window_id)
+            .map(|spot| spot.dest.clone())
+        else {
+            if crate::diag::enabled() {
+                crate::diag::record(move || format!("name_drop window={window_id} skipped=empty"));
+            }
             return;
         };
-        if sources.is_empty() {
-            return;
+        if crate::diag::enabled() {
+            let path = crate::diag::path_text(&dest);
+            crate::diag::record(move || format!("name_drop window={window_id} dest={path}"));
         }
-        let (outside, mods) = ctx.input(|input| {
-            let rect = input.screen_rect();
-            let outside = input
-                .pointer
-                .hover_pos()
-                .is_some_and(|pos| !rect.contains(pos));
-            (outside, input.modifiers)
-        });
-        if !outside {
-            return;
-        }
-        let effect = crate::file_drag::effect(
-            crate::file_drag::Mods {
-                ctrl: crate::file_drag::copy_key(mods.ctrl, mods.command),
-                shift: mods.shift,
-                alt: mods.alt,
-            },
-            sources
-                .first()
-                .is_some_and(|path| crate::file_drag::same_volume(path, path)),
-        );
-        crate::os_drag::offer(sources.clone(), effect);
+        self.apply_explorer_drop(sources, dest, self.drag_mods(ctx));
     }
 
-    fn drop_target(&self, ctx: &egui::Context) -> Option<&crate::file_drag::Spot> {
+    /// Offer a drag that has left this window. The volume is the dragged file
+    /// against this window's folder, not the file against itself.
+    ///
+    /// Windows ignores the effect and lets Explorer choose. The call returns
+    /// [`crate::os_drag::Offered::Finished`] when `DoDragDrop` returns.
+    fn note_external_drag(
+        &mut self,
+        ctx: &egui::Context,
+        win_idx: usize,
+    ) -> crate::os_drag::Offered {
+        let Some(window_id) = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .map(|win| win.window_id)
+        else {
+            return crate::os_drag::Offered::Skipped;
+        };
+        let sources = match &self.list_drag {
+            Some(ListDrag::Row {
+                sources,
+                window_id: drag_window,
+                ..
+            }) if *drag_window == window_id => sources.clone(),
+            _ => return crate::os_drag::Offered::Skipped,
+        };
+        if sources.is_empty() {
+            return crate::os_drag::Offered::Skipped;
+        }
+        let place = ctx.input(|input| {
+            let rect = input.screen_rect();
+            match input.pointer.hover_pos() {
+                Some(pos) if rect.contains(pos) => crate::file_drag::PointerPlace {
+                    hover_inside: true,
+                    hover_outside: false,
+                    hover_gone: false,
+                    screen_outside: None,
+                },
+                Some(_) => crate::file_drag::PointerPlace {
+                    hover_inside: false,
+                    hover_outside: true,
+                    hover_gone: false,
+                    screen_outside: None,
+                },
+                None => crate::file_drag::PointerPlace {
+                    hover_inside: false,
+                    hover_outside: false,
+                    hover_gone: true,
+                    screen_outside: None,
+                },
+            }
+        });
+        let place = if place.hover_gone {
+            crate::file_drag::PointerPlace {
+                screen_outside: screen_cursor_outside(ctx),
+                ..place
+            }
+        } else {
+            place
+        };
+        let offer =
+            crate::file_drag::should_offer_external_drag(crate::file_drag::ExternalDragFacts {
+                row_drag: true,
+                primary_down: ctx.input(|input| input.pointer.primary_down()),
+                focused: window_focused(ctx),
+                overlay_open: self.modal_open() || ctx.memory(|memory| memory.any_popup_open()),
+                pointer: place,
+            });
+        if !offer {
+            return crate::os_drag::Offered::Skipped;
+        }
+        let origin = self.active_dir(win_idx);
+        let same = sources
+            .first()
+            .is_some_and(|path| crate::file_drag::same_volume(path, &origin));
+        let effect = crate::file_drag::effect(self.drag_mods(ctx), same);
+        let offered = crate::os_drag::offer(sources, effect);
+        if offered == crate::os_drag::Offered::Finished && crate::diag::enabled() {
+            crate::diag::record(move || format!("drag_end window={window_id} offered=finished"));
+        }
+        offered
+    }
+
+    fn drag_mods(&self, ctx: &egui::Context) -> crate::file_drag::Mods {
+        let mods = ctx.input(|input| input.modifiers);
+        crate::file_drag::Mods {
+            ctrl: crate::file_drag::copy_key(mods.ctrl, mods.command),
+            shift: mods.shift,
+            alt: mods.alt,
+        }
+    }
+
+    fn drop_target(
+        &self,
+        ctx: &egui::Context,
+        window_id: usize,
+    ) -> Option<&crate::file_drag::Spot> {
         let pos = ctx.input(|input| {
             input
                 .pointer
                 .interact_pos()
                 .or_else(|| input.pointer.latest_pos())
         })?;
-        crate::file_drag::spot_at(&self.drop_spots, pos)
+        crate::file_drag::spot_at(&self.drop_spots, window_id, pos)
     }
 
-    /// Files the operating system dropped on this window.
-    ///
-    /// A folder row or a tab is the destination. Anywhere else in the window
-    /// uses the active folder. The Windows queue is only removed once that
-    /// folder is known; popping it and then returning used to throw the files
-    /// away for the rest of the session.
-    fn take_os_file_drop(&mut self, ctx: &egui::Context) {
-        let spot = self.drop_target(ctx).map(|spot| spot.dest.clone());
-        let active = if self.window_mgr.windows.is_empty() {
-            None
+    fn gesture_window(drag: &ListDrag) -> usize {
+        match drag {
+            ListDrag::Row { window_id, .. } | ListDrag::RubberBand { window_id, .. } => *window_id,
+        }
+    }
+
+    fn gesture_belongs_to(&self, window_id: usize) -> bool {
+        let press = self
+            .list_press
+            .as_ref()
+            .is_some_and(|press| press.place.window_id == window_id);
+        let drag = self
+            .list_drag
+            .as_ref()
+            .is_some_and(|drag| Self::gesture_window(drag) == window_id);
+        press || drag
+    }
+
+    /// An open window still has the press or the drag. A closed window's id,
+    /// and a listing change that already dropped both, do not count.
+    fn gesture_held_by_open_window(&self) -> bool {
+        let window_id = if let Some(press) = &self.list_press {
+            press.place.window_id
+        } else if let Some(drag) = &self.list_drag {
+            Self::gesture_window(drag)
         } else {
-            let index = self
-                .last_active
-                .min(self.window_mgr.windows.len().saturating_sub(1));
-            Some(self.active_dir(index))
+            return false;
         };
-        let dest = crate::file_drag::destination_for_os_drop(spot, active);
-        #[cfg(windows)]
-        {
-            match crate::file_drag::accept_queued(
-                crate::ole_drag::take_incoming(),
-                dest.clone(),
-                |(sources, mods)| crate::ole_drag::restore_incoming(sources, mods),
-            ) {
-                crate::file_drag::Accepted::Apply {
-                    item: (sources, mods),
-                    dest,
-                } => {
-                    self.apply_explorer_drop(sources, dest, mods);
-                    return;
+        self.window_mgr
+            .windows
+            .iter()
+            .any(|win| win.open && win.window_id == window_id)
+    }
+
+    fn clear_list_gesture(&mut self) {
+        self.list_drag = None;
+        self.list_press = None;
+        self.list_drag_cancelled = false;
+        self.external_drag_running = false;
+    }
+
+    /// End the drag that belongs to `win_idx`, using that window's pointer.
+    ///
+    /// The cursor is set only while the drag is still inside the window that
+    /// started it. A finished `DoDragDrop` clears the gesture before the next
+    /// frame, so the in-window cursor does not stay up.
+    ///
+    /// The in-window drop runs only for this window, and only when the gesture
+    /// was not handed to an OS drag. Releasing the button always clears the
+    /// gesture, including after the root window is handed over or the listing
+    /// change already dropped the drag. A drag another open window is still
+    /// holding is left for that window.
+    fn end_list_gesture(&mut self, ctx: &egui::Context, win_idx: usize) {
+        let Some(window_id) = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .map(|win| win.window_id)
+        else {
+            return;
+        };
+        let mine = self.gesture_belongs_to(window_id);
+        if mine {
+            self.paint_in_window_drag_cursor(ctx, win_idx, window_id);
+        } else {
+            crate::win_drag_cursor::set_for_window(window_id, None);
+        }
+        if mine {
+            let offered = self.note_external_drag(ctx, win_idx);
+            if offered == crate::os_drag::Offered::Running {
+                // X11 returns while the pointer is still down. The release
+                // frame no longer asks to offer, so remember the handoff.
+                self.external_drag_running = true;
+            }
+            if offered == crate::os_drag::Offered::Finished {
+                self.clear_list_gesture();
+                crate::win_drag_cursor::set_for_window(window_id, None);
+                if win_idx == 0 {
+                    self.take_os_file_drop(ctx);
+                } else {
+                    self.take_viewport_file_drop(ctx, win_idx);
                 }
-                crate::file_drag::Accepted::Kept => return,
-                crate::file_drag::Accepted::Idle => {}
+                return;
             }
         }
+        let down = ctx.input(|input| input.pointer.primary_down());
+        if !down {
+            // A gesture already given to the OS drag must not also move
+            // or copy onto the last point inside this window.
+            if mine
+                && ctx.input(|input| input.pointer.primary_released())
+                && !self.external_drag_running
+            {
+                self.finish_name_drag(ctx, win_idx);
+            }
+            if crate::diag::enabled() && mine && self.list_drag.is_some() {
+                crate::diag::record(move || format!("drag_end window={window_id} offered=release"));
+            }
+            if mine || !self.gesture_held_by_open_window() {
+                self.clear_list_gesture();
+                crate::os_drag::finish();
+            }
+        }
+        if win_idx == 0 {
+            self.take_os_file_drop(ctx);
+        } else {
+            self.take_viewport_file_drop(ctx, win_idx);
+        }
+    }
+
+    /// The cursor for a name drag that is still inside the window that started it.
+    ///
+    /// Called after the chromeless frame, so a resize cursor does not cover it.
+    /// The pointer has to be inside this window. Once it leaves, OLE or the
+    /// other app draws the cursor.
+    fn paint_in_window_drag_cursor(
+        &mut self,
+        ctx: &egui::Context,
+        win_idx: usize,
+        window_id: usize,
+    ) {
+        let Some(sources) = (match &self.list_drag {
+            Some(ListDrag::Row {
+                sources,
+                window_id: drag_window,
+                ..
+            }) if *drag_window == window_id => Some(sources.clone()),
+            _ => None,
+        }) else {
+            crate::win_drag_cursor::set_for_window(window_id, None);
+            return;
+        };
+        let inside = ctx.input(|input| {
+            let rect = input.screen_rect();
+            input
+                .pointer
+                .hover_pos()
+                .is_some_and(|pos| rect.contains(pos))
+        });
+        if !inside {
+            crate::win_drag_cursor::set_for_window(window_id, None);
+            return;
+        }
+        let target = self.in_window_drag_target(ctx, win_idx, window_id, &sources);
+        let same = self.drag_same_volume(ctx, window_id, &sources, target);
+        let icon = crate::file_drag::in_window_drag_cursor(target, self.drag_mods(ctx), same);
+        ctx.set_cursor_icon(icon);
+        crate::win_drag_cursor::set_for_window(window_id, Some(icon));
+        if crate::diag::enabled() {
+            let name = crate::file_drag::cursor_name(icon);
+            let kind = crate::file_drag::in_window_target_name(target);
+            let same_bit = u8::from(same);
+            crate::diag::record_on_change(&format!("drag_cursor {window_id}"), move || {
+                format!(
+                    "drag_cursor window={window_id} icon={name} target={kind} same_volume={same_bit}"
+                )
+            });
+        }
+    }
+
+    fn in_window_drag_target(
+        &self,
+        ctx: &egui::Context,
+        win_idx: usize,
+        window_id: usize,
+        sources: &[PathBuf],
+    ) -> crate::file_drag::InWindowTarget {
+        let Some(dest) = self
+            .drop_target(ctx, window_id)
+            .map(|spot| spot.dest.clone())
+        else {
+            if self.active_is_settings(win_idx) {
+                return crate::file_drag::InWindowTarget::Refused;
+            }
+            return crate::file_drag::InWindowTarget::Empty;
+        };
+        crate::file_drag::folder_drop_target(&dest, sources)
+    }
+
+    /// The dragged file against the folder under the pointer.
+    fn drag_same_volume(
+        &self,
+        ctx: &egui::Context,
+        window_id: usize,
+        sources: &[PathBuf],
+        target: crate::file_drag::InWindowTarget,
+    ) -> bool {
+        if !matches!(target, crate::file_drag::InWindowTarget::Folder { .. }) {
+            return false;
+        }
+        let Some(dest) = self
+            .drop_target(ctx, window_id)
+            .map(|spot| spot.dest.clone())
+        else {
+            return false;
+        };
+        sources
+            .first()
+            .is_some_and(|path| crate::file_drag::same_volume(path, &dest))
+    }
+
+    fn spot_from_screen_px(
+        &self,
+        ctx: &egui::Context,
+        window_id: usize,
+        px: (i32, i32),
+    ) -> Option<PathBuf> {
+        let inner = ctx.input(|input| input.viewport().inner_rect)?;
+        let pos = crate::file_drag::client_point(px, inner.min, ctx.pixels_per_point());
+        self.drop_spots
+            .iter()
+            .rev()
+            .find(|spot| spot.window_id == window_id && spot.rect.contains(pos))
+            .map(|spot| spot.dest.clone())
+    }
+
+    /// The OLE queue on Windows, and the same queue directly everywhere else.
+    fn take_platform_queued_drop() -> Option<crate::file_drag::QueuedDrop> {
+        #[cfg(windows)]
+        {
+            crate::ole_drag::take_incoming()
+        }
+        #[cfg(not(windows))]
+        {
+            crate::file_drag::take_queued_drop()
+        }
+    }
+
+    /// Files the operating system dropped on the root window.
+    ///
+    /// A folder row or a tab is the destination. Anywhere else in the window
+    /// uses the active folder. The queued drop is only removed once that
+    /// folder is known; popping it and then returning used to throw the files
+    /// away for the rest of the session. A root drop stays on the root window
+    /// even when another window was focused last.
+    fn take_os_file_drop(&mut self, ctx: &egui::Context) {
+        self.take_viewport_file_drop(ctx, 0);
+    }
+
+    /// Files dropped on `win_idx`. The root also drains the OLE queue. A
+    /// secondary window has no OLE target, so a drop there is always a copy.
+    /// The call does nothing when `ctx` is a different viewport, so an embedded
+    /// child pass does not eat the root's drop.
+    fn take_viewport_file_drop(&mut self, ctx: &egui::Context, win_idx: usize) {
+        let Some(window_id) = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .map(|win| win.window_id)
+        else {
+            return;
+        };
+        let viewport = if win_idx == 0 {
+            egui::ViewportId::ROOT
+        } else {
+            Self::secondary_viewport(window_id)
+        };
+        if ctx.viewport_id() != viewport {
+            return;
+        }
+        let dropped = ctx.input(|input| !input.raw.dropped_files.is_empty());
+        if self.active_is_settings(win_idx) {
+            let queued = win_idx == 0 && Self::take_platform_queued_drop().is_some();
+            if queued || dropped {
+                let via = if queued { "ole" } else { "winit" };
+                self.note_refused_drop("settings-tab", via, window_id);
+            }
+            return;
+        }
+        if win_idx == 0 && self.take_queued_file_drop(ctx, window_id) {
+            return;
+        }
+        self.take_winit_file_drop(ctx, win_idx, window_id);
+    }
+
+    fn note_refused_drop(&mut self, why: &str, via: &str, window_id: usize) {
+        let settings = why == "settings-tab";
+        self.note_refused_dest(settings);
+        if crate::diag::enabled() {
+            let why = why.to_string();
+            let via = via.to_string();
+            crate::diag::record(move || format!("refused={why} via={via} window={window_id}"));
+        }
+    }
+
+    /// The OLE queue, or a test drop pushed into it. A screen point picks the
+    /// folder. Without an inner rect the active folder is used, not the stale
+    /// egui pointer left behind by `DoDragDrop`.
+    fn take_queued_file_drop(&mut self, ctx: &egui::Context, window_id: usize) -> bool {
+        let Some(queued) = Self::take_platform_queued_drop() else {
+            return false;
+        };
+        let spot = queued
+            .screen_px
+            .and_then(|px| self.spot_from_screen_px(ctx, window_id, px));
+        let active = {
+            let dir = self.active_dir(0);
+            dir.is_absolute().then_some(dir)
+        };
+        let dest = crate::file_drag::destination_for_os_drop(spot, active);
+        let Some(dest) = dest else {
+            let empty = self.active_dir(0).as_os_str().is_empty();
+            self.note_refused_drop(
+                if empty {
+                    "settings-tab"
+                } else {
+                    "not-absolute"
+                },
+                "ole",
+                window_id,
+            );
+            return true;
+        };
+        if !dest.is_absolute() {
+            let empty = dest.as_os_str().is_empty();
+            self.note_refused_drop(
+                if empty {
+                    "settings-tab"
+                } else {
+                    "not-absolute"
+                },
+                "ole",
+                window_id,
+            );
+            return true;
+        }
+        if crate::diag::enabled() {
+            let count = queued.paths.len();
+            let client = queued
+                .screen_px
+                .map(|(x, y)| format!("{x},{y}"))
+                .unwrap_or_else(|| "-".to_string());
+            crate::diag::record(move || {
+                format!("drop_consume via=ole window={window_id} paths={count} client={client}")
+            });
+        }
+        self.apply_explorer_drop(queued.paths, dest, queued.mods);
+        true
+    }
+
+    fn take_winit_file_drop(&mut self, ctx: &egui::Context, win_idx: usize, window_id: usize) {
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
         if dropped.is_empty() {
             return;
@@ -2171,19 +2812,50 @@ impl AiCommanderApp {
         if sources.is_empty() {
             return;
         }
-        let mods = ctx.input(|input| input.modifiers);
-        let mods = crate::file_drag::Mods {
-            ctrl: crate::file_drag::copy_key(mods.ctrl, mods.command),
-            shift: mods.shift,
-            alt: mods.alt,
+        let copy_only = win_idx != 0;
+        let mods = if copy_only {
+            crate::file_drag::Mods {
+                ctrl: true,
+                shift: false,
+                alt: false,
+            }
+        } else {
+            self.drag_mods(ctx)
         };
-        if let crate::file_drag::OsDrop::Apply {
-            item: (sources, mods),
-            dest,
-        } = crate::file_drag::claim_os_drop(Some((sources, mods)), dest)
-        {
-            self.apply_explorer_drop(sources, dest, mods);
+        let spot = self
+            .drop_target(ctx, window_id)
+            .map(|spot| spot.dest.clone());
+        let active = {
+            let dir = self.active_dir(win_idx);
+            dir.is_absolute().then_some(dir)
+        };
+        if spot.is_none() && active.is_none() {
+            let empty = self.active_dir(win_idx).as_os_str().is_empty();
+            self.note_refused_drop(
+                if empty {
+                    "settings-tab"
+                } else {
+                    "not-absolute"
+                },
+                "winit",
+                window_id,
+            );
+            return;
         }
+        let Some(dest) = crate::file_drag::destination_for_os_drop(spot, active) else {
+            return;
+        };
+        if !dest.is_absolute() {
+            self.note_refused_drop("not-absolute", "winit", window_id);
+            return;
+        }
+        if crate::diag::enabled() {
+            let count = sources.len();
+            crate::diag::record(move || {
+                format!("drop_consume via=winit window={window_id} paths={count}")
+            });
+        }
+        self.apply_explorer_drop(sources, dest, mods);
     }
 
     fn apply_explorer_drop(
@@ -2203,20 +2875,57 @@ impl AiCommanderApp {
                 return;
             }
             Err(crate::file_drag::Refuse::Empty) => return,
+            Err(crate::file_drag::Refuse::NotAbsolute) => {
+                self.note_refused_dest(dest.as_os_str().is_empty());
+                return;
+            }
         };
         let effect = jobs[0].effect;
         match effect {
             crate::file_drag::Effect::Link => {
+                let mut names_full = false;
+                let mut failed = false;
                 for job in jobs {
-                    match crate::nofollow::create_new(&job.dest) {
+                    let Some(name) = job.source.file_name() else {
+                        continue;
+                    };
+                    let Some(link_path) =
+                        crate::file_drag::unused_shortcut_beside(&dest, name, &job.source)
+                    else {
+                        names_full = true;
+                        continue;
+                    };
+                    if crate::fs_engine::same_copy_place(&link_path, &job.source) {
+                        names_full = true;
+                        continue;
+                    }
+                    match crate::nofollow::create_new(&link_path) {
                         Ok(mut file) => {
                             let bytes = crate::file_drag::shell_link(&job.source);
+                            let points_at_itself = crate::file_drag::shell_link_target(&bytes)
+                                .is_some_and(|target| {
+                                    crate::fs_engine::same_copy_place(&target, &link_path)
+                                });
+                            if points_at_itself {
+                                drop(file);
+                                let _ = std::fs::remove_file(&link_path);
+                                names_full = true;
+                                continue;
+                            }
                             if let Err(err) = std::io::Write::write_all(&mut file, &bytes) {
+                                failed = true;
                                 self.status_text = err.to_string();
                             }
                         }
-                        Err(err) => self.status_text = err.to_string(),
+                        Err(err) => {
+                            failed = true;
+                            self.status_text = err.to_string();
+                        }
                     }
+                }
+                if names_full && !failed {
+                    let i18n = I18n::new(self.config.language);
+                    self.status_text = i18n.status_shortcut_names_full().to_string();
                 }
                 self.window_mgr
                     .refresh_all_windows(self.config.layout.show_hidden_files);
@@ -2244,7 +2953,27 @@ impl AiCommanderApp {
         opener: Option<usize>,
         force_conflict: bool,
     ) -> file_clipboard::TransferCounts {
+        if !dst_dir.is_absolute() {
+            let empty = dst_dir.as_os_str().is_empty();
+            self.note_refused_dest(empty);
+            if crate::diag::enabled() {
+                let why = if empty {
+                    "settings-tab"
+                } else {
+                    "not-absolute"
+                };
+                crate::diag::record(move || format!("refused={why}"));
+            }
+            return file_clipboard::TransferCounts::default();
+        }
         let plan = file_clipboard::paste_plan(&sources, &dst_dir);
+        if plan.refused {
+            self.note_refused_dest(false);
+            if crate::diag::enabled() {
+                crate::diag::record(|| "refused=not-absolute".to_string());
+            }
+            return file_clipboard::TransferCounts::default();
+        }
         let mut conflicts = Vec::new();
         let mut completed = 0usize;
         let mut failed = 0usize;
@@ -2252,6 +2981,40 @@ impl AiCommanderApp {
         let mut link_errs = Vec::new();
         let mut plain_errs = Vec::new();
         let i18n = I18n::new(self.config.language);
+
+        if is_move && !plan.same_place.is_empty() {
+            if crate::diag::enabled() {
+                let count = plan.same_place.len();
+                crate::diag::record(move || format!("skipped=same-folder count={count}"));
+            }
+            if plan.jobs.is_empty() {
+                self.status_text = i18n.status_same_folder_move().to_string();
+                return file_clipboard::TransferCounts::default();
+            }
+        }
+        if !is_move {
+            let mut names_full = false;
+            for source in &plan.same_place {
+                let Some(name) = source.file_name() else {
+                    continue;
+                };
+                let Some(dest) = crate::file_drag::unused_copy_beside(&dst_dir, name) else {
+                    failed += 1;
+                    names_full = true;
+                    continue;
+                };
+                match crate::file_drag::copy_beside_exclusive(source, &dest) {
+                    Ok(()) => completed += 1,
+                    Err(err) => {
+                        failed += 1;
+                        plain_errs.push(err);
+                    }
+                }
+            }
+            if names_full {
+                plain_errs.push(i18n.status_copy_names_full().to_string());
+            }
+        }
 
         for job in plan.jobs {
             if crate::fs_engine::destination_is_inside_source(&job.source, &job.dest) {
@@ -3306,6 +4069,57 @@ impl AiCommanderApp {
             crate::i18n::I18n::new(self.config.language).drag_cancelled_listing_changed();
     }
 
+    /// Escape ends an in-window name drag or rubber band on this window.
+    ///
+    /// The selection returns to the press. The press and the drag are dropped
+    /// and `list_drag_cancelled` stays set until the button comes up, so the
+    /// release does not call [`Self::finish_name_drag`]. A dialog keeps Escape
+    /// for itself. The button-up path then clears the cancelled flag, and the
+    /// next name drag and rubber band can start.
+    fn cancel_list_drag_on_escape(&mut self, ctx: &egui::Context, win_idx: usize) {
+        if self.modal_open() || !ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            return;
+        }
+        let Some(window_id) = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .map(|win| win.window_id)
+        else {
+            return;
+        };
+        let dragging = self
+            .list_drag
+            .as_ref()
+            .is_some_and(|drag| Self::gesture_window(drag) == window_id);
+        if !dragging {
+            return;
+        }
+        if let Some(press) = self.list_press.take() {
+            if let Some(tab) = self
+                .window_mgr
+                .windows
+                .iter_mut()
+                .find(|win| win.window_id == press.place.window_id)
+                .and_then(|win| win.panes.get_mut(press.place.pane_idx))
+                .and_then(|pane| {
+                    pane.tabs
+                        .iter_mut()
+                        .find(|tab| tab.id == press.place.tab_id)
+                })
+            {
+                tab.restore_drag(press.snapshot);
+            }
+        }
+        self.list_drag = None;
+        self.list_press = None;
+        self.list_drag_cancelled = true;
+        crate::win_drag_cursor::set_for_window(window_id, None);
+        if crate::diag::enabled() {
+            crate::diag::record(move || format!("drag_cancel window={window_id} reason=escape"));
+        }
+    }
+
     fn handle_keyboard_shortcuts_inner(&mut self, ctx: &egui::Context, win_idx: usize) {
         #[cfg(test)]
         {
@@ -3472,7 +4286,25 @@ impl AiCommanderApp {
                 let land = |tab: &mut crate::tabs_windows::TabState, end: usize| {
                     tab.move_selection(end, shift, primary);
                 };
-                if i.key_pressed(egui::Key::ArrowDown) {
+                if tab.settings
+                    && !shift
+                    && !primary
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::ArrowDown)
+                {
+                    self.settings_nav = 1;
+                } else if tab.settings
+                    && !shift
+                    && !primary
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::ArrowUp)
+                {
+                    self.settings_nav = -1;
+                } else if tab.settings {
+                    // The settings page owns the movement keys.
+                } else if i.key_pressed(egui::Key::ArrowDown) {
                     land(tab, step(1));
                     revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::ArrowUp) {
@@ -3597,10 +4429,7 @@ impl AiCommanderApp {
             None => {}
         }
         if trigger_mkdir {
-            self.modal = ModalDialog::CreateFolder {
-                parent_dir: self.active_dir(win_idx),
-                folder_name: "New_Folder".to_string(),
-            };
+            self.open_new_folder(win_idx);
         }
         if trigger_new_file {
             self.execute_toolbar_action(ToolbarActionKind::NewFile, ctx, win_idx);
@@ -3741,17 +4570,10 @@ impl AiCommanderApp {
 
         match action {
             ToolbarActionKind::NewFolder => {
-                self.modal = ModalDialog::CreateFolder {
-                    parent_dir: self.active_dir(win_idx),
-                    folder_name: "New_Folder".to_string(),
-                };
+                self.open_new_folder(win_idx);
             }
             ToolbarActionKind::NewFile => {
-                self.modal = ModalDialog::CreateFile {
-                    parent_dir: self.active_dir(win_idx),
-                    file_name: "notes.txt".to_string(),
-                    initial_content: String::new(),
-                };
+                self.open_new_file(win_idx);
             }
             ToolbarActionKind::Copy => {
                 self.put_selection_on_clipboard(win_idx, ClipboardOp::Copy);
@@ -3780,7 +4602,10 @@ impl AiCommanderApp {
                     .active_tab()
                     .actionable_paths();
                 if !paths.is_empty() {
-                    let out_zip = unused_zip_path(&self.active_dir(win_idx), "archive");
+                    let Some(dir) = self.destination_dir(win_idx) else {
+                        return;
+                    };
+                    let out_zip = unused_zip_path(&dir, "archive");
                     let i18n = I18n::new(self.config.language);
                     match pack_to_zip(&paths, &out_zip) {
                         Ok(report) => {
@@ -3896,14 +4721,16 @@ impl AiCommanderApp {
                     self.ai_panel_open = !self.ai_panel_open;
                 } else {
                     // Nothing to show yet: the AI settings say how to turn it on.
-                    self.ai_settings.open = true;
+                    self.ai_settings.section = Some(3);
+                    self.open_settings_tab(win_idx);
                 }
             }
             ToolbarActionKind::OpenTerminal => {
-                let dir = self.active_dir(win_idx);
-                self.terminal_mut(win_idx)
-                    .active_session_mut()
-                    .set_cwd(&dir);
+                if let Some(dir) = self.destination_dir(win_idx) {
+                    self.terminal_mut(win_idx)
+                        .active_session_mut()
+                        .set_cwd(&dir);
+                }
                 self.config.layout.tty_position = match self.config.layout.tty_position {
                     DockPosition::Hidden => DockPosition::Bottom,
                     _ => DockPosition::Hidden,
@@ -3944,7 +4771,9 @@ impl AiCommanderApp {
                 }
             }
             CustomMenuCommandType::ShellCommand(shell_cmd) => {
-                let dir = self.active_dir(win_idx);
+                let Some(dir) = self.destination_dir(win_idx) else {
+                    return;
+                };
                 self.terminal_mut(win_idx)
                     .active_session_mut()
                     .set_cwd(&dir);
@@ -4483,7 +5312,8 @@ impl AiCommanderApp {
                                 .button(i18n.pick(["AI 연결 설정...", "AI Connection Settings...", "AI 接続設定...", "AI 连接设置...", "Ajustes de conexión de IA...", "KI-Verbindungseinstellungen..."]))
                                 .clicked()
                             {
-                                self.ai_settings.open = true;
+                                self.ai_settings.section = Some(3);
+                                self.open_settings_tab(win_idx);
                                 ui.close_menu();
                             }
                         });
@@ -4540,18 +5370,20 @@ impl AiCommanderApp {
                         ui.menu_button(sec_item.section.name(&i18n), |ui| {
                             ui.set_min_width(210.0);
                             if ui.button(i18n.tty_new_in_current_dir()).clicked() {
-                                let dir = self.active_dir(win_idx);
-                                self.terminal_mut(win_idx).open_new_session_in_dir(dir);
+                                if let Some(dir) = self.destination_dir(win_idx) {
+                                    self.terminal_mut(win_idx).open_new_session_in_dir(dir);
+                                }
                                 if self.config.layout.tty_position == DockPosition::Hidden {
                                     self.config.layout.tty_position = DockPosition::Bottom;
                                 }
                                 ui.close_menu();
                             }
                             if ui.button(i18n.tty_sync_dir()).clicked() {
-                                let dir = self.active_dir(win_idx);
-                                self.terminal_mut(win_idx)
-                                    .active_session_mut()
-                                    .set_cwd(&dir);
+                                if let Some(dir) = self.destination_dir(win_idx) {
+                                    self.terminal_mut(win_idx)
+                                        .active_session_mut()
+                                        .set_cwd(&dir);
+                                }
                                 ui.close_menu();
                             }
                             if ui
@@ -4983,10 +5815,7 @@ impl AiCommanderApp {
                     .add_sized([btn_w, 24.0], egui::Button::new(i18n.fn_f7_mkdir()))
                     .clicked()
                 {
-                    self.modal = ModalDialog::CreateFolder {
-                        parent_dir: self.active_dir(win_idx),
-                        folder_name: "New_Folder".to_string(),
-                    };
+                    self.open_new_folder(win_idx);
                 }
                 if ui
                     .add_sized([btn_w, 24.0], egui::Button::new(i18n.fn_f8_delete()))
@@ -5072,6 +5901,48 @@ impl AiCommanderApp {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let dark = self.config.theme.is_dark;
+                    if let Some(job) = &self.needle3.runtime.job {
+                        let downloaded = job
+                            .control
+                            .downloaded
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let total = job.control.total.load(std::sync::atomic::Ordering::Relaxed);
+                        if total > 0 {
+                            let pct =
+                                u64::try_from((u128::from(downloaded) * 100) / u128::from(total))
+                                    .unwrap_or(100)
+                                    .min(100);
+                            ui.label(
+                                egui::RichText::new(crate::config::fill_in(
+                                    i18n.status_receiving(),
+                                    &[&pct],
+                                ))
+                                .small()
+                                .color(p.text_2),
+                            );
+                            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                        }
+                    }
+                    if let Some(dir) = self
+                        .window_mgr
+                        .windows
+                        .get(win_idx)
+                        .map(|w| w.active_pane().active_tab().current_dir.clone())
+                    {
+                        self.space.request(&dir);
+                        self.space.poll();
+                        if let Some(volume) = self.space.volume(&dir) {
+                            let label = format!(
+                                "{} {}",
+                                crate::llm::disk::drive_label(&dir),
+                                crate::config::fill_in(
+                                    i18n.status_free(),
+                                    &[&crate::llm::disk::compact_bytes(volume.free)],
+                                )
+                            );
+                            ui.label(egui::RichText::new(label).small().color(p.text_2));
+                        }
+                    }
                     let toggle = crate::ui_icons::icon(
                         ui,
                         if dark {
@@ -5191,13 +6062,31 @@ impl AiCommanderApp {
                     }
                 }
                 section_title(ui, i18n.nav_drives());
-                for drive in &self.available_drives {
-                    let label = if drive.as_path() == std::path::Path::new("/") {
+                let drives = self.available_drives.clone();
+                self.space.poll();
+                if self.space.waiting() {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                for drive in &drives {
+                    self.space.request(drive);
+                    let name = if drive.as_path() == std::path::Path::new("/") {
                         i18n.root_folder().to_string()
                     } else {
                         drive.display().to_string()
                     };
-                    if nav_item(ui, VectorIcon::DriveDisk, &label, &current == drive, None)
+                    let volume = self.space.volume(drive);
+                    let label = if let Some(volume) = volume {
+                        crate::config::fill_in(
+                            i18n.drive_free(),
+                            &[&name, &crate::llm::disk::compact_bytes(volume.free)],
+                        )
+                    } else {
+                        name.clone()
+                    };
+                    let used = volume
+                        .map(|volume| crate::llm::disk::used_fraction(volume.total, volume.free));
+                    if crate::explorer_ui::nav_drive(ui, &name, &label, &current == drive, used)
                         .clicked()
                     {
                         go = Some(drive.clone());
@@ -5309,11 +6198,85 @@ impl AiCommanderApp {
             self.window_mgr.refresh_all_windows(show_hidden);
         }
         if std::mem::take(&mut self.large_ai.show_settings_panel) {
-            self.ai_settings.open = true;
+            self.ai_settings.section = Some(3);
+            self.open_settings_tab(0);
         }
         if std::mem::take(&mut self.large_ai.save_requested) {
             if let Err(e) = self.config.save() {
                 self.status_text = e;
+            }
+        }
+    }
+
+    fn any_settings_tab(&self) -> bool {
+        self.window_mgr.windows.iter().any(|win| {
+            win.panes
+                .iter()
+                .any(|pane| pane.tabs.iter().any(|tab| tab.settings))
+        })
+    }
+
+    /// Opens the settings tab in `win_idx`, or switches to the one already there.
+    fn open_settings_tab(&mut self, win_idx: usize) {
+        self.ai_settings.open = true;
+        self.ensure_settings_tab(win_idx, true);
+    }
+
+    /// Window 0 grows a settings tab while [`AiSettingsWindow::open`] is set, and
+    /// loses it when that flag is cleared. An existing tab is not activated again.
+    fn sync_settings_tab(&mut self) {
+        if self.ai_settings.open {
+            let has = self.window_mgr.windows.first().is_some_and(|win| {
+                win.panes
+                    .iter()
+                    .any(|pane| pane.tabs.iter().any(|tab| tab.settings))
+            });
+            if !has {
+                self.ensure_settings_tab(0, true);
+            }
+        } else {
+            self.close_settings_tabs();
+        }
+    }
+
+    fn ensure_settings_tab(&mut self, win_idx: usize, activate: bool) {
+        let found = self.window_mgr.windows.get(win_idx).and_then(|win| {
+            win.panes.iter().enumerate().find_map(|(pane_idx, pane)| {
+                pane.tabs
+                    .iter()
+                    .position(|tab| tab.settings)
+                    .map(|tab_idx| (pane_idx, tab_idx))
+            })
+        });
+        if let Some((pane_idx, tab_idx)) = found {
+            if activate {
+                if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+                    win.active_pane = pane_idx;
+                    win.panes[pane_idx].active_tab = tab_idx;
+                }
+            }
+            return;
+        }
+        let id = self.window_mgr.alloc_tab_id();
+        if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+            let pane_idx = win.active_pane.min(win.panes.len().saturating_sub(1));
+            win.panes[pane_idx].add_tab(crate::tabs_windows::TabState::settings_page(id));
+        }
+    }
+
+    fn close_settings_tabs(&mut self) {
+        for win in &mut self.window_mgr.windows {
+            for pane in &mut win.panes {
+                let mut idx = 0;
+                while idx < pane.tabs.len() {
+                    if pane.tabs[idx].settings {
+                        if pane.close_tab(idx).is_none() {
+                            idx += 1;
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
             }
         }
     }
@@ -5343,6 +6306,57 @@ impl AiCommanderApp {
                 }
                 crate::exe_meta::Poll::Failed | crate::exe_meta::Poll::Skip => None,
             });
+        let stored = entry.as_ref().and_then(|entry| {
+            self.needle3
+                .organize_proposals
+                .iter()
+                .find(|proposal| proposal.source_path == entry.path)
+                .map(|proposal| (proposal.target_subfolder.clone(), proposal.reason.clone()))
+        });
+        self.pane_facts
+            .sync(entry.as_ref(), self.config.language, stored);
+        self.pane_facts.poll();
+        if self.pane_facts.scanning()
+            || self.pane_facts.class().is_none() && entry.as_ref().is_some_and(|e| !e.is_dir)
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        let mut lines = crate::explorer_ui::PaneLines::default();
+        if let Some(entry) = entry.as_ref().filter(|entry| entry.is_dir) {
+            if let Some(tally) = self.pane_facts.tally() {
+                lines.folder = Some(crate::preview::folder_summary(
+                    &i18n,
+                    &crate::preview::FolderLine {
+                        folders: tally.folders,
+                        files: tally.files,
+                        bytes: tally.bytes,
+                        modified: &entry.modified_str,
+                        unread: tally.unread,
+                        scanning: self.pane_facts.scanning(),
+                        error: tally.error.as_deref(),
+                    },
+                ));
+            } else if self.pane_facts.scanning() {
+                lines.folder = Some(i18n.preview_counting().to_string());
+            }
+        }
+        if let Some(photo) = self.pane_facts.photo() {
+            lines.taken = photo.taken.clone();
+            lines.camera = photo.camera.clone();
+            lines.resolution = photo.resolution.clone();
+            lines.location = photo.location.clone();
+        }
+        if entry.as_ref().is_some_and(|entry| !entry.is_dir) {
+            lines.show_class = true;
+            match self.pane_facts.class() {
+                Some(Ok((folder, reason))) => {
+                    lines.class_folder = Some(folder.to_string());
+                    lines.class_reason = Some(reason.to_string());
+                }
+                Some(Err(())) => {}
+                None => lines.class_pending = true,
+            }
+        }
         let action = egui::ScrollArea::vertical()
             .id_salt(chrome_id("preview_scroll", window_id))
             .auto_shrink([false, false])
@@ -5354,6 +6368,7 @@ impl AiCommanderApp {
                     kind,
                     &i18n,
                     exe.as_ref(),
+                    &lines,
                 )
             })
             .inner;
@@ -5571,22 +6586,39 @@ impl AiCommanderApp {
 
             ui.horizontal_wrapped(|ui| {
                 ui.set_min_height(crate::explorer_ui::TAB_STRIP_HEIGHT);
+                let mut tab_labels: Vec<(egui::Rect, Option<PathBuf>)> = Vec::new();
                 let pane = &mut self.window_mgr.windows[win_idx].panes[pane_idx];
                 let num_tabs = pane.tabs.len();
                 for (t_idx, tab) in pane.tabs.iter_mut().enumerate() {
                     let is_cur_tab = t_idx == pane.active_tab;
-                    let tab_text = if is_cur_tab {
-                        egui::RichText::new(tab.title()).strong()
+                    let label = if tab.settings {
+                        i18n.settings_tab().to_string()
                     } else {
-                        egui::RichText::new(tab.title())
+                        tab.title()
+                    };
+                    let tab_text = if is_cur_tab {
+                        egui::RichText::new(label).strong()
+                    } else {
+                        egui::RichText::new(label)
+                    };
+                    let hover = if tab.settings {
+                        i18n.settings_tab().to_string()
+                    } else {
+                        tab.current_dir.display().to_string()
                     };
                     let resp = ui
                         .selectable_label(is_cur_tab, tab_text)
-                        .on_hover_text(tab.current_dir.display().to_string());
-                    self.drop_spots.push(crate::file_drag::Spot {
-                        rect: resp.rect,
-                        dest: tab.current_dir.clone(),
-                    });
+                        .on_hover_text(hover);
+                    // A settings tab is not a destination. It still bounds the
+                    // tabs beside it, so its label is not part of their drop.
+                    tab_labels.push((
+                        resp.rect,
+                        if tab.settings {
+                            None
+                        } else {
+                            Some(tab.current_dir.clone())
+                        },
+                    ));
                     if is_cur_tab {
                         // Material 3 Active Tab Bottom Indicator Pill
                         let r = resp.rect;
@@ -5663,6 +6695,24 @@ impl AiCommanderApp {
                         });
                     }
                 }
+                let strip = ui.min_rect();
+                let labels: Vec<egui::Rect> = tab_labels.iter().map(|(rect, _)| *rect).collect();
+                let droppable: Vec<bool> =
+                    tab_labels.iter().map(|(_, dest)| dest.is_some()).collect();
+                for (index, (_, dest)) in tab_labels.iter().enumerate() {
+                    let Some(dest) = dest else {
+                        continue;
+                    };
+                    let rect = tab_drop_rect(strip, &labels, &droppable, index);
+                    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+                        continue;
+                    }
+                    self.drop_spots.push(crate::file_drag::Spot {
+                        rect,
+                        dest: dest.clone(),
+                        window_id,
+                    });
+                }
 
                 if explorer_action_button(
                     ui,
@@ -5693,6 +6743,9 @@ impl AiCommanderApp {
                     self.window_mgr.windows[win_idx].panes[pane_idx].close_tab(c_idx)
                 {
                     self.content_search.end_tab(closed.id);
+                    if closed.settings && !self.any_settings_tab() {
+                        self.ai_settings.open = false;
+                    }
                 }
             }
             if let Some(dup_dir) = tab_to_duplicate {
@@ -5723,6 +6776,30 @@ impl AiCommanderApp {
             if let Some(t_idx) = detach_tab_new_win {
                 self.window_mgr
                     .detach_tab_to_new_window(win_idx, pane_idx, t_idx, show_hidden);
+            }
+
+            if self.window_mgr.windows[win_idx].panes[pane_idx]
+                .active_tab()
+                .settings
+            {
+                let delta = self.settings_nav;
+                self.settings_nav = 0;
+                let lang = self.config.language;
+                let mut data = crate::ai_settings::SettingsData {
+                    ctx,
+                    cfg: &mut self.config,
+                    health: &self.large_ai.health,
+                    hub: &mut self.needle3.runtime,
+                    lang,
+                };
+                let event = self.ai_settings.render_page(ui, &mut data, delta);
+                if matches!(event, Some(crate::ai_settings::SettingsEvent::ApplyTheme)) {
+                    crate::theme::ThemeEngine::apply_theme(ctx, &self.config.theme);
+                }
+                if matches!(event, Some(crate::ai_settings::SettingsEvent::Notices)) {
+                    self.modal = ModalDialog::OpenSourceNotices;
+                }
+                return;
             }
 
             // 3. Navigation, Breadcrumbs & Filter Bar
@@ -6100,6 +7177,7 @@ impl AiCommanderApp {
                                 self.drop_spots.push(crate::file_drag::Spot {
                                     rect: resp.rect,
                                     dest: entry.path.clone(),
+                                    window_id,
                                 });
                             }
 
@@ -6548,6 +7626,23 @@ impl AiCommanderApp {
                 ),
                 list_shown.inner_rect.right_bottom(),
             );
+            // The gap under the last row is the folder this list shows. Tabs and
+            // folder rows are later in the list, so they win when they overlap.
+            if empty.height() > 1.0 && current_dir_clone.is_absolute() {
+                let at = self
+                    .drop_spots
+                    .iter()
+                    .position(|spot| spot.window_id == window_id)
+                    .unwrap_or(self.drop_spots.len());
+                self.drop_spots.insert(
+                    at,
+                    crate::file_drag::Spot {
+                        rect: empty,
+                        dest: current_dir_clone.clone(),
+                        window_id,
+                    },
+                );
+            }
             if empty.height() > 1.0 && !modal_open {
                 let _empty_resp = ui.interact(
                     empty,
@@ -6708,7 +7803,10 @@ impl AiCommanderApp {
                         tab.select_only(i);
                     }
                 }
-                DeferredPaneAction::OpenAiSettings => self.ai_settings.open = true,
+                DeferredPaneAction::OpenAiSettings => {
+                    self.ai_settings.section = Some(2);
+                    self.open_settings_tab(win_idx);
+                }
                 DeferredPaneAction::Navigate(w, p, target) => {
                     self.window_mgr.windows[w].panes[p]
                         .active_tab_mut()
@@ -6721,9 +7819,13 @@ impl AiCommanderApp {
                     self.open_quick_look(ctx, win_idx, &entry, true);
                 }
                 DeferredPaneAction::OpenTtyInDir(dir) => {
-                    self.terminal_mut(win_idx).open_new_session_in_dir(dir);
-                    if self.config.layout.tty_position == DockPosition::Hidden {
-                        self.config.layout.tty_position = DockPosition::Bottom;
+                    if !dir.is_absolute() {
+                        self.note_refused_dest(dir.as_os_str().is_empty());
+                    } else {
+                        self.terminal_mut(win_idx).open_new_session_in_dir(dir);
+                        if self.config.layout.tty_position == DockPosition::Hidden {
+                            self.config.layout.tty_position = DockPosition::Bottom;
+                        }
                     }
                 }
                 DeferredPaneAction::CopyToOpposite { win, pane, sources } => {
@@ -6759,12 +7861,16 @@ impl AiCommanderApp {
                 }
                 DeferredPaneAction::PackZip(out_zip, sources) => {
                     let i18n = I18n::new(self.config.language);
-                    match pack_to_zip(&sources, &out_zip) {
-                        Ok(report) => {
-                            self.status_text = pack_status(&i18n, &report, &out_zip);
-                            self.window_mgr.refresh_all_windows(show_hidden);
+                    if !out_zip.is_absolute() {
+                        self.note_refused_dest(false);
+                    } else {
+                        match pack_to_zip(&sources, &out_zip) {
+                            Ok(report) => {
+                                self.status_text = pack_status(&i18n, &report, &out_zip);
+                                self.window_mgr.refresh_all_windows(show_hidden);
+                            }
+                            Err(err) => self.status_text = fail_status(&i18n, &err),
                         }
-                        Err(err) => self.status_text = fail_status(&i18n, &err),
                     }
                 }
                 DeferredPaneAction::UnpackZip(zip_file, dest) => {
@@ -6860,10 +7966,14 @@ impl AiCommanderApp {
                     }
                 }
                 DeferredPaneAction::CreateFolder { parent } => {
-                    self.modal = ModalDialog::CreateFolder {
-                        parent_dir: parent,
-                        folder_name: "New_Folder".to_string(),
-                    };
+                    if !parent.is_absolute() {
+                        self.note_refused_dest(parent.as_os_str().is_empty());
+                    } else {
+                        self.modal = ModalDialog::CreateFolder {
+                            parent_dir: parent,
+                            folder_name: "New_Folder".to_string(),
+                        };
+                    }
                 }
                 DeferredPaneAction::RefreshAll => {
                     self.window_mgr.refresh_all_windows(show_hidden);
@@ -6988,16 +8098,25 @@ impl AiCommanderApp {
                     _ => {}
                 }
                 if create_folder {
-                    match crate::fs_safe::leaf_name(folder_name.trim())
-                        .and_then(|name| create_directory(&parent_dir.join(name)))
-                    {
-                        Ok(()) => {
-                            let target = parent_dir.join(folder_name.trim());
-                            self.status_text = i18n.status_created(&target.display().to_string());
-                            self.window_mgr.refresh_all_windows(show_hidden);
-                            close_modal = true;
+                    if !parent_dir.is_absolute() {
+                        self.status_text = if parent_dir.as_os_str().is_empty() {
+                            i18n.status_settings_not_a_folder().to_string()
+                        } else {
+                            i18n.status_dest_not_absolute().to_string()
+                        };
+                    } else {
+                        match crate::fs_safe::leaf_name(folder_name.trim())
+                            .and_then(|name| create_directory(&parent_dir.join(name)))
+                        {
+                            Ok(()) => {
+                                let target = parent_dir.join(folder_name.trim());
+                                self.status_text =
+                                    i18n.status_created(&target.display().to_string());
+                                self.window_mgr.refresh_all_windows(show_hidden);
+                                close_modal = true;
+                            }
+                            Err(err) => self.status_text = fail_status(&i18n, &err),
                         }
-                        Err(err) => self.status_text = fail_status(&i18n, &err),
                     }
                 }
                 if shown.dismissed {
@@ -8194,7 +9313,11 @@ impl AiCommanderApp {
                     self.bring_forward(ctx);
                 }
                 // Dialogs are drawn in the main window; Esc here cancels the open one.
-                if self.modal_open() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                // A drag is cancelled only when no dialog is open, and before
+                // the dialog check can clear that dialog on this same key.
+                let dialog_open = self.modal_open();
+                self.cancel_list_drag_on_escape(ctx, win_idx);
+                if dialog_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.cancel_dialog();
                 }
                 let dialog_was_open = self.modal_open();
@@ -8239,6 +9362,7 @@ impl AiCommanderApp {
                         });
                 }
                 ThemeEngine::render_chromeless_window_frame(ctx, border_color);
+                self.end_list_gesture(ctx, win_idx);
             });
         }
 
@@ -9150,7 +10274,11 @@ impl eframe::App for AiCommanderApp {
                 .filter(|win| win.open)
                 .map(|win| (win.window_id, win.title.as_str()))
                 .collect();
-            crate::menu_key::poll(frame, &windows)
+            let pressed = crate::menu_key::poll(frame, &windows);
+            // After the menu-key subclass, so this procedure stays the outer
+            // one and chains into it with CallWindowProcW.
+            crate::win_drag_cursor::sync(frame, &windows);
+            pressed
         };
         #[cfg(windows)]
         crate::ole_drag::install_from_frame(frame);
@@ -9619,6 +10747,8 @@ impl AiCommanderApp {
     }
 
     fn frame(&mut self, ctx: &egui::Context) {
+        crate::file_drag::remember_repaint_context(ctx);
+        self.ai_settings.begin_frame();
         self.preview.lang = self.config.language;
         self.drop_spots.clear();
         self.note_pointer_press_times(ctx);
@@ -9670,6 +10800,7 @@ impl AiCommanderApp {
         // this. F5, F6, F8 and the toolbar would otherwise act on the band and
         // the highlight would return to the pre-drag selection too late.
         self.settle_changed_listing();
+        self.cancel_list_drag_on_escape(ctx, 0);
         self.handle_keyboard_shortcuts(ctx, 0);
         // While a dialog is open, nothing behind it takes clicks, Tab or Enter.
         let inert = self.modal_open();
@@ -9707,24 +10838,17 @@ impl AiCommanderApp {
         // (only while an AI task is open) and the preview of the selected file.
         self.render_side_panels(ctx, 0, inert);
 
-        let lang = self.config.language;
-        self.ai_settings.render(
-            ctx,
-            &mut self.config,
-            &self.large_ai.health,
-            &mut self.needle3.runtime,
-            lang,
-            inert,
-        );
-        if let Some(notice) = self.ai_settings.notice.take() {
-            self.status_text = notice;
-        }
+        self.sync_settings_tab();
 
         // Central Commander Panes
         egui::CentralPanel::default().show(ctx, |ui| {
             crate::ui_kit::inert_behind_modal(ui, inert);
             self.render_commander_panes(ui, ctx, 0);
         });
+
+        if let Some(notice) = self.ai_settings.notice.take() {
+            self.status_text = notice;
+        }
 
         // macOS Finder-Style Quick Look Preview in a separate native OS Window (toggled via Space)
         if self.preview.render_window(
@@ -9800,6 +10924,10 @@ impl AiCommanderApp {
 
         // Secondary Multi-Window Viewports
         self.render_secondary_windows(ctx);
+        self.ai_settings.tick_save(&mut self.config, ctx);
+        if let Some(notice) = self.ai_settings.notice.take() {
+            self.status_text = notice;
+        }
         // A child pass copies this value for itself. Put the root's back, so
         // the next root pass does not keep the child's delay.
         self.sync_touch_menu_delay(ctx);
@@ -9823,25 +10951,10 @@ impl AiCommanderApp {
             ctx,
             ThemeEngine::to_color32(self.config.theme.border),
         );
-        // The panes saw the drag, including on the frame the button comes up,
-        // so a background click does not wipe the band. A name drag that lands
-        // on a folder or a tab is applied first. A drag that has left the
-        // window is offered to the desktop. Then the drag is dropped.
-        self.note_external_drag(ctx);
-        if !ctx.input(|i| i.pointer.primary_down()) {
-            let released = ctx.input(|i| i.pointer.primary_released());
-            if released {
-                self.finish_name_drag(ctx);
-            }
-            // Not only on the release frame. An OLE drop can land in the queue
-            // after that frame, and a drop with no folder yet is put back to
-            // be tried once the active folder is known.
-            self.take_os_file_drop(ctx);
-            self.list_drag = None;
-            self.list_press = None;
-            self.list_drag_cancelled = false;
-            crate::os_drag::finish();
-        }
+        // After the resize cursor. A name drag still inside this window sets
+        // its own cursor here. Each window judges its own button, so a drag in
+        // a secondary window is not cleared by the root pass.
+        self.end_list_gesture(ctx, 0);
         // A Menu key whose window was not drawn does not open on a later frame.
         self.menu_key_window = None;
     }
@@ -11498,12 +12611,58 @@ mod modal_focus_tests {
         ));
     }
 
+    #[test]
+    fn opening_settings_twice_keeps_one_tab() {
+        let (_tmp, mut app) = app();
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        let count = settings_tabs(&app);
+        assert_eq!(count, 1, "{count}");
+        app.open_settings_tab(0);
+        run(&mut app, &ctx, &[]);
+        assert_eq!(settings_tabs(&app), 1);
+        assert!(app.window_mgr.windows[0].panes.iter().any(|pane| {
+            pane.tabs
+                .get(pane.active_tab)
+                .is_some_and(|tab| tab.settings)
+        }));
+    }
+
+    #[test]
+    fn a_failed_settings_save_is_reported_on_the_status_line() {
+        let (_tmp, mut app) = app();
+        app.config.save_blocked_for = Some(crate::config::AppConfig::config_file_path());
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        app.config.layout.show_hidden_files = !app.config.layout.show_hidden_files;
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        app.ai_settings.persist(&mut app.config, &i18n);
+        run(&mut app, &ctx, &[]);
+        assert!(
+            app.status_text.contains("저장하지 못했습니다"),
+            "{}",
+            app.status_text
+        );
+    }
+
+    fn settings_tabs(app: &AiCommanderApp) -> usize {
+        app.window_mgr
+            .windows
+            .iter()
+            .flat_map(|win| win.panes.iter())
+            .flat_map(|pane| pane.tabs.iter())
+            .filter(|tab| tab.settings)
+            .count()
+    }
+
     /// One frame of the running app: painted rows, the icon toolbar, window
     /// glyphs and the terminal's size buttons all have names.
     #[test]
     fn one_frame_names_the_explorer_for_a_screen_reader() {
         use egui::accesskit::Role;
         let (_tmp, mut app) = app();
+        app.ai_settings.open = false;
         let ctx = egui::Context::default();
         run_at(&mut app, &ctx, &[], 1280.0);
         run_at(&mut app, &ctx, &[], 1280.0);
@@ -23092,9 +24251,9 @@ mod drag_selection_tests {
         let mut time = ctx.input(|i| i.time);
         let mut deliver = |events: Vec<egui::Event>, dt: f64| {
             time += dt;
-            let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
                 app.frame(ctx)
-            });
+            })
         };
         let mut approach = vec![egui::Event::PointerMoved(from)];
         if touch {
@@ -23239,9 +24398,9 @@ mod drag_selection_tests {
         let mut time = ctx.input(|i| i.time);
         let mut deliver = |events: Vec<egui::Event>, dt: f64| {
             time += dt;
-            let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
                 app.frame(ctx)
-            });
+            })
         };
         deliver(vec![egui::Event::PointerMoved(name)], 0.5);
         deliver(vec![primary_button(name, true)], 0.05);
@@ -23989,12 +25148,14 @@ mod drag_selection_tests {
         assert_eq!(cursor(&app), "0001.txt");
     }
 
-    /// Escape does not cancel the band. A later move still extends it.
+    /// Escape cancels the band and puts the selection back. A later move
+    /// while the button is still down does not extend it.
     #[test]
-    fn escape_leaves_the_band_in_place() {
+    fn escape_cancels_the_rubber_band_and_restores_the_selection() {
         let (_tmp, mut app) = files();
         let ctx = egui::Context::default();
         scroll_to(&mut app, &ctx, OFFSET);
+        let before = marked(&app);
         let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
         let mid = date_center(row_rect(&mut app, &ctx, "0012.txt"));
         let end = date_center(row_rect(&mut app, &ctx, "0014.txt"));
@@ -24007,17 +25168,33 @@ mod drag_selection_tests {
             vec![egui::Event::PointerMoved(mid), key_down(egui::Key::Escape)],
             time,
         );
-        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        assert_eq!(marked(&app), before);
+        assert!(app.list_drag.is_none() && app.list_press.is_none());
         let time = ctx.input(|i| i.time) + 0.05;
         deliver(&mut app, &ctx, vec![egui::Event::PointerMoved(end)], time);
+        assert_eq!(marked(&app), before);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            time,
+        );
+        assert!(
+            app.list_drag.is_none()
+                && app.list_press.is_none()
+                && !app.list_drag_cancelled
+                && !app.external_drag_running
+        );
+        press_toward(&mut app, &ctx, from, end, false, 0.0);
         assert_eq!(
             marked(&app),
             ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
-        );
-        assert_eq!(cursor(&app), "0014.txt");
-        assert_ne!(
-            app.status_text,
-            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
         );
     }
 
@@ -25567,6 +26744,7 @@ mod drag_selection_tests {
         app.open_window(0, None);
         let probe = Arc::new(Mutex::new(ChildProbe {
             events: Vec::new(),
+            dropped: Vec::new(),
             time: 0.0,
             focused: true,
             has_delete: false,
@@ -25659,6 +26837,7 @@ mod drag_selection_tests {
         app.open_window(0, None);
         let probe = Arc::new(Mutex::new(ChildProbe {
             events: Vec::new(),
+            dropped: Vec::new(),
             time: 0.0,
             focused: true,
             has_delete: false,
@@ -25773,6 +26952,7 @@ mod drag_selection_tests {
         app.open_window(0, None);
         let probe = Arc::new(Mutex::new(ChildProbe {
             events: Vec::new(),
+            dropped: Vec::new(),
             time: 0.0,
             focused: true,
             has_delete: false,
@@ -26392,6 +27572,7 @@ mod drag_selection_tests {
 
     struct ChildProbe {
         events: Vec<egui::Event>,
+        dropped: Vec<egui::DroppedFile>,
         time: f64,
         focused: bool,
         has_delete: bool,
@@ -26411,9 +27592,14 @@ mod drag_selection_tests {
         use std::sync::Arc;
         let probe = Arc::clone(probe);
         egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
-            let (events, time, focused) = {
+            let (events, time, focused, dropped) = {
                 let slot = probe.lock().expect("child probe");
-                (slot.events.clone(), slot.time, slot.focused)
+                (
+                    slot.events.clone(),
+                    slot.time,
+                    slot.focused,
+                    slot.dropped.clone(),
+                )
             };
             let mut raw = egui::RawInput {
                 viewport_id: viewport.ids.this,
@@ -26422,6 +27608,7 @@ mod drag_selection_tests {
                 predicted_dt: 1.0 / 60.0,
                 focused,
                 events,
+                dropped_files: dropped,
                 ..Default::default()
             };
             raw.viewports.entry(viewport.ids.this).or_default().focused = Some(focused);
@@ -26503,6 +27690,7 @@ mod drag_selection_tests {
         app.open_window(0, None);
         let probe = Arc::new(Mutex::new(ChildProbe {
             events: Vec::new(),
+            dropped: Vec::new(),
             time: 0.0,
             focused: true,
             has_delete: false,
@@ -26639,6 +27827,7 @@ mod drag_selection_tests {
         let i18n = crate::i18n::I18n::new(app.config.language);
         let probe = Arc::new(Mutex::new(ChildProbe {
             events: Vec::new(),
+            dropped: Vec::new(),
             time: 0.0,
             focused: true,
             has_delete: false,
@@ -26756,6 +27945,7 @@ mod drag_selection_tests {
         let window_id = app.window_mgr.windows[1].window_id;
         let probe = Arc::new(Mutex::new(ChildProbe {
             events: Vec::new(),
+            dropped: Vec::new(),
             time: 0.0,
             focused: true,
             has_delete: false,
@@ -26866,6 +28056,7 @@ mod drag_selection_tests {
         app.open_window(0, None);
         let probe = Arc::new(Mutex::new(ChildProbe {
             events: Vec::new(),
+            dropped: Vec::new(),
             time: 0.0,
             focused: true,
             has_delete: false,
@@ -27081,9 +28272,9 @@ mod drag_selection_tests {
 
         let mut root_time = 1.0;
         let root = |app: &mut AiCommanderApp, events: Vec<egui::Event>, time: f64| {
-            let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
                 app.frame(ctx)
-            });
+            })
         };
         for _ in 0..3 {
             feed.lock().expect("child feed").time = root_time;
@@ -27206,6 +28397,1461 @@ mod drag_selection_tests {
             "the secondary mouse inherited the root finger's 2s click"
         );
         assert_eq!(click_duration(&ctx), super::TOUCH_STILL_BEFORE_MENU);
+    }
+
+    fn child_name_point(app: &AiCommanderApp, ctx: &egui::Context, name: &str) -> egui::Pos2 {
+        let window = &app.window_mgr.windows[1];
+        let view = app
+            .pane_list_view
+            .get(&(window.window_id, 0))
+            .expect("the secondary window has no file list");
+        let offset = egui::scroll_area::State::load(ctx, view.scroll_id)
+            .map(|state| state.offset.y)
+            .unwrap_or(0.0);
+        let index = window.panes[0]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} is not in the secondary window"))
+            as f32;
+        let row = egui::Rect::from_min_size(
+            egui::pos2(
+                view.viewport.left(),
+                view.viewport.top() + (index * view.row_h - offset),
+            ),
+            egui::vec2(view.viewport.width().max(240.0), view.row_h),
+        );
+        name_point(row)
+    }
+
+    /// Press a file name in the secondary window and move. The drag belongs to
+    /// that window. The root pass must not clear it.
+    #[test]
+    fn a_name_drag_starts_in_a_secondary_window() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            secondary_name_drag_starts();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn secondary_name_drag_starts() {
+        use std::sync::{Arc, Mutex};
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        app.open_window(0, None);
+        let probe = Arc::new(Mutex::new(ChildProbe {
+            events: Vec::new(),
+            dropped: Vec::new(),
+            time: 0.0,
+            focused: true,
+            has_delete: false,
+            has_tab_menu: false,
+            any_touches: false,
+            tab_at: None,
+            pass_duration: 0.0,
+            click_duration: 0.0,
+        }));
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        install_child_probe(&probe, String::new(), String::new());
+        let mut root_time = 1.0;
+        let mut child_time = 1.0;
+        for _ in 0..4 {
+            child_step(
+                &mut app,
+                &ctx,
+                &probe,
+                &mut root_time,
+                &mut child_time,
+                Vec::new(),
+            );
+        }
+        let at = child_name_point(&app, &ctx, "0000.txt");
+        let moved = egui::pos2(at.x + 20.0, at.y);
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![egui::Event::PointerMoved(at), primary_button(at, true)],
+        );
+        for _ in 0..2 {
+            child_step(
+                &mut app,
+                &ctx,
+                &probe,
+                &mut root_time,
+                &mut child_time,
+                vec![egui::Event::PointerMoved(moved)],
+            );
+        }
+        let window_id = app.window_mgr.windows[1].window_id;
+        assert!(
+            matches!(
+                app.list_drag,
+                Some(super::ListDrag::Row {
+                    window_id: drag_window,
+                    ..
+                }) if drag_window == window_id
+            ),
+            "the secondary window did not keep a name drag"
+        );
+    }
+
+    #[test]
+    fn an_os_drag_that_returned_ends_the_list_drag_even_while_egui_holds_the_button() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let name = name_point(row_rect(&mut app, &ctx, "0000.txt"));
+        let moved = egui::pos2(name.x + 20.0, name.y);
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+        };
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(name)]);
+        let _ = deliver(&mut app, vec![primary_button(name, true)]);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        assert!(
+            matches!(app.list_drag, Some(super::ListDrag::Row { .. })),
+            "the name drag did not start"
+        );
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Finished));
+        let outside = egui::pos2(-20.0, -20.0);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(outside)]);
+        assert!(
+            app.list_drag.is_none(),
+            "a finished DoDragDrop left the drag up while the button was still down"
+        );
+        let calls = crate::os_drag::offer_calls();
+        assert_eq!(calls, 1, "the outside hover did not offer the drag");
+        let back = deliver(&mut app, vec![egui::Event::PointerMoved(name)]);
+        assert_eq!(
+            crate::os_drag::offer_calls(),
+            calls,
+            "the next hover offered the drag again"
+        );
+        assert_eq!(
+            back.platform_output.cursor_icon,
+            egui::CursorIcon::Default,
+            "the drag cursor stayed after DoDragDrop"
+        );
+    }
+
+    /// egui clears the hover when the pointer leaves, and does not release the
+    /// button. That used to skip `DoDragDrop` (`name_drop skipped=empty`).
+    #[test]
+    fn a_pointer_that_leaves_without_a_position_starts_the_os_drag() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let name = name_point(row_rect(&mut app, &ctx, "0000.txt"));
+        let moved = egui::pos2(name.x + 20.0, name.y);
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+        };
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(name)]);
+        let _ = deliver(&mut app, vec![primary_button(name, true)]);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        assert!(matches!(app.list_drag, Some(super::ListDrag::Row { .. })));
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Finished));
+        let _ = deliver(&mut app, vec![egui::Event::PointerGone]);
+        assert_eq!(
+            crate::os_drag::offer_calls(),
+            1,
+            "a pointer that left without a position did not start the drag"
+        );
+        assert!(app.list_drag.is_none());
+    }
+
+    /// X11 returns [`crate::os_drag::Offered::Running`] and can still send
+    /// `XdndDrop` when the button comes up. The release must not also move or
+    /// copy onto the last point inside this window.
+    #[test]
+    fn a_running_os_drag_does_not_also_drop_inside_the_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), b"keep").unwrap();
+        std::fs::create_dir(dir.join("inbox")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.theme.row_height = 30.0;
+        cfg.layout.pane_orientation = crate::config::PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        let mut app = AiCommanderApp::with_config(dir.clone(), cfg);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let inbox = row_rect(&mut app, &ctx, "inbox").center();
+        let name = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        assert!(
+            app.drop_spots
+                .iter()
+                .any(|spot| spot.rect.contains(inbox) && spot.dest.ends_with("inbox")),
+            "the release point is not the other folder, spots={:?}",
+            app.drop_spots
+                .iter()
+                .map(|spot| (spot.rect, spot.dest.display().to_string()))
+                .collect::<Vec<_>>()
+        );
+        let moved = egui::pos2(name.x + 20.0, name.y);
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+        };
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(name)]);
+        let _ = deliver(&mut app, vec![primary_button(name, true)]);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        assert!(matches!(app.list_drag, Some(super::ListDrag::Row { .. })));
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Running));
+        let _ = deliver(&mut app, vec![egui::Event::PointerGone]);
+        assert_eq!(crate::os_drag::offer_calls(), 1);
+        assert!(
+            matches!(app.list_drag, Some(super::ListDrag::Row { .. })),
+            "Running cleared the gesture while the button was still down"
+        );
+        // The release frame does not offer again. Force a skip anyway so a
+        // second offer cannot start a real X11 drag, then drop the unused force.
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Skipped));
+        let calls = crate::os_drag::offer_calls();
+        let _ = deliver(&mut app, vec![primary_button(inbox, false)]);
+        if crate::os_drag::offer_calls() == calls {
+            crate::os_drag::force_next_offer(None);
+        }
+        assert!(app.list_drag.is_none());
+        assert!(
+            dir.join("note.txt").is_file(),
+            "the release moved the file inside the window"
+        );
+        assert!(
+            !dir.join("inbox").join("note.txt").exists(),
+            "the release moved the file onto the other folder"
+        );
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.contains("복사본") || name.ends_with(".lnk")),
+            "the release created a file inside the window: {names:?}"
+        );
+    }
+
+    fn release_without_offering(
+        deliver: &mut dyn FnMut(&mut AiCommanderApp, Vec<egui::Event>) -> egui::FullOutput,
+        app: &mut AiCommanderApp,
+        at: egui::Pos2,
+    ) {
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Skipped));
+        let calls = crate::os_drag::offer_calls();
+        let _ = deliver(app, vec![primary_button(at, false)]);
+        if crate::os_drag::offer_calls() == calls {
+            crate::os_drag::force_next_offer(None);
+        }
+    }
+
+    fn gesture_is_clear(app: &AiCommanderApp) -> bool {
+        app.list_drag.is_none()
+            && app.list_press.is_none()
+            && !app.list_drag_cancelled
+            && !app.external_drag_running
+    }
+
+    /// Handing the root to another window during `Running` leaves the drag on
+    /// the closed window's id. Releasing must clear it, and the next drop in
+    /// the window that remains must still move the file.
+    #[test]
+    fn a_root_handover_during_a_running_drag_still_drops_inside_afterwards() {
+        let (_tmp, dir, mut app) = two_files();
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        warm(&mut app, &ctx);
+        let old_root = app.window_mgr.windows[0].window_id;
+        app.open_window(0, None);
+        let name = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        let moved = egui::pos2(name.x + 20.0, name.y);
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+        };
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(name)]);
+        let _ = deliver(&mut app, vec![primary_button(name, true)]);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        assert!(matches!(app.list_drag, Some(super::ListDrag::Row { .. })));
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Running));
+        let _ = deliver(&mut app, vec![egui::Event::PointerGone]);
+        assert!(app.external_drag_running);
+        let closed_at = ctx.input(|i| i.time) + 0.05;
+        let _ = ctx.run(input(Vec::new(), egui::Modifiers::NONE, closed_at), |ctx| {
+            app.close_root(ctx)
+        });
+        assert_ne!(app.window_mgr.windows[0].window_id, old_root);
+        let _ = deliver(&mut app, Vec::new());
+        assert!(
+            app.external_drag_running && app.list_drag.is_some() && app.list_press.is_some(),
+            "the handover cleared the drag while the button was still down"
+        );
+        let inbox = row_rect(&mut app, &ctx, "inbox").center();
+        release_without_offering(&mut deliver, &mut app, inbox);
+        assert!(
+            gesture_is_clear(&app),
+            "releasing after the handover left drag={:?} press={} cancelled={} running={}",
+            app.list_drag.is_some(),
+            app.list_press.is_some(),
+            app.list_drag_cancelled,
+            app.external_drag_running
+        );
+        assert!(
+            dir.join("note.txt").is_file(),
+            "releasing after the handover moved the file"
+        );
+        warm(&mut app, &ctx);
+        let from = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        let to = name_point(row_rect(&mut app, &ctx, "inbox"));
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert_eq!(
+            std::fs::read(dir.join("inbox").join("note.txt")).unwrap(),
+            b"hello",
+            "the next in-window drop did not move the file"
+        );
+        assert!(!dir.join("note.txt").exists());
+    }
+
+    /// A listing change during `Running` drops the drag and leaves the cancel
+    /// flag. Releasing must clear that too, and the next drop must move.
+    #[test]
+    fn a_listing_change_during_a_running_drag_still_drops_inside_afterwards() {
+        let (_tmp, dir, mut app) = two_files();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let name = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        let moved = egui::pos2(name.x + 20.0, name.y);
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+        };
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(name)]);
+        let _ = deliver(&mut app, vec![primary_button(name, true)]);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Running));
+        let _ = deliver(&mut app, vec![egui::Event::PointerGone]);
+        assert!(app.external_drag_running);
+        std::fs::write(dir.join("extra.txt"), b"e").unwrap();
+        app.window_mgr
+            .refresh_all_windows(app.config.layout.show_hidden_files);
+        let _ = deliver(&mut app, Vec::new());
+        assert!(
+            app.list_drag.is_none() && app.list_press.is_none() && app.list_drag_cancelled,
+            "the changed listing did not cancel the drag"
+        );
+        assert!(
+            app.external_drag_running,
+            "the listing change forgot that the OS drag is still running"
+        );
+        let inbox = row_rect(&mut app, &ctx, "inbox").center();
+        release_without_offering(&mut deliver, &mut app, inbox);
+        assert!(
+            gesture_is_clear(&app),
+            "releasing after the listing change left the gesture"
+        );
+        assert!(
+            dir.join("note.txt").is_file(),
+            "releasing after the listing change moved the file"
+        );
+        warm(&mut app, &ctx);
+        let from = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        let to = name_point(row_rect(&mut app, &ctx, "inbox"));
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert_eq!(
+            std::fs::read(dir.join("inbox").join("note.txt")).unwrap(),
+            b"hello",
+            "the next in-window drop did not move the file"
+        );
+        assert!(!dir.join("note.txt").exists());
+    }
+
+    /// A plain in-window drag cancelled by a listing change used to leave
+    /// `list_drag_cancelled` set, so the next name drag and rubber band never
+    /// started.
+    #[test]
+    fn a_cancelled_drag_can_start_a_name_drag_and_a_rubber_band() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let name = name_point(row_rect(&mut app, &ctx, "0000.txt"));
+        let moved = egui::pos2(name.x + 20.0, name.y);
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+        };
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(name)]);
+        let _ = deliver(&mut app, vec![primary_button(name, true)]);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        assert!(matches!(app.list_drag, Some(super::ListDrag::Row { .. })));
+        let dir = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        std::fs::write(dir.join("extra.txt"), b"e").unwrap();
+        app.window_mgr
+            .refresh_all_windows(app.config.layout.show_hidden_files);
+        let _ = deliver(&mut app, Vec::new());
+        assert!(
+            app.list_drag.is_none() && app.list_drag_cancelled && !app.external_drag_running,
+            "the changed listing did not cancel the in-window drag"
+        );
+        release_without_offering(&mut deliver, &mut app, moved);
+        assert!(
+            gesture_is_clear(&app),
+            "releasing the cancelled drag left the gesture"
+        );
+        let again = name_point(row_rect(&mut app, &ctx, "0000.txt"));
+        let again_moved = egui::pos2(again.x + 20.0, again.y);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(again)]);
+        let _ = deliver(&mut app, vec![primary_button(again, true)]);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(again_moved)]);
+        assert!(
+            matches!(app.list_drag, Some(super::ListDrag::Row { .. })),
+            "the next name drag did not start"
+        );
+        release_without_offering(&mut deliver, &mut app, again_moved);
+        assert!(gesture_is_clear(&app));
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"],
+            "the next rubber band did not select the rows"
+        );
+    }
+
+    fn escape_key() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Escape during a name drag drops the drag. Releasing does not move the
+    /// file, and the next name drag and rubber band still start.
+    #[test]
+    fn escape_cancels_a_name_drag_in_the_root_window() {
+        let (_tmp, dir, mut app) = two_files();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let from = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        let to = name_point(row_rect(&mut app, &ctx, "inbox"));
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+        };
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(from)]);
+        let _ = deliver(&mut app, vec![primary_button(from, true)]);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(to)]);
+        assert!(
+            matches!(app.list_drag, Some(super::ListDrag::Row { .. })),
+            "the name drag did not start"
+        );
+        let _ = deliver(&mut app, vec![escape_key()]);
+        assert!(
+            app.list_drag.is_none() && app.list_press.is_none() && app.list_drag_cancelled,
+            "Escape did not cancel the name drag"
+        );
+        release_without_offering(&mut deliver, &mut app, to);
+        assert!(
+            gesture_is_clear(&app),
+            "releasing after Escape left the gesture"
+        );
+        assert_eq!(std::fs::read(dir.join("note.txt")).unwrap(), b"hello");
+        assert!(
+            !dir.join("inbox").join("note.txt").exists(),
+            "the release after Escape moved the file"
+        );
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert_eq!(
+            std::fs::read(dir.join("inbox").join("note.txt")).unwrap(),
+            b"hello",
+            "the next name drag did not move the file"
+        );
+        std::fs::write(dir.join("note.txt"), b"hello").unwrap();
+        let _ = std::fs::remove_file(dir.join("inbox").join("note.txt"));
+        app.window_mgr
+            .refresh_all_windows(app.config.layout.show_hidden_files);
+        warm(&mut app, &ctx);
+        let band_from = date_center(row_rect(&mut app, &ctx, "note.txt"));
+        let band_to = date_center(row_rect(&mut app, &ctx, "inbox"));
+        drag(&mut app, &ctx, band_from, band_to, egui::Modifiers::NONE);
+        let mut selected = marked(&app);
+        selected.sort();
+        assert_eq!(
+            selected,
+            ["inbox", "note.txt"],
+            "the next rubber band did not select the rows"
+        );
+    }
+
+    /// The same Escape cancel, in a secondary window.
+    #[test]
+    fn escape_cancels_a_name_drag_in_a_secondary_window() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            secondary_escape_cancels_a_name_drag();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn secondary_escape_cancels_a_name_drag() {
+        use std::sync::{Arc, Mutex};
+        let (_tmp, dir, mut app) = two_files();
+        let ctx = egui::Context::default();
+        app.open_window(0, None);
+        let probe = Arc::new(Mutex::new(ChildProbe {
+            events: Vec::new(),
+            dropped: Vec::new(),
+            time: 0.0,
+            focused: true,
+            has_delete: false,
+            has_tab_menu: false,
+            any_touches: false,
+            tab_at: None,
+            pass_duration: 0.0,
+            click_duration: 0.0,
+        }));
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        install_child_probe(&probe, String::new(), String::new());
+        let mut root_time = 1.0;
+        let mut child_time = 1.0;
+        for _ in 0..4 {
+            child_step(
+                &mut app,
+                &ctx,
+                &probe,
+                &mut root_time,
+                &mut child_time,
+                Vec::new(),
+            );
+        }
+        let from = child_name_point(&app, &ctx, "note.txt");
+        let to = child_name_point(&app, &ctx, "inbox");
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![egui::Event::PointerMoved(from), primary_button(from, true)],
+        );
+        for _ in 0..2 {
+            child_step(
+                &mut app,
+                &ctx,
+                &probe,
+                &mut root_time,
+                &mut child_time,
+                vec![egui::Event::PointerMoved(to)],
+            );
+        }
+        let window_id = app.window_mgr.windows[1].window_id;
+        assert!(
+            matches!(
+                app.list_drag,
+                Some(super::ListDrag::Row {
+                    window_id: drag_window,
+                    ..
+                }) if drag_window == window_id
+            ),
+            "the secondary window did not start a name drag"
+        );
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![escape_key()],
+        );
+        // The root pass sees its own button up. Once Escape has dropped the
+        // secondary press and drag, that pass may clear the cancelled flag.
+        // The release below must still leave the file where it is.
+        assert!(
+            app.list_drag.is_none() && app.list_press.is_none(),
+            "Escape did not cancel the secondary name drag"
+        );
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Skipped));
+        let calls = crate::os_drag::offer_calls();
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![primary_button(to, false)],
+        );
+        if crate::os_drag::offer_calls() == calls {
+            crate::os_drag::force_next_offer(None);
+        }
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            Vec::new(),
+        );
+        assert!(
+            gesture_is_clear(&app),
+            "releasing the secondary drag left the gesture"
+        );
+        assert_eq!(std::fs::read(dir.join("note.txt")).unwrap(), b"hello");
+        assert!(
+            !dir.join("inbox").join("note.txt").exists(),
+            "the secondary release after Escape moved the file"
+        );
+        let from = child_name_point(&app, &ctx, "note.txt");
+        let to = child_name_point(&app, &ctx, "inbox");
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![egui::Event::PointerMoved(from), primary_button(from, true)],
+        );
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            let pos = egui::pos2(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            child_step(
+                &mut app,
+                &ctx,
+                &probe,
+                &mut root_time,
+                &mut child_time,
+                vec![egui::Event::PointerMoved(pos)],
+            );
+        }
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![primary_button(to, false)],
+        );
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            Vec::new(),
+        );
+        assert_eq!(
+            std::fs::read(dir.join("inbox").join("note.txt")).unwrap(),
+            b"hello",
+            "the next secondary name drag did not move the file"
+        );
+        std::fs::write(dir.join("note.txt"), b"hello").unwrap();
+        let _ = std::fs::remove_file(dir.join("inbox").join("note.txt"));
+        app.window_mgr
+            .refresh_all_windows(app.config.layout.show_hidden_files);
+        for _ in 0..3 {
+            child_step(
+                &mut app,
+                &ctx,
+                &probe,
+                &mut root_time,
+                &mut child_time,
+                Vec::new(),
+            );
+        }
+        let band_from = child_date_point(&app, &ctx, "note.txt");
+        let band_to = child_date_point(&app, &ctx, "inbox");
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![
+                egui::Event::PointerMoved(band_from),
+                primary_button(band_from, true),
+            ],
+        );
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![egui::Event::PointerMoved(band_to)],
+        );
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![primary_button(band_to, false)],
+        );
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            Vec::new(),
+        );
+        let tab = app.window_mgr.windows[1].panes[0].active_tab();
+        let mut marked: Vec<String> = tab
+            .entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.name.clone())
+            .collect();
+        marked.sort();
+        assert_eq!(
+            marked,
+            ["inbox", "note.txt"],
+            "the next secondary rubber band did not select the rows"
+        );
+    }
+
+    fn child_date_point(app: &AiCommanderApp, ctx: &egui::Context, name: &str) -> egui::Pos2 {
+        let window = &app.window_mgr.windows[1];
+        let view = app
+            .pane_list_view
+            .get(&(window.window_id, 0))
+            .expect("the secondary window has no file list");
+        let offset = egui::scroll_area::State::load(ctx, view.scroll_id)
+            .map(|state| state.offset.y)
+            .unwrap_or(0.0);
+        let index = window.panes[0]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} is not in the secondary window"))
+            as f32;
+        let row = egui::Rect::from_min_size(
+            egui::pos2(
+                view.viewport.left(),
+                view.viewport.top() + (index * view.row_h - offset),
+            ),
+            egui::vec2(view.viewport.width().max(240.0), view.row_h),
+        );
+        date_center(row)
+    }
+
+    #[test]
+    fn a_pointer_gone_while_unfocused_does_not_start_the_os_drag() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let name = name_point(row_rect(&mut app, &ctx, "0000.txt"));
+        let moved = egui::pos2(name.x + 20.0, name.y);
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>, focused: bool| {
+            time += 0.05;
+            let mut raw = input(events, egui::Modifiers::NONE, time);
+            raw.focused = focused;
+            ctx.run(raw, |ctx| app.frame(ctx))
+        };
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(name)], true);
+        let _ = deliver(&mut app, vec![primary_button(name, true)], true);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(moved)], true);
+        assert!(matches!(app.list_drag, Some(super::ListDrag::Row { .. })));
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Skipped));
+        let _ = deliver(&mut app, vec![egui::Event::PointerGone], false);
+        assert_eq!(
+            crate::os_drag::offer_calls(),
+            0,
+            "losing focus started an OS drag"
+        );
+        assert!(app.list_drag.is_some());
+    }
+
+    #[test]
+    fn a_dialog_blocks_an_external_drag() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let name = name_point(row_rect(&mut app, &ctx, "0000.txt"));
+        let moved = egui::pos2(name.x + 20.0, name.y);
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+        };
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(name)]);
+        let _ = deliver(&mut app, vec![primary_button(name, true)]);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(moved)]);
+        assert!(matches!(app.list_drag, Some(super::ListDrag::Row { .. })));
+        app.modal = super::ModalDialog::CreateFolder {
+            parent_dir: app.active_dir(0),
+            folder_name: "n".into(),
+        };
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Skipped));
+        let outside = egui::pos2(-20.0, -20.0);
+        let _ = deliver(&mut app, vec![egui::Event::PointerMoved(outside)]);
+        assert_eq!(
+            crate::os_drag::offer_calls(),
+            0,
+            "a dialog let the drag leave the window"
+        );
+    }
+
+    #[test]
+    fn an_in_window_drag_uses_the_drop_cursor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), b"x").unwrap();
+        std::fs::create_dir(dir.join("inbox")).unwrap();
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.theme.row_height = 30.0;
+        cfg.layout.pane_orientation = crate::config::PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        let mut app = AiCommanderApp::with_config(dir, cfg);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let name = name_point(row_rect(&mut app, &ctx, "note.txt"));
+        let folder = row_rect(&mut app, &ctx, "inbox").center();
+        let mut time = ctx.input(|i| i.time);
+        let mut step = |events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            time += 0.05;
+            ctx.run(input(events, modifiers, time), |ctx| app.frame(ctx))
+        };
+        let _ = step(vec![egui::Event::PointerMoved(name)], egui::Modifiers::NONE);
+        let _ = step(vec![primary_button(name, true)], egui::Modifiers::NONE);
+        let empty = step(
+            vec![egui::Event::PointerMoved(egui::pos2(name.x + 20.0, name.y))],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            empty.platform_output.cursor_icon,
+            egui::CursorIcon::NoDrop,
+            "empty space did not show the forbidden cursor"
+        );
+        let over = step(
+            vec![egui::Event::PointerMoved(folder)],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            over.platform_output.cursor_icon,
+            egui::CursorIcon::Move,
+            "a same-volume drag did not show Move"
+        );
+        let copied = step(
+            vec![egui::Event::PointerMoved(folder)],
+            egui::Modifiers {
+                ctrl: true,
+                ..egui::Modifiers::NONE
+            },
+        );
+        assert_eq!(
+            copied.platform_output.cursor_icon,
+            egui::CursorIcon::Copy,
+            "Ctrl did not show Copy"
+        );
+    }
+
+    /// The label sits in the middle of the strip. The padding above it, and the
+    /// gap before the next tab, still belong to that tab.
+    #[test]
+    fn a_tab_drop_rect_covers_the_strip_around_the_label() {
+        let strip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(200.0, 36.0));
+        let labels = [
+            egui::Rect::from_min_max(egui::pos2(8.0, 8.0), egui::pos2(40.0, 28.0)),
+            egui::Rect::from_min_max(egui::pos2(48.0, 8.0), egui::pos2(90.0, 28.0)),
+        ];
+        let above = egui::pos2(20.0, 2.0);
+        assert!(
+            !labels[0].contains(above),
+            "the fixture label should not already cover the strip padding"
+        );
+        let droppable = [true, true];
+        let first = super::tab_drop_rect(strip, &labels, &droppable, 0);
+        assert!(first.contains(above));
+        let gap = egui::pos2(44.0, 18.0);
+        assert!(!labels[0].contains(gap) && !labels[1].contains(gap));
+        assert!(super::tab_drop_rect(strip, &labels, &droppable, 1).contains(gap));
+        assert!(first.right() <= super::tab_drop_rect(strip, &labels, &droppable, 1).left() + 0.1);
+    }
+
+    /// Last matching rectangle wins, the same rule as [`crate::file_drag::spot_at`].
+    /// A tab that is not a destination, such as settings, is not a candidate.
+    fn tab_drop_owner(
+        strip: egui::Rect,
+        labels: &[egui::Rect],
+        destination: &[bool],
+        pos: egui::Pos2,
+    ) -> Option<usize> {
+        let mut found = None;
+        for (index, is_dest) in destination.iter().copied().enumerate() {
+            if !is_dest {
+                continue;
+            }
+            if super::tab_drop_rect(strip, labels, destination, index).contains(pos) {
+                found = Some(index);
+            }
+        }
+        found
+    }
+
+    /// Two wrapped rows share an x. The point above each label belongs to that
+    /// row's tab, not to the later tab that `spot_at` would otherwise keep.
+    #[test]
+    fn a_wrapped_tab_keeps_its_own_row() {
+        let strip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 80.0));
+        let labels = [
+            egui::Rect::from_min_max(egui::pos2(8.0, 8.0), egui::pos2(40.0, 28.0)),
+            egui::Rect::from_min_max(egui::pos2(8.0, 44.0), egui::pos2(40.0, 64.0)),
+        ];
+        let destination = [true, true];
+        let above_first = egui::pos2(20.0, 2.0);
+        assert!(
+            !labels[0].contains(above_first),
+            "the fixture label should not already cover the row padding"
+        );
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, above_first),
+            Some(0),
+            "the point above the first label belonged to the later tab"
+        );
+        let above_second = egui::pos2(20.0, 40.0);
+        assert!(
+            !labels[1].contains(above_second),
+            "the fixture label should not already cover the row padding"
+        );
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, above_second),
+            Some(1),
+            "the point above the second label belonged to the first tab"
+        );
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, egui::pos2(20.0, 18.0)),
+            Some(0)
+        );
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, egui::pos2(20.0, 54.0)),
+            Some(1)
+        );
+    }
+
+    /// Folder, settings, folder. The settings label and the padding above it
+    /// are not a destination, and they are not part of either folder tab.
+    #[test]
+    fn a_settings_tab_between_folders_is_not_a_drop() {
+        let strip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(200.0, 36.0));
+        let labels = [
+            egui::Rect::from_min_max(egui::pos2(8.0, 8.0), egui::pos2(40.0, 28.0)),
+            egui::Rect::from_min_max(egui::pos2(48.0, 8.0), egui::pos2(90.0, 28.0)),
+            egui::Rect::from_min_max(egui::pos2(98.0, 8.0), egui::pos2(130.0, 28.0)),
+        ];
+        let destination = [true, false, true];
+        let on_settings = egui::pos2(69.0, 18.0);
+        assert!(labels[1].contains(on_settings));
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, on_settings),
+            None,
+            "the settings label was a folder drop"
+        );
+        let above_settings = egui::pos2(69.0, 2.0);
+        assert!(!labels[1].contains(above_settings));
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, above_settings),
+            None,
+            "the padding above settings belonged to a folder tab"
+        );
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, egui::pos2(20.0, 18.0)),
+            Some(0)
+        );
+        assert_eq!(
+            tab_drop_owner(strip, &labels, &destination, egui::pos2(110.0, 18.0)),
+            Some(2)
+        );
+        let left = super::tab_drop_rect(strip, &labels, &destination, 0);
+        let right = super::tab_drop_rect(strip, &labels, &destination, 2);
+        assert!(!left.contains(egui::pos2(110.0, 18.0)));
+        assert!(!right.contains(egui::pos2(20.0, 18.0)));
+    }
+
+    fn boundary_cursor(owner: Option<usize>) -> egui::CursorIcon {
+        let target = if owner.is_some() {
+            crate::file_drag::InWindowTarget::Folder { same_folder: false }
+        } else {
+            crate::file_drag::InWindowTarget::Empty
+        };
+        crate::file_drag::in_window_drag_cursor(
+            target,
+            crate::file_drag::Mods {
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
+            true,
+        )
+    }
+
+    /// The midpoint between a folder tab and a settings tab is not a drop.
+    /// One pixel toward the folder still is, and Ctrl there is Copy.
+    #[test]
+    fn a_settings_boundary_pixel_is_not_a_folder_drop() {
+        let strip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(200.0, 36.0));
+        let labels = [
+            egui::Rect::from_min_max(egui::pos2(8.0, 8.0), egui::pos2(40.0, 28.0)),
+            egui::Rect::from_min_max(egui::pos2(48.0, 8.0), egui::pos2(90.0, 28.0)),
+            egui::Rect::from_min_max(egui::pos2(98.0, 8.0), egui::pos2(130.0, 28.0)),
+        ];
+        let destination = [true, false, true];
+        let cases = [
+            (egui::pos2(44.0, 18.0), None, "left midpoint"),
+            (egui::pos2(45.0, 18.0), None, "left settings side"),
+            (egui::pos2(43.0, 18.0), Some(0), "left folder side"),
+            (egui::pos2(94.0, 18.0), None, "right midpoint"),
+            (egui::pos2(93.0, 18.0), None, "right settings side"),
+            (egui::pos2(95.0, 18.0), Some(2), "right folder side"),
+        ];
+        for (pos, owner, name) in cases {
+            assert_eq!(
+                tab_drop_owner(strip, &labels, &destination, pos),
+                owner,
+                "{name}"
+            );
+            let cursor = boundary_cursor(owner);
+            if owner.is_some() {
+                assert_eq!(cursor, egui::CursorIcon::Copy, "{name} cursor");
+            } else {
+                assert_eq!(cursor, egui::CursorIcon::NoDrop, "{name} cursor");
+            }
+        }
+
+        let fractional = [
+            egui::Rect::from_min_max(egui::pos2(8.5, 8.0), egui::pos2(40.5, 28.0)),
+            egui::Rect::from_min_max(egui::pos2(48.5, 8.0), egui::pos2(90.5, 28.0)),
+            egui::Rect::from_min_max(egui::pos2(98.5, 8.0), egui::pos2(130.5, 28.0)),
+        ];
+        assert_eq!(
+            tab_drop_owner(strip, &fractional, &destination, egui::pos2(44.5, 18.0)),
+            None,
+            "fractional midpoint"
+        );
+        assert_eq!(
+            tab_drop_owner(strip, &fractional, &destination, egui::pos2(43.5, 18.0)),
+            Some(0),
+            "fractional folder side"
+        );
+        assert_eq!(
+            tab_drop_owner(strip, &fractional, &destination, egui::pos2(45.5, 18.0)),
+            None,
+            "fractional settings side"
+        );
+    }
+
+    /// Ctrl on the settings boundary does not copy. The folder side of that
+    /// gap still shows Copy.
+    #[test]
+    fn ctrl_on_a_settings_boundary_does_not_copy() {
+        let (_tmp, dir, mut app) = two_files();
+        let later = dir.parent().unwrap().join("later");
+        std::fs::create_dir(&later).unwrap();
+        app.open_settings_tab(0);
+        let id = app.window_mgr.alloc_tab_id();
+        app.window_mgr.windows[0].panes[0]
+            .tabs
+            .push(crate::tabs_windows::TabState::new(id, later.clone(), false));
+        app.window_mgr.windows[0].panes[0].active_tab = 0;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let tab_spot = |dest: &std::path::Path| {
+            app.drop_spots
+                .iter()
+                .filter(|spot| spot.dest == dest && spot.rect.height() < 80.0)
+                .min_by(|left, right| left.rect.top().total_cmp(&right.rect.top()))
+                .map(|spot| spot.rect)
+                .unwrap_or_else(|| panic!("no tab drop for {}", dest.display()))
+        };
+        let left = tab_spot(&dir);
+        let right = tab_spot(&later);
+        let left_mid = egui::pos2(left.right().next_up(), left.center().y);
+        let right_mid = egui::pos2(right.left().next_down(), right.center().y);
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..egui::Modifiers::NONE
+        };
+        for (at, name) in [(left_mid, "left"), (right_mid, "right")] {
+            let icon = release_on(&mut app, &ctx, at, ctrl);
+            assert_eq!(icon, egui::CursorIcon::NoDrop, "{name} midpoint cursor");
+            assert_eq!(std::fs::read(dir.join("note.txt")).unwrap(), b"hello");
+            assert!(!later.join("note.txt").exists(), "{name} midpoint copied");
+            assert!(!dir.join("inbox").join("note.txt").exists());
+        }
+        let folder_side = egui::pos2(left_mid.x - 1.0, left_mid.y);
+        let icon = {
+            let name = name_point(row_rect(&mut app, &ctx, "note.txt"));
+            let mut time = ctx.input(|i| i.time);
+            let mut step = |events: Vec<egui::Event>| {
+                time += 0.05;
+                ctx.run(input(events, ctrl, time), |ctx| app.frame(ctx))
+            };
+            let _ = step(vec![egui::Event::PointerMoved(name)]);
+            let _ = step(vec![primary_button(name, true)]);
+            let moved = step(vec![egui::Event::PointerMoved(folder_side)]);
+            let _ = step(vec![primary_button(folder_side, false)]);
+            let _ = step(Vec::new());
+            moved.platform_output.cursor_icon
+        };
+        assert_eq!(icon, egui::CursorIcon::Copy, "folder side cursor");
+    }
+
+    fn same_folder_app() -> (tempfile::TempDir, AiCommanderApp, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), b"keep").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.theme.row_height = 30.0;
+        cfg.layout.pane_orientation = crate::config::PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        let mut app = AiCommanderApp::with_config(dir, cfg);
+        let shown = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        let id = app.window_mgr.alloc_tab_id();
+        app.window_mgr.windows[0].panes[0]
+            .tabs
+            .push(crate::tabs_windows::TabState::new(id, shown.clone(), false));
+        app.window_mgr.windows[0].panes[0].active_tab = 0;
+        (tmp, app, shown)
+    }
+
+    fn sibling_tab_point(app: &AiCommanderApp, dir: &std::path::Path) -> egui::Pos2 {
+        let mut tabs: Vec<egui::Rect> = app
+            .drop_spots
+            .iter()
+            .filter(|spot| spot.dest == dir && spot.rect.height() < 80.0)
+            .map(|spot| spot.rect)
+            .collect();
+        tabs.sort_by(|left, right| left.left().total_cmp(&right.left()));
+        assert!(
+            tabs.len() >= 2,
+            "expected two same-folder tabs, spots={:?}",
+            app.drop_spots
+                .iter()
+                .map(|spot| (spot.rect, spot.dest.display().to_string()))
+                .collect::<Vec<_>>()
+        );
+        let tab = tabs[tabs.len() - 1];
+        egui::pos2(tab.center().x, tab.top() + 1.0)
+    }
+
+    fn release_on(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        at: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) -> egui::CursorIcon {
+        let name = name_point(row_rect(app, ctx, "note.txt"));
+        let mut time = ctx.input(|i| i.time);
+        let mut step = |events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            time += 0.05;
+            ctx.run(input(events, modifiers, time), |ctx| app.frame(ctx))
+        };
+        let _ = step(vec![egui::Event::PointerMoved(name)], egui::Modifiers::NONE);
+        let _ = step(vec![primary_button(name, true)], egui::Modifiers::NONE);
+        let moved = step(vec![egui::Event::PointerMoved(at)], modifiers);
+        let _ = step(
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            modifiers,
+        );
+        moved.platform_output.cursor_icon
+    }
+
+    /// A sibling tab that shows this folder: no key and Shift stay NoDrop,
+    /// Ctrl copies, Alt writes a shortcut. The point is the strip padding
+    /// above the label, which used to miss the tab and refuse every key.
+    #[test]
+    fn a_same_folder_tab_copies_links_and_refuses_a_move() {
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..egui::Modifiers::NONE
+        };
+        let alt = egui::Modifiers {
+            alt: true,
+            ..egui::Modifiers::NONE
+        };
+        let cases = [
+            (egui::Modifiers::NONE, egui::CursorIcon::NoDrop, "move"),
+            (ctrl, egui::CursorIcon::Copy, "copy"),
+            (alt, egui::CursorIcon::Alias, "link"),
+            (egui::Modifiers::SHIFT, egui::CursorIcon::NoDrop, "shift"),
+        ];
+        for (modifiers, cursor, kind) in cases {
+            let (tmp, mut app, dir) = same_folder_app();
+            let ctx = egui::Context::default();
+            warm(&mut app, &ctx);
+            let at = sibling_tab_point(&app, &dir);
+            let icon = release_on(&mut app, &ctx, at, modifiers);
+            assert_eq!(icon, cursor, "{kind} cursor");
+            let source = dir.join("note.txt");
+            let copy = dir.join("note - 복사본.txt");
+            let link = dir.join("note.txt.lnk");
+            assert_eq!(std::fs::read(&source).unwrap(), b"keep", "{kind} source");
+            match kind {
+                "copy" => {
+                    assert_eq!(std::fs::read(&copy).unwrap(), b"keep");
+                    assert!(!link.exists(), "a copy also wrote a shortcut");
+                }
+                "link" => {
+                    let bytes = std::fs::read(&link).unwrap();
+                    let target = crate::file_drag::shell_link_target(&bytes).unwrap();
+                    assert_eq!(target, source);
+                    assert_ne!(target, link);
+                    assert!(!copy.exists(), "a shortcut also wrote a copy");
+                }
+                _ => {
+                    assert!(!copy.exists(), "{kind} wrote a copy");
+                    assert!(!link.exists(), "{kind} wrote a shortcut");
+                    assert!(
+                        app.status_text.contains("옮기"),
+                        "{kind} status: {}",
+                        app.status_text
+                    );
+                }
+            }
+            drop(tmp);
+        }
+    }
+
+    #[test]
+    fn a_same_folder_gap_with_ctrl_copies() {
+        let (_tmp, mut app, dir) = same_folder_app();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let gap = app
+            .drop_spots
+            .iter()
+            .find(|spot| spot.dest == dir && spot.rect.height() >= 50.0)
+            .map(|spot| spot.rect)
+            .expect("the empty part of the list was not a drop spot");
+        let at = egui::pos2(gap.center().x, (gap.top() + 8.0).min(700.0));
+        assert!(gap.contains(at));
+        let icon = release_on(
+            &mut app,
+            &ctx,
+            at,
+            egui::Modifiers {
+                ctrl: true,
+                ..egui::Modifiers::NONE
+            },
+        );
+        assert_eq!(icon, egui::CursorIcon::Copy);
+        assert_eq!(
+            std::fs::read(dir.join("note - 복사본.txt")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(std::fs::read(dir.join("note.txt")).unwrap(), b"keep");
+    }
+
+    fn child_drop(app: &mut AiCommanderApp, ctx: &egui::Context, path: std::path::PathBuf) {
+        use std::sync::{Arc, Mutex};
+        let probe = Arc::new(Mutex::new(ChildProbe {
+            events: Vec::new(),
+            dropped: Vec::new(),
+            time: 0.0,
+            focused: true,
+            has_delete: false,
+            has_tab_menu: false,
+            any_touches: false,
+            tab_at: None,
+            pass_duration: 0.0,
+            click_duration: 0.0,
+        }));
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        install_child_probe(&probe, String::new(), String::new());
+        let mut root_time = 1.0;
+        let mut child_time = 1.0;
+        for _ in 0..4 {
+            child_step(
+                app,
+                ctx,
+                &probe,
+                &mut root_time,
+                &mut child_time,
+                Vec::new(),
+            );
+        }
+        probe.lock().expect("child probe").dropped = vec![egui::DroppedFile {
+            path: Some(path),
+            name: String::new(),
+            mime: String::new(),
+            last_modified: None,
+            bytes: None,
+        }];
+        child_step(
+            app,
+            ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            Vec::new(),
+        );
+        probe.lock().expect("child probe").dropped.clear();
+        child_step(
+            app,
+            ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            Vec::new(),
+        );
+    }
+
+    #[test]
+    fn a_file_dropped_on_a_secondary_window_is_copied_into_that_window() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            secondary_drop_is_a_copy();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn secondary_drop_is_a_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        let file = src.join("note.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let mut app = AiCommanderApp::with_config(src.clone(), crate::config::AppConfig::default());
+        app.open_window(0, Some(dst.clone()));
+        let ctx = egui::Context::default();
+        child_drop(&mut app, &ctx, file.clone());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert_eq!(std::fs::read(dst.join("note.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_secondary_window_on_the_settings_tab_refuses_a_drop() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            secondary_settings_drop_is_refused();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn secondary_settings_drop_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        let file = src.join("note.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let mut app = AiCommanderApp::with_config(src, crate::config::AppConfig::default());
+        app.open_window(0, Some(dst.clone()));
+        app.open_settings_tab(1);
+        let ctx = egui::Context::default();
+        child_drop(&mut app, &ctx, file.clone());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(!dst.join("note.txt").exists());
+        assert!(
+            app.status_text.contains("설정"),
+            "settings drop: {}",
+            app.status_text
+        );
     }
 }
 
@@ -32412,5 +35058,349 @@ mod window_terminal_tests {
         assert!((app.config.layout.tty_height - 230.0).abs() < 0.1);
         assert!(app.child_terminals.is_empty());
         let _ = folders.tmp;
+    }
+}
+
+#[cfg(test)]
+mod settings_destination_tests {
+    use super::AiCommanderApp;
+    use crate::config::AppConfig;
+    use crate::config::PaneOrientation;
+    use crate::file_clipboard::{self, ClipboardOp};
+    use crate::tabs_windows::TabState;
+    use eframe::egui;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_settings_tab_refuses_drop_paste_move_and_new_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let file = src.join("note.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        let mut app = AiCommanderApp::with_config(src.clone(), config);
+        app.window_mgr.windows[0].single_pane = false;
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(other.clone(), false);
+        app.open_settings_tab(0);
+        assert!(
+            app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .settings
+        );
+
+        file_clipboard::set_files(&[file.clone()], ClipboardOp::Copy).unwrap();
+        app.paste_into_active(0);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(
+            app.status_text.contains("설정"),
+            "paste: {}",
+            app.status_text
+        );
+        assert!(matches!(app.modal, super::ModalDialog::None));
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(file.clone()),
+                name: "note.txt".into(),
+                mime: String::new(),
+                last_modified: None,
+                bytes: None,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.take_os_file_drop(ctx));
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(
+            app.status_text.contains("설정"),
+            "drop: {}",
+            app.status_text
+        );
+
+        app.open_new_folder(0);
+        assert!(matches!(app.modal, super::ModalDialog::None));
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(!std::env::current_dir().unwrap().join("New_Folder").exists());
+
+        app.last_active = 0;
+        app.window_mgr.windows[0].active_pane = 1;
+        {
+            let pane = &mut app.window_mgr.windows[0].panes[0];
+            let id = pane.active_tab().id;
+            let idx = pane.active_tab;
+            pane.tabs[idx] = TabState::settings_page(id);
+        }
+        app.copy_or_move_sources(0, true, vec![file.clone()]);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(
+            app.status_text.contains("설정"),
+            "move: {}",
+            app.status_text
+        );
+        assert!(!other.join("note.txt").exists());
+
+        let moved = app.transfer_into(true, vec![file.clone()], PathBuf::new(), None, false);
+        assert_eq!(moved.completed, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        let moved = app.transfer_into(true, vec![file.clone()], PathBuf::from("."), None, false);
+        assert_eq!(moved.completed, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_root_drop_goes_to_the_root_window_even_when_another_window_was_last_active() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let child = tmp.path().join("child");
+        let from = tmp.path().join("from");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&child).unwrap();
+        std::fs::create_dir(&from).unwrap();
+        let file = from.join("note.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let mut app = AiCommanderApp::with_config(root.clone(), AppConfig::default());
+        app.open_window(0, Some(child.clone()));
+        app.last_active = 1;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(file.clone()),
+                name: "note.txt".into(),
+                mime: String::new(),
+                last_modified: None,
+                bytes: None,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.take_os_file_drop(ctx));
+        assert!(
+            root.join("note.txt").exists(),
+            "the root window did not receive the drop"
+        );
+        assert!(
+            !child.join("note.txt").exists(),
+            "the last active window received the root drop"
+        );
+        assert!(!file.exists(), "the same-volume drop was not a move");
+    }
+
+    #[test]
+    fn a_queued_point_beats_the_stale_pointer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let inbox = tmp.path().join("inbox");
+        let later = tmp.path().join("later");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&inbox).unwrap();
+        std::fs::create_dir(&later).unwrap();
+        let file = root.join("note.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let _lease = crate::file_drag::lease_drop_queue();
+        let mut app = AiCommanderApp::with_config(root, AppConfig::default());
+        let window_id = app.window_mgr.windows[0].window_id;
+        app.drop_spots = vec![
+            crate::file_drag::Spot {
+                rect: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(40.0, 20.0)),
+                dest: inbox.clone(),
+                window_id,
+            },
+            crate::file_drag::Spot {
+                rect: egui::Rect::from_min_max(egui::pos2(0.0, 20.0), egui::pos2(40.0, 40.0)),
+                dest: later.clone(),
+                window_id,
+            },
+        ];
+        crate::file_drag::push_queued_drop(crate::file_drag::QueuedDrop {
+            paths: vec![file.clone()],
+            mods: crate::file_drag::Mods::default(),
+            screen_px: Some((10, 30)),
+        });
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events: vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0))],
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .inner_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(800.0, 600.0),
+        ));
+        let _ = ctx.run(input, |ctx| app.take_os_file_drop(ctx));
+        assert!(
+            later.join("note.txt").exists(),
+            "the queued point did not pick its folder"
+        );
+        assert!(
+            !inbox.join("note.txt").exists(),
+            "the stale pointer picked the folder"
+        );
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_drop_into_its_own_folder_says_so_and_a_copy_makes_a_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("note.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let mut app = AiCommanderApp::with_config(tmp.path().to_path_buf(), AppConfig::default());
+        let moved = app.transfer_into(
+            true,
+            vec![file.clone()],
+            tmp.path().to_path_buf(),
+            None,
+            false,
+        );
+        assert_eq!(moved.completed, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(
+            app.status_text.contains("옮기"),
+            "same-folder move: {}",
+            app.status_text
+        );
+        assert!(!tmp.path().join("note - 복사본.txt").exists());
+        let copied = app.transfer_into(
+            false,
+            vec![file.clone()],
+            tmp.path().to_path_buf(),
+            None,
+            true,
+        );
+        assert!(copied.completed >= 1, "completed {}", copied.completed);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert_eq!(
+            std::fs::read(tmp.path().join("note - 복사본.txt")).unwrap(),
+            b"keep"
+        );
+    }
+
+    #[test]
+    fn a_relative_destination_drop_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let file = src.join("note.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let mut app = AiCommanderApp::with_config(src, AppConfig::default());
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .current_dir = PathBuf::from(".");
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(file.clone()),
+                name: "note.txt".into(),
+                mime: String::new(),
+                last_modified: None,
+                bytes: None,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.take_os_file_drop(ctx));
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(
+            app.status_text.contains("절대"),
+            "relative drop: {}",
+            app.status_text
+        );
+    }
+
+    #[test]
+    fn a_queued_drop_on_a_relative_folder_is_refused_and_dropped() {
+        let _lease = crate::file_drag::lease_drop_queue();
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let file = src.join("note.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let mut app = AiCommanderApp::with_config(src.clone(), AppConfig::default());
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .current_dir = PathBuf::from(".");
+        crate::file_drag::push_queued_drop(crate::file_drag::QueuedDrop {
+            paths: vec![file.clone()],
+            mods: crate::file_drag::Mods::default(),
+            screen_px: None,
+        });
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.take_os_file_drop(ctx));
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(
+            app.status_text.contains("절대"),
+            "queued relative drop: {}",
+            app.status_text
+        );
+        assert!(crate::file_drag::take_queued_drop().is_none());
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .current_dir = src;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.take_os_file_drop(ctx));
+        assert!(!tmp.path().join("note.txt").exists());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_full_copy_name_list_is_not_overwritten() {
+        let _limit = crate::file_drag::set_copy_beside_limit(2);
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("note.txt");
+        std::fs::write(&file, b"source").unwrap();
+        let kept = tmp.path().join("note - 복사본.txt");
+        std::fs::write(&kept, b"old").unwrap();
+        let mut app = AiCommanderApp::with_config(tmp.path().to_path_buf(), AppConfig::default());
+        let copied = app.transfer_into(
+            false,
+            vec![file.clone()],
+            tmp.path().to_path_buf(),
+            None,
+            true,
+        );
+        assert_eq!(copied.completed, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), b"source");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"old");
+        assert!(
+            app.status_text.contains("비어 있는"),
+            "full copy names: {}",
+            app.status_text
+        );
     }
 }

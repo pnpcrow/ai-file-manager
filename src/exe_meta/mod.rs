@@ -222,11 +222,15 @@ impl ExeMeta {
     }
 
     pub fn brief(&self, i18n: &I18n) -> ExeBrief {
+        let publisher = self.rows.iter().find_map(|(row, value)| {
+            (*row == ExeLabel::Signer && !value.is_empty()).then(|| value.clone())
+        });
         ExeBrief {
             app_name: self.app_name(i18n.lang),
             version: self.version.clone(),
             signature: self.signature.text(i18n),
             verify: self.verify.text(i18n),
+            publisher,
         }
     }
 }
@@ -292,6 +296,8 @@ pub struct ExeBrief {
     pub version: Option<String>,
     pub signature: String,
     pub verify: String,
+    /// The same signer Quick Look shows. Absent when the file has no signer row.
+    pub publisher: Option<String>,
 }
 
 /// A late result belongs to the file that is still selected.

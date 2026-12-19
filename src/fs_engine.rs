@@ -5414,15 +5414,20 @@ pub fn delete_path_if_same(
 }
 
 pub fn create_directory(dir_path: &Path) -> Result<(), String> {
+    if !dir_path.is_absolute() {
+        return Err("destination is not an absolute path".into());
+    }
     if dir_path
         .components()
         .any(|component| matches!(component, std::path::Component::ParentDir))
     {
         return Err("name escapes the folder".into());
     }
-    let parent = match dir_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
+    let Some(parent) = dir_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty() && parent.is_absolute())
+    else {
+        return Err("destination is not an absolute path".into());
     };
     crate::nofollow::open_read(parent).map_err(|err| err.to_string())?;
     fs::create_dir(dir_path)
@@ -5862,6 +5867,9 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<PackReport, S
     }
     #[cfg(test)]
     let _reset_zip_fail = ResetZipFail;
+    if !dest_zip.is_absolute() {
+        return Err("destination is not an absolute path".into());
+    }
     // The name was chosen before this call. A file that appears in that gap
     // stays: `create_new` fails and does not truncate it.
     #[cfg(test)]
@@ -11276,6 +11284,25 @@ mod zip_tests {
         assert!(err.contains("link"), "{err}");
         assert!(!outside.join("out.zip").exists());
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn create_directory_refuses_an_empty_or_relative_destination() {
+        let name = format!("aifm-refuse-{}", std::process::id());
+        assert!(super::create_directory(std::path::Path::new("")).is_err());
+        assert!(super::create_directory(std::path::Path::new(".")).is_err());
+        assert!(super::create_directory(std::path::Path::new(&name)).is_err());
+        assert!(!std::env::current_dir().unwrap().join(&name).exists());
+    }
+
+    #[test]
+    fn pack_to_zip_refuses_a_relative_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("notes.txt");
+        std::fs::write(&src, b"notes").unwrap();
+        let err = pack_to_zip(&[src], std::path::Path::new("out.zip")).unwrap_err();
+        assert!(err.contains("absolute"), "{err}");
+        assert!(!std::env::current_dir().unwrap().join("out.zip").exists());
     }
 
     #[test]

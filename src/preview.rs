@@ -8,7 +8,6 @@ use crate::llm::manifest::Feature;
 use crate::vision::{self, Blocked, Limits, Route, Task};
 use eframe::egui;
 use image::GenericImageView;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -46,6 +45,12 @@ pub enum PreviewContent {
         modified: String,
         category_counts: Vec<(FileCategory, usize)>,
         sample_items: Vec<String>,
+        /// Child folders whose listing failed.
+        unread: u64,
+        /// The worker is still walking descendants.
+        scanning: bool,
+        /// The selected folder itself could not be listed.
+        error: Option<String>,
     },
     Image {
         width: u32,
@@ -109,6 +114,7 @@ pub struct FolderFacts {
     pub total_size: u64,
     pub modified: String,
     pub sample_items: Vec<String>,
+    pub unread: u64,
 }
 
 pub struct QuickLookPreview {
@@ -158,6 +164,13 @@ pub struct QuickLookPreview {
     pub(crate) meta_watch: Option<(u64, PathBuf)>,
     /// Offer to download FFmpeg when a video has no decoder.
     ffmpeg: FfmpegOffer,
+    /// The last load failed before any bytes were read.
+    pub(crate) open_failed: bool,
+    /// A folder total is still being counted.
+    reading: bool,
+    folder_gen: u64,
+    folder_rx: Option<std::sync::mpsc::Receiver<crate::folder_scan::Msg>>,
+    folder_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// "이미지 설명" in Quick Look: one image at a time, asked only when the user clicks.
@@ -344,6 +357,11 @@ impl Default for QuickLookPreview {
             ffmpeg: FfmpegOffer::Idle,
             meta_gen: 0,
             meta_watch: None,
+            open_failed: false,
+            reading: false,
+            folder_gen: 0,
+            folder_rx: None,
+            folder_cancel: None,
         }
     }
 }
@@ -363,6 +381,7 @@ impl QuickLookPreview {
     /// Closes Quick Look. The window that opened it is forgotten, and a cursor
     /// move that was waiting is dropped.
     pub fn dismiss(&mut self) {
+        self.cancel_folder();
         self.open = false;
         self.media_playing = false;
         self.speaker = None;
@@ -401,12 +420,16 @@ impl QuickLookPreview {
         if !force && self.current_path.as_ref() == Some(&entry.path) {
             return;
         }
+        self.cancel_folder();
         self.current_path = Some(entry.path.clone());
         self.current_entry = Some(entry.clone());
         self.image_texture = None;
         self.media_playing = false;
         self.media_position_secs = 0.0;
-        self.status_banner = None;
+        self.open_failed = false;
+        self.reading = true;
+        self.content = PreviewContent::None;
+        self.status_banner = Some(I18n::new(self.lang).preview_reading().to_string());
         self.frames.clear();
         self.frame_clock_ms = 0;
         self.shown_frame = 0;
@@ -425,7 +448,7 @@ impl QuickLookPreview {
         }
 
         if entry.category == FileCategory::ParentDir || entry.is_dir {
-            self.content = load_directory_preview(&entry.path);
+            self.start_folder_scan(&entry.path);
             if crate::exe_meta::is_candidate(entry) {
                 self.arm_meta(&entry.path);
                 self.poll_exe_meta(ctx);
@@ -437,12 +460,139 @@ impl QuickLookPreview {
         self.start_file_read(ctx, entry);
     }
 
+    fn cancel_folder(&mut self) {
+        if let Some(flag) = self.folder_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.folder_rx = None;
+    }
+
+    fn start_folder_scan(&mut self, path: &Path) {
+        self.folder_gen = self.folder_gen.wrapping_add(1);
+        let modified = FileEntry::from_path(path.to_path_buf())
+            .map(|entry| entry.modified_str)
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "-".into());
+        self.content = PreviewContent::Directory {
+            folder_count: 0,
+            file_count: 0,
+            total_size: 0,
+            modified,
+            category_counts: Vec::new(),
+            sample_items: Vec::new(),
+            unread: 0,
+            scanning: true,
+            error: None,
+        };
+        self.reading = true;
+        self.status_banner = Some(I18n::new(self.lang).preview_counting().to_string());
+        let job = crate::folder_scan::begin(path.to_path_buf());
+        self.folder_cancel = Some(job.cancel);
+        self.folder_rx = Some(job.rx);
+    }
+
+    fn apply_tally(&mut self, tally: &crate::folder_scan::Tally, scanning: bool) {
+        let error = tally
+            .error
+            .as_ref()
+            .map(|reason| fill_in(I18n::new(self.lang).preview_file_unopenable(), &[reason]));
+        let folders = usize::try_from(tally.folders).unwrap_or(usize::MAX);
+        let files = usize::try_from(tally.files).unwrap_or(usize::MAX);
+        match &mut self.content {
+            PreviewContent::Directory {
+                folder_count,
+                file_count,
+                total_size,
+                unread,
+                scanning: flag,
+                error: slot,
+                ..
+            } => {
+                *folder_count = folders;
+                *file_count = files;
+                *total_size = tally.bytes;
+                *unread = tally.unread;
+                *flag = scanning;
+                *slot = error;
+            }
+            PreviewContent::ExecutableMeta(view) => {
+                let modified = view
+                    .folder
+                    .as_ref()
+                    .map(|folder| folder.modified.clone())
+                    .unwrap_or_else(|| "-".into());
+                view.folder = Some(FolderFacts {
+                    folder_count: folders,
+                    file_count: files,
+                    total_size: tally.bytes,
+                    modified,
+                    sample_items: Vec::new(),
+                    unread: tally.unread,
+                });
+            }
+            _ => {}
+        }
+        if !scanning {
+            self.reading = false;
+            if tally.error.is_none() {
+                self.status_banner = None;
+            }
+        }
+    }
+
+    fn poll_folder(&mut self, ctx: &egui::Context, block: bool) {
+        let Some(rx) = self.folder_rx.take() else {
+            return;
+        };
+        loop {
+            let message = if block {
+                rx.recv_timeout(std::time::Duration::from_secs(30)).ok()
+            } else {
+                match rx.try_recv() {
+                    Ok(message) => Some(message),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        self.folder_rx = Some(rx);
+                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                        return;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+                }
+            };
+            let Some(message) = message else {
+                return;
+            };
+            match message {
+                crate::folder_scan::Msg::Started(_) => {
+                    if !block {
+                        self.folder_rx = Some(rx);
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+                crate::folder_scan::Msg::Progress(tally) => {
+                    self.apply_tally(&tally, true);
+                    if !block {
+                        self.folder_rx = Some(rx);
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+                crate::folder_scan::Msg::Done(tally) => {
+                    self.apply_tally(&tally, false);
+                    self.folder_cancel = None;
+                    self.note_diag();
+                    return;
+                }
+            }
+        }
+    }
+
     /// Reads the file on a worker. The window applies the bytes on a later frame.
     fn start_file_read(&mut self, ctx: &egui::Context, entry: &FileEntry) {
         self.read_gen = self.read_gen.wrapping_add(1);
         let gen = self.read_gen;
         let path = entry.path.clone();
-        let limit = preview_read_limit(entry.category, entry.size);
+        let limit = preview_read_limit(entry);
         let (tx, rx) = std::sync::mpsc::channel();
         self.read_rx = Some(rx);
         ctx.request_repaint();
@@ -456,8 +606,7 @@ impl QuickLookPreview {
             Ok(_) => {}
             Err(err) => {
                 self.read_rx = None;
-                self.status_banner = Some(err.to_string());
-                self.content = hex_reason(&err.to_string());
+                self.mark_unopenable(io::Error::other(err.to_string()));
                 self.note_diag();
             }
         }
@@ -467,6 +616,7 @@ impl QuickLookPreview {
     /// Tests use this. The window uses [`Self::poll_read`] and does not block.
     pub fn finish_read(&mut self, ctx: &egui::Context) {
         self.poll_read(ctx, true);
+        self.poll_folder(ctx, true);
     }
 
     fn poll_read(&mut self, ctx: &egui::Context, block: bool) {
@@ -486,8 +636,7 @@ impl QuickLookPreview {
             }
         };
         let Some(message) = message else {
-            self.status_banner = Some("preview read stopped".into());
-            self.content = hex_reason("preview read stopped");
+            self.mark_unopenable(io::Error::other("preview read stopped"));
             self.note_diag();
             return;
         };
@@ -499,19 +648,18 @@ impl QuickLookPreview {
         };
         match message.body {
             Ok(capped) => {
+                self.reading = false;
                 if capped.truncated {
                     self.status_banner =
                         Some(I18n::new(self.lang).status_preview_limited().to_string());
+                } else {
+                    self.status_banner = None;
                 }
                 stage_preview(capped.bytes);
                 self.show_file(ctx, &entry);
                 let _ = take_staged_preview();
             }
-            Err(err) => {
-                self.status_banner =
-                    Some(unopenable_notice(self.lang, &io::Error::other(err.clone())));
-                self.content = hex_reason(&err);
-            }
+            Err(err) => self.mark_unopenable(io::Error::other(err)),
         }
         self.note_diag();
     }
@@ -521,14 +669,20 @@ impl QuickLookPreview {
             FileCategory::Image => {
                 self.load_image_preview(ctx, &entry.path);
             }
-            FileCategory::Pdf => {
-                self.content = load_pdf_preview(&entry.path, self.lang);
-            }
+            FileCategory::Pdf => match load_pdf_preview(&entry.path, self.lang) {
+                Ok(content) => self.content = content,
+                Err(err) => self.mark_unopenable(err),
+            },
             FileCategory::Video | FileCategory::Audio => {
                 let (content, wav, notice) =
                     load_media_preview(&entry.path, entry.category, entry.size, self.lang);
+                let failed = matches!(content, PreviewContent::None);
                 self.content = content;
                 self.wav = wav;
+                if failed {
+                    self.open_failed = true;
+                    self.reading = false;
+                }
                 if let Some(notice) = notice {
                     self.status_banner = Some(notice);
                 }
@@ -543,13 +697,10 @@ impl QuickLookPreview {
             FileCategory::Archive => {
                 self.load_archive_preview(&entry.path);
             }
-            FileCategory::Executable | FileCategory::Binary => {
-                self.content = load_hex_preview(&entry.path);
-                self.arm_meta(&entry.path);
-                self.poll_exe_meta(ctx);
-            }
+            FileCategory::Executable => self.load_executable_preview(ctx, entry),
+            FileCategory::Binary => self.load_unknown_preview(&entry.path),
             FileCategory::ParentDir | FileCategory::Directory => {
-                self.content = load_directory_preview(&entry.path);
+                self.start_folder_scan(&entry.path);
             }
         }
     }
@@ -608,10 +759,17 @@ impl QuickLookPreview {
             Ok(crate::picture_frames::Picture::Still) => {
                 match crate::picture_frames::load_still(&bytes) {
                     Ok(img) => self.show_still(ctx, path, &img),
-                    Err(_) => self.content = load_hex_preview(path),
+                    Err(_) => self.use_hex_preview(path),
                 }
             }
-            Err(_) => self.content = load_hex_preview(path),
+            Err(_) => self.use_hex_preview(path),
+        }
+    }
+
+    fn use_hex_preview(&mut self, path: &Path) {
+        match load_hex_preview(path) {
+            Ok(content) => self.content = content,
+            Err(err) => self.mark_unopenable(err),
         }
     }
 
@@ -621,7 +779,7 @@ impl QuickLookPreview {
         };
         let source = String::from_utf8_lossy(&bytes).into_owned();
         let Ok(raster) = crate::svg_draw::raster_at(&source, 0) else {
-            self.content = load_hex_preview(path);
+            self.use_hex_preview(path);
             return;
         };
         self.svg_source = Some(source.clone());
@@ -642,7 +800,7 @@ impl QuickLookPreview {
         frames: Vec<crate::picture_frames::Frame>,
     ) {
         let Some(first) = frames.first() else {
-            self.content = load_hex_preview(path);
+            self.use_hex_preview(path);
             return;
         };
         let width = first.width;
@@ -742,7 +900,7 @@ impl QuickLookPreview {
                 self.status_banner = Some(self.ffmpeg_error_text(&err));
                 if !matches!(self.content, PreviewContent::BinaryHex { .. }) {
                     let path = self.current_path.clone().unwrap_or_default();
-                    self.content = load_hex_preview(&path);
+                    self.use_hex_preview(&path);
                 }
                 self.video_rx = None;
             }
@@ -801,6 +959,7 @@ impl QuickLookPreview {
                 total_size,
                 modified,
                 sample_items,
+                unread,
                 ..
             } => Some(FolderFacts {
                 folder_count: *folder_count,
@@ -808,6 +967,7 @@ impl QuickLookPreview {
                 total_size: *total_size,
                 modified: modified.clone(),
                 sample_items: sample_items.clone(),
+                unread: *unread,
             }),
             _ => None,
         };
@@ -1130,23 +1290,91 @@ impl QuickLookPreview {
 
     fn load_text_preview(&mut self, path: &Path, extension: &str) {
         let ext = extension.to_ascii_lowercase();
-        if ext == "md" || ext == "markdown" {
-            if let Some(bytes) = self.read_for_preview(path) {
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                self.markdown = Some(crate::markdown_view::parse(&text));
-                self.content = text_content(text);
+        let limit = if ext == "docx" {
+            crate::fs_safe::PREVIEW_BINARY_LIMIT
+        } else {
+            crate::fs_safe::PREVIEW_TEXT_LIMIT
+        };
+        let bytes = match preview_bytes(path, limit) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.mark_unopenable(err);
+                return;
             }
+        };
+        if ext == "docx" {
+            self.content = match crate::search::extract::docx_text(&bytes) {
+                Ok(text) => text_content(text),
+                Err(_) => hex_content(&bytes),
+            };
             return;
         }
-        self.content = load_text_or_doc_preview(path);
+        if matches!(
+            ext.as_str(),
+            "doc" | "xls" | "xlsx" | "ppt" | "pptx" | "hwp" | "hwpx" | "odt" | "ods"
+        ) {
+            self.content = hex_content(&bytes);
+            return;
+        }
+        let text = crate::search::extract::decode_text(&bytes);
+        if ext == "md" || ext == "markdown" {
+            self.markdown = Some(crate::markdown_view::parse(&text));
+        }
+        self.content = text_content(text);
+    }
+
+    fn load_executable_preview(&mut self, ctx: &egui::Context, entry: &FileEntry) {
+        let bytes = match preview_bytes(&entry.path, crate::fs_safe::PREVIEW_TEXT_LIMIT) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.mark_unopenable(err);
+                return;
+            }
+        };
+        let ext = entry.extension.to_ascii_lowercase();
+        if matches!(ext.as_str(), "bat" | "cmd") && !bytes.starts_with(b"MZ") {
+            self.content = text_content(crate::search::extract::decode_text(&bytes));
+            return;
+        }
+        self.content = hex_content(&bytes);
+        self.arm_meta(&entry.path);
+        self.poll_exe_meta(ctx);
+    }
+
+    fn load_unknown_preview(&mut self, path: &Path) {
+        let head = match preview_bytes(path, crate::fs_safe::HEX_PREVIEW_LIMIT) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.mark_unopenable(err);
+                return;
+            }
+        };
+        if looks_like_text(&head) {
+            let bytes = match preview_bytes(path, crate::fs_safe::PREVIEW_TEXT_LIMIT) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.mark_unopenable(err);
+                    return;
+                }
+            };
+            self.content = text_content(crate::search::extract::decode_text(&bytes));
+        } else {
+            self.content = hex_content(&head);
+        }
+    }
+
+    fn mark_unopenable(&mut self, err: io::Error) {
+        self.reading = false;
+        self.open_failed = true;
+        self.status_banner = Some(unopenable_notice(self.lang, &err));
+        self.content = PreviewContent::None;
     }
 
     fn load_archive_preview(&mut self, path: &Path) {
         let bytes = match preview_bytes(path, crate::fs_safe::PREVIEW_BINARY_LIMIT) {
             Ok(bytes) => bytes,
             Err(err) => {
-                self.status_banner = Some(unopenable_notice(self.lang, &err));
-                self.content = hex_reason(&err.to_string());
+                self.mark_unopenable(err);
                 return;
             }
         };
@@ -1196,6 +1424,7 @@ impl QuickLookPreview {
             return false;
         }
         self.poll_read(ctx, false);
+        self.poll_folder(ctx, false);
         self.describe.keep_only(self.current_path.as_deref());
         self.describe.poll(ai);
         let image = self.current_path.clone().filter(|p| vision::is_image(p));
@@ -1416,17 +1645,22 @@ impl QuickLookPreview {
                 modified,
                 category_counts: _,
                 sample_items,
+                unread,
+                scanning,
+                error,
             } => {
                 ui.horizontal(|ui| {
-                    ui.small(format!(
-                        "📁 {} {}   📄 {} {}   💾 {}   {}: {}",
-                        i18n.preview_folders(),
-                        folder_count,
-                        i18n.preview_files(),
-                        file_count,
-                        format_bytes(*total_size),
-                        i18n.preview_modified(),
-                        modified
+                    ui.small(folder_summary(
+                        i18n,
+                        &FolderLine {
+                            folders: u64::try_from(*folder_count).unwrap_or(u64::MAX),
+                            files: u64::try_from(*file_count).unwrap_or(u64::MAX),
+                            bytes: *total_size,
+                            modified,
+                            unread: *unread,
+                            scanning: *scanning,
+                            error: error.as_deref(),
+                        },
                     ));
                 });
                 ui.add_space(4.0);
@@ -1762,7 +1996,7 @@ impl QuickLookPreview {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.add(
-                            egui::TextEdit::multiline(&mut hex_dump.clone())
+                            egui::TextEdit::multiline(hex_dump)
                                 .font(egui::TextStyle::Monospace)
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(20)
@@ -1772,9 +2006,9 @@ impl QuickLookPreview {
             }
             PreviewContent::ExecutableMeta(view) => {
                 let lines = view.meta.lines(i18n);
-                let hex_dump = view.hex_dump.clone();
                 let head_bytes = view.head_bytes;
                 let folder = view.folder.clone();
+                let hex_dump = &mut view.hex_dump;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1791,15 +2025,17 @@ impl QuickLookPreview {
                         if let Some(folder) = &folder {
                             ui.add_space(8.0);
                             ui.separator();
-                            ui.small(format!(
-                                "📁 {} {}   📄 {} {}   💾 {}   {}: {}",
-                                i18n.preview_folders(),
-                                folder.folder_count,
-                                i18n.preview_files(),
-                                folder.file_count,
-                                format_bytes(folder.total_size),
-                                i18n.preview_modified(),
-                                folder.modified
+                            ui.small(folder_summary(
+                                i18n,
+                                &FolderLine {
+                                    folders: u64::try_from(folder.folder_count).unwrap_or(u64::MAX),
+                                    files: u64::try_from(folder.file_count).unwrap_or(u64::MAX),
+                                    bytes: folder.total_size,
+                                    modified: &folder.modified,
+                                    unread: folder.unread,
+                                    scanning: false,
+                                    error: None,
+                                },
                             ));
                             for item in &folder.sample_items {
                                 ui.monospace(item);
@@ -1815,7 +2051,7 @@ impl QuickLookPreview {
                             .default_open(false)
                             .show(ui, |ui| {
                                 ui.add(
-                                    egui::TextEdit::multiline(&mut hex_dump.clone())
+                                    egui::TextEdit::multiline(hex_dump)
                                         .font(egui::TextStyle::Monospace)
                                         .desired_width(f32::INFINITY)
                                         .desired_rows(12)
@@ -1857,81 +2093,12 @@ pub fn open_with_system_default(path: &Path) -> Result<(), String> {
     }
 }
 
-fn load_directory_preview(dir: &Path) -> PreviewContent {
-    let mut folder_count = 0usize;
-    let mut file_count = 0usize;
-    let mut total_size = 0u64;
-    let mut cat_map = std::collections::BTreeMap::new();
-    let mut sample_items = Vec::new();
-
-    if let Ok(rd) = fs::read_dir(dir) {
-        for item in rd.flatten() {
-            if let Some(entry) = FileEntry::from_path(item.path()) {
-                if entry.is_dir {
-                    folder_count += 1;
-                } else {
-                    file_count += 1;
-                    total_size += entry.size;
-                }
-                *cat_map.entry(entry.category).or_insert(0usize) += 1;
-                if sample_items.len() < 80 {
-                    sample_items.push(format!(
-                        "{} {:<36} {:>10}",
-                        entry.category.icon_glyph(),
-                        entry.name,
-                        entry.formatted_size()
-                    ));
-                }
-            }
-        }
-    }
-
-    let modified = FileEntry::from_path(dir.to_path_buf())
-        .map(|entry| entry.modified_str)
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| "-".into());
-    PreviewContent::Directory {
-        folder_count,
-        file_count,
-        total_size,
-        modified,
-        category_counts: cat_map.into_iter().collect(),
-        sample_items,
-    }
-}
-
-fn load_text_or_doc_preview(path: &Path) -> PreviewContent {
-    let mut buf = match preview_bytes(path, crate::fs_safe::PREVIEW_TEXT_LIMIT) {
-        Ok(bytes) => bytes,
-        Err(err) => return hex_reason(&err.to_string()),
-    };
-    buf.truncate(262_144);
-
-    let text = String::from_utf8(buf.clone())
-        .unwrap_or_else(|_| String::from_utf8_lossy(&buf).to_string());
-    let line_count = text.lines().count();
-    let word_count = text.split_whitespace().count();
-    let char_count = text.chars().count();
-
-    PreviewContent::TextOrCode {
-        editable_buffer: text.clone(),
-        text,
-        line_count,
-        word_count,
-        char_count,
-        is_editing: false,
-    }
-}
-
-fn load_pdf_preview(path: &Path, lang: Language) -> PreviewContent {
+fn load_pdf_preview(path: &Path, lang: Language) -> io::Result<PreviewContent> {
     let mut version = "1.x".to_string();
     let mut pages_text = Vec::new();
     let mut metadata = Vec::new();
 
-    let bytes = match preview_bytes(path, crate::fs_safe::PREVIEW_BINARY_LIMIT) {
-        Ok(bytes) => bytes,
-        Err(err) => return hex_reason(&err.to_string()),
-    };
+    let bytes = preview_bytes(path, crate::fs_safe::PREVIEW_BINARY_LIMIT)?;
     if let Ok(doc) = lopdf::Document::load_mem(&bytes) {
         version = doc.version.clone();
         let pages = doc.get_pages();
@@ -1962,26 +2129,26 @@ fn load_pdf_preview(path: &Path, lang: Language) -> PreviewContent {
             pages_text.push(extract_fallback_pdf_strings(&bytes, lang));
         }
 
-        return PreviewContent::PdfDocument {
+        return Ok(PreviewContent::PdfDocument {
             version,
             page_count: total_pages.max(1),
             metadata,
             pages_text,
             current_page: 0,
-        };
+        });
     }
 
     // Fallback raw PDF parser if lopdf encounters non-standard xref
     let raw_text = extract_fallback_pdf_strings(&bytes, lang);
     metadata.push(("Parser".to_string(), "Raw Stream Extractor".to_string()));
     pages_text.push(raw_text);
-    PreviewContent::PdfDocument {
+    Ok(PreviewContent::PdfDocument {
         version,
         page_count: 1,
         metadata,
         pages_text,
         current_page: 0,
-    }
+    })
 }
 
 fn extract_fallback_pdf_strings(bytes: &[u8], lang: Language) -> String {
@@ -2053,7 +2220,7 @@ fn load_media_preview(
             Ok(bytes) => bytes,
             Err(err) => {
                 return (
-                    hex_reason(&err.to_string()),
+                    PreviewContent::None,
                     None,
                     Some(unopenable_notice(lang, &err)),
                 );
@@ -2064,7 +2231,7 @@ fn load_media_preview(
             Ok(bytes) => bytes,
             Err(err) => {
                 return (
-                    hex_reason(&err.to_string()),
+                    PreviewContent::None,
                     None,
                     Some(unopenable_notice(lang, &err)),
                 );
@@ -2178,13 +2345,12 @@ fn sample_bars(samples: &[i16]) -> Vec<f32> {
 }
 
 /// How many leading bytes a hex preview shows. The rest of the file is not read.
-const HEX_PREVIEW_BYTES: usize = 4096;
+fn hex_page() -> usize {
+    crate::fs_safe::HEX_PREVIEW_LIMIT as usize
+}
 
-fn load_hex_preview(path: &Path) -> PreviewContent {
-    match preview_head(path, HEX_PREVIEW_BYTES) {
-        Ok(bytes) => hex_content(&bytes),
-        Err(err) => hex_reason(&err.to_string()),
-    }
+fn load_hex_preview(path: &Path) -> io::Result<PreviewContent> {
+    preview_head(path, hex_page()).map(|bytes| hex_content(&bytes))
 }
 
 /// The save control is hidden when the path is a symlink, a junction, another
@@ -2285,18 +2451,25 @@ fn take_staged_preview() -> Option<Vec<u8>> {
     STAGED_PREVIEW.with(|slot| slot.borrow_mut().take())
 }
 
-fn preview_read_limit(category: FileCategory, size: u64) -> u64 {
-    match category {
-        FileCategory::Text | FileCategory::Code | FileCategory::Document => {
-            crate::fs_safe::PREVIEW_TEXT_LIMIT
-        }
-        FileCategory::Executable | FileCategory::Binary => HEX_PREVIEW_BYTES as u64,
-        FileCategory::Video | FileCategory::Audio
-            if size > crate::fs_safe::PREVIEW_BINARY_LIMIT =>
-        {
-            65_536
-        }
-        _ => crate::fs_safe::PREVIEW_BINARY_LIMIT,
+fn preview_read_limit(entry: &FileEntry) -> u64 {
+    let ext = entry.extension.to_ascii_lowercase();
+    let hex = crate::fs_safe::HEX_PREVIEW_LIMIT;
+    match ext.as_str() {
+        "bat" | "cmd" | "csv" | "rtf" => crate::fs_safe::PREVIEW_TEXT_LIMIT,
+        "docx" => crate::fs_safe::PREVIEW_BINARY_LIMIT,
+        "doc" | "xls" | "xlsx" | "ppt" | "pptx" | "hwp" | "hwpx" | "odt" | "ods" => hex,
+        _ => match entry.category {
+            FileCategory::Text | FileCategory::Code | FileCategory::Document => {
+                crate::fs_safe::PREVIEW_TEXT_LIMIT
+            }
+            FileCategory::Executable | FileCategory::Binary | FileCategory::Video => hex,
+            FileCategory::Audio if entry.size > crate::fs_safe::PREVIEW_BINARY_LIMIT => 65_536,
+            FileCategory::Image
+            | FileCategory::Pdf
+            | FileCategory::Archive
+            | FileCategory::Audio => crate::fs_safe::PREVIEW_BINARY_LIMIT,
+            FileCategory::ParentDir | FileCategory::Directory => hex,
+        },
     }
 }
 
@@ -2328,19 +2501,65 @@ fn read_prefix(input: &mut impl std::io::Read, limit: usize) -> io::Result<Vec<u
 }
 
 fn hex_content(buf: &[u8]) -> PreviewContent {
+    let head = buf.len().min(hex_page());
     PreviewContent::BinaryHex {
-        hex_dump: hex_dump(buf),
-        head_bytes: buf.len(),
+        hex_dump: hex_dump(&buf[..head]),
+        head_bytes: head,
     }
 }
 
-fn hex_reason(reason: &str) -> PreviewContent {
-    let text = if reason.is_empty() {
-        "unreadable"
-    } else {
-        reason
-    };
-    hex_content(text.as_bytes())
+fn looks_like_text(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    if buf.contains(&0) {
+        return false;
+    }
+    encoding_rs::UTF_8
+        .decode_without_bom_handling_and_without_replacement(buf)
+        .is_some()
+        || encoding_rs::EUC_KR
+            .decode_without_bom_handling_and_without_replacement(buf)
+            .is_some()
+}
+
+pub(crate) struct FolderLine<'a> {
+    pub folders: u64,
+    pub files: u64,
+    pub bytes: u64,
+    pub modified: &'a str,
+    pub unread: u64,
+    pub scanning: bool,
+    pub error: Option<&'a str>,
+}
+
+pub(crate) fn folder_summary(i18n: &I18n, line: &FolderLine<'_>) -> String {
+    let folders = line.folders;
+    let files = line.files;
+    let bytes = line.bytes;
+    let modified = line.modified;
+    let unread = line.unread;
+    let scanning = line.scanning;
+    let error = line.error;
+    if let Some(error) = error {
+        return error.to_string();
+    }
+    let mut line = format!(
+        "📁 {} {folders}   📄 {} {files}   💾 {}   {}: {modified}",
+        i18n.preview_folders(),
+        i18n.preview_files(),
+        format_bytes(bytes),
+        i18n.preview_modified(),
+    );
+    if unread > 0 {
+        line.push(' ');
+        line.push_str(&fill_in(i18n.preview_unread_dirs(), &[&unread]));
+    }
+    if scanning {
+        line.push(' ');
+        line.push_str(i18n.preview_counting());
+    }
+    line
 }
 
 fn unopenable_notice(lang: Language, err: &io::Error) -> String {
@@ -2394,8 +2613,7 @@ impl QuickLookPreview {
         match preview_bytes(path, crate::fs_safe::PREVIEW_BINARY_LIMIT) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
-                self.status_banner = Some(unopenable_notice(self.lang, &err));
-                self.content = hex_reason(&err.to_string());
+                self.mark_unopenable(err);
                 None
             }
         }
@@ -2479,10 +2697,10 @@ mod tests {
     fn a_hex_preview_reads_only_the_first_page() {
         let total = 8 * 1024 * 1024;
         let mut source = CountingSource { served: 0, total };
-        let got = read_prefix(&mut source, HEX_PREVIEW_BYTES).unwrap();
-        assert_eq!(source.served, HEX_PREVIEW_BYTES);
-        assert_eq!(got.len(), HEX_PREVIEW_BYTES);
-        let expected: Vec<u8> = (0..HEX_PREVIEW_BYTES).map(|i| (i % 251) as u8).collect();
+        let got = read_prefix(&mut source, 4096).unwrap();
+        assert_eq!(source.served, 4096);
+        assert_eq!(got.len(), 4096);
+        let expected: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
         assert_eq!(got, expected);
         let page = hex_content(&expected);
         match hex_content(&got) {
@@ -2490,7 +2708,7 @@ mod tests {
                 hex_dump,
                 head_bytes,
             } => {
-                assert_eq!(head_bytes, HEX_PREVIEW_BYTES);
+                assert_eq!(head_bytes, 4096);
                 match &page {
                     PreviewContent::BinaryHex { hex_dump: want, .. } => assert_eq!(&hex_dump, want),
                     other => panic!("page was not hex: {other:?}"),
@@ -2505,16 +2723,16 @@ mod tests {
         file.set_len(64 * 1024 * 1024).unwrap();
         use std::io::{Seek, Write};
         file.write_all(&expected).unwrap();
-        file.seek(std::io::SeekFrom::Start(HEX_PREVIEW_BYTES as u64))
+        file.seek(std::io::SeekFrom::Start(hex_page() as u64))
             .unwrap();
         file.write_all(&[0xFF]).unwrap();
         drop(file);
-        match load_hex_preview(&path) {
+        match load_hex_preview(&path).unwrap() {
             PreviewContent::BinaryHex {
                 hex_dump,
                 head_bytes,
             } => {
-                assert_eq!(head_bytes, HEX_PREVIEW_BYTES);
+                assert_eq!(head_bytes, 4096);
                 match &page {
                     PreviewContent::BinaryHex { hex_dump: want, .. } => assert_eq!(&hex_dump, want),
                     other => panic!("page was not hex: {other:?}"),
@@ -2525,7 +2743,7 @@ mod tests {
 
         let short_path = tmp.path().join("short.bin");
         std::fs::write(&short_path, b"hello hex").unwrap();
-        match load_hex_preview(&short_path) {
+        match load_hex_preview(&short_path).unwrap() {
             PreviewContent::BinaryHex {
                 hex_dump,
                 head_bytes,
@@ -2910,9 +3128,6 @@ mod tests {
     #[test]
     fn an_open_error_on_a_plain_file_is_not_a_link_refusal() {
         use std::os::unix::fs::PermissionsExt;
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("plain");
         std::fs::create_dir(&dir).unwrap();
@@ -2931,7 +3146,11 @@ mod tests {
                 let _ = std::fs::set_permissions(&self.0, perms);
             }
         }
-        let _restore = Restore(dir);
+        let _restore = Restore(dir.clone());
+        if std::fs::read_dir(&dir).is_ok() {
+            crate::fs_safe::skip_environment("chmod 000 did not hide the directory");
+            return;
+        }
 
         assert!(
             !crate::nofollow::is_name_surrogate(&photo),
@@ -2965,8 +3184,8 @@ mod tests {
             "the body did not say the file could not be opened: {photo_body}"
         );
         assert!(
-            matches!(preview.content, PreviewContent::BinaryHex { .. }),
-            "the unreadable photo had no hex body: {:?}",
+            matches!(preview.content, PreviewContent::None),
+            "an open error was drawn as hex: {:?}",
             preview.content
         );
 
@@ -2978,8 +3197,8 @@ mod tests {
             "a zip with the same open failure was not handled like the photo"
         );
         assert!(
-            matches!(preview.content, PreviewContent::BinaryHex { .. }),
-            "the unreadable zip had no hex body"
+            matches!(preview.content, PreviewContent::None),
+            "the unreadable zip was drawn as hex"
         );
     }
 
@@ -3341,6 +3560,267 @@ mod tests {
         assert!(!dir.join("pic_rot90cw.png").exists());
         assert!(!dir.join("pic_converted.png").exists());
         assert_eq!(std::fs::read(&real).unwrap(), original);
+    }
+
+    #[test]
+    fn hex_of_a_long_buffer_keeps_only_the_first_page() {
+        let page = hex_content(&vec![0u8; 10_000_000]);
+        match page {
+            PreviewContent::BinaryHex {
+                hex_dump,
+                head_bytes,
+            } => {
+                assert_eq!(head_bytes, 4096);
+                assert!(hex_dump.len() <= 4096 / 16 * 90);
+            }
+            other => panic!("a long buffer was not hex: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_binary_and_a_video_are_read_as_4096_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        let blob = tmp.path().join("blob.zzz");
+        std::fs::write(&blob, vec![0xFFu8; 200_000]).unwrap();
+        let blob_entry = entry(&blob);
+        assert_eq!(preview_read_limit(&blob_entry), 4096);
+        preview.load_entry(&ctx, &blob_entry, true);
+        preview.finish_read(&ctx);
+        match &preview.content {
+            PreviewContent::BinaryHex { head_bytes, .. } => assert_eq!(*head_bytes, 4096),
+            other => panic!("the unknown bytes were not hex: {other:?}"),
+        }
+        let video = tmp.path().join("clip.mp4");
+        std::fs::File::create(&video)
+            .unwrap()
+            .set_len(6 * 1024 * 1024)
+            .unwrap();
+        let video_entry = entry(&video);
+        assert_eq!(preview_read_limit(&video_entry), 4096);
+        preview.load_entry(&ctx, &video_entry, true);
+        preview.finish_read(&ctx);
+        match &preview.content {
+            PreviewContent::BinaryHex { head_bytes, .. } => assert_eq!(*head_bytes, 4096),
+            other => panic!("the video was not one hex page: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_large_video_a_broken_archive_and_a_broken_wav_stay_on_one_hex_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        let video = tmp.path().join("clip.mp4");
+        let file = std::fs::File::create(&video).unwrap();
+        file.set_len(6 * 1024 * 1024).unwrap();
+        drop(file);
+        preview.load_entry(&ctx, &entry(&video), true);
+        preview.finish_read(&ctx);
+        match &preview.content {
+            PreviewContent::BinaryHex {
+                hex_dump,
+                head_bytes,
+            } => {
+                assert!(*head_bytes <= hex_page());
+                assert!(hex_dump.len() <= hex_page() / 16 * 90);
+            }
+            other => panic!("the video was not one hex page: {other:?}"),
+        }
+
+        let broken = tmp.path().join("notes.7z");
+        std::fs::write(&broken, vec![0xABu8; 1024 * 1024]).unwrap();
+        preview.load_entry(&ctx, &entry(&broken), true);
+        preview.finish_read(&ctx);
+        match &preview.content {
+            PreviewContent::BinaryHex { head_bytes, .. } => {
+                assert!(*head_bytes <= hex_page());
+            }
+            other => panic!("the broken archive was not hex: {other:?}"),
+        }
+
+        let wav = tmp.path().join("noise.wav");
+        std::fs::write(&wav, vec![0x11u8; 64 * 1024]).unwrap();
+        preview.load_entry(&ctx, &entry(&wav), true);
+        preview.finish_read(&ctx);
+        assert!(
+            matches!(preview.content, PreviewContent::BinaryHex { head_bytes, .. } if head_bytes <= hex_page()),
+            "{:?}",
+            preview.content
+        );
+    }
+
+    #[test]
+    fn documents_and_unknown_bytes_pick_text_or_one_hex_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+
+        let docx = tmp.path().join("note.docx");
+        {
+            let file = std::fs::File::create(&docx).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            use std::io::Write;
+            zip.write_all(r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>견적 본문</w:t></w:r></w:p></w:body></w:document>"#.as_bytes())
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        preview.load_entry(&ctx, &entry(&docx), true);
+        preview.finish_read(&ctx);
+        match &preview.content {
+            PreviewContent::TextOrCode { text, .. } => {
+                assert!(text.contains("견적 본문"), "{text}")
+            }
+            other => panic!("the docx body was not text: {other:?}"),
+        }
+
+        let kr = tmp.path().join("quote.txt");
+        let (bytes, _, _) = encoding_rs::EUC_KR.encode("견적서 보고");
+        std::fs::write(&kr, &bytes).unwrap();
+        preview.load_entry(&ctx, &entry(&kr), true);
+        preview.finish_read(&ctx);
+        match &preview.content {
+            PreviewContent::TextOrCode { text, .. } => {
+                assert!(text.contains("견적서 보고"), "{text}")
+            }
+            other => panic!("euc-kr was not text: {other:?}"),
+        }
+
+        let hwp = tmp.path().join("scan.hwp");
+        std::fs::write(&hwp, [0u8, 1, 2, 3, 255, 0, 9]).unwrap();
+        preview.load_entry(&ctx, &entry(&hwp), true);
+        preview.finish_read(&ctx);
+        assert!(matches!(preview.content, PreviewContent::BinaryHex { .. }));
+
+        let mystery = tmp.path().join("notes.zzz");
+        std::fs::write(&mystery, "plain words\n").unwrap();
+        preview.load_entry(&ctx, &entry(&mystery), true);
+        preview.finish_read(&ctx);
+        assert!(matches!(preview.content, PreviewContent::TextOrCode { .. }));
+    }
+
+    #[test]
+    fn the_body_says_reading_until_the_new_file_arrives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        std::fs::write(&a, "alpha-unique-body").unwrap();
+        std::fs::write(&b, "beta-unique-body").unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &entry(&a), true);
+        preview.finish_read(&ctx);
+        match &preview.content {
+            PreviewContent::TextOrCode { text, .. } => assert!(text.contains("alpha-unique-body")),
+            other => panic!("file a was not text: {other:?}"),
+        }
+        preview.load_entry(&ctx, &entry(&b), true);
+        let shown = format!("{:?}", preview.content);
+        assert!(!shown.contains("alpha-unique-body"), "{shown}");
+        assert!(matches!(preview.content, PreviewContent::None));
+        let banner = preview.status_banner.as_deref().unwrap_or("");
+        assert!(banner.contains("읽는 중"), "{banner}");
+    }
+
+    #[test]
+    fn a_text_batch_file_is_text_and_an_mz_command_is_executable_meta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bat = tmp.path().join("run.bat");
+        std::fs::write(&bat, b"@echo hello\r\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &entry(&bat), true);
+        preview.finish_read(&ctx);
+        match &preview.content {
+            PreviewContent::TextOrCode { text, .. } => {
+                assert!(text.contains("echo hello"), "{text}")
+            }
+            other => panic!("the batch file was not text: {other:?}"),
+        }
+
+        let cmd = tmp.path().join("tool.cmd");
+        let pe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/preview/exe/pe-unsigned.exe");
+        std::fs::copy(&pe, &cmd).unwrap();
+        preview.load_entry(&ctx, &entry(&cmd), true);
+        preview.finish_read(&ctx);
+        let mut saw = false;
+        for _ in 0..300 {
+            preview.tick_motion(&ctx, 20);
+            if matches!(preview.content, PreviewContent::ExecutableMeta(_)) {
+                saw = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saw, "an MZ command file did not become executable meta");
+    }
+
+    #[test]
+    fn a_missing_file_is_a_sentence_and_not_hex() {
+        let missing = std::env::temp_dir().join("aifm-missing-preview-file.txt");
+        let _ = std::fs::remove_file(&missing);
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &manual_entry(&missing, FileCategory::Text), true);
+        preview.finish_read(&ctx);
+        assert!(matches!(preview.content, PreviewContent::None));
+        let banner = preview.status_banner.as_deref().unwrap_or("");
+        assert!(banner.contains("열 수 없습니다"), "{banner}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_and_an_unreadable_file_are_sentences_and_not_hex() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pipe");
+        if unsafe {
+            libc::mkfifo(
+                std::ffi::CString::new(fifo.to_str().unwrap())
+                    .unwrap()
+                    .as_ptr(),
+                0o644,
+            )
+        } != 0
+        {
+            crate::fs_safe::skip_environment("this environment cannot create a fifo");
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut preview = QuickLookPreview::default();
+        preview.load_entry(&ctx, &entry(&fifo), true);
+        preview.finish_read(&ctx);
+        assert!(matches!(preview.content, PreviewContent::None));
+        let banner = preview.status_banner.as_deref().unwrap_or("");
+        assert!(banner.contains("열 수 없습니다"), "{banner}");
+
+        let locked = tmp.path().join("locked.bin");
+        std::fs::write(&locked, b"secret").unwrap();
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&locked, perms).unwrap();
+        if std::fs::read(&locked).is_ok() {
+            let mut back = std::fs::metadata(&locked).unwrap().permissions();
+            back.set_mode(0o644);
+            let _ = std::fs::set_permissions(&locked, back);
+            crate::fs_safe::skip_environment("chmod 000 did not hide the file");
+            return;
+        }
+        preview.load_entry(&ctx, &entry(&locked), true);
+        preview.finish_read(&ctx);
+        let mut back = std::fs::metadata(&locked).unwrap().permissions();
+        back.set_mode(0o644);
+        let _ = std::fs::set_permissions(&locked, back);
+        assert!(matches!(preview.content, PreviewContent::None));
+        let banner = preview.status_banner.as_deref().unwrap_or("");
+        assert!(banner.contains("열 수 없습니다"), "{banner}");
     }
 
     #[cfg(windows)]
