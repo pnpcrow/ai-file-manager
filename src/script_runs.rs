@@ -677,7 +677,7 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, lang: Language) -> Undon
                 continue;
             }
             waiting.push((h, out.skipped.len(), 0));
-            let at = at.display();
+            let at = crate::script_safety::shown(at, &root);
             out.skipped.push(match e {
                 Entry::MadeDir { path } => say!(
                     lang,
@@ -824,7 +824,7 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, lang: Language) -> Undon
         held.extend(paths.iter().map(|p| p.to_path_buf()));
         named.extend(paths.iter().map(|p| p.to_path_buf()));
         out.left += 1;
-        let shown = at.display();
+        let shown = crate::script_safety::shown(at, &root);
         if let Some(names) = kept {
             out.skipped.push(say!(
                 lang,

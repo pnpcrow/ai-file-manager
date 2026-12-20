@@ -2071,7 +2071,9 @@ fn windows_machine_guid() -> Option<String> {
     }
     let bytes = (len as usize).min(buf.len());
     let wide: Vec<u16> = buf[..bytes]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .take_while(|unit| *unit != 0)
         .collect();
@@ -6100,7 +6102,7 @@ pub fn compare_directories(left_dir: &Path, right_dir: &Path) -> Result<Vec<DirS
         });
     }
 
-    results.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
+    results.sort_by_key(|item| item.file_name.to_lowercase());
     Ok(results)
 }
 
@@ -10578,7 +10580,9 @@ mod listed_entry_tests {
         fs::rename(&lock, &aside).unwrap();
         fs::write(&lock, b"user-bytes").unwrap();
         let stamped = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        fs::File::open(&lock)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&lock)
             .unwrap()
             .set_modified(stamped)
             .unwrap();

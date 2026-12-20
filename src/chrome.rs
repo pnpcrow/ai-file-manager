@@ -87,12 +87,32 @@ pub fn layout(desktop: Desktop) -> Layout {
 }
 
 #[cfg(test)]
-static TEST_DESKTOP: std::sync::Mutex<Option<Desktop>> = std::sync::Mutex::new(None);
+thread_local! {
+    static TEST_DESKTOP: std::cell::Cell<Option<Desktop>> = const { std::cell::Cell::new(None) };
+}
 
 /// Tests that need a desktop chrome set it here. `None` restores the default.
+/// The choice stays on this thread, so another test keeps the Windows chrome.
 #[cfg(test)]
 pub fn set_test_desktop(desktop: Option<Desktop>) {
-    *TEST_DESKTOP.lock().unwrap_or_else(|err| err.into_inner()) = desktop;
+    TEST_DESKTOP.with(|slot| slot.set(desktop));
+}
+
+/// Holds the forced desktop until the guard is dropped.
+#[cfg(test)]
+pub fn hold_test_desktop(desktop: Desktop) -> TestDesktopGuard {
+    set_test_desktop(Some(desktop));
+    TestDesktopGuard
+}
+
+#[cfg(test)]
+pub struct TestDesktopGuard;
+
+#[cfg(test)]
+impl Drop for TestDesktopGuard {
+    fn drop(&mut self) {
+        set_test_desktop(None);
+    }
 }
 
 /// Chrome for the desktop this process is running on.
@@ -102,8 +122,8 @@ pub fn set_test_desktop(desktop: Option<Desktop>) {
 pub fn current() -> Layout {
     #[cfg(test)]
     {
-        let forced = *TEST_DESKTOP.lock().unwrap_or_else(|err| err.into_inner());
-        return layout(forced.unwrap_or(Desktop::Windows));
+        let forced = TEST_DESKTOP.with(|slot| slot.get());
+        layout(forced.unwrap_or(Desktop::Windows))
     }
     #[cfg(not(test))]
     layout(crate::design::detect_desktop())

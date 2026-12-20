@@ -466,13 +466,15 @@ fn raw_path_bytes(path: &Path) -> Vec<u8> {
 
 #[cfg(windows)]
 fn path_from_raw(bytes: &[u8]) -> Result<PathBuf, ()> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err(());
     }
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
         .collect();
     Ok(PathBuf::from(OsString::from_wide(&units)))

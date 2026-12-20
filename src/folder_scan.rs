@@ -143,7 +143,7 @@ pub fn begin(path: PathBuf) -> Job {
                 let mut sent = 0u64;
                 walk(&path, &flag, |so_far| {
                     sent = sent.saturating_add(1);
-                    if sent == 1 || sent % 32 == 0 {
+                    if sent == 1 || sent.is_multiple_of(32) {
                         let _ = tx.send(Msg::Progress(so_far.clone()));
                     }
                 })

@@ -10,7 +10,7 @@
 use crate::file_clipboard::{decode_hdrop, encode_hdrop};
 use crate::file_drag::{self, Effect, Mods};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -37,7 +37,33 @@ use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 
 /// Files an OLE drop delivered, with the keys that were down and the screen point.
 pub fn take_incoming() -> Option<crate::file_drag::QueuedDrop> {
-    crate::file_drag::take_queued_drop()
+    take_incoming_for(None)
+}
+
+/// The newest drop that landed on `hwnd`. `None` takes any drop.
+pub fn take_incoming_for(hwnd: Option<isize>) -> Option<crate::file_drag::QueuedDrop> {
+    crate::file_drag::take_queued_drop_for(hwnd)
+}
+
+/// The HWND registered for `window_id`, when OLE has found it.
+pub fn hwnd_for(window_id: usize) -> Option<isize> {
+    window_hwnds()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(&window_id)
+        .copied()
+}
+
+fn window_hwnds() -> &'static Mutex<std::collections::BTreeMap<usize, isize>> {
+    static MAP: OnceLock<Mutex<std::collections::BTreeMap<usize, isize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn remember_window_hwnd(window_id: usize, hwnd: isize) {
+    window_hwnds()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(window_id, hwnd);
 }
 
 fn installed_hwnd() -> &'static std::sync::atomic::AtomicIsize {
@@ -71,6 +97,22 @@ fn log_ole_result(call: &str, place: &str, result: &windows::core::Result<()>, h
 /// Register every open window, and revoke a window that has closed.
 pub fn sync(frame: &eframe::Frame, windows: &[(usize, &str)]) {
     install_from_frame(frame);
+    if let Some((id, _)) = windows.first() {
+        let hwnd = installed_hwnd().load(Ordering::Relaxed);
+        if hwnd != 0 {
+            remember_window_hwnd(*id, hwnd);
+        }
+    }
+    for (id, title) in windows.iter().skip(1) {
+        if let Some(hwnd) = hwnd_titled(title) {
+            remember_window_hwnd(*id, hwnd);
+        }
+    }
+    let live_ids: Vec<usize> = windows.iter().map(|(id, _)| *id).collect();
+    window_hwnds()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .retain(|id, _| live_ids.contains(id));
     let live = child_hwnds(windows);
     let stale: Vec<isize> = {
         let installed = installed_windows()
@@ -160,7 +202,7 @@ fn install(hwnd: isize) {
             return;
         }
         let window = HWND(hwnd as *mut core::ffi::c_void);
-        let target = drop_target();
+        let target = drop_target(hwnd);
         let first = RegisterDragDrop(window, &target);
         log_ole_result("RegisterDragDrop", "install", &first, hwnd);
         let ready = match &first {
@@ -173,7 +215,7 @@ fn install(hwnd: isize) {
                     });
                 }
                 let _ = RevokeDragDrop(window);
-                let target = drop_target();
+                let target = drop_target(hwnd);
                 let second = RegisterDragDrop(window, &target);
                 log_ole_result("RegisterDragDrop", "install-retry", &second, hwnd);
                 second.is_ok()
@@ -811,12 +853,14 @@ unsafe extern "system" fn source_feedback(
 struct DropTarget {
     vtbl: *const IDropTarget_Vtbl,
     refs: AtomicU32,
+    hwnd: isize,
 }
 
-fn drop_target() -> IDropTarget {
+fn drop_target(hwnd: isize) -> IDropTarget {
     let boxed = Box::new(DropTarget {
         vtbl: &TARGET_VTBL,
         refs: AtomicU32::new(1),
+        hwnd,
     });
     unsafe { IDropTarget::from_raw(Box::into_raw(boxed) as *mut core::ffi::c_void) }
 }
@@ -950,7 +994,7 @@ unsafe extern "system" fn target_leave(_: *mut core::ffi::c_void) -> windows::co
 }
 
 unsafe extern "system" fn target_drop(
-    _: *mut core::ffi::c_void,
+    this: *mut core::ffi::c_void,
     data: *mut core::ffi::c_void,
     keys: MODIFIERKEYS_FLAGS,
     pt: POINTL,
@@ -991,11 +1035,17 @@ unsafe extern "system" fn target_drop(
             paths.first().map(PathBuf::as_path),
             true,
         );
+        let hwnd = if this.is_null() {
+            None
+        } else {
+            Some(unsafe { (*(this as *const DropTarget)).hwnd })
+        };
         file_drag::push_queued_drop(file_drag::QueuedDrop {
             paths,
             mods,
             screen_px: Some((pt.x, pt.y)),
             copy_only,
+            hwnd,
         });
         file_drag::request_drop_repaint();
         S_OK
@@ -1142,14 +1192,20 @@ fn virtual_paths(data: &IDataObject) -> Vec<PathBuf> {
     let guard = MediumGuard(medium);
     let names = unsafe {
         let global = std::ptr::read(&guard.0.u.hGlobal);
+        let size = GlobalSize(global);
+        if size < 4 {
+            return Vec::new();
+        }
         let ptr = GlobalLock(global);
         if ptr.is_null() {
             return Vec::new();
         }
         let count = std::ptr::read_unaligned(ptr as *const u32) as usize;
+        let stride = std::mem::size_of::<FileDescriptorW>();
+        let fit = size.saturating_sub(4) / stride;
         let mut names = Vec::new();
         let base = (ptr as *const u8).add(4) as *const FileDescriptorW;
-        for index in 0..count.min(500) {
+        for index in 0..count.min(500).min(fit) {
             let item = std::ptr::read_unaligned(base.add(index));
             let len = item
                 .c_file_name
@@ -1164,23 +1220,89 @@ fn virtual_paths(data: &IDataObject) -> Vec<PathBuf> {
     let Ok(dir) = crate::archive_extract::fresh_temp_dir() else {
         return Vec::new();
     };
+    remember_virtual_dir(dir.clone());
     let mut written = Vec::new();
+    let mut failed = Vec::new();
     for (index, name) in names.iter().enumerate() {
         let Ok(leaf) = crate::virtual_files::safe_leaf(name) else {
+            failed.push(name.clone());
             continue;
         };
         let Some(bytes) = virtual_bytes(data, contents, index as i32) else {
+            failed.push(name.clone());
             continue;
         };
         if !crate::virtual_files::within_cap(bytes.len() as u64) {
+            failed.push(name.clone());
             continue;
         }
         let path = dir.join(leaf);
         if std::fs::write(&path, bytes).is_ok() {
             written.push(path);
+        } else {
+            failed.push(name.clone());
         }
     }
+    if !failed.is_empty() {
+        note_virtual_failures(failed);
+    }
+    if written.is_empty() {
+        let _ = std::fs::remove_dir_all(&dir);
+        forget_virtual_dir(&dir);
+    }
     written
+}
+
+fn virtual_dirs() -> &'static Mutex<Vec<PathBuf>> {
+    static DIRS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+    DIRS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn remember_virtual_dir(dir: PathBuf) {
+    virtual_dirs()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(dir);
+}
+
+fn forget_virtual_dir(dir: &Path) {
+    virtual_dirs()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .retain(|kept| kept != dir);
+}
+
+/// Delete virtual-file folders once the drop no longer needs the originals.
+pub fn release_virtual_dirs() {
+    let dirs: Vec<PathBuf> = virtual_dirs()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .drain(..)
+        .collect();
+    for dir in dirs {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn virtual_failures() -> &'static Mutex<Vec<String>> {
+    static FAILED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    FAILED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn note_virtual_failures(names: Vec<String>) {
+    virtual_failures()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .extend(names);
+}
+
+/// Names of virtual files that were refused or too large. Cleared by the caller.
+pub fn take_virtual_failures() -> Vec<String> {
+    std::mem::take(
+        &mut *virtual_failures()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()),
+    )
 }
 
 fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u8>> {
@@ -1200,6 +1322,9 @@ fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u
         return unsafe {
             let global = std::ptr::read(&guard.0.u.hGlobal);
             let size = GlobalSize(global);
+            if !crate::virtual_files::within_cap(size as u64) {
+                return None;
+            }
             let ptr = GlobalLock(global);
             if ptr.is_null() {
                 return None;
@@ -1237,6 +1362,10 @@ fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u
     if tymed == TYMED_FILE.0 as u32 {
         let wide = unsafe { std::ptr::read(&guard.0.u.lpszFileName) };
         let path = unsafe { wide.to_string().ok()? };
+        let len = std::fs::metadata(&path).ok()?.len();
+        if !crate::virtual_files::within_cap(len) {
+            return None;
+        }
         return std::fs::read(path).ok();
     }
     None

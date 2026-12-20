@@ -464,15 +464,27 @@ impl Change {
     }
 }
 
-fn shown(p: &Path, root: &Path) -> String {
-    match p.strip_prefix(root) {
+pub(crate) fn shown(p: &Path, root: &Path) -> String {
+    let path = dunce::simplified(p);
+    let base = dunce::simplified(root);
+    match path.strip_prefix(base) {
         Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
         Ok(rel) => rel
             .components()
             .map(|part| part.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/"),
-        Err(_) => p.display().to_string(),
+        Err(_) => {
+            let text = path.display().to_string();
+            #[cfg(windows)]
+            {
+                text.replace('\\', "/")
+            }
+            #[cfg(not(windows))]
+            {
+                text
+            }
+        }
     }
 }
 
@@ -3197,7 +3209,11 @@ impl<'a> Ctx<'a> {
             }
             // sh looks a relative `cd docs` up in CDPATH first; `./docs` it does not.
             Some(v)
-                if !(self.shell.ps() || v == "." || v.starts_with("./") || v.starts_with('/')) =>
+                if !(self.shell.ps()
+                    || v == "."
+                    || v.starts_with("./")
+                    || v.starts_with('/')
+                    || Path::new(&v).is_absolute()) =>
             {
                 self.problem(line, Reason::Option(name.into(), v));
                 None
@@ -5014,7 +5030,14 @@ mod tests {
             assert!(p.can_run(), "{script}: {:?}", p.problems);
         }
         for (script, want) in [
-            ("cat /etc/passwd", o("/etc/passwd")),
+            (
+                "cat /etc/passwd",
+                if cfg!(windows) {
+                    Reason::Special("/etc/passwd".into())
+                } else {
+                    o("/etc/passwd")
+                },
+            ),
             (&*format!("grep -r x '{out}'"), o(&out)),
             (
                 &*format!("cat '{out}'/*"),
@@ -5055,6 +5078,7 @@ mod tests {
         let (_t, root) = folder();
         let outside = tempfile::tempdir().unwrap();
         let out = outside.path().display().to_string();
+        let sh_out = out.clone();
         for (script, want) in [
             (
                 format!("Set-Location '{out}'"),
@@ -5094,7 +5118,7 @@ mod tests {
             assert_eq!(reasons(&ps(&script, &root)), [want], "{script}");
         }
         for (script, want) in [
-            (format!("cd '{out}'"), Reason::Outside(out.clone())),
+            (format!("cd '{sh_out}'"), Reason::Outside(sh_out.clone())),
             ("cd -".into(), Reason::Special("-".into())),
             (
                 "cd -P docs".into(),

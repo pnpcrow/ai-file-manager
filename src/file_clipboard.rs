@@ -353,7 +353,7 @@ pub fn decode_hdrop(bytes: &[u8]) -> Result<Vec<PathBuf>, HdropError> {
     let mut payload = &bytes[offset..];
     // `GlobalSize` can round a clipboard block up. A trailing zero is padding,
     // and a wide list has to stay an even number of bytes.
-    if wide && payload.len() % 2 == 1 && payload.last() == Some(&0) {
+    if wide && !payload.len().is_multiple_of(2) && payload.last() == Some(&0) {
         payload = &payload[..payload.len() - 1];
     }
     if wide {
@@ -364,11 +364,11 @@ pub fn decode_hdrop(bytes: &[u8]) -> Result<Vec<PathBuf>, HdropError> {
 }
 
 fn decode_wide(data: &[u8]) -> Result<Vec<PathBuf>, HdropError> {
-    if data.len() % 2 != 0 {
+    if !data.len().is_multiple_of(2) {
         return Err(HdropError::OddWideLength);
     }
     let mut units = Vec::with_capacity(data.len() / 2);
-    for chunk in data.chunks_exact(2) {
+    for chunk in data.as_chunks::<2>().0 {
         units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
     }
     let mut paths = Vec::new();

@@ -26,6 +26,9 @@ static TEST_LOG: Mutex<Option<PathBuf>> = Mutex::new(None);
 #[cfg(test)]
 pub fn set_test_log(path: Option<PathBuf>) {
     *TEST_LOG.lock().unwrap_or_else(|err| err.into_inner()) = path;
+    let mut guard = log_file().lock().unwrap_or_else(|err| err.into_inner());
+    guard.file = None;
+    guard.failed = false;
 }
 
 fn log_path() -> Option<PathBuf> {

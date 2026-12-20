@@ -1211,22 +1211,22 @@ impl I18n {
     pub fn ai_prompt_placeholder(&self) -> &'static str {
         match self.lang {
             Language::Korean => "무엇을 할까요?",
-            Language::English => "Describe task for current directory (e.g., 'Find images modified in last 7 days and copy by date', 'Archive log files')...",
-            Language::Japanese => "現在のフォルダで実行したい作業を入力してください...",
-            Language::ChineseSimplified => "输入要在当前目录执行的任务（例如：按日期归档图片、清理临时文件）...",
-            Language::Spanish => "Describa la tarea para el directorio actual...",
-            Language::German => "Beschreiben Sie die Aufgabe für das aktuelle Verzeichnis...",
+            Language::English => "What should I do?",
+            Language::Japanese => "何をしますか？",
+            Language::ChineseSimplified => "要做什么？",
+            Language::Spanish => "¿Qué hago?",
+            Language::German => "Was soll ich tun?",
         }
     }
 
     pub fn ai_generate_script_btn(&self) -> &'static str {
         match self.lang {
-            Language::Korean => "스크립트 생성 및 보안 검토 요청",
-            Language::English => "Generate Script & Review Security",
-            Language::Japanese => "スクリプト生成とセキュリティ検証",
-            Language::ChineseSimplified => "生成脚本并进行安全审查",
-            Language::Spanish => "Generar Script y Revisar Seguridad",
-            Language::German => "Skript generieren & Sicherheit prüfen",
+            Language::Korean => "보내기",
+            Language::English => "Send",
+            Language::Japanese => "送信",
+            Language::ChineseSimplified => "发送",
+            Language::Spanish => "Enviar",
+            Language::German => "Senden",
         }
     }
 

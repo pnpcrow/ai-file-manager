@@ -448,28 +448,17 @@ impl ThemeLayoutEditorState {
                 });
                 ui.separator();
 
-                egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
-                    0 => {
-                        if self.render_theme_tab(ui, config, i18n) {
-                            changed = true;
-                        }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let tab_changed = match self.active_tab {
+                        0 => self.render_theme_tab(ui, config, i18n),
+                        1 => self.render_layout_tab(ui, &mut config.layout, i18n),
+                        2 => self.render_menubar_customizer_tab(ui, config, i18n),
+                        3 => self.render_json_tab(ui, config, i18n),
+                        _ => false,
+                    };
+                    if tab_changed {
+                        changed = true;
                     }
-                    1 => {
-                        if self.render_layout_tab(ui, &mut config.layout, i18n) {
-                            changed = true;
-                        }
-                    }
-                    2 => {
-                        if self.render_menubar_customizer_tab(ui, config, i18n) {
-                            changed = true;
-                        }
-                    }
-                    3 => {
-                        if self.render_json_tab(ui, config, i18n) {
-                            changed = true;
-                        }
-                    }
-                    _ => {}
                 });
 
                 if !self.status_message.is_empty() {

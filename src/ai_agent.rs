@@ -543,8 +543,17 @@ pub fn consent_text(conn: &ConnectionProfile, feature: AiFeature, lang: Language
     }
 }
 
+/// One line in the AI panel transcript.
+#[derive(Debug, Clone)]
+pub struct ChatLine {
+    pub user: bool,
+    pub text: String,
+}
+
 pub struct LargeAiAgent {
     pub prompt_input: String,
+    /// User requests and answers, oldest first.
+    pub chat: Vec<ChatLine>,
     /// Set by the panel's settings button; the app opens the settings window.
     pub show_settings_panel: bool,
     /// The empty state asked for the local model hub.
@@ -593,6 +602,7 @@ impl Default for LargeAiAgent {
     fn default() -> Self {
         Self {
             prompt_input: String::new(),
+            chat: Vec::new(),
             show_settings_panel: false,
             show_model_hub: false,
             plan_focus: None,
@@ -787,6 +797,11 @@ impl LargeAiAgent {
             );
             return;
         }
+
+        self.chat.push(ChatLine {
+            user: true,
+            text: prompt.clone(),
+        });
 
         if self.job.is_some() {
             self.status_message = Some(
@@ -1317,6 +1332,10 @@ impl LargeAiAgent {
         } else {
             format!("{by} {summary}")
         };
+        self.chat.push(ChatLine {
+            user: false,
+            text: explanation.clone(),
+        });
         self.pending_review = None;
         self.plan_review = Some(PendingPlanReview {
             prompt,
@@ -1629,6 +1648,10 @@ impl LargeAiAgent {
         let mut audit = audit;
         add_exec_risks(&mut audit, (&script_code, shell), &plan, &working_dir, lang);
         let shown = Shown::of(&script_code, &plan, &working_dir, shell);
+        self.chat.push(ChatLine {
+            user: false,
+            text: explanation.clone(),
+        });
         self.plan_review = None;
         self.pending_review = Some(PendingScriptReview {
             prompt,
@@ -2402,6 +2425,21 @@ impl LargeAiAgent {
 
         // Mandatory Script Security Review Gate & Execution History
         egui::ScrollArea::vertical().show(ui, |ui| {
+            for line in &self.chat {
+                let fill = if line.user {
+                    crate::ui_kit::Palette::of(ui).bg_subtle
+                } else {
+                    crate::ui_kit::Palette::of(ui).bg_surface
+                };
+                egui::Frame::none()
+                    .fill(fill)
+                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .rounding(8.0)
+                    .show(ui, |ui| {
+                        ui.label(&line.text);
+                    });
+                ui.add_space(4.0);
+            }
             let mut trigger_execute = false;
             let execution_enabled = self.execution_enabled;
             let mut trigger_reject = false;
@@ -2537,14 +2575,15 @@ impl LargeAiAgent {
                             let n = review.checked.changes().len();
                         ui.strong(
                             i18n.pick([
-                                "변경 {n}건 · 승인 필요",
-                                "{n} changes · approval needed",
-                                "変更 {n} 件 · 承認が必要",
-                                "更改 {n} 项 · 需要批准",
-                                "{n} cambios · hace falta aprobación",
-                                "{n} Änderungen · Freigabe nötig",
+                                "변경 {n}건 · 승인 필요 · {scope}",
+                                "{n} changes · approval needed · {scope}",
+                                "変更 {n} 件 · 承認が必要 · {scope}",
+                                "更改 {n} 项 · 需要批准 · {scope}",
+                                "{n} cambios · hace falta aprobación · {scope}",
+                                "{n} Änderungen · Freigabe nötig · {scope}",
                             ])
-                            .replace("{n}", &n.to_string()),
+                            .replace("{n}", &n.to_string())
+                            .replace("{scope}", &review.working_dir.display().to_string()),
                         );
                             ui.small(format!("[{}]", review.provider_used));
                         });
@@ -2698,7 +2737,7 @@ impl LargeAiAgent {
             // Execution History Log
             if !self.execution_history.is_empty() {
                 ui.add_space(8.0);
-                ui.strong(i18n.pick(["최근 승인 및 실행된 스크립트 결과 로그", "Executed Script Audit Log", "最近承認・実行したスクリプトのログ", "最近批准并执行的脚本日志", "Registro de scripts ejecutados", "Protokoll ausgeführter Skripte"]));
+                ui.strong(i18n.pick(["결과", "Result", "結果", "结果", "Resultado", "Ergebnis"]));
                 let mut undo = None;
                 for (i, rec) in self.execution_history.iter().enumerate() {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -4473,6 +4512,7 @@ mod tests {
 
     /// An agent keeping its runs in `tmp/runs`, reviewing `script` for `tmp/work`.
     fn reviewed(tmp: &Path, script: &str) -> (LargeAiAgent, PathBuf) {
+        let tmp = dunce::simplified(tmp);
         let work = tmp.join("work");
         std::fs::create_dir_all(work.join("docs")).unwrap();
         std::fs::write(work.join("a.txt"), "a").unwrap();

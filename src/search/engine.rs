@@ -2564,6 +2564,9 @@ mod tests {
         wait(&e, "embedded", |st| {
             st.phase == Phase::Ready && st.vectors == 3
         });
+        // A late watcher event from the index's own reads must settle before
+        // the count is taken. Windows can deliver that event after Ready.
+        std::thread::sleep(DEBOUNCE * 3);
         let calls = fake.embeds.load(Ordering::SeqCst);
         for name in ["pets.txt", "notes.txt", "sub/money.md"] {
             std::fs::read(s.root.join(name)).unwrap();

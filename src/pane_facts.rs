@@ -11,11 +11,16 @@ use crate::fs_engine::FileEntry;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
+#[derive(Default)]
 enum Class {
+    #[default]
     Empty,
     Pending,
     None,
-    Hit { folder: String, reason: String },
+    Hit {
+        folder: String,
+        reason: String,
+    },
 }
 
 struct ClassJob {
@@ -35,12 +40,6 @@ pub struct PaneFacts {
     photo: Option<PhotoInfo>,
     class_job: Option<ClassJob>,
     class: Class,
-}
-
-impl Default for Class {
-    fn default() -> Self {
-        Self::Empty
-    }
 }
 
 impl PaneFacts {

@@ -261,7 +261,7 @@ pub fn nav_drive(
                 Pos2::new(rect.right() - 8.0, rect.bottom() - 2.0),
             );
             painter.rect_filled(bar, 2.0, p.bg_subtle);
-            painter.rect_stroke(bar, 2.0, Stroke::new(1.0, p.border));
+            painter.rect_stroke(bar, 2.0, Stroke::new(1.0_f32, p.border));
             let fill = bar.shrink(1.0);
             let filled = Rect::from_min_max(
                 fill.min,

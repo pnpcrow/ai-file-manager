@@ -255,11 +255,13 @@ fn path_from_v2(bytes: &[u8]) -> Option<PathBuf> {
     }
     #[cfg(not(unix))]
     {
-        if bytes.len() % 2 != 0 {
+        if !bytes.len().is_multiple_of(2) {
             return None;
         }
         let wide: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         path_from_wide(&wide)
@@ -1548,20 +1550,24 @@ impl FolderIndex {
         };
         if let Some(sort) = intent.sort {
             match sort {
-                SortKey::Newest => order.sort_by(|a, b| file_key(&b.0).0.cmp(&file_key(&a.0).0)),
-                SortKey::Oldest => order.sort_by(|a, b| file_key(&a.0).0.cmp(&file_key(&b.0).0)),
-                SortKey::Largest => order.sort_by(|a, b| file_key(&b.0).1.cmp(&file_key(&a.0).1)),
+                SortKey::Newest => {
+                    order.sort_by_key(|item| std::cmp::Reverse(file_key(&item.0).0));
+                }
+                SortKey::Oldest => order.sort_by_key(|item| file_key(&item.0).0),
+                SortKey::Largest => {
+                    order.sort_by_key(|item| std::cmp::Reverse(file_key(&item.0).1));
+                }
             }
             let n = order.len() as f64;
             for (i, (_, score)) in order.iter_mut().enumerate() {
                 *score = n - i as f64;
             }
         } else if by_words.is_empty() && by_meaning.is_empty() {
-            order.sort_by(|a, b| file_key(&b.0).0.cmp(&file_key(&a.0).0));
+            order.sort_by_key(|item| std::cmp::Reverse(file_key(&item.0).0));
         }
         let mut hits = Vec::new();
         for (n, (p, score)) in order.iter().enumerate() {
-            if n % 32 == 0 && cancel.load(Ordering::Relaxed) {
+            if n.is_multiple_of(32) && cancel.load(Ordering::Relaxed) {
                 return Ok(None);
             }
             if self.through_link(p) {

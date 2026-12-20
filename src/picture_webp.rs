@@ -59,7 +59,7 @@ fn rgb_to_rgba(rgb: &[u8], rgba_len: usize) -> Result<Vec<u8>, String> {
         return Err("webp frame size changed".into());
     }
     let mut rgba = Vec::with_capacity(rgba_len);
-    for pixel in rgb.chunks_exact(3) {
+    for pixel in rgb.as_chunks::<3>().0 {
         rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
     }
     if rgba.len() != rgba_len {

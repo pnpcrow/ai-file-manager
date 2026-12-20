@@ -126,7 +126,7 @@ fn list_zip(bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
     let mut listed = Vec::new();
     for index in 0..archive.len().min(MAX_MEMBERS) {
         let entry = archive
-            .by_index(index)
+            .by_index_raw(index)
             .map_err(|err| ListError::Broken(err.to_string()))?;
         let name = entry.name().to_string();
         listed.push(Listed {

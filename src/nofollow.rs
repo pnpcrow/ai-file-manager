@@ -494,6 +494,25 @@ fn replace_contents(path: &Path, bytes: &[u8], choice: HardLinkChoice) -> Result
     }
 }
 
+/// `NUL`, `CON`, and the other DOS device names, including `\\.\NUL`.
+/// Opening those is not opening a disk file. A normal file named `notes.txt`
+/// is not a device.
+#[cfg(windows)]
+fn is_dos_device_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let folded = raw.replace('/', "\\");
+    let leaf = folded
+        .rsplit('\\')
+        .find(|part| !part.is_empty())
+        .unwrap_or("");
+    let stem = leaf.split('.').next().unwrap_or(leaf).trim_end();
+    let stem = stem.to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
 /// A named pipe or a mailslot, after the path is folded into one shape.
 ///
 /// `\\?\`, `\\.\`, `\\?\UNC\`, and a local UNC server (`localhost`,
@@ -1464,7 +1483,7 @@ fn windows_walk(path: &Path, end: WinOpen) -> Result<File, OpenError> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Storage::FileSystem::GetFileType;
 
-    if is_pipe_path(path) {
+    if is_pipe_path(path) || is_dos_device_path(path) {
         return Err(OpenError::Special(lexical(path)));
     }
     clear_nt_trace();

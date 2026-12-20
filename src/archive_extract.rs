@@ -48,6 +48,9 @@ impl From<ListError> for ExtractError {
 }
 
 /// Why a drag of this archive must not start. `None` when a drag may start.
+///
+/// An encrypted member is refused when that member is extracted. Other members
+/// of the same archive can still be dragged.
 pub fn refuse_drag(path: &Path) -> Option<ExtractError> {
     let name = path
         .file_name()
@@ -57,17 +60,72 @@ pub fn refuse_drag(path: &Path) -> Option<ExtractError> {
     if name.ends_with(".rar") {
         return Some(ExtractError::Unsupported("rar"));
     }
-    let bytes = match read_archive(path) {
-        Ok(bytes) => bytes,
-        Err(err) => return Some(err),
-    };
-    if name.ends_with(".zip") && zip_has_encrypted(&bytes) {
-        return Some(ExtractError::Encrypted);
-    }
-    if name.ends_with(".7z") && sevenz_needs_password(&bytes) {
-        return Some(ExtractError::Encrypted);
-    }
     None
+}
+
+/// The refusal in the six interface languages.
+pub fn refuse_text(err: &ExtractError, lang: crate::config::Language) -> String {
+    let i18n = crate::i18n::I18n::new(lang);
+    match err {
+        ExtractError::Unsupported("rar") => i18n
+            .pick([
+                "rar 보관 파일은 여기서 끌 수 없습니다",
+                "A rar archive cannot be dragged here",
+                "rar 書庫はここではドラッグできません",
+                "这里不能拖动 rar 压缩包",
+                "Aquí no se puede arrastrar un archivo rar",
+                "Ein rar-Archiv lässt sich hier nicht ziehen",
+            ])
+            .to_string(),
+        ExtractError::Encrypted => i18n
+            .pick([
+                "암호화된 항목은 끌 수 없습니다",
+                "An encrypted member cannot be dragged",
+                "暗号化された項目はドラッグできません",
+                "无法拖动已加密的项目",
+                "No se puede arrastrar un elemento cifrado",
+                "Ein verschlüsselter Eintrag lässt sich nicht ziehen",
+            ])
+            .to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Extract `member` and return only the top path written under `dest_dir`.
+/// A folder member's children stay inside that folder.
+pub fn extract_top(archive: &Path, member: &str, dest_dir: &Path) -> Result<PathBuf, ExtractError> {
+    extract_member(archive, member, dest_dir)?;
+    let store = safe_store_name(member).ok_or(ExtractError::UnsafeName)?;
+    let top = store.split('/').next().unwrap_or(store.as_str());
+    Ok(dest_dir.join(top))
+}
+
+/// Remove leftover `aifm-archive-*` folders that have sat for an hour.
+/// A folder still in use by a drop is newer than that and stays.
+pub fn sweep_stale_temps() {
+    let root = std::env::temp_dir();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(60 * 60))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("aifm-archive-") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified <= cutoff);
+        if old {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// Extract `member` from `archive` into `dest_dir`. A folder member also
@@ -85,6 +143,9 @@ pub fn extract_member(
         return Err(err);
     }
     let store = safe_store_name(member).ok_or(ExtractError::UnsafeName)?;
+    if member_encrypted(archive, &store)? {
+        return Err(ExtractError::Encrypted);
+    }
     let bytes = read_archive(archive)?;
     let file_name = archive
         .file_name()
@@ -207,32 +268,54 @@ fn read_member(file_name: &str, bytes: &[u8], item: &Listed) -> Result<Vec<u8>, 
     Err(ExtractError::Unsupported("archive"))
 }
 
-fn zip_has_encrypted(bytes: &[u8]) -> bool {
-    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
-        return false;
-    };
-    for index in 0..archive.len().min(MAX_MEMBERS) {
-        if archive.by_index(index).is_ok_and(|entry| entry.encrypted()) {
-            return true;
+fn member_encrypted(archive: &Path, store: &str) -> Result<bool, ExtractError> {
+    let name = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !name.ends_with(".zip") && !name.ends_with(".7z") {
+        return Ok(false);
+    }
+    let bytes = read_archive(archive)?;
+    if name.ends_with(".7z") {
+        return Ok(sevenz_needs_password(&bytes));
+    }
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|err| ExtractError::Broken(err.to_string()))?;
+    for index in 0..zip.len().min(MAX_MEMBERS) {
+        let entry = zip
+            .by_index_raw(index)
+            .map_err(|err| ExtractError::Broken(err.to_string()))?;
+        if safe_store_name(entry.name()).as_deref() == Some(store) {
+            return Ok(entry.encrypted());
         }
     }
-    false
+    Ok(false)
 }
 
 fn read_zip_member(bytes: &[u8], store: &str) -> Result<Vec<u8>, ExtractError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|err| ExtractError::Broken(err.to_string()))?;
     for index in 0..archive.len().min(MAX_MEMBERS) {
-        let mut entry = archive
-            .by_index(index)
-            .map_err(|err| ExtractError::Broken(err.to_string()))?;
-        let name = entry.name().to_string();
+        let encrypted = archive
+            .by_index_raw(index)
+            .map_err(|err| ExtractError::Broken(err.to_string()))?
+            .encrypted();
+        let name = archive
+            .by_index_raw(index)
+            .map_err(|err| ExtractError::Broken(err.to_string()))?
+            .name()
+            .to_string();
         if safe_store_name(&name).as_deref() != Some(store) {
             continue;
         }
-        if entry.encrypted() {
+        if encrypted {
             return Err(ExtractError::Encrypted);
         }
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|err| ExtractError::Broken(err.to_string()))?;
         if entry.is_symlink() {
             return Err(ExtractError::Link);
         }
@@ -550,7 +633,112 @@ mod tests {
                 .expect("a file in hello.7z");
             let name = member.store_name.clone().unwrap();
             extract_member(seven, &name, tmp.path()).unwrap();
-            assert!(tmp.path().join(&name).is_file(), "{name}");
+            let written = std::fs::read(tmp.path().join(&name)).unwrap();
+            assert!(!written.is_empty(), "{name}");
+            let again = tmp.path().join("again");
+            std::fs::create_dir(&again).unwrap();
+            extract_member(seven, &name, &again).unwrap();
+            assert_eq!(std::fs::read(again.join(&name)).unwrap(), written);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tar_path = tmp.path().join("notes.tar");
+        std::fs::write(&tar_path, sample_tar("hello.txt", b"xz-body")).unwrap();
+        let packed = std::process::Command::new("xz")
+            .args(["-k", "-f"])
+            .arg(&tar_path)
+            .status();
+        let path = tmp.path().join("notes.tar.xz");
+        if packed.is_ok_and(|status| status.success()) && path.exists() {
+            let dest = tmp.path().join("out");
+            std::fs::create_dir(&dest).unwrap();
+            extract_member(&path, "hello.txt", &dest).unwrap();
+            assert_eq!(std::fs::read(dest.join("hello.txt")).unwrap(), b"xz-body");
+        }
+    }
+
+    #[test]
+    fn a_folder_drag_offers_only_the_top_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.add_directory("docs/", options).unwrap();
+            zip.start_file("docs/hello.txt", options).unwrap();
+            zip.write_all(b"hello").unwrap();
+            zip.finish().unwrap();
+        }
+        let zip_path = tmp.path().join("pack.zip");
+        std::fs::write(&zip_path, cursor.into_inner()).unwrap();
+        let dest = tmp.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let top = extract_top(&zip_path, "docs", &dest).unwrap();
+        assert_eq!(top, dest.join("docs"));
+        assert_eq!(
+            std::fs::read(dest.join("docs/hello.txt")).unwrap(),
+            b"hello"
+        );
+    }
+
+    #[test]
+    fn an_encrypted_member_is_refused_and_a_plain_member_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let plain = zip::write::SimpleFileOptions::default();
+            zip.start_file("open.txt", plain).unwrap();
+            zip.write_all(b"open").unwrap();
+            zip.start_file("secret.txt", plain).unwrap();
+            zip.write_all(b"secret").unwrap();
+            zip.finish().unwrap();
+        }
+        let mut bytes = cursor.into_inner();
+        mark_zip_encrypted(&mut bytes, b"secret.txt");
+        let zip_path = tmp.path().join("mixed.zip");
+        std::fs::write(&zip_path, bytes).unwrap();
+        assert_eq!(refuse_drag(&zip_path), None);
+        let dest = tmp.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        extract_member(&zip_path, "open.txt", &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("open.txt")).unwrap(), b"open");
+        let err = extract_member(&zip_path, "secret.txt", &dest).unwrap_err();
+        assert_eq!(err, ExtractError::Encrypted);
+    }
+
+    #[test]
+    fn stale_archive_temps_are_swept() {
+        let dir = std::env::temp_dir().join(format!("aifm-archive-sweep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("left.txt"), b"x").unwrap();
+        let folder = std::fs::File::open(&dir).unwrap();
+        folder
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        sweep_stale_temps();
+        assert!(!dir.exists());
+    }
+
+    /// Set the encryption bit on the local and central headers of `name`.
+    fn mark_zip_encrypted(bytes: &mut [u8], name: &[u8]) {
+        let mut at = 0;
+        while at + 30 < bytes.len() {
+            if bytes[at..].starts_with(&[0x50, 0x4b, 0x03, 0x04]) {
+                let name_len = u16::from_le_bytes([bytes[at + 26], bytes[at + 27]]) as usize;
+                let start = at + 30;
+                if bytes.get(start..start + name_len) == Some(name) {
+                    bytes[at + 6] |= 1;
+                }
+            }
+            if bytes[at..].starts_with(&[0x50, 0x4b, 0x01, 0x02]) && at + 46 < bytes.len() {
+                let name_len = u16::from_le_bytes([bytes[at + 28], bytes[at + 29]]) as usize;
+                let start = at + 46;
+                if bytes.get(start..start + name_len) == Some(name) {
+                    bytes[at + 8] |= 1;
+                }
+            }
+            at += 1;
         }
     }
 

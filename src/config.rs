@@ -8,20 +8,15 @@ use crate::secrets::{
     env_key, env_var_name, KeyStore, KeyStoreError, KeyStoreHandle, SecretString,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Language {
+    #[default]
     Korean,
     English,
     Japanese,
     ChineseSimplified,
     Spanish,
     German,
-}
-
-impl Default for Language {
-    fn default() -> Self {
-        Self::Korean
-    }
 }
 
 impl Language {
@@ -102,8 +97,9 @@ impl Language {
 /// A settings file that still says `TriplePane` loads as [`Self::HorizontalDual`].
 /// That third pane is gone: two folders are compared here, and another window
 /// holds any further folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub enum PaneOrientation {
+    #[default]
     HorizontalDual,
     VerticalDual,
     SinglePane,
@@ -123,12 +119,6 @@ impl<'de> Deserialize<'de> for PaneOrientation {
                 &["HorizontalDual", "VerticalDual", "SinglePane"],
             )),
         }
-    }
-}
-
-impl Default for PaneOrientation {
-    fn default() -> Self {
-        Self::HorizontalDual
     }
 }
 
@@ -1250,20 +1240,15 @@ impl ThemeColors {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LargeAiProviderType {
     LocalOllama,
     LocalOpenAiCompatible,
     OpenAiApi,
     AnthropicApi,
     GeminiApi,
+    #[default]
     BuiltInSmartSynthesizer,
-}
-
-impl Default for LargeAiProviderType {
-    fn default() -> Self {
-        Self::BuiltInSmartSynthesizer
-    }
 }
 
 /// Current [`AiConfig::config_version`]. Version 0 (or no version) is the format with a

@@ -84,6 +84,8 @@ fn world(features: &[Feature]) -> World {
         .join("llama-server");
     fs::create_dir_all(exe.parent().unwrap()).unwrap();
     fs::write(&exe, b"not run in tests").unwrap();
+    #[cfg(windows)]
+    fs::write(exe.with_extension("exe"), b"not run in tests").unwrap();
     let mut state = InstalledState::default();
     state.runtimes.insert(
         RUNTIME.to_string(),
@@ -91,7 +93,11 @@ fn world(features: &[Feature]) -> World {
             tag: "b0".into(),
             platform: "test".into(),
             archive_sha256: "0".repeat(64),
-            exe_rel_path: "bin/llama-server".into(),
+            exe_rel_path: if cfg!(windows) {
+                "bin/llama-server.exe".into()
+            } else {
+                "bin/llama-server".into()
+            },
         },
     );
     for f in features {

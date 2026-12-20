@@ -586,7 +586,9 @@ fn composite(
             } else if frame[src + 3] > 0 {
                 let sa = u32::from(frame[src + 3]);
                 let da = u32::from(canvas[dest + 3]);
-                let out_a = sa + da * (255 - sa) / 255;
+                let out_a = sa
+                    .checked_add(da.saturating_mul(255 - sa) / 255)
+                    .unwrap_or(255);
                 for channel in 0..3 {
                     let src_c = u32::from(frame[src + channel]);
                     let dst_c = u32::from(canvas[dest + channel]);

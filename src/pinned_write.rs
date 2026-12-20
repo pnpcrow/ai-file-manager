@@ -1452,7 +1452,7 @@ fn parse_id_extd(buf: &[u8], names: &mut Vec<(std::ffi::OsString, Listed)>) -> R
         };
         let name_at = offset.checked_add(name_field).ok_or(())?;
         let name_len = entry.FileNameLength as usize;
-        if name_len % 2 != 0 {
+        if !name_len.is_multiple_of(2) {
             return Err(());
         }
         let name_end = name_at.checked_add(name_len).ok_or(())?;
@@ -1519,7 +1519,7 @@ fn parse_id_both(buf: &[u8], names: &mut Vec<(std::ffi::OsString, Listed)>) -> R
         };
         let name_at = offset.checked_add(name_field).ok_or(())?;
         let name_len = entry.FileNameLength as usize;
-        if name_len % 2 != 0 {
+        if !name_len.is_multiple_of(2) {
             return Err(());
         }
         let name_end = name_at.checked_add(name_len).ok_or(())?;

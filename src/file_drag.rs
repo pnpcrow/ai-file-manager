@@ -644,6 +644,8 @@ pub struct QueuedDrop {
     pub screen_px: Option<(i32, i32)>,
     /// Virtual files are always copied, whatever the keys say.
     pub copy_only: bool,
+    /// The window that received the drop. `None` when the drop did not name one.
+    pub hwnd: Option<isize>,
 }
 
 fn queued_drops() -> &'static std::sync::Mutex<Vec<QueuedDrop>> {
@@ -712,9 +714,21 @@ pub fn push_queued_drop(drop: QueuedDrop) {
 
 /// The newest queued drop, if one is waiting.
 pub fn take_queued_drop() -> Option<QueuedDrop> {
+    take_queued_drop_for(None)
+}
+
+/// The newest drop for `hwnd`. A drop that named no window is taken by the
+/// first caller. A drop for another window stays queued.
+pub fn take_queued_drop_for(hwnd: Option<isize>) -> Option<QueuedDrop> {
     queue_gate();
     let mut queue = queued_drops().lock().unwrap_or_else(|err| err.into_inner());
-    queue.pop()
+    let index = match hwnd {
+        None => queue.len().checked_sub(1),
+        Some(hwnd) => queue
+            .iter()
+            .rposition(|drop| drop.hwnd.is_none() || drop.hwnd == Some(hwnd)),
+    }?;
+    Some(queue.remove(index))
 }
 
 /// Puts a drop back. [`take_queued_drop`] pops from the back, so this is the
@@ -1230,6 +1244,7 @@ mod tests {
             mods,
             screen_px: Some((3, 4)),
             copy_only: false,
+            hwnd: None,
         };
         let applied = accept_queued(Some(item.clone()), None, restore_queued_drop);
         assert_eq!(applied, Accepted::Kept);
@@ -1237,6 +1252,47 @@ mod tests {
         assert_eq!(got.paths, vec![path]);
         assert_eq!(got.mods, mods);
         assert_eq!(got.screen_px, Some((3, 4)));
+    }
+
+    #[test]
+    fn a_drop_for_another_window_stays_queued() {
+        let _gate = lease_drop_queue();
+        push_queued_drop(QueuedDrop {
+            paths: vec![PathBuf::from("a")],
+            mods: Mods::default(),
+            screen_px: None,
+            copy_only: false,
+            hwnd: Some(11),
+        });
+        push_queued_drop(QueuedDrop {
+            paths: vec![PathBuf::from("b")],
+            mods: Mods::default(),
+            screen_px: None,
+            copy_only: false,
+            hwnd: Some(22),
+        });
+        let got = take_queued_drop_for(Some(11)).expect("window 11");
+        assert_eq!(got.paths, vec![PathBuf::from("a")]);
+        let rest = take_queued_drop_for(Some(22)).expect("window 22");
+        assert_eq!(rest.paths, vec![PathBuf::from("b")]);
+    }
+
+    #[test]
+    fn a_folder_and_a_name_without_an_extension_get_copy_names() {
+        use std::ffi::OsStr;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("docs")).unwrap();
+        std::fs::create_dir(tmp.path().join("docs - 복사본")).unwrap();
+        assert_eq!(
+            unused_copy_beside(tmp.path(), OsStr::new("docs")).unwrap(),
+            tmp.path().join("docs - 복사본 (2)")
+        );
+        std::fs::write(tmp.path().join("README"), b"x").unwrap();
+        std::fs::write(tmp.path().join("README - 복사본"), b"y").unwrap();
+        assert_eq!(
+            unused_copy_beside(tmp.path(), OsStr::new("README")).unwrap(),
+            tmp.path().join("README - 복사본 (2)")
+        );
     }
 
     fn outside_pointer() -> PointerPlace {
