@@ -1207,12 +1207,12 @@ fn virtual_paths(data: &IDataObject) -> Vec<PathBuf> {
         let base = (ptr as *const u8).add(4) as *const FileDescriptorW;
         for index in 0..count.min(500).min(fit) {
             let item = std::ptr::read_unaligned(base.add(index));
-            let len = item
-                .c_file_name
+            let c_file_name = item.c_file_name;
+            let len = c_file_name
                 .iter()
                 .position(|unit| *unit == 0)
-                .unwrap_or(item.c_file_name.len());
-            names.push(String::from_utf16_lossy(&item.c_file_name[..len]));
+                .unwrap_or(c_file_name.len());
+            names.push(String::from_utf16_lossy(&c_file_name[..len]));
         }
         let _ = GlobalUnlock(global);
         names
@@ -1306,7 +1306,7 @@ pub fn take_virtual_failures() -> Vec<String> {
 }
 
 fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u8>> {
-    use windows::Win32::System::Com::{IStream, TYMED_FILE, TYMED_ISTREAM};
+    use windows::Win32::System::Com::{TYMED_FILE, TYMED_ISTREAM};
     let tymed = (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0 | TYMED_FILE.0) as u32;
     let format = FORMATETC {
         cfFormat: format_id,
@@ -1336,7 +1336,9 @@ fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u
         };
     }
     if tymed == TYMED_ISTREAM.0 as u32 {
-        let stream = unsafe { IStream::from_raw(std::ptr::read(&guard.0.u.pstm) as *mut _) };
+        let Some(stream) = (unsafe { (&*guard.0.u.pstm).as_ref() }) else {
+            return None;
+        };
         let mut out = Vec::new();
         let mut buf = [0u8; 8192];
         loop {
@@ -1356,7 +1358,6 @@ fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u
             }
             out.extend_from_slice(&buf[..read as usize]);
         }
-        std::mem::forget(stream);
         return Some(out);
     }
     if tymed == TYMED_FILE.0 as u32 {
