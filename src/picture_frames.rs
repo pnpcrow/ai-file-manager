@@ -586,17 +586,13 @@ fn composite(
             } else if frame[src + 3] > 0 {
                 let sa = u32::from(frame[src + 3]);
                 let da = u32::from(canvas[dest + 3]);
-                let out_a = sa
-                    .checked_add(da.saturating_mul(255 - sa) / 255)
-                    .unwrap_or(255);
+                let out_a = sa.saturating_add(da.saturating_mul(255 - sa) / 255);
                 for channel in 0..3 {
                     let src_c = u32::from(frame[src + channel]);
                     let dst_c = u32::from(canvas[dest + channel]);
-                    let mixed = if out_a == 0 {
-                        0
-                    } else {
-                        (src_c * sa + dst_c * da * (255 - sa) / 255) / out_a
-                    };
+                    let mixed = (src_c * sa + dst_c * da * (255 - sa) / 255)
+                        .checked_div(out_a)
+                        .unwrap_or(0);
                     canvas[dest + channel] = mixed as u8;
                 }
                 canvas[dest + 3] = out_a as u8;

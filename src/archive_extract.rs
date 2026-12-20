@@ -712,7 +712,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("aifm-archive-sweep-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("left.txt"), b"x").unwrap();
-        let folder = std::fs::File::open(&dir).unwrap();
+        let folder = {
+            let mut opts = std::fs::OpenOptions::new();
+            // Windows needs a write-attributes handle, and a folder handle needs
+            // FILE_FLAG_BACKUP_SEMANTICS. Linux can set the time on a read handle.
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                opts.write(true);
+                opts.custom_flags(0x0200_0000);
+            }
+            #[cfg(not(windows))]
+            {
+                opts.read(true);
+            }
+            opts.open(&dir).unwrap()
+        };
         folder
             .set_modified(std::time::SystemTime::UNIX_EPOCH)
             .unwrap();

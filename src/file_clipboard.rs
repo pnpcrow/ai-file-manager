@@ -1036,7 +1036,7 @@ mod tests {
         assert_eq!(plan.same_place, Vec::<PathBuf>::new());
 
         let same = dest.join("notes.txt");
-        let plan = paste_plan(&[same.clone()], &dest);
+        let plan = paste_plan(std::slice::from_ref(&same), &dest);
         assert_eq!(plan.jobs, Vec::<PasteTarget>::new());
         assert_eq!(plan.same_place, vec![same]);
 
@@ -1045,7 +1045,7 @@ mod tests {
         assert_eq!(plan.same_place, Vec::<PathBuf>::new());
 
         let dotted = left.join(".").join("notes.txt");
-        let plan = paste_plan(&[dotted.clone()], &left);
+        let plan = paste_plan(std::slice::from_ref(&dotted), &left);
         assert!(!plan.refused);
         assert_eq!(plan.jobs, Vec::<PasteTarget>::new());
         assert_eq!(plan.same_place, vec![dotted]);
@@ -1059,7 +1059,7 @@ mod tests {
             PathBuf::from("/tmp/notes.txt")
         };
         for dest in [PathBuf::new(), PathBuf::from("."), PathBuf::from("right")] {
-            let plan = paste_plan(&[source.clone()], &dest);
+            let plan = paste_plan(std::slice::from_ref(&source), &dest);
             assert!(plan.refused, "{}", dest.display());
             assert!(plan.jobs.is_empty(), "{}", dest.display());
         }
@@ -1097,11 +1097,13 @@ mod tests {
     fn the_memory_backend_returns_cut_paths_until_it_is_cleared() {
         let mut clip = MemoryClipboard::default();
         let path = PathBuf::from("notes.txt");
-        clip.set_files(&[path.clone()], ClipboardOp::Cut).unwrap();
+        clip.set_files(std::slice::from_ref(&path), ClipboardOp::Cut)
+            .unwrap();
         let got = clip.files().unwrap().unwrap();
         assert_eq!(got.op, ClipboardOp::Cut);
         assert_eq!(got.paths, vec![path.clone()]);
-        clip.set_files(&[path.clone()], ClipboardOp::Copy).unwrap();
+        clip.set_files(std::slice::from_ref(&path), ClipboardOp::Copy)
+            .unwrap();
         assert_eq!(clip.files().unwrap().unwrap().op, ClipboardOp::Copy);
         clip.clear().unwrap();
         assert_eq!(clip.files().unwrap(), None);
@@ -1110,9 +1112,9 @@ mod tests {
     #[test]
     fn current_cut_paths_is_empty_for_a_copy() {
         let path = PathBuf::from("kept.txt");
-        set_files(&[path.clone()], ClipboardOp::Copy).unwrap();
+        set_files(std::slice::from_ref(&path), ClipboardOp::Copy).unwrap();
         assert_eq!(current_cut_paths(), Vec::<PathBuf>::new());
-        set_files(&[path.clone()], ClipboardOp::Cut).unwrap();
+        set_files(std::slice::from_ref(&path), ClipboardOp::Cut).unwrap();
         assert_eq!(current_cut_paths(), vec![path.clone()]);
         clear_if_cut_is(&[PathBuf::from("other.txt")]).unwrap();
         assert_eq!(current_cut_paths(), vec![path]);
@@ -1142,7 +1144,8 @@ mod tests {
         let _lock = shell_lock();
         with_production_backend(|clip| {
             let path = PathBuf::from("notes.txt");
-            clip.set_files(&[path.clone()], ClipboardOp::Copy).unwrap();
+            clip.set_files(std::slice::from_ref(&path), ClipboardOp::Copy)
+                .unwrap();
             let got = clip.files().unwrap().unwrap();
             assert_eq!(got.op, ClipboardOp::Copy);
             assert_eq!(got.paths, vec![path]);
@@ -1173,11 +1176,13 @@ mod tests {
         let _lock = shell_lock();
         let mut clip = WindowsClipboard;
         let path = PathBuf::from(r"C:\temp\aifm-clip.txt");
-        clip.set_files(&[path.clone()], ClipboardOp::Copy).unwrap();
+        clip.set_files(std::slice::from_ref(&path), ClipboardOp::Copy)
+            .unwrap();
         let got = clip.files().unwrap().unwrap();
         assert_eq!(got.op, ClipboardOp::Copy);
         assert_eq!(got.paths, vec![path.clone()]);
-        clip.set_files(&[path.clone()], ClipboardOp::Cut).unwrap();
+        clip.set_files(std::slice::from_ref(&path), ClipboardOp::Cut)
+            .unwrap();
         let got = clip.files().unwrap().unwrap();
         assert_eq!(got.op, ClipboardOp::Cut);
         assert_eq!(got.paths, vec![path]);
@@ -1197,7 +1202,7 @@ mod tests {
         std::fs::write(&src, b"keep").unwrap();
         std::fs::create_dir(&dest_dir).unwrap();
         for effect in [None, Some(DROP_EFFECT_EXPLORER_COPY)] {
-            put_shell_hdrop(&[src.clone()], effect);
+            put_shell_hdrop(std::slice::from_ref(&src), effect);
             let mut clip = WindowsClipboard;
             let got = clip.files().unwrap().unwrap();
             assert_eq!(got.op, ClipboardOp::Copy, "effect {effect:?}");

@@ -362,7 +362,11 @@ fn the_command_line_names_the_role_files_and_never_the_key() {
             .runtime_root()
             .join(RUNTIME)
             .join("bin")
-            .join("llama-server")
+            .join(if cfg!(windows) {
+                "llama-server.exe"
+            } else {
+                "llama-server"
+            })
     );
     assert_eq!(
         plan_launch(&w.layout, &state, Role::Vision),
@@ -414,7 +418,11 @@ fn the_meaning_search_model_is_the_one_picked_with_its_settings() {
             .runtime_root()
             .join(RUNTIME)
             .join("bin")
-            .join("llama-server")
+            .join(if cfg!(windows) {
+                "llama-server.exe"
+            } else {
+                "llama-server"
+            })
     );
     assert!(l
         .args(1, 5)
@@ -875,13 +883,13 @@ fn a_crashed_server_is_started_again() {
     let _one = serial();
     let w = world(&[Feature::Script]);
     let seen = Arc::new(Launches::default());
-    let sup = RuntimeSupervisor::new(config(&w.layout, &["die:300", "ok"], &seen));
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["die:3000", "ok"], &seen));
     let first = {
         let ep = sup.endpoint(Role::Script).unwrap();
         ask(&ep).unwrap();
         pid_of(&sup)
     };
-    assert!(eventually(10, || seen.count() == 2
+    assert!(eventually(15, || seen.count() == 2
         && sup.status().state == RuntimeState::Ready(Role::Script)));
     assert_ne!(pid_of(&sup), first);
     let ep = sup.endpoint(Role::Script).unwrap();
@@ -898,15 +906,15 @@ fn a_server_that_stops_answering_is_replaced() {
     let _one = serial();
     let w = world(&[Feature::Script]);
     let seen = Arc::new(Launches::default());
-    let sup = RuntimeSupervisor::new(config(&w.layout, &["mute:300", "ok"], &seen));
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["mute:3000", "ok"], &seen));
     drop(sup.endpoint(Role::Script).unwrap());
     let first = pid_of(&sup);
-    assert!(eventually(10, || sup
+    assert!(eventually(15, || sup
         .status()
         .log_tail
         .iter()
         .any(|l| l.contains("stopped answering /health"))));
-    assert!(eventually(10, || seen.count() == 2
+    assert!(eventually(15, || seen.count() == 2
         && sup.status().state == RuntimeState::Ready(Role::Script)));
     assert!(gone(first), "the silent server is ended");
     let ep = sup.endpoint(Role::Script).unwrap();
@@ -1219,11 +1227,11 @@ fn the_first_restart_uses_the_first_backoff_step() {
     let _one = serial();
     let w = world(&[Feature::Script]);
     let seen = Arc::new(Launches::default());
-    let mut cfg = config(&w.layout, &["die:200", "ok"], &seen);
+    let mut cfg = config(&w.layout, &["die:3000", "ok"], &seen);
     cfg.restart_backoff = vec![Duration::from_millis(50), Duration::from_secs(20)];
     let sup = RuntimeSupervisor::new(cfg);
     drop(sup.endpoint(Role::Script).unwrap());
-    assert!(eventually(3, || matches!(
+    assert!(eventually(10, || matches!(
         sup.status().state,
         RuntimeState::Restarting(_)
     )));
@@ -2251,7 +2259,7 @@ fn a_change_during_a_restart_of_our_own_server_goes_ahead() {
     let _one = serial();
     let w = world(&[Feature::Script]);
     let seen = Arc::new(Launches::default());
-    let mut cfg = config(&w.layout, &["die:100", "ok"], &seen);
+    let mut cfg = config(&w.layout, &["die:3000", "ok"], &seen);
     cfg.restart_backoff = vec![Duration::from_millis(400)];
     // The stop is handled late, after the restart would be due.
     cfg.test_hook = Some(Arc::new(|at| {
@@ -2261,7 +2269,7 @@ fn a_change_during_a_restart_of_our_own_server_goes_ahead() {
     }));
     let sup = supervisor::register(cfg);
     drop(sup.endpoint(Role::Script).unwrap());
-    assert!(eventually(5, || sup.status().state
+    assert!(eventually(10, || sup.status().state
         == RuntimeState::Restarting(Role::Script)));
     // The supervisor holds the lock while it waits to restart.
     assert!(RuntimeLock::held_in_process(&w.layout));

@@ -765,7 +765,7 @@ pub enum OsDrop<T> {
     Apply { item: T, dest: PathBuf },
 }
 
-/// Pairs a drop that [`crate::ole_drag::take_incoming`] already removed with the
+/// Pairs a drop that [`crate::ole_drag::take_incoming_for`] already removed with the
 /// folder under the pointer.
 ///
 /// A missing folder is [`OsDrop::Keep`]. The caller puts the paths back on the
@@ -938,7 +938,7 @@ mod tests {
             PathBuf::from("/tmp/notes.txt")
         };
         for dest in [Path::new(""), Path::new("."), Path::new("right")] {
-            let err = plan(&[source.clone()], dest, Mods::default()).unwrap_err();
+            let err = plan(std::slice::from_ref(&source), dest, Mods::default()).unwrap_err();
             assert!(matches!(err, Refuse::NotAbsolute), "{dest:?} {err:?}");
         }
     }
@@ -1186,7 +1186,7 @@ mod tests {
             crate::fs_safe::skip_environment("no absolute directory on another volume");
             return;
         };
-        let jobs = plan(&[file.clone()], foreign, Mods::default()).expect("plan");
+        let jobs = plan(std::slice::from_ref(&file), foreign, Mods::default()).expect("plan");
         assert_eq!(jobs[0].effect, Effect::Copy);
         let shifted = plan(
             &[file],

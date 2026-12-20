@@ -612,10 +612,7 @@ fn mount_top(path: &Path, dev: u64) -> Option<PathBuf> {
         path.parent()?.to_path_buf()
     };
     let mut cur = start;
-    loop {
-        let Some(parent) = cur.parent() else {
-            break;
-        };
+    while let Some(parent) = cur.parent() {
         if parent.as_os_str().is_empty() || parent == cur {
             break;
         }
@@ -2654,7 +2651,7 @@ mod tests {
         fs::write(&stored, b"body").unwrap();
         fs::write(&info, recycle_v2(&original.to_string_lossy(), 11)).unwrap();
         let found = newest_recycle_item(
-            &[info.clone()],
+            std::slice::from_ref(&info),
             &std::collections::HashSet::new(),
             &original,
         )

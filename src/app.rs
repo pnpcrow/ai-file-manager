@@ -831,6 +831,8 @@ pub struct AiCommanderApp {
     /// A refresh changed the list while the button was still down. Releasing
     /// must not apply the band or clear the restored selection.
     list_drag_cancelled: bool,
+    /// Escape cancelled a list drag this frame. Quick Look must not close on it.
+    escape_spent_on_drag: bool,
     /// `max_click_duration` from before a finger asked for the 2s menu.
     /// Restored when that touch ends, or when an abandoned touch passes
     /// [`ABANDONED_TOUCH_LIMIT`]. Until that limit, a focus loss keeps the
@@ -1453,6 +1455,7 @@ impl AiCommanderApp {
             plan_preview: None,
             open_background_menu: None,
             list_drag_cancelled: false,
+            escape_spent_on_drag: false,
             saved_click_duration: None,
             live_touch_ids: HashMap::new(),
             abandoned_touch_ids: HashMap::new(),
@@ -3080,6 +3083,9 @@ impl AiCommanderApp {
                     } else {
                         i18n.status_shortcut_names_full().to_string()
                     };
+                } else if !failed && made > 0 {
+                    let i18n = I18n::new(self.config.language);
+                    self.status_text = i18n.status_shortcuts_partial(made);
                 }
                 self.window_mgr
                     .refresh_all_windows(self.config.layout.show_hidden_files);
@@ -4004,6 +4010,12 @@ impl AiCommanderApp {
                     ctx.request_repaint();
                 }
             }
+        }
+        // Extraction can finish after the pointer has left. Keep frames coming
+        // while the button is down and the file has not been handed to the OS,
+        // so DoDragDrop can still start.
+        if down && self.archive_prep.as_ref().is_some_and(|prep| !prep.offered) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
         let left = pointer_left_window(ctx);
         if down && left {
@@ -5180,6 +5192,8 @@ impl AiCommanderApp {
         self.list_press = None;
         self.list_drag_cancelled = true;
         // The same Escape must not also close Quick Look, a dialog, or a rename.
+        // Quick Look reads its own viewport input, so the root consume is not enough.
+        self.escape_spent_on_drag = true;
         ctx.input_mut(|input| {
             input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
         });
@@ -6553,6 +6567,8 @@ impl AiCommanderApp {
                 )
                 .show(ctx, |ui| {
                     crate::ui_kit::inert_behind_modal(ui, inert);
+                    // Content wider than the panel must wrap or clip, not grow the stored width.
+                    ui.set_max_width(ui.available_width());
                     self.render_nav_sidebar(ui, ctx, win_idx);
                 });
         }
@@ -6774,6 +6790,8 @@ impl AiCommanderApp {
             )
             .show(ctx, |ui| {
                 crate::ui_kit::inert_behind_modal(ui, inert);
+                // Content wider than the panel must wrap or clip, not grow the stored width.
+                ui.set_max_width(ui.available_width());
                 ui.horizontal(|ui| {
                     crate::ui_icons::icon(ui, VectorIcon::Sparkles, 16.0, palette.accent);
                     ui.label(
@@ -11424,6 +11442,7 @@ impl AiCommanderApp {
 
     fn frame(&mut self, ctx: &egui::Context) {
         crate::file_drag::remember_repaint_context(ctx);
+        self.escape_spent_on_drag = false;
         self.ai_settings.begin_frame();
         self.preview.lang = self.config.language;
         self.drop_spots.clear();
@@ -11533,6 +11552,7 @@ impl AiCommanderApp {
             &self.config.ai,
             &mut self.needle3.runtime,
             &self.needle3.health,
+            self.escape_spent_on_drag,
         ) {
             self.window_mgr.refresh_all_windows(show_hidden);
         }
@@ -12776,14 +12796,24 @@ mod modal_focus_tests {
             let ctx = egui::Context::default();
             run_at(&mut app, &ctx, &[], width);
             run_at(&mut app, &ctx, &[], width);
-            assert!(panel_shown(&ctx, "ai_panel_0"), "{width}");
-            assert_eq!(panel_shown(&ctx, "preview_0"), preview, "{width}");
+            let nav = panel_width(&ctx, "nav_0");
+            let ai = panel_width(&ctx, "ai_panel_0");
+            let preview_w = panel_width(&ctx, "preview_0");
+            let mut room = width - LIST_MIN_WIDTH;
+            if let Some(nav) = nav {
+                room -= nav;
+            }
+            if let Some(ai) = ai {
+                room -= ai;
+            }
+            let widths =
+                format!("{width}: nav={nav:?} ai={ai:?} preview={preview_w:?} room={room}");
+            assert!(panel_shown(&ctx, "ai_panel_0"), "{widths}");
+            assert_eq!(panel_shown(&ctx, "preview_0"), preview, "{widths}");
             if preview {
-                let used = panel_width(&ctx, "nav_0").unwrap()
-                    + panel_width(&ctx, "ai_panel_0").unwrap()
-                    + panel_width(&ctx, "preview_0").unwrap();
-                assert!(used + LIST_MIN_WIDTH <= width + 1.0, "{width}: {used}");
-                assert!(panel_width(&ctx, "preview_0").unwrap() >= PREVIEW_MIN_WIDTH - 1.0);
+                let used = nav.unwrap() + ai.unwrap() + preview_w.unwrap();
+                assert!(used + LIST_MIN_WIDTH <= width + 1.0, "{widths}: {used}");
+                assert!(preview_w.unwrap() >= PREVIEW_MIN_WIDTH - 1.0, "{widths}");
             }
         }
     }
@@ -13369,7 +13399,9 @@ mod modal_focus_tests {
         has(Role::Button, "복사");
         has(Role::Button, "밝은/어두운 테마 바꾸기");
         has(Role::Button, "AI 패널 닫기");
-        has(Role::Button, "AI 연결 설정");
+        // No model is selected, so the panel offers adding a connection
+        // instead of the connection-settings gear.
+        has(Role::Button, "연결 추가");
         has(Role::Button, "닫기");
         let chrome = crate::chrome::current();
         if chrome.captions.contains(&crate::chrome::Caption::Minimize) {
@@ -13491,6 +13523,25 @@ mod modal_focus_tests {
         run(&mut app, &closed, &[]);
         assert!(!panel_shown(&closed, "ai_panel_0"));
         assert!(panel_shown(&closed, "preview_0"));
+    }
+
+    /// Default script route is off, so the panel asks for a model and hides Send.
+    #[test]
+    fn the_default_ai_panel_asks_for_a_model_and_hides_send() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        assert_eq!(
+            app.config.ai.routes.script,
+            crate::config::FeatureRoute::Off
+        );
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        assert!(heard_has(&mut app, &ctx, "AI 작업에는 모델이 필요합니다"));
+        assert!(
+            !heard_has(&mut app, &ctx, "보내기"),
+            "Send stayed on the panel with no model"
+        );
     }
 
     #[test]
@@ -13646,6 +13697,58 @@ mod modal_focus_tests {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_file(&log);
         assert!(text.contains("drag_cancel"), "{text}");
+    }
+
+    /// Escape that cancels a drag leaves Quick Look open. A later Escape closes it.
+    #[test]
+    fn escape_that_cancels_a_drag_leaves_quick_look_open() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        {
+            let tab = app.window_mgr.windows[0].active_pane_mut().active_tab_mut();
+            let index = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "a.txt")
+                .expect("a.txt");
+            tab.selected_idx = index;
+            tab.select_only(index);
+        }
+        let entry = app.selected_entry(0).expect("a selected file");
+        app.open_quick_look(&ctx, 0, &entry, false);
+        run(&mut app, &ctx, &[]);
+        assert!(app.preview.open);
+        let window_id = app.window_mgr.windows[0].window_id;
+        app.list_drag = Some(super::ListDrag::Row {
+            window_id,
+            pane_idx: 0,
+            sources: Vec::new(),
+        });
+        let escape = |ctx: &egui::Context, app: &mut AiCommanderApp| {
+            let input = egui::RawInput {
+                focused: true,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.frame(ctx));
+        };
+        escape(&ctx, &mut app);
+        assert!(app.list_drag.is_none(), "Escape did not cancel the drag");
+        assert!(app.preview.open, "the drag Escape also closed Quick Look");
+        escape(&ctx, &mut app);
+        assert!(!app.preview.open, "Escape no longer closes Quick Look");
     }
 
     #[test]
@@ -30688,6 +30791,8 @@ mod drag_selection_tests {
                     assert_eq!(target, source);
                     assert_ne!(target, link);
                     assert!(!copy.exists(), "a shortcut also wrote a copy");
+                    let i18n = crate::i18n::I18n::new(app.config.language);
+                    assert_eq!(app.status_text, i18n.status_shortcuts_partial(1));
                 }
                 _ => {
                     assert!(!copy.exists(), "{kind} wrote a copy");
@@ -31992,13 +32097,22 @@ mod single_pane_copy_tests {
         );
         app.large_ai.prompt_input = "안녕".to_string();
         app.large_ai.pending_review = None;
-        let generate = I18n::new(app.config.language).ai_generate_script_btn();
-        click_named(&mut app, &ctx, generate);
+        // With no model the panel does not offer Send. The Off branch still
+        // writes the rule template when something else asks for a script.
+        let target = app.target_dir(0);
+        app.large_ai.request_script_generation(
+            &app.config.ai,
+            &visible,
+            target.as_deref(),
+            &[],
+            &[],
+            app.config.language,
+        );
         let template = app
             .large_ai
             .pending_review
             .as_ref()
-            .expect("the open AI panel did not write a rule template")
+            .expect("the Off route did not write a rule template")
             .script_code
             .clone();
         assert!(
@@ -36099,7 +36213,7 @@ mod settings_destination_tests {
                 .settings
         );
 
-        file_clipboard::set_files(&[file.clone()], ClipboardOp::Copy).unwrap();
+        file_clipboard::set_files(std::slice::from_ref(&file), ClipboardOp::Copy).unwrap();
         app.paste_into_active(0);
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
         assert!(

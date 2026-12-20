@@ -5055,7 +5055,14 @@ mod tests {
             ("find . -follow", opt("find", "-follow")),
             (&*format!("find '{out}' -name x"), o(&out)),
             ("cat \"$X\"", Reason::UnknownPath("$X".into())),
-            ("cat /etc/*.conf", o("/etc/*.conf")),
+            (
+                "cat /etc/*.conf",
+                if cfg!(windows) {
+                    Reason::Special("/etc/*.conf".into())
+                } else {
+                    o("/etc/*.conf")
+                },
+            ),
         ] {
             assert_eq!(reasons(&sh(script, &root)), [want], "{script}");
         }

@@ -294,18 +294,14 @@ fn require_file(path: &Path) -> io::Result<fs::Metadata> {
 /// `symlink_metadata` does not follow it, so a junction still has
 /// `FILE_ATTRIBUTE_REPARSE_POINT` here. Callers must not `read_dir` it.
 pub(crate) fn metadata_is_link(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
+    let link = meta.file_type().is_symlink();
     #[cfg(windows)]
-    {
+    let link = {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
+        link || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    link
 }
 
 /// A directory that is not a link or a reparse point. Safe to merge.

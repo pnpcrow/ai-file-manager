@@ -35,11 +35,6 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 
-/// Files an OLE drop delivered, with the keys that were down and the screen point.
-pub fn take_incoming() -> Option<crate::file_drag::QueuedDrop> {
-    take_incoming_for(None)
-}
-
 /// The newest drop that landed on `hwnd`. `None` takes any drop.
 pub fn take_incoming_for(hwnd: Option<isize>) -> Option<crate::file_drag::QueuedDrop> {
     crate::file_drag::take_queued_drop_for(hwnd)
@@ -1336,9 +1331,8 @@ fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u
         };
     }
     if tymed == TYMED_ISTREAM.0 as u32 {
-        let Some(stream) = (unsafe { (&*guard.0.u.pstm).as_ref() }) else {
-            return None;
-        };
+        // Union field read; borrowing through the place avoids a needless &* reborrow.
+        let stream = unsafe { guard.0.u.pstm.as_ref() }.as_ref()?;
         let mut out = Vec::new();
         let mut buf = [0u8; 8192];
         loop {

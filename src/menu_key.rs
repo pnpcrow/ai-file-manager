@@ -874,20 +874,18 @@ mod x11 {
         /// `None` when the root has no client list. `Some` is the raw ids,
         /// which may be empty.
         fn read_client_list(&self) -> Result<Option<Vec<Window>>, ConnectionError> {
-            let reply = match self.conn.get_property(
+            let cookie = self.conn.get_property(
                 false,
                 self.screen_root,
                 self.net_client_list,
                 0u32,
                 0,
                 4096,
-            ) {
-                Ok(cookie) => match cookie.reply() {
-                    Ok(reply) => reply,
-                    Err(ReplyError::ConnectionError(err)) => return Err(err),
-                    Err(ReplyError::X11Error(_)) => return Ok(None),
-                },
-                Err(err) => return Err(err),
+            )?;
+            let reply = match cookie.reply() {
+                Ok(reply) => reply,
+                Err(ReplyError::ConnectionError(err)) => return Err(err),
+                Err(ReplyError::X11Error(_)) => return Ok(None),
             };
             if reply.format != 32 || reply.value.is_empty() {
                 return Ok(None);
@@ -910,13 +908,11 @@ mod x11 {
             if !seen.insert(window) {
                 return Ok(Vec::new());
             }
-            let reply = match self.conn.query_tree(window) {
-                Ok(cookie) => match cookie.reply() {
-                    Ok(reply) => reply,
-                    Err(ReplyError::ConnectionError(err)) => return Err(err),
-                    Err(ReplyError::X11Error(_)) => return Ok(Vec::new()),
-                },
-                Err(err) => return Err(err),
+            let cookie = self.conn.query_tree(window)?;
+            let reply = match cookie.reply() {
+                Ok(reply) => reply,
+                Err(ReplyError::ConnectionError(err)) => return Err(err),
+                Err(ReplyError::X11Error(_)) => return Ok(Vec::new()),
             };
             let mut nodes = Vec::with_capacity(reply.children.len());
             for child in reply.children {

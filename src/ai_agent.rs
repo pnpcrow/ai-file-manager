@@ -2132,9 +2132,14 @@ impl LargeAiAgent {
         };
         let local = (ai_cfg.routes.script == FeatureRoute::Local)
             .then(|| hub.local_model_line(Feature::Script));
-        // Local without a usable model: no input, an install button instead.
-        let controls = prompt_controls(local.as_ref(), self.is_busy(), self.can_retry);
-        let blocked = !controls.input;
+        // No usable model: scripts are off, the local model is not ready, or the
+        // chosen connection is gone. The empty state is the only prompt then.
+        let missing_model = match &ai_cfg.routes.script {
+            FeatureRoute::Off => true,
+            FeatureRoute::Local => !local.as_ref().is_some_and(|line| line.is_ready()),
+            FeatureRoute::External(_) => script_conn.is_none(),
+        };
+        let blocked = missing_model;
         if blocked {
             ui.vertical_centered(|ui| {
                 ui.add_space(24.0);
@@ -2186,157 +2191,167 @@ impl LargeAiAgent {
                 });
             });
         }
-        // Where the request goes, in a card with the connection settings at its side.
-        crate::ui_kit::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                crate::explorer_ui::section_title(ui, i18n.ai_route_heading());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let gear = crate::ui_icons::icon(ui, VectorIcon::Settings, 16.0, p.text_2)
-                        .interact(egui::Sense::click());
-                    crate::ui_kit::speak_as(
-                        &gear,
-                        egui::WidgetType::Button,
-                        i18n.ai_connections_button(),
-                        None,
-                    );
-                    if gear.on_hover_text(i18n.ai_connections_button()).clicked() {
-                        self.show_settings_panel = true;
+        let mut generate = false;
+        if !blocked {
+            let controls = prompt_controls(local.as_ref(), self.is_busy(), self.can_retry);
+            // Where the request goes, in a card with the connection settings at its side.
+            crate::ui_kit::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    crate::explorer_ui::section_title(ui, i18n.ai_route_heading());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let gear = crate::ui_icons::icon(ui, VectorIcon::Settings, 16.0, p.text_2)
+                            .interact(egui::Sense::click());
+                        crate::ui_kit::speak_as(
+                            &gear,
+                            egui::WidgetType::Button,
+                            i18n.ai_connections_button(),
+                            None,
+                        );
+                        if gear.on_hover_text(i18n.ai_connections_button()).clicked() {
+                            self.show_settings_panel = true;
+                        }
+                    });
+                });
+                match script_conn {
+                    Some(c) => {
+                        ui.horizontal_wrapped(|ui| {
+                            if c.is_external() {
+                                crate::ui_kit::chip(ui, i18n.ai_route_external(), Tone::Warning);
+                            } else {
+                                crate::ui_kit::chip(ui, i18n.ai_route_this_pc(), Tone::Accent);
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("{} · {}", c.name, c.model))
+                                    .small()
+                                    .color(p.text_2),
+                            );
+                        });
+                        if let Some(left) = self
+                            .health
+                            .disconnected_for(&c.id, std::time::Instant::now())
+                        {
+                            ui.horizontal_wrapped(|ui| {
+                                crate::ui_kit::toned(
+                                    ui,
+                                    i18n.ai_disconnected(left.as_secs()),
+                                    Tone::Danger,
+                                );
+                                if ui.small_button(i18n.ai_reconnect()).clicked() {
+                                    self.health.reconnect(&c.id);
+                                }
+                            });
+                        }
                     }
+                    None if local.is_some() => {
+                        let line = local.as_ref().expect("checked above");
+                        ui.horizontal_wrapped(|ui| {
+                            crate::ui_kit::chip(ui, i18n.ai_route_local(), Tone::Accent);
+                            let (tone, text) = line.chip(lang);
+                            crate::ui_kit::chip(ui, text, tone);
+                        });
+                        if blocked {
+                            ui.horizontal_wrapped(|ui| {
+                                crate::ui_kit::hint(ui, line.detail(lang));
+                                if line.can_install()
+                                    && ui.button(i18n.ai_install_script_model()).clicked()
+                                {
+                                    hub.ask_install(Feature::Script);
+                                }
+                            });
+                        }
+                    }
+                    None => {
+                        ui.horizontal_wrapped(|ui| {
+                            crate::ui_kit::chip(ui, i18n.ai_route_rules(), Tone::Neutral);
+                            crate::ui_kit::hint(ui, i18n.ai_route_rules_hint());
+                        });
+                    }
+                }
+                ui.horizontal(|ui| {
+                    crate::ui_icons::icon(ui, VectorIcon::Folder, 14.0, p.text_3);
+                    crate::ui_kit::hint(
+                        ui,
+                        i18n.ai_context_line(
+                            &active_dir.display().to_string(),
+                            selected_paths.len(),
+                        ),
+                    );
                 });
             });
-            match script_conn {
-                Some(c) => {
-                    ui.horizontal_wrapped(|ui| {
-                        if c.is_external() {
-                            crate::ui_kit::chip(ui, i18n.ai_route_external(), Tone::Warning);
-                        } else {
-                            crate::ui_kit::chip(ui, i18n.ai_route_this_pc(), Tone::Accent);
-                        }
-                        ui.label(
-                            egui::RichText::new(format!("{} · {}", c.name, c.model))
-                                .small()
-                                .color(p.text_2),
-                        );
-                    });
-                    if let Some(left) = self
-                        .health
-                        .disconnected_for(&c.id, std::time::Instant::now())
+            ui.add_space(6.0);
+
+            // Built-in prompt templates.
+            ui.horizontal_wrapped(|ui| {
+                for tpl in crate::ai_runtime::builtin_agent_prompt_templates() {
+                    let chip = tpl.badge(i18n);
+                    let full_prompt = tpl.prompt(i18n);
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new(chip).small()).rounding(10.0))
+                        .clicked()
                     {
-                        ui.horizontal_wrapped(|ui| {
-                            crate::ui_kit::toned(
-                                ui,
-                                i18n.ai_disconnected(left.as_secs()),
-                                Tone::Danger,
-                            );
-                            if ui.small_button(i18n.ai_reconnect()).clicked() {
-                                self.health.reconnect(&c.id);
-                            }
-                        });
+                        self.prompt_input = full_prompt.to_string();
                     }
                 }
-                None if local.is_some() => {
-                    let line = local.as_ref().expect("checked above");
-                    ui.horizontal_wrapped(|ui| {
-                        crate::ui_kit::chip(ui, i18n.ai_route_local(), Tone::Accent);
-                        let (tone, text) = line.chip(lang);
-                        crate::ui_kit::chip(ui, text, tone);
-                    });
-                    if blocked {
-                        ui.horizontal_wrapped(|ui| {
-                            crate::ui_kit::hint(ui, line.detail(lang));
-                            if line.can_install()
-                                && ui.button(i18n.ai_install_script_model()).clicked()
-                            {
-                                hub.ask_install(Feature::Script);
-                            }
-                        });
-                    }
-                }
-                None => {
-                    ui.horizontal_wrapped(|ui| {
-                        crate::ui_kit::chip(ui, i18n.ai_route_rules(), Tone::Neutral);
-                        crate::ui_kit::hint(ui, i18n.ai_route_rules_hint());
-                    });
-                }
-            }
-            ui.horizontal(|ui| {
-                crate::ui_icons::icon(ui, VectorIcon::Folder, 14.0, p.text_3);
-                crate::ui_kit::hint(
-                    ui,
-                    i18n.ai_context_line(&active_dir.display().to_string(), selected_paths.len()),
-                );
             });
-        });
-        ui.add_space(6.0);
 
-        // Built-in prompt templates.
-        ui.horizontal_wrapped(|ui| {
-            for tpl in crate::ai_runtime::builtin_agent_prompt_templates() {
-                let chip = tpl.badge(i18n);
-                let full_prompt = tpl.prompt(i18n);
-                if ui
-                    .add(egui::Button::new(egui::RichText::new(chip).small()).rounding(10.0))
-                    .clicked()
-                {
-                    self.prompt_input = full_prompt.to_string();
-                }
-            }
-        });
+            // Multiline Prompt Input Box
+            let prompt = ui
+                .horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.add_enabled(
+                        !blocked,
+                        egui::TextEdit::singleline(&mut self.prompt_input)
+                            .desired_width(f32::INFINITY)
+                            .min_size(egui::vec2(0.0, 32.0))
+                            .hint_text(i18n.ai_prompt_placeholder()),
+                    )
+                })
+                .inner;
+            crate::ui_kit::name_if_empty(&prompt, i18n.ai_prompt_placeholder());
 
-        // Multiline Prompt Input Box
-        let prompt = ui
-            .horizontal(|ui| {
-                ui.add_space(10.0);
-                ui.add_enabled(
-                    !blocked,
-                    egui::TextEdit::singleline(&mut self.prompt_input)
-                        .desired_width(f32::INFINITY)
-                        .min_size(egui::vec2(0.0, 32.0))
-                        .hint_text(i18n.ai_prompt_placeholder()),
+            ui.horizontal_wrapped(|ui| {
+                if crate::ui_kit::primary_button(
+                    ui,
+                    controls.generate,
+                    i18n.ai_generate_script_btn(),
                 )
-            })
-            .inner;
-        crate::ui_kit::name_if_empty(&prompt, i18n.ai_prompt_placeholder());
-
-        let mut generate = false;
-        ui.horizontal_wrapped(|ui| {
-            if crate::ui_kit::primary_button(ui, controls.generate, i18n.ai_generate_script_btn())
                 .clicked()
-            {
+                {
+                    generate = true;
+                }
+                if self.is_busy() {
+                    ui.spinner();
+                }
+                if self.is_preparing() {
+                    crate::ui_kit::hint(ui, i18n.ai_preparing_script_model());
+                }
+                if script_conn.is_some() {
+                    ui.toggle_value(&mut self.show_preview, i18n.ai_preview_sent());
+                }
+            });
+            if self.show_preview && script_conn.is_some() {
+                let preview = ScriptPayload::new(
+                    Ask::of(ai_cfg),
+                    self.prompt_input.trim(),
+                    active_dir,
+                    target_dir,
+                    selected_paths,
+                )
+                .preview();
+                egui::ScrollArea::vertical()
+                    .id_salt("ai_send_preview")
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        ui.monospace(preview);
+                    });
+            }
+
+            if let Some(msg) = &self.status_message {
+                crate::ui_kit::hint(ui, msg.as_str());
+            }
+            if controls.retry && ui.small_button(i18n.ai_try_again()).clicked() {
                 generate = true;
             }
-            if self.is_busy() {
-                ui.spinner();
-            }
-            if self.is_preparing() {
-                crate::ui_kit::hint(ui, i18n.ai_preparing_script_model());
-            }
-            if script_conn.is_some() {
-                ui.toggle_value(&mut self.show_preview, i18n.ai_preview_sent());
-            }
-        });
-        if self.show_preview && script_conn.is_some() {
-            let preview = ScriptPayload::new(
-                Ask::of(ai_cfg),
-                self.prompt_input.trim(),
-                active_dir,
-                target_dir,
-                selected_paths,
-            )
-            .preview();
-            egui::ScrollArea::vertical()
-                .id_salt("ai_send_preview")
-                .max_height(160.0)
-                .show(ui, |ui| {
-                    ui.monospace(preview);
-                });
-        }
-
-        if let Some(msg) = &self.status_message {
-            crate::ui_kit::hint(ui, msg.as_str());
-        }
-        if controls.retry && ui.small_button(i18n.ai_try_again()).clicked() {
-            generate = true;
         }
 
         if let Some(req) = self.pending_consent.clone() {
@@ -2410,7 +2425,7 @@ impl LargeAiAgent {
             }
         }
 
-        if generate {
+        if generate && !blocked {
             self.request_script_generation(
                 ai_cfg,
                 active_dir,
@@ -4504,7 +4519,6 @@ mod tests {
             && agent.wait_execution(Language::Korean, Duration::from_secs(60))
     }
 
-    #[cfg(unix)]
     fn confirm_risk(agent: &mut LargeAiAgent) {
         let review = agent.pending_review.as_mut().unwrap();
         review.user_confirmed_high_risk = true;
@@ -5075,6 +5089,7 @@ mod tests {
             "New-Item -ItemType File -Path 'n.txt'\nRemove-Item -LiteralPath 'a.txt'",
         );
         assert!(agent.pending_review.as_ref().unwrap().plan.can_run());
+        confirm_risk(&mut agent);
         assert!(run(&mut agent));
         assert!(work.join("n.txt").exists());
         assert!(!work.join("a.txt").exists());
@@ -5092,6 +5107,7 @@ mod tests {
             "Remove-Item -LiteralPath 'a.txt'\nStart-Sleep -Seconds 60\nNew-Item -ItemType File -Path 'after.txt'",
         );
         agent.script_timeout = Duration::from_secs(5);
+        confirm_risk(&mut agent);
         assert!(agent.approve_and_execute_pending(Language::Korean));
         assert!(agent.wait_execution(Language::Korean, Duration::from_secs(40)));
         assert!(work.join("a.txt").exists());

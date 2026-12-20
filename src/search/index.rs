@@ -155,17 +155,13 @@ pub fn final_is_link(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() {
-        return true;
-    }
+    let link = meta.file_type().is_symlink();
     #[cfg(windows)]
-    {
+    let link = {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
+        link || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    link
 }
 
 /// The folder recorded in `dir`, when the file is a real file and its path

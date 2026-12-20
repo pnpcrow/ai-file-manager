@@ -1419,6 +1419,7 @@ impl QuickLookPreview {
         ai: &AiConfig,
         hub: &mut ModelInstallerHub,
         health: &ConnectionHealth,
+        escape_spent_on_drag: bool,
     ) -> bool {
         if !self.open {
             self.describe.keep_only(None);
@@ -1483,9 +1484,15 @@ impl QuickLookPreview {
                     // again. This viewport still has to see Space and close.
                     let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
                     let escape = i.key_pressed(egui::Key::Escape);
+                    if escape {
+                        // This viewport keeps its own Escape. Spend it here so a
+                        // drag cancel on the root does not close Quick Look, and
+                        // so the key does not reach a later handler.
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                    }
                     if ffmpeg_dialog && escape {
                         decline_ffmpeg = true;
-                    } else if space || escape {
+                    } else if space || (escape && !escape_spent_on_drag) {
                         win_open = false;
                     } else if i.key_pressed(egui::Key::ArrowDown) {
                         self.pending_cursor_delta = 1;

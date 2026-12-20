@@ -1811,7 +1811,7 @@ mod tests {
             .strip_prefix("hex:")
             .unwrap_or_else(|| panic!("endpoint is not hex: {endpoint}"));
         assert!(
-            digits.bytes().all(|b| b.is_ascii_hexdigit()) && digits.len() % 2 == 0,
+            digits.bytes().all(|b| b.is_ascii_hexdigit()) && digits.len().is_multiple_of(2),
             "{endpoint}"
         );
         assert_eq!(imp::endpoint_path(&endpoint), sock);
@@ -1851,7 +1851,7 @@ mod tests {
             .strip_prefix("hex:")
             .unwrap_or_else(|| panic!("endpoint is not hex: {endpoint}"));
         assert!(
-            digits.bytes().all(|b| b.is_ascii_hexdigit()) && digits.len() % 2 == 0,
+            digits.bytes().all(|b| b.is_ascii_hexdigit()) && digits.len().is_multiple_of(2),
             "{endpoint}"
         );
         assert_eq!(imp::endpoint_path(&endpoint), sock);
