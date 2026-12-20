@@ -1275,17 +1275,47 @@ fn cursor_screen_px() -> Option<(i32, i32)> {
     Some((point.x, point.y))
 }
 
-/// `GetCursorPos` against this viewport. `None` when the point or the window
-/// rectangle is not available. `Some(true)` means the cursor is outside.
-fn pointer_left_window(ctx: &egui::Context) -> bool {
-    if screen_cursor_outside(ctx) == Some(true) {
-        return true;
+/// Archive-drag offer: button down, extraction ready, not yet handed over,
+/// and the cursor outside every app window.
+fn archive_drag_should_offer(
+    primary_down: bool,
+    outside_app: bool,
+    ready: bool,
+    offered: bool,
+) -> bool {
+    primary_down && outside_app && ready && !offered
+}
+
+/// A release copies only when the cursor is still inside an app window.
+fn archive_drag_release_copies(outside_app: bool) -> bool {
+    !outside_app
+}
+
+#[cfg(all(windows, not(test)))]
+fn left_button_down() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
     }
-    let rect = ctx.screen_rect();
-    match ctx.input(|input| input.pointer.latest_pos()) {
-        Some(pos) => !rect.contains(pos),
-        None => false,
+    // VK_LBUTTON. The high bit is set while the button is down.
+    unsafe { GetAsyncKeyState(0x01) < 0 }
+}
+
+/// Whether `cursor` in screen pixels sits outside `rect` given in monitor points.
+#[cfg(all(windows, not(test)))]
+fn screen_px_outside_rect(cursor: (i32, i32), rect: egui::Rect, scale: f32) -> bool {
+    if !scale.is_finite() || scale <= 0.0 {
+        return false;
     }
+    let left = px_round(rect.left() * scale);
+    let top = px_round(rect.top() * scale);
+    let right = px_round(rect.right() * scale);
+    let bottom = px_round(rect.bottom() * scale);
+    crate::file_drag::screen_point_outside(
+        cursor,
+        (left, top),
+        (right.saturating_sub(left), bottom.saturating_sub(top)),
+    )
 }
 
 fn screen_cursor_outside(ctx: &egui::Context) -> Option<bool> {
@@ -3992,7 +4022,7 @@ impl AiCommanderApp {
             crate::ole_drag::release_virtual_dirs();
         }
         let member = ctx.data(|data| data.get_temp::<String>(egui::Id::new("archive_drag_member")));
-        let down = ctx.input(|input| input.pointer.primary_down());
+        let (down, outside) = self.archive_drag_pointer(ctx);
         if let Some(member) = member.clone() {
             let same = self
                 .archive_prep
@@ -4017,21 +4047,23 @@ impl AiCommanderApp {
         if down && self.archive_prep.as_ref().is_some_and(|prep| !prep.offered) {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
-        let left = pointer_left_window(ctx);
-        if down && left {
-            let ready = self.archive_prep.as_ref().and_then(|prep| {
-                if prep.offered {
-                    return None;
-                }
-                prep.ready.clone()
-            });
-            if let Some(Ok((_temp, top))) = ready {
-                if top.exists() {
-                    let offered = crate::os_drag::offer(vec![top], crate::file_drag::Effect::Copy);
-                    if offered != crate::os_drag::Offered::Skipped {
-                        if let Some(prep) = self.archive_prep.as_mut() {
-                            prep.offered = true;
-                        }
+        let ready_to_offer = self.archive_prep.as_ref().is_some_and(|prep| {
+            !prep.offered && matches!(prep.ready, Some(Ok((_, ref top))) if top.exists())
+        });
+        let offered = self.archive_prep.as_ref().is_some_and(|prep| prep.offered);
+        if archive_drag_should_offer(down, outside, ready_to_offer, offered) {
+            let top = self
+                .archive_prep
+                .as_ref()
+                .and_then(|prep| match &prep.ready {
+                    Some(Ok((_, top))) => Some(top.clone()),
+                    _ => None,
+                });
+            if let Some(top) = top {
+                let offered = crate::os_drag::offer(vec![top], crate::file_drag::Effect::Copy);
+                if offered != crate::os_drag::Offered::Skipped {
+                    if let Some(prep) = self.archive_prep.as_mut() {
+                        prep.offered = true;
                     }
                 }
             }
@@ -4058,6 +4090,12 @@ impl AiCommanderApp {
                 return;
             }
         };
+        // Released outside the app: Explorer either took the file or the drag
+        // was cancelled. Do not copy into the current folder.
+        if !archive_drag_release_copies(outside) {
+            let _ = std::fs::remove_dir_all(&temp);
+            return;
+        }
         let _ = member;
         let window_id = self
             .window_mgr
@@ -4086,6 +4124,98 @@ impl AiCommanderApp {
         } else {
             self.archive_hold = Some(temp);
         }
+    }
+
+    /// Button and "outside the app" for an archive drag.
+    ///
+    /// Quick Look on Windows is its own viewport, so the root window's pointer
+    /// does not see the button held there. The sight recorded while Quick Look
+    /// draws is the source. A unit test does not read the real mouse.
+    fn archive_drag_pointer(&self, ctx: &egui::Context) -> (bool, bool) {
+        let sight = self.preview.drag_sight;
+        let mut down = ctx.input(|input| input.pointer.primary_down());
+        if let Some(sight) = sight {
+            down |= sight.primary_down;
+        }
+        #[cfg(all(windows, not(test)))]
+        {
+            down |= left_button_down();
+        }
+        (down, self.archive_cursor_outside_app(ctx, sight))
+    }
+
+    fn archive_cursor_outside_app(
+        &self,
+        ctx: &egui::Context,
+        sight: Option<crate::preview::QuickLookDragSight>,
+    ) -> bool {
+        #[cfg(all(windows, not(test)))]
+        {
+            if let Some(cursor) = cursor_screen_px() {
+                return self.screen_cursor_outside_app(ctx, cursor, sight);
+            }
+        }
+        let pos = sight
+            .and_then(|sight| sight.pos)
+            .or_else(|| ctx.input(|input| input.pointer.latest_pos()));
+        let Some(pos) = pos else {
+            // The pointer left the viewport while the button is still the
+            // caller's concern. A missing point alone is not a release outside.
+            return false;
+        };
+        if ctx.screen_rect().contains(pos) {
+            return false;
+        }
+        if let Some(rect) = sight.and_then(|sight| sight.inner) {
+            if rect.contains(pos) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(all(windows, not(test)))]
+    fn screen_cursor_outside_app(
+        &self,
+        ctx: &egui::Context,
+        cursor: (i32, i32),
+        sight: Option<crate::preview::QuickLookDragSight>,
+    ) -> bool {
+        let scale = ctx.input(|input| {
+            input
+                .viewport()
+                .native_pixels_per_point
+                .filter(|scale| scale.is_finite() && *scale > 0.0)
+                .unwrap_or_else(|| input.pixels_per_point())
+        });
+        let mut rects = Vec::new();
+        if let Some(rect) = ctx.input(|input| input.viewport().inner_rect) {
+            rects.push(rect);
+        } else {
+            rects.push(ctx.screen_rect());
+        }
+        for win in &self.window_mgr.windows {
+            if win.window_id
+                == self
+                    .window_mgr
+                    .windows
+                    .first()
+                    .map(|w| w.window_id)
+                    .unwrap_or(0)
+            {
+                continue;
+            }
+            let id = Self::secondary_viewport(win.window_id);
+            if let Some(rect) = ctx.input_for(id, |input| input.viewport().inner_rect) {
+                rects.push(rect);
+            }
+        }
+        if let Some(rect) = sight.and_then(|sight| sight.inner) {
+            rects.push(rect);
+        }
+        rects
+            .iter()
+            .all(|rect| screen_px_outside_rect(cursor, *rect, scale))
     }
 
     fn start_archive_prep(&mut self, member: String) {
@@ -5248,23 +5378,47 @@ impl AiCommanderApp {
             .windows
             .get(win_idx)
             .is_some_and(|win| !win.active_pane().active_tab().actionable_paths().is_empty());
-        let (space, trigger_trash, trigger_permanent, trigger_undo) = ctx.input_mut(|i| {
-            let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
-            // `consume_key` ignores an extra Shift, so Shift+Delete is checked
-            // first. Alt stays out. A window with nothing to delete does not
-            // take the key, so another window in the same frame still can.
-            let allow = !i.modifiers.alt && targets_ready;
-            let permanent = allow
-                && (i.consume_key(egui::Modifiers::SHIFT, egui::Key::Delete)
-                    || i.consume_key(egui::Modifiers::SHIFT, egui::Key::F8));
-            let trash = allow
-                && (i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
-                    || i.consume_key(egui::Modifiers::NONE, egui::Key::F8));
-            let undo = !i.modifiers.shift
-                && !i.modifiers.alt
-                && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
-            (space, trash, permanent, undo)
-        });
+        let (space, trigger_trash, trigger_permanent, trigger_undo, cut_files) =
+            ctx.input_mut(|i| {
+                let space = crate::preview::consume_plain_space(i);
+                // `consume_key` ignores an extra Shift, so Shift+Delete is checked
+                // first. Alt stays out. A window with nothing to delete does not
+                // take the key, so another window in the same frame still can.
+                // Windows turns Shift+Delete into `Event::Cut` and sends no key.
+                let allow = !i.modifiers.alt && targets_ready;
+                let cut_shift = allow
+                    && i.modifiers.shift
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.command
+                    && i.events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Cut));
+                if cut_shift {
+                    i.events.retain(|event| !matches!(event, egui::Event::Cut));
+                }
+                let permanent = allow
+                    && (cut_shift
+                        || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Delete)
+                        || i.consume_key(egui::Modifiers::SHIFT, egui::Key::F8));
+                let trash = allow
+                    && (i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::F8));
+                let undo = !i.modifiers.shift
+                    && !i.modifiers.alt
+                    && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+                // Ctrl+X is `Event::Cut`. Spend it here so a later window does not
+                // cut the same selection again. A text field returned above.
+                let cut_files = !i.modifiers.shift
+                    && !i.modifiers.alt
+                    && (i.modifiers.ctrl || i.modifiers.command)
+                    && i.events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Cut));
+                if cut_files {
+                    i.events.retain(|event| !matches!(event, egui::Event::Cut));
+                }
+                (space, trash, permanent, undo, cut_files)
+            });
         let page = self.rows_for_page(ctx, win_idx);
         ctx.input(|i| {
             if space {
@@ -5319,6 +5473,11 @@ impl AiCommanderApp {
             }
             if file_action.is_none() {
                 file_action = pressed_pane_action(i);
+                // Ctrl+X is `Event::Cut` on every platform this app ships, and
+                // the key event is not sent. A text field never reaches here.
+                if file_action.is_none() && cut_files {
+                    file_action = Some(file_clipboard::PaneAction::Cut);
+                }
                 // Ctrl+F5 / Ctrl+F6 are the other-pane copy and move.
                 // One pane has no other pane, so those keys do not count.
                 match file_action {
@@ -6859,8 +7018,9 @@ impl AiCommanderApp {
             self.open_settings_tab(0);
         }
         if std::mem::take(&mut self.large_ai.show_model_hub) {
-            self.needle3.open_modal = true;
-            self.needle3.active_tab = 3;
+            // Settings section 4 is 「로컬 AI 모델」.
+            self.ai_settings.section = Some(4);
+            self.open_settings_tab(0);
         }
         if let Some(path) = self.large_ai.plan_focus.take() {
             self.select_plan_path(&path);
@@ -13787,6 +13947,132 @@ mod modal_focus_tests {
         assert_eq!(std::fs::read(dir.join("hello.txt")).unwrap(), b"hello");
     }
 
+    fn write_drag_zip(dir: &std::path::Path) -> std::path::PathBuf {
+        let zip_path = dir.join("pack.zip");
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("hello.txt", options).unwrap();
+            use std::io::Write;
+            zip.write_all(b"hello").unwrap();
+            zip.finish().unwrap();
+        }
+        std::fs::write(&zip_path, cursor.into_inner()).unwrap();
+        zip_path
+    }
+
+    fn sight(down: bool, pos: egui::Pos2) -> crate::preview::QuickLookDragSight {
+        crate::preview::QuickLookDragSight {
+            primary_down: down,
+            pos: Some(pos),
+            inner: None,
+        }
+    }
+
+    fn wait_archive_ready(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        for _ in 0..40 {
+            app.preview.drag_sight = Some(sight(true, egui::pos2(40.0, 40.0)));
+            app.finish_archive_drag(ctx, 0);
+            if app
+                .archive_prep
+                .as_ref()
+                .is_some_and(|prep| prep.ready.is_some())
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("archive prep did not finish");
+    }
+
+    #[test]
+    fn archive_drag_offers_only_outside_the_app_with_the_button_down() {
+        assert!(super::archive_drag_should_offer(true, true, true, false));
+        assert!(!super::archive_drag_should_offer(true, false, true, false));
+        assert!(!super::archive_drag_should_offer(false, true, true, false));
+        assert!(!super::archive_drag_should_offer(true, true, false, false));
+        assert!(!super::archive_drag_should_offer(true, true, true, true));
+        assert!(!super::archive_drag_release_copies(true));
+        assert!(super::archive_drag_release_copies(false));
+    }
+
+    /// Quick Look holds the button. The root window does not see that press.
+    /// The cursor outside the app still hands the file to the OS drag.
+    #[test]
+    fn a_quick_look_archive_drag_outside_the_app_calls_offer() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Finished));
+        wait_archive_ready(&mut app, &ctx);
+        app.preview.drag_sight = Some(sight(true, egui::pos2(4000.0, 4000.0)));
+        app.finish_archive_drag(&ctx, 0);
+        assert_eq!(crate::os_drag::offer_calls(), 1);
+        assert!(
+            !dir.join("hello.txt").exists(),
+            "an outside drag copied into the folder"
+        );
+        crate::os_drag::force_next_offer(None);
+    }
+
+    #[test]
+    fn releasing_an_archive_drag_outside_the_app_copies_nothing() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        wait_archive_ready(&mut app, &ctx);
+        app.preview.drag_sight = Some(sight(false, egui::pos2(4000.0, 4000.0)));
+        app.finish_archive_drag(&ctx, 0);
+        assert!(
+            !dir.join("hello.txt").exists(),
+            "release outside copied into the current folder"
+        );
+        assert!(app.archive_prep.is_none());
+    }
+
+    #[test]
+    fn releasing_an_archive_drag_inside_the_app_copies_the_member() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        wait_archive_ready(&mut app, &ctx);
+        app.preview.drag_sight = Some(sight(false, egui::pos2(40.0, 40.0)));
+        app.finish_archive_drag(&ctx, 0);
+        assert_eq!(std::fs::read(dir.join("hello.txt")).unwrap(), b"hello");
+    }
+
     #[test]
     fn a_settings_tab_drawn_between_folders_is_not_named_as_a_folder_drop() {
         let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
@@ -18235,6 +18521,106 @@ mod range_selection_tests {
         );
     }
 
+    /// Holding Space repeats the key. The repeat must not close Quick Look.
+    #[test]
+    fn a_space_repeat_leaves_quick_look_open() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Space),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(app.preview.open, "Space did not open Quick Look");
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Space),
+            egui::Modifiers::NONE,
+            true,
+        );
+        assert!(app.preview.open, "a Space repeat closed Quick Look");
+    }
+
+    /// A press and drag on a list row does not close Quick Look.
+    #[test]
+    fn pressing_and_dragging_a_row_leaves_quick_look_open() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Space),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(app.preview.open);
+        let update = tree(&mut app, &ctx);
+        let at = centers(&update, "b.txt", egui::accesskit::Role::Button)
+            .into_iter()
+            .next()
+            .expect("b.txt");
+        let down = egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0 / 60.0,
+            events: vec![egui::Event::PointerMoved(at), down],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+        let moved = at + egui::vec2(30.0, 24.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0 / 60.0,
+            events: vec![egui::Event::PointerMoved(moved)],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+        assert!(app.preview.open, "pressing a list row closed Quick Look");
+    }
+
+    /// [모델 받기] opens Settings on 로컬 AI 모델, not the organize tool.
+    #[test]
+    fn get_a_model_opens_the_local_ai_settings_section() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        app.ai_panel_open = true;
+        app.ai_settings.open = false;
+        app.config.language = crate::config::Language::Korean;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_named(
+            &mut app,
+            &ctx,
+            "모델 받기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        run(&mut app, &ctx);
+        assert!(
+            app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .settings,
+            "settings tab did not open"
+        );
+        assert_eq!(app.ai_settings.section, Some(4));
+        assert!(
+            !app.needle3.open_modal,
+            "the organize tool opened instead of settings"
+        );
+    }
+
     /// The anchor is the path, so a size sort rebuilds the span in the new order.
     #[test]
     fn sorting_keeps_a_living_anchor_and_uses_display_order() {
@@ -21561,6 +21947,52 @@ mod range_selection_tests {
             "Enter closed the Shift+Delete question: {:?}",
             app.modal
         );
+    }
+
+    fn send_cut(app: &mut AiCommanderApp, ctx: &egui::Context, modifiers: egui::Modifiers) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0 / 60.0,
+            modifiers,
+            events: vec![egui::Event::Cut],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    /// Windows reports Shift+Delete as Cut. The permanent question still opens,
+    /// and the file stays until that question is confirmed.
+    #[test]
+    fn cut_with_shift_asks_before_a_permanent_delete() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        app.hold_delete_prompt = true;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        send_cut(&mut app, &ctx, egui::Modifiers::SHIFT);
+        assert!(file.exists(), "Cut with Shift deleted the file");
+        match &app.modal {
+            ModalDialog::ConfirmDelete { prompt, .. } => {
+                assert_eq!(*prompt, crate::design::DeletePrompt::Permanent);
+            }
+            other => panic!("Cut with Shift did not open the permanent question: {other:?}"),
+        }
+    }
+
+    /// Ctrl+X arrives as Cut. The file list cuts once, and the file stays put.
+    #[test]
+    fn cut_with_ctrl_cuts_the_selection_once() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        send_cut(&mut app, &ctx, primary());
+        assert!(file.exists(), "Cut removed the file");
+        assert!(matches!(app.modal, ModalDialog::None));
+        let cut = crate::i18n::I18n::new(app.config.language).status_clipboard_cut(1);
+        assert_eq!(app.status_text, cut);
     }
 
     /// A second window on another folder does not clear the first window's
@@ -36497,6 +36929,125 @@ mod settings_destination_tests {
         };
         let _ = ctx.run(input, |ctx| app.take_os_file_drop(ctx));
         assert!(!tmp.path().join("note.txt").exists());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+
+    fn drop_frame(app: &mut AiCommanderApp, ctx: &egui::Context) -> egui::accesskit::TreeUpdate {
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            predicted_dt: 1.0,
+            ..Default::default()
+        };
+        let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        viewport.inner_rect = Some(screen);
+        viewport.native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+    }
+
+    fn named_center(update: &egui::accesskit::TreeUpdate, name: &str) -> egui::Pos2 {
+        let mut hits: Vec<egui::Pos2> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                if node.name() != Some(name) {
+                    return None;
+                }
+                let bounds = node.bounds()?;
+                Some(egui::pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                ))
+            })
+            .collect();
+        assert!(!hits.is_empty(), "no control named {name}");
+        hits.sort_by(|left, right| left.y.total_cmp(&right.y));
+        hits[0]
+    }
+
+    fn queue_drop_at(file: &std::path::Path, at: egui::Pos2) {
+        crate::file_drag::push_queued_drop(crate::file_drag::QueuedDrop {
+            paths: vec![file.to_path_buf()],
+            mods: crate::file_drag::Mods {
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
+            screen_px: Some((at.x.round() as i32, at.y.round() as i32)),
+            copy_only: true,
+            hwnd: None,
+        });
+    }
+
+    /// Settings is the active tab. A drop on its label or on the settings page
+    /// is refused. A drop on another folder tab still lands in that folder.
+    #[test]
+    fn a_drop_on_the_settings_tab_or_page_is_refused() {
+        let _lease = crate::file_drag::lease_drop_queue();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home-tab");
+        let other = tmp.path().join("drop-target");
+        let inbox = tmp.path().join("inbox");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::create_dir(&inbox).unwrap();
+        let file = inbox.join("note.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::SinglePane;
+        config.layout.show_nav_sidebar = false;
+        let mut app = AiCommanderApp::with_config(home.clone(), config);
+        app.window_mgr.create_tab_in_window(0, 0, &other, false);
+        app.open_settings_tab(0);
+        let ctx = egui::Context::default();
+        let _ = drop_frame(&mut app, &ctx);
+        let update = drop_frame(&mut app, &ctx);
+        assert!(
+            app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .settings
+        );
+
+        let settings_at = named_center(&update, "설정");
+        queue_drop_at(&file, settings_at);
+        let _ = drop_frame(&mut app, &ctx);
+        assert!(
+            !home.join("note.txt").exists() && !other.join("note.txt").exists(),
+            "settings label drop wrote a file"
+        );
+        assert!(
+            app.status_text.contains("설정"),
+            "settings label: {}",
+            app.status_text
+        );
+
+        let body = egui::pos2(640.0, 420.0);
+        queue_drop_at(&file, body);
+        let _ = drop_frame(&mut app, &ctx);
+        assert!(
+            !home.join("note.txt").exists() && !other.join("note.txt").exists(),
+            "settings page drop wrote a file"
+        );
+        assert!(
+            app.status_text.contains("설정"),
+            "settings page: {}",
+            app.status_text
+        );
+
+        let folder_at = named_center(&update, "drop-target");
+        queue_drop_at(&file, folder_at);
+        let _ = drop_frame(&mut app, &ctx);
+        assert!(
+            other.join("note.txt").exists(),
+            "folder tab drop missed drop-target: {}",
+            app.status_text
+        );
+        assert!(!home.join("note.txt").exists());
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
     }
 

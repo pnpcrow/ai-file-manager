@@ -107,11 +107,14 @@ fn decode_encoded_header(file: &[u8], body: &[u8]) -> Result<Vec<u8>, ListError>
             "7z header is over the preview limit".into(),
         ));
     }
-    if cur.u8()? != 0x0A {
-        return Err(ListError::Broken("7z: broken header".into()));
+    // 7-Zip writes the pack CRC only sometimes. `-mhc=on` ends PackInfo at
+    // `0x00` with no `0x0A`. A CRC, when present, is still read.
+    let mut nid = cur.u8()?;
+    if nid == 0x0A {
+        cur.bits_or_crcs(1)?;
+        nid = cur.u8()?;
     }
-    cur.bits_or_crcs(1)?;
-    if cur.u8()? != 0x00 {
+    if nid != 0x00 {
         return Err(ListError::Broken("7z: broken header".into()));
     }
     let (method, props, unpack) = one_coder(&mut cur)?;

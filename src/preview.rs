@@ -171,6 +171,40 @@ pub struct QuickLookPreview {
     folder_gen: u64,
     folder_rx: Option<std::sync::mpsc::Receiver<crate::folder_scan::Msg>>,
     folder_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Pointer on the Quick Look viewport from the last frame it was drawn.
+    /// Archive drag reads this because that viewport has its own button state.
+    pub(crate) drag_sight: Option<QuickLookDragSight>,
+}
+
+/// Button and pointer on the Quick Look viewport.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QuickLookDragSight {
+    pub primary_down: bool,
+    pub pos: Option<egui::Pos2>,
+    /// Inner rect in monitor points, when the viewport reported one.
+    pub inner: Option<egui::Rect>,
+}
+
+/// Spend a plain Space press. A repeat while the key stays down is consumed
+/// and does not count, so Quick Look toggles once.
+pub(crate) fn consume_plain_space(input: &mut egui::InputState) -> bool {
+    let mut pressed = false;
+    input.events.retain(|event| match event {
+        egui::Event::Key {
+            key: egui::Key::Space,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } if *modifiers == egui::Modifiers::NONE => {
+            if !*repeat {
+                pressed = true;
+            }
+            false
+        }
+        _ => true,
+    });
+    pressed
 }
 
 /// "이미지 설명" in Quick Look: one image at a time, asked only when the user clicks.
@@ -362,6 +396,7 @@ impl Default for QuickLookPreview {
             folder_gen: 0,
             folder_rx: None,
             folder_cancel: None,
+            drag_sight: None,
         }
     }
 }
@@ -390,6 +425,7 @@ impl QuickLookPreview {
         self.pending_cursor_delta = 0;
         self.opener = None;
         self.describe.keep_only(None);
+        self.drag_sight = None;
     }
 
     /// Called every frame or when selection changes in the active pane so Arrow keys / Mouse clicks
@@ -1423,6 +1459,7 @@ impl QuickLookPreview {
     ) -> bool {
         if !self.open {
             self.describe.keep_only(None);
+            self.drag_sight = None;
             return false;
         }
         self.poll_read(ctx, false);
@@ -1474,6 +1511,11 @@ impl QuickLookPreview {
             {
                 win_open = false;
             }
+            self.drag_sight = Some(QuickLookDragSight {
+                primary_down: vp_ctx.input(|i| i.pointer.primary_down()),
+                pos: vp_ctx.input(|i| i.pointer.latest_pos()),
+                inner: vp_ctx.input(|i| i.viewport().inner_rect),
+            });
             let ffmpeg_dialog = !matches!(self.ffmpeg, FfmpegOffer::Idle);
             let mut decline_ffmpeg = false;
             if !vp_ctx.wants_keyboard_input() {
@@ -1482,7 +1524,7 @@ impl QuickLookPreview {
                     // shortcut pass return at `shortcuts_blocked` before any
                     // window spends Space, so a child cannot open Quick Look
                     // again. This viewport still has to see Space and close.
-                    let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+                    let space = consume_plain_space(i);
                     let escape = i.key_pressed(egui::Key::Escape);
                     if escape {
                         // This viewport keeps its own Escape. Spend it here so a

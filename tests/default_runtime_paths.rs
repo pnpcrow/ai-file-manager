@@ -32,9 +32,19 @@ fn test_default_installer_hub_writes_nothing() {
     fs::create_dir(cwd.path().join("models")).unwrap();
     fs::write(cwd.path().join("models").join("old.gguf"), b"GGUF old").unwrap();
 
-    let mut hub = ModelInstallerHub::default();
-    let root = hub.layout.as_ref().unwrap().root.clone();
+    // The default folder may already exist from an earlier run. Remember it
+    // before the hub is built, and do not delete a folder the user already had.
+    let root = ai_file_manager::llm::store::default_root().expect("default data folder");
     assert!(root.is_absolute(), "{}", root.display());
+    let root_existed = root.exists();
+    let root_before = if root_existed {
+        entries(&root)
+    } else {
+        Vec::new()
+    };
+
+    let mut hub = ModelInstallerHub::default();
+    assert_eq!(hub.layout.as_ref().unwrap().root, root);
     #[cfg(target_os = "linux")]
     assert!(root.starts_with(data_home.path()), "{}", root.display());
 
@@ -69,7 +79,11 @@ fn test_default_installer_hub_writes_nothing() {
     assert_eq!(entries(&cwd.path().join("models")), vec!["old.gguf"]);
 
     assert_eq!(entries(cwd.path()), vec!["models"], "wrote into cwd");
-    assert!(!root.exists());
+    if root_existed {
+        assert_eq!(entries(&root), root_before, "default data folder changed");
+    } else {
+        assert!(!root.exists());
+    }
     #[cfg(target_os = "linux")]
     {
         assert_eq!(entries(data_home.path()), Vec::<String>::new());

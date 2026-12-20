@@ -87,8 +87,26 @@ pub fn refuse_text(err: &ExtractError, lang: crate::config::Language) -> String 
                 "Ein verschlüsselter Eintrag lässt sich nicht ziehen",
             ])
             .to_string(),
+        ExtractError::Broken(err) if broken_needs_plain_words(err) => i18n
+            .pick([
+                "압축 항목을 꺼내지 못했습니다",
+                "The archive member could not be extracted",
+                "書庫の項目を取り出せませんでした",
+                "无法取出压缩包中的项目",
+                "No se pudo extraer el elemento del archivo",
+                "Der Archiveintrag ließ sich nicht entpacken",
+            ])
+            .to_string(),
         other => other.to_string(),
     }
+}
+
+/// Crate errors print as Debug (`ChecksumVerificationFailed`). Those words
+/// are not a status line.
+fn broken_needs_plain_words(err: &str) -> bool {
+    err.contains("ChecksumVerificationFailed")
+        || err.starts_with("Other(")
+        || err == "7z member could not be read"
 }
 
 /// Extract `member` and return only the top path written under `dest_dir`.
@@ -367,10 +385,19 @@ fn read_7z_member(bytes: &[u8], store: &str) -> Result<Vec<u8>, ExtractError> {
     .map_err(|_| ExtractError::Encrypted)?;
     let mut found = None;
     let mut link = false;
+    let mut over_limit = false;
+    let mut budget = MAX_UNCOMPRESSED;
     reader
         .for_each_entries(|entry, data| {
             let name = entry.name().to_string();
-            if safe_store_name(&name).as_deref() != Some(store) {
+            let wanted = safe_store_name(&name).as_deref() == Some(store);
+            if !wanted {
+                // A solid block decodes from the start. Skipping the read leaves
+                // the next member's checksum wrong, so earlier bytes are drained.
+                if !drain_7z(data, &mut budget)? {
+                    over_limit = true;
+                    return Ok(false);
+                }
                 return Ok(true);
             }
             if entry.is_anti_item() {
@@ -384,7 +411,12 @@ fn read_7z_member(bytes: &[u8], store: &str) -> Result<Vec<u8>, ExtractError> {
             found = Some(payload);
             Ok(false)
         })
-        .map_err(|err| ExtractError::Broken(err.to_string()))?;
+        .map_err(|_| ExtractError::Broken("7z member could not be read".into()))?;
+    if over_limit {
+        return Err(ExtractError::Broken(
+            "uncompressed archive is over the preview limit".into(),
+        ));
+    }
     if link {
         return Err(ExtractError::Link);
     }
@@ -395,6 +427,24 @@ fn read_7z_member(bytes: &[u8], store: &str) -> Result<Vec<u8>, ExtractError> {
         ));
     }
     Ok(payload)
+}
+
+/// Read and discard one 7z stream. `false` when the stream passes `budget`.
+fn drain_7z(data: &mut dyn Read, budget: &mut usize) -> Result<bool, sevenz_rust::Error> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let read = data
+            .read(&mut buf)
+            .map_err(|err| sevenz_rust::Error::other(err.to_string()))?;
+        if read == 0 {
+            return Ok(true);
+        }
+        if read > *budget {
+            *budget = 0;
+            return Ok(false);
+        }
+        *budget -= read;
+    }
 }
 
 fn read_cab_member(bytes: &[u8], stored: &str) -> Result<Vec<u8>, ExtractError> {
@@ -655,6 +705,57 @@ mod tests {
             extract_member(&path, "hello.txt", &dest).unwrap();
             assert_eq!(std::fs::read(dest.join("hello.txt")).unwrap(), b"xz-body");
         }
+    }
+
+    #[test]
+    fn a_header_compressed_7z_lists_and_extracts_without_a_pack_crc() {
+        let path = Path::new("tests/fixtures/solid-mhc-on.7z");
+        let listed = crate::archive_list::list_path(path).unwrap();
+        let names: Vec<_> = listed.iter().map(|item| item.name.as_str()).collect();
+        assert!(names.contains(&"a.txt"), "{names:?}");
+        assert!(names.contains(&"b.txt"), "{names:?}");
+        let tmp = tempfile::tempdir().unwrap();
+        let top = extract_top(path, "b.txt", tmp.path()).unwrap();
+        assert_eq!(std::fs::read(top).unwrap(), b"bravo\n");
+    }
+
+    #[test]
+    fn an_encoded_header_with_a_pack_crc_still_lists_and_extracts() {
+        let path = Path::new("tests/fixtures/header-crc.7z");
+        let listed = crate::archive_list::list_path(path).unwrap();
+        assert!(listed.iter().any(|item| item.name == "a.txt"), "{listed:?}");
+        let tmp = tempfile::tempdir().unwrap();
+        let top = extract_top(path, "a.txt", tmp.path()).unwrap();
+        assert_eq!(std::fs::read(top).unwrap(), b"alpha\n");
+    }
+
+    #[test]
+    fn a_solid_7z_extracts_the_second_member() {
+        let path = Path::new("tests/fixtures/solid-mhc-off.7z");
+        let tmp = tempfile::tempdir().unwrap();
+        let top = extract_top(path, "b.txt", tmp.path()).unwrap();
+        assert_eq!(std::fs::read(&top).unwrap(), b"bravo\n");
+        let third = tmp.path().join("third");
+        std::fs::create_dir(&third).unwrap();
+        let top = extract_top(path, "c.txt", &third).unwrap();
+        assert_eq!(std::fs::read(top).unwrap(), b"charlie\n");
+    }
+
+    #[test]
+    fn a_header_compressed_solid_7z_extracts_the_second_member() {
+        let path = Path::new("tests/fixtures/solid-mhc-on.7z");
+        let tmp = tempfile::tempdir().unwrap();
+        let top = extract_top(path, "c.txt", tmp.path()).unwrap();
+        assert_eq!(std::fs::read(top).unwrap(), b"charlie\n");
+    }
+
+    #[test]
+    fn a_7z_read_failure_is_not_shown_as_debug_text() {
+        let err = ExtractError::Broken("ChecksumVerificationFailed".into());
+        let text = refuse_text(&err, crate::config::Language::Korean);
+        assert!(!text.contains("ChecksumVerificationFailed"), "{text}");
+        assert!(!text.contains("Other("), "{text}");
+        assert!(text.contains("압축"), "{text}");
     }
 
     #[test]
