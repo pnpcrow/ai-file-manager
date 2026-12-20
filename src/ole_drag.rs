@@ -1332,7 +1332,7 @@ fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u
     }
     if tymed == TYMED_ISTREAM.0 as u32 {
         // Union field read; borrowing through the place avoids a needless &* reborrow.
-        let stream = unsafe { guard.0.u.pstm.as_ref() }.as_ref()?;
+        let stream = unsafe { guard.0.u.pstm.as_ref() }?;
         let mut out = Vec::new();
         let mut buf = [0u8; 8192];
         loop {
