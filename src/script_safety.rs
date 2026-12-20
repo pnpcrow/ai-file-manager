@@ -467,7 +467,11 @@ impl Change {
 fn shown(p: &Path, root: &Path) -> String {
     match p.strip_prefix(root) {
         Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
-        Ok(rel) => rel.display().to_string(),
+        Ok(rel) => rel
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
         Err(_) => p.display().to_string(),
     }
 }

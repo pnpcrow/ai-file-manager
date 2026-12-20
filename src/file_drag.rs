@@ -135,8 +135,6 @@ pub fn plan(sources: &[PathBuf], dest_dir: &Path, mods: Mods) -> Result<Vec<Job>
     if crate::nofollow::refuse_link_overwrite(dest_dir) {
         return Err(Refuse::Link(dest_dir.to_path_buf()));
     }
-    let same = same_volume(&sources[0], dest_dir);
-    let effect = effect(mods, same);
     let mut jobs = Vec::new();
     for source in sources {
         let Some(name) = source.file_name() else {
@@ -145,11 +143,18 @@ pub fn plan(sources: &[PathBuf], dest_dir: &Path, mods: Mods) -> Result<Vec<Job>
         if name.is_empty() {
             continue;
         }
+        let same = same_volume(source, dest_dir);
+        let effect = effect(mods, same);
         let dest = match effect {
-            Effect::Link => dest_dir.join(shortcut_name(name)),
+            Effect::Link => unused_shortcut_beside(dest_dir, name, source)
+                .unwrap_or_else(|| dest_dir.join(shortcut_name(name))),
             Effect::Copy | Effect::Move => dest_dir.join(name),
         };
         match crate::nofollow::walk(&dest) {
+            crate::nofollow::Walk::Link if effect == Effect::Link => {
+                // The first shortcut name is a link. The next free name is used
+                // when one exists; a full list is reported by the drop itself.
+            }
             crate::nofollow::Walk::Link => {
                 eprintln!(
                     "ai-file-manager: refused overwrite through a link: {}",
@@ -637,6 +642,8 @@ pub struct QueuedDrop {
     pub mods: Mods,
     /// Screen pixels. `None` when the drop did not carry a point.
     pub screen_px: Option<(i32, i32)>,
+    /// Virtual files are always copied, whatever the keys say.
+    pub copy_only: bool,
 }
 
 fn queued_drops() -> &'static std::sync::Mutex<Vec<QueuedDrop>> {
@@ -1020,6 +1027,8 @@ mod tests {
         assert_eq!(at_one, egui::pos2(100.0, 50.0));
         let at_half = client_point((150, 75), egui::pos2(0.0, 0.0), 1.5);
         assert_eq!(at_half, egui::pos2(100.0, 50.0));
+        let shifted = client_point((165, 105), egui::pos2(10.0, 20.0), 1.5);
+        assert_eq!(shifted, egui::pos2(100.0, 50.0));
         let negative = client_point((-15, 30), egui::pos2(0.0, 0.0), 1.5);
         assert_eq!(negative, egui::pos2(-10.0, 20.0));
     }
@@ -1184,6 +1193,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let kept = tmp.path().join("note - 복사본.txt");
         std::fs::write(&kept, b"old").unwrap();
+        assert_eq!(
+            unused_copy_beside(tmp.path(), OsStr::new("note.txt")).unwrap(),
+            tmp.path().join("note - 복사본 (2).txt")
+        );
         std::fs::write(tmp.path().join("note - 복사본 (2).txt"), b"old-2").unwrap();
         assert_eq!(
             unused_copy_beside_within(tmp.path(), OsStr::new("note.txt"), 3),
@@ -1216,6 +1229,7 @@ mod tests {
             paths: vec![path.clone()],
             mods,
             screen_px: Some((3, 4)),
+            copy_only: false,
         };
         let applied = accept_queued(Some(item.clone()), None, restore_queued_drop);
         assert_eq!(applied, Accepted::Kept);

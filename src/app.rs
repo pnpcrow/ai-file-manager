@@ -817,6 +817,8 @@ pub struct AiCommanderApp {
     /// and no text field wants the key. One slot, so the key and Shift+F10 in
     /// the same frame still open one menu.
     menu_key_window: Option<usize>,
+    /// GNOME hamburger menu is open.
+    gnome_menu_open: bool,
     /// The list whose folder background menu is open. That list keeps painting
     /// it. Cleared when egui closes the menu.
     open_background_menu: Option<KeyboardBackgroundMenu>,
@@ -1118,7 +1120,8 @@ struct AiUiFlight {
 
 /// Whether two tab labels sit on the same wrapped row.
 fn same_tab_row(label: egui::Rect, other: egui::Rect) -> bool {
-    (other.center().y - label.center().y).abs() <= 1.0
+    let row = label.height().max(other.height()).max(1.0);
+    (other.center().y - label.center().y).abs() <= row * 0.5
 }
 
 /// Vertical span of the row `label` is on: the labels on that row, plus the
@@ -1230,10 +1233,11 @@ fn tab_drop_rect(
         None => label.right(),
     };
     let (top, bottom) = tab_row_band(strip, labels, label);
-    egui::Rect::from_min_max(
-        egui::pos2(left, top),
-        egui::pos2(right.max(left), bottom.max(top)),
-    )
+    // A zero-width span includes its edge, so the next tab would take the drop.
+    if right <= left || bottom <= top {
+        return egui::Rect::NOTHING;
+    }
+    egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
 }
 
 /// Screen pixels of the cursor, from `GetCursorPos`. `None` when the call
@@ -1411,6 +1415,7 @@ impl AiCommanderApp {
             keyboard_row_menu: None,
             keyboard_background_menu: None,
             menu_key_window: None,
+            gnome_menu_open: false,
             open_background_menu: None,
             list_drag_cancelled: false,
             saved_click_duration: None,
@@ -1797,6 +1802,47 @@ impl AiCommanderApp {
             .get(win_idx)
             .map(|w| w.active_pane().active_tab().current_dir.clone())
             .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// Folder a new tab or window should open. A settings tab has no folder,
+    /// so the nearest folder tab on the same pane is used, then the last
+    /// folder that pane visited, then the home folder.
+    fn folder_for_new_tab(&self, win_idx: usize, pane_idx: usize) -> PathBuf {
+        let home = || dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let Some(pane) = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .and_then(|win| win.panes.get(pane_idx))
+        else {
+            return home();
+        };
+        let active = pane.active_tab();
+        if !active.settings && active.current_dir.is_absolute() {
+            return active.current_dir.clone();
+        }
+        let active_idx = pane.active_tab;
+        let mut nearest: Option<(usize, PathBuf)> = None;
+        for (index, tab) in pane.tabs.iter().enumerate() {
+            if tab.settings || !tab.current_dir.is_absolute() {
+                continue;
+            }
+            let distance = index.abs_diff(active_idx);
+            if nearest.as_ref().is_none_or(|(best, _)| distance < *best) {
+                nearest = Some((distance, tab.current_dir.clone()));
+            }
+        }
+        if let Some((_, dir)) = nearest {
+            return dir;
+        }
+        for tab in pane.tabs.iter().rev() {
+            if let Some(prev) = tab.history_back.last() {
+                if prev.is_absolute() {
+                    return prev.clone();
+                }
+            }
+        }
+        home()
     }
 
     fn active_is_settings(&self, win_idx: usize) -> bool {
@@ -2566,6 +2612,7 @@ impl AiCommanderApp {
                 crate::os_drag::finish();
             }
         }
+        self.finish_archive_drag(ctx, win_idx);
         if win_idx == 0 {
             self.take_os_file_drop(ctx);
         } else {
@@ -2670,8 +2717,19 @@ impl AiCommanderApp {
         window_id: usize,
         px: (i32, i32),
     ) -> Option<PathBuf> {
-        let inner = ctx.input(|input| input.viewport().inner_rect)?;
-        let pos = crate::file_drag::client_point(px, inner.min, ctx.pixels_per_point());
+        let (inner, scale) = ctx.input(|input| {
+            let viewport = input.viewport();
+            let scale = viewport
+                .native_pixels_per_point
+                .filter(|scale| scale.is_finite() && *scale > 0.0)
+                .unwrap_or_else(|| input.pixels_per_point());
+            (viewport.inner_rect, scale)
+        });
+        let inner = inner?;
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let pos = crate::file_drag::client_point(px, inner.min, scale);
         self.drop_spots
             .iter()
             .rev()
@@ -2723,16 +2781,9 @@ impl AiCommanderApp {
         if ctx.viewport_id() != viewport {
             return;
         }
-        let dropped = ctx.input(|input| !input.raw.dropped_files.is_empty());
-        if self.active_is_settings(win_idx) {
-            let queued = win_idx == 0 && Self::take_platform_queued_drop().is_some();
-            if queued || dropped {
-                let via = if queued { "ole" } else { "winit" };
-                self.note_refused_drop("settings-tab", via, window_id);
-            }
-            return;
-        }
-        if win_idx == 0 && self.take_queued_file_drop(ctx, window_id) {
+        // A settings tab refuses a drop on itself. A drop on another folder
+        // tab still lands in that tab's folder, so the spot is read first.
+        if self.take_queued_file_drop(ctx, window_id) {
             return;
         }
         self.take_winit_file_drop(ctx, win_idx, window_id);
@@ -2758,13 +2809,19 @@ impl AiCommanderApp {
         let spot = queued
             .screen_px
             .and_then(|px| self.spot_from_screen_px(ctx, window_id, px));
+        let win_idx = self
+            .window_mgr
+            .windows
+            .iter()
+            .position(|win| win.window_id == window_id)
+            .unwrap_or(0);
         let active = {
-            let dir = self.active_dir(0);
+            let dir = self.active_dir(win_idx);
             dir.is_absolute().then_some(dir)
         };
         let dest = crate::file_drag::destination_for_os_drop(spot, active);
         let Some(dest) = dest else {
-            let empty = self.active_dir(0).as_os_str().is_empty();
+            let empty = self.active_dir(win_idx).as_os_str().is_empty();
             self.note_refused_drop(
                 if empty {
                     "settings-tab"
@@ -2799,7 +2856,16 @@ impl AiCommanderApp {
                 format!("drop_consume via=ole window={window_id} paths={count} client={client}")
             });
         }
-        self.apply_explorer_drop(queued.paths, dest, queued.mods);
+        let mods = if queued.copy_only {
+            crate::file_drag::Mods {
+                ctrl: true,
+                shift: false,
+                alt: false,
+            }
+        } else {
+            queued.mods
+        };
+        self.apply_explorer_drop(queued.paths, dest, mods);
         true
     }
 
@@ -2812,16 +2878,7 @@ impl AiCommanderApp {
         if sources.is_empty() {
             return;
         }
-        let copy_only = win_idx != 0;
-        let mods = if copy_only {
-            crate::file_drag::Mods {
-                ctrl: true,
-                shift: false,
-                alt: false,
-            }
-        } else {
-            self.drag_mods(ctx)
-        };
+        let mods = self.drag_mods(ctx);
         let spot = self
             .drop_target(ctx, window_id)
             .map(|spot| spot.dest.clone());
@@ -2881,10 +2938,32 @@ impl AiCommanderApp {
             }
         };
         let effect = jobs[0].effect;
+        let mixed = jobs.iter().any(|job| job.effect != effect);
+        if mixed {
+            let moves: Vec<PathBuf> = jobs
+                .iter()
+                .filter(|job| job.effect == crate::file_drag::Effect::Move)
+                .map(|job| job.source.clone())
+                .collect();
+            let copies: Vec<PathBuf> = jobs
+                .iter()
+                .filter(|job| job.effect == crate::file_drag::Effect::Copy)
+                .map(|job| job.source.clone())
+                .collect();
+            let opener = self.window_mgr.windows.first().map(|win| win.window_id);
+            if !moves.is_empty() {
+                self.transfer_into(true, moves, dest.clone(), opener, true);
+            }
+            if !copies.is_empty() {
+                self.transfer_into(false, copies, dest, opener, true);
+            }
+            return;
+        }
         match effect {
             crate::file_drag::Effect::Link => {
                 let mut names_full = false;
                 let mut failed = false;
+                let mut made = 0usize;
                 for job in jobs {
                     let Some(name) = job.source.file_name() else {
                         continue;
@@ -2913,8 +2992,12 @@ impl AiCommanderApp {
                                 continue;
                             }
                             if let Err(err) = std::io::Write::write_all(&mut file, &bytes) {
+                                drop(file);
+                                let _ = std::fs::remove_file(&link_path);
                                 failed = true;
                                 self.status_text = err.to_string();
+                            } else {
+                                made += 1;
                             }
                         }
                         Err(err) => {
@@ -2925,7 +3008,11 @@ impl AiCommanderApp {
                 }
                 if names_full && !failed {
                     let i18n = I18n::new(self.config.language);
-                    self.status_text = i18n.status_shortcut_names_full().to_string();
+                    self.status_text = if made > 0 {
+                        i18n.status_shortcuts_partial(made)
+                    } else {
+                        i18n.status_shortcut_names_full().to_string()
+                    };
                 }
                 self.window_mgr
                     .refresh_all_windows(self.config.layout.show_hidden_files);
@@ -2992,6 +3079,7 @@ impl AiCommanderApp {
                 return file_clipboard::TransferCounts::default();
             }
         }
+        let skipped_same = if is_move { plan.same_place.len() } else { 0 };
         if !is_move {
             let mut names_full = false;
             for source in &plan.same_place {
@@ -3069,6 +3157,13 @@ impl AiCommanderApp {
             } else {
                 format!("Copied {} item(s) to {}", completed, dst_dir.display())
             };
+            if skipped_same > 0 {
+                self.status_text = format!(
+                    "{} · {}",
+                    self.status_text,
+                    i18n.status_same_folder_skipped(skipped_same)
+                );
+            }
             self.window_mgr
                 .refresh_all_windows(self.config.layout.show_hidden_files);
         }
@@ -3784,6 +3879,105 @@ impl AiCommanderApp {
         }
     }
 
+    /// A plan-card row selects the same file. The preview says where it goes.
+    fn select_plan_path(&mut self, path: &Path) {
+        self.select_restored(&[path.to_path_buf()]);
+        let dest = self.large_ai.plan_review.as_ref().and_then(|review| {
+            review
+                .checked
+                .changes()
+                .into_iter()
+                .find(|change| change.from.as_deref() == Some(path) || change.to == path)
+        });
+        if let Some(change) = dest {
+            let i18n = I18n::new(self.config.language);
+            self.status_text = format!(
+                "{} → {}",
+                i18n.pick([
+                    "적용하면",
+                    "If applied",
+                    "適用すると",
+                    "应用后",
+                    "Si se aplica",
+                    "Nach dem Anwenden",
+                ]),
+                change.to.display()
+            );
+        }
+    }
+
+    /// A member dragged out of the archive preview is extracted, then copied
+    /// into the folder under the pointer. The archive file is only read.
+    fn finish_archive_drag(&mut self, ctx: &egui::Context, win_idx: usize) {
+        let member = ctx.data(|data| data.get_temp::<String>(egui::Id::new("archive_drag_member")));
+        let Some(member) = member else {
+            return;
+        };
+        if ctx.input(|input| input.pointer.primary_down()) {
+            return;
+        }
+        ctx.data_mut(|data| data.remove::<String>(egui::Id::new("archive_drag_member")));
+        let Some(archive) = self.preview.current_path.clone() else {
+            return;
+        };
+        if let Some(err) = crate::archive_extract::refuse_drag(&archive) {
+            self.status_text = err.to_string();
+            return;
+        }
+        let window_id = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .map(|win| win.window_id)
+            .unwrap_or(0);
+        let dest = self
+            .drop_target(ctx, window_id)
+            .map(|spot| spot.dest.clone())
+            .unwrap_or_else(|| self.active_dir(win_idx));
+        if !dest.is_absolute() {
+            self.note_refused_dest(dest.as_os_str().is_empty());
+            return;
+        }
+        let temp = match crate::archive_extract::fresh_temp_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                self.status_text = err.to_string();
+                return;
+            }
+        };
+        match crate::archive_extract::extract_member(&archive, &member, &temp) {
+            Ok(written) => {
+                let sources: Vec<PathBuf> = written
+                    .into_iter()
+                    .map(|rel| temp.join(rel))
+                    .filter(|path| path.exists())
+                    .collect();
+                if sources.is_empty() {
+                    let _ = std::fs::remove_dir_all(&temp);
+                    return;
+                }
+                #[cfg(windows)]
+                if screen_cursor_outside(ctx) == Some(true) {
+                    let paths = sources.clone();
+                    let _ = crate::ole_drag::start(&paths);
+                    let _ = std::fs::remove_dir_all(&temp);
+                    return;
+                }
+                let opener = self.window_mgr.windows.first().map(|win| win.window_id);
+                let waiting = self.needle3.pending_conflicts.len();
+                self.transfer_into(false, sources, dest, opener, true);
+                // A name conflict still needs the extracted files.
+                if self.needle3.pending_conflicts.len() == waiting {
+                    let _ = std::fs::remove_dir_all(&temp);
+                }
+            }
+            Err(err) => {
+                self.status_text = err.to_string();
+                let _ = std::fs::remove_dir_all(&temp);
+            }
+        }
+    }
+
     /// After a refresh, the restored names are the selection, like Explorer.
     fn select_restored(&mut self, paths: &[PathBuf]) {
         for win in &mut self.window_mgr.windows {
@@ -4077,7 +4271,9 @@ impl AiCommanderApp {
     /// for itself. The button-up path then clears the cancelled flag, and the
     /// next name drag and rubber band can start.
     fn cancel_list_drag_on_escape(&mut self, ctx: &egui::Context, win_idx: usize) {
-        if self.modal_open() || !ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if self.modal_open()
+            || !ctx.input(|input| input.focused && input.key_pressed(egui::Key::Escape))
+        {
             return;
         }
         let Some(window_id) = self
@@ -4114,6 +4310,10 @@ impl AiCommanderApp {
         self.list_drag = None;
         self.list_press = None;
         self.list_drag_cancelled = true;
+        // The same Escape must not also close Quick Look, a dialog, or a rename.
+        ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        });
         crate::win_drag_cursor::set_for_window(window_id, None);
         if crate::diag::enabled() {
             crate::diag::record(move || format!("drag_cancel window={window_id} reason=escape"));
@@ -4228,7 +4428,11 @@ impl AiCommanderApp {
                 trigger_row_menu = true;
             }
             if window_focused && menu_key {
-                trigger_row_menu = true;
+                if crate::chrome::current().menu == crate::chrome::MenuPlace::Hamburger {
+                    self.gnome_menu_open = true;
+                } else {
+                    trigger_row_menu = true;
+                }
             }
             if file_action.is_none() {
                 file_action = pressed_pane_action(i);
@@ -4257,6 +4461,9 @@ impl AiCommanderApp {
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::T) {
                 trigger_new_tab = true;
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::J) {
+                self.execute_toolbar_action(ToolbarActionKind::AiSidebarToggle, ctx, win_idx);
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::N) {
                 trigger_new_win = true;
@@ -4455,18 +4662,25 @@ impl AiCommanderApp {
             self.undo_latest_file_op();
         }
         if trigger_new_tab {
-            let dir = self.active_dir(win_idx);
             let active_pane = self
                 .window_mgr
                 .windows
                 .get(win_idx)
                 .map(|w| w.active_pane)
                 .unwrap_or(0);
+            let dir = self.folder_for_new_tab(win_idx, active_pane);
             self.window_mgr
                 .create_tab_in_window(win_idx, active_pane, &dir, show_hidden);
         }
         if trigger_new_win {
-            self.open_window(win_idx, None);
+            let pane = self
+                .window_mgr
+                .windows
+                .get(win_idx)
+                .map(|w| w.active_pane)
+                .unwrap_or(0);
+            let dir = self.folder_for_new_tab(win_idx, pane);
+            self.open_window(win_idx, Some(dir));
         }
 
         // While Quick Look is open, only the window that opened it may change the
@@ -4874,8 +5088,37 @@ impl AiCommanderApp {
             ThemeEngine::handle_titlebar_drag(ctx, &title_resp);
             ui.add_space(6.0);
 
+            let chrome = crate::chrome::current();
+            if chrome.tools == crate::chrome::ToolPlace::HeaderBar {
+                if ui.button("←").clicked() {
+                    let show_hidden = self.config.layout.show_hidden_files;
+                    if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+                        win.active_pane_mut().active_tab_mut().go_back(show_hidden);
+                    }
+                }
+                if ui.button("→").clicked() {
+                    let show_hidden = self.config.layout.show_hidden_files;
+                    if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+                        win.active_pane_mut()
+                            .active_tab_mut()
+                            .go_forward(show_hidden);
+                    }
+                }
+                if ui
+                    .button(i18n.pick(["검색", "Search", "検索", "搜索", "Buscar", "Suchen"]))
+                    .clicked()
+                {
+                    pending_builtin_action = Some(ToolbarActionKind::SearchFiles);
+                }
+                if ui.button("AI").clicked() {
+                    pending_builtin_action = Some(ToolbarActionKind::AiSidebarToggle);
+                }
+            }
             // Render user-configured Menu Bar sections in order
             for sec_item in &sections_snapshot {
+                if chrome.menu == crate::chrome::MenuPlace::Hamburger {
+                    break;
+                }
                 if !sec_item.visible {
                     continue;
                 }
@@ -4884,8 +5127,8 @@ impl AiCommanderApp {
                         ui.menu_button(sec_item.section.name(&i18n), |ui| {
                             ui.set_min_width(210.0);
                             if ui.button(i18n.menu_new_tab()).clicked() {
-                                let dir = self.active_dir(win_idx);
                                 let p = self.window_mgr.windows[win_idx].active_pane;
+                                let dir = self.folder_for_new_tab(win_idx, p);
                                 self.window_mgr
                                     .create_tab_in_window(win_idx, p, &dir, show_hidden);
                                 ui.close_menu();
@@ -5567,6 +5810,10 @@ impl AiCommanderApp {
                         }
                     }
                 }
+                let chrome = crate::chrome::current();
+                if !chrome.captions.contains(&crate::chrome::Caption::Maximize) {
+                    return;
+                }
                 let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                 let max_name = i18n.pick([
                     "최대화 / 원래 크기로",
@@ -5826,7 +6073,7 @@ impl AiCommanderApp {
             });
         }
 
-        if self.config.layout.show_status_bar {
+        if self.config.layout.show_status_bar && crate::chrome::current().status_bar {
             let p = crate::ui_kit::Palette::of(ui);
             let (items, selected, anchor) = self
                 .window_mgr
@@ -6047,6 +6294,48 @@ impl AiCommanderApp {
         let window_id = window.window_id;
         let current = window.active_pane().active_tab().current_dir.clone();
         let mut go: Option<PathBuf> = None;
+        if crate::chrome::current().menu == crate::chrome::MenuPlace::Hamburger {
+            let menu_name = i18n.pick([
+                "주 메뉴",
+                "Main menu",
+                "メインメニュー",
+                "主菜单",
+                "Menú principal",
+                "Hauptmenü",
+            ]);
+            let ham = ui.button("≡").on_hover_text(menu_name);
+            crate::ui_kit::speak_as(&ham, egui::WidgetType::Button, menu_name, None);
+            if ham.clicked() {
+                self.gnome_menu_open = !self.gnome_menu_open;
+            }
+            if self.gnome_menu_open {
+                ui.menu_button(menu_name, |ui| {
+                    if ui
+                        .button(i18n.pick([
+                            "설정",
+                            "Settings",
+                            "設定",
+                            "设置",
+                            "Ajustes",
+                            "Einstellungen",
+                        ]))
+                        .clicked()
+                    {
+                        self.open_settings_tab(win_idx);
+                        self.gnome_menu_open = false;
+                        ui.close_menu();
+                    }
+                    if ui.button(i18n.menu_new_tab()).clicked() {
+                        let pane = self.window_mgr.windows[win_idx].active_pane;
+                        let dir = self.folder_for_new_tab(win_idx, pane);
+                        let show_hidden = self.config.layout.show_hidden_files;
+                        self.window_mgr
+                            .create_tab_in_window(win_idx, pane, &dir, show_hidden);
+                        ui.close_menu();
+                    }
+                });
+            }
+        }
         egui::ScrollArea::vertical()
             .id_salt(chrome_id("nav_scroll", window_id))
             .auto_shrink([false, false])
@@ -6165,6 +6454,29 @@ impl AiCommanderApp {
                             .strong()
                             .color(palette.text),
                     );
+                    let model = self
+                        .needle3
+                        .runtime
+                        .local_model_line(crate::llm::manifest::Feature::Script);
+                    let chip = match model.name.as_deref() {
+                        Some(name) if model.is_ready() => {
+                            format!(
+                                "{} · {name}",
+                                i18n.pick(["로컬", "Local", "ローカル", "本地", "Local", "Lokal"])
+                            )
+                        }
+                        _ => i18n
+                            .pick([
+                                "모델 없음",
+                                "No model",
+                                "モデルなし",
+                                "无模型",
+                                "Sin modelo",
+                                "Kein Modell",
+                            ])
+                            .to_string(),
+                    };
+                    ui.label(egui::RichText::new(chip).small().color(palette.text_2));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let x = crate::ui_icons::icon(ui, VectorIcon::CloseX, 16.0, palette.text_2)
                             .interact(egui::Sense::click());
@@ -6200,6 +6512,13 @@ impl AiCommanderApp {
         if std::mem::take(&mut self.large_ai.show_settings_panel) {
             self.ai_settings.section = Some(3);
             self.open_settings_tab(0);
+        }
+        if std::mem::take(&mut self.large_ai.show_model_hub) {
+            self.needle3.open_modal = true;
+            self.needle3.active_tab = 3;
+        }
+        if let Some(path) = self.large_ai.plan_focus.take() {
+            self.select_plan_path(&path);
         }
         if std::mem::take(&mut self.large_ai.save_requested) {
             if let Err(e) = self.config.save() {
@@ -6753,10 +7072,7 @@ impl AiCommanderApp {
                     .create_tab_in_window(win_idx, pane_idx, &dup_dir, show_hidden);
             }
             if create_new_tab {
-                let cur = self.window_mgr.windows[win_idx].panes[pane_idx]
-                    .active_tab()
-                    .current_dir
-                    .clone();
+                let cur = self.folder_for_new_tab(win_idx, pane_idx);
                 self.window_mgr
                     .create_tab_in_window(win_idx, pane_idx, &cur, show_hidden);
             }
@@ -10281,7 +10597,16 @@ impl eframe::App for AiCommanderApp {
             pressed
         };
         #[cfg(windows)]
-        crate::ole_drag::install_from_frame(frame);
+        {
+            let windows: Vec<(usize, &str)> = self
+                .window_mgr
+                .windows
+                .iter()
+                .filter(|win| win.open)
+                .map(|win| (win.window_id, win.title.as_str()))
+                .collect();
+            crate::ole_drag::sync(frame, &windows);
+        }
         if let Some(window_id) = pressed {
             self.note_menu_key(window_id);
         }
@@ -12680,8 +13005,13 @@ mod modal_focus_tests {
         has(Role::Button, "AI 패널 닫기");
         has(Role::Button, "AI 연결 설정");
         has(Role::Button, "닫기");
-        has(Role::Button, "최소화");
-        has(Role::Button, "최대화 / 원래 크기로");
+        let chrome = crate::chrome::current();
+        if chrome.captions.contains(&crate::chrome::Caption::Minimize) {
+            has(Role::Button, "최소화");
+            has(Role::Button, "최대화 / 원래 크기로");
+        } else {
+            has(Role::Button, "닫기");
+        }
         has(Role::Button, "터미널 높이 축소");
         has(Role::Button, "터미널 높이 확대");
         assert!(
@@ -29816,7 +30146,9 @@ mod drag_selection_tests {
         app.open_window(0, Some(dst.clone()));
         let ctx = egui::Context::default();
         child_drop(&mut app, &ctx, file.clone());
-        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        // A secondary window now follows the same keys as the root. With no
+        // key down, a drop on the same volume is a move.
+        assert!(!file.exists());
         assert_eq!(std::fs::read(dst.join("note.txt")).unwrap(), b"keep");
     }
 
@@ -35229,6 +35561,7 @@ mod settings_destination_tests {
             paths: vec![file.clone()],
             mods: crate::file_drag::Mods::default(),
             screen_px: Some((10, 30)),
+            copy_only: false,
         });
         let ctx = egui::Context::default();
         let mut input = egui::RawInput {
@@ -35346,6 +35679,7 @@ mod settings_destination_tests {
             paths: vec![file.clone()],
             mods: crate::file_drag::Mods::default(),
             screen_px: None,
+            copy_only: false,
         });
         let ctx = egui::Context::default();
         let input = egui::RawInput {

@@ -936,6 +936,30 @@ impl I18n {
         ])
     }
 
+    pub fn status_shortcuts_partial(&self, made: usize) -> String {
+        let n = made.to_string();
+        match self.lang {
+            Language::Korean => format!("바로 가기 {n}개를 만들었습니다"),
+            Language::English => format!("Created {n} shortcut(s)"),
+            Language::Japanese => format!("ショートカットを{n}個作りました"),
+            Language::ChineseSimplified => format!("已创建 {n} 个快捷方式"),
+            Language::Spanish => format!("Se crearon {n} acceso(s) directo(s)"),
+            Language::German => format!("{n} Verknüpfung(en) erstellt"),
+        }
+    }
+
+    pub fn status_same_folder_skipped(&self, skipped: usize) -> String {
+        let n = skipped.to_string();
+        match self.lang {
+            Language::Korean => format!("같은 폴더 {n}개는 옮기지 않았습니다"),
+            Language::English => format!("{n} already in this folder were not moved"),
+            Language::Japanese => format!("同じフォルダーの{n}個は移動しませんでした"),
+            Language::ChineseSimplified => format!("同一文件夹中的 {n} 项未移动"),
+            Language::Spanish => format!("{n} que ya estaban en esta carpeta no se movieron"),
+            Language::German => format!("{n} im selben Ordner wurden nicht verschoben"),
+        }
+    }
+
     pub fn status_shortcut_names_full(&self) -> &'static str {
         self.pick([
             "비어 있는 바로 가기 이름이 없어 만들지 않았습니다",
@@ -1175,18 +1199,18 @@ impl I18n {
     // Large AI Agent & Security Review
     pub fn large_ai_panel_title(&self) -> &'static str {
         match self.lang {
-            Language::Korean => "AI 에이전트 프롬프트 & 스크립트 보안 검토",
-            Language::English => "AI Agent Prompt & Script Security Gate",
-            Language::Japanese => "AI エージェント & スクリプトセキュリティ検証",
-            Language::ChineseSimplified => "AI 智能体提示词与脚本安全审查",
-            Language::Spanish => "Agente IA y Revisión de Seguridad de Scripts",
-            Language::German => "KI-Agent & Skript-Sicherheitsprüfung",
+            Language::Korean => "AI 작업",
+            Language::English => "AI task",
+            Language::Japanese => "AI 作業",
+            Language::ChineseSimplified => "AI 任务",
+            Language::Spanish => "Tarea de IA",
+            Language::German => "KI-Aufgabe",
         }
     }
 
     pub fn ai_prompt_placeholder(&self) -> &'static str {
         match self.lang {
-            Language::Korean => "현재 폴더에서 수행할 작업을 입력하세요 (예: '최근 7일 내 이미지 파일을 찾아 날짜별 폴더로 복사해줘', '로그 파일 압축해줘')...",
+            Language::Korean => "무엇을 할까요?",
             Language::English => "Describe task for current directory (e.g., 'Find images modified in last 7 days and copy by date', 'Archive log files')...",
             Language::Japanese => "現在のフォルダで実行したい作業を入力してください...",
             Language::ChineseSimplified => "输入要在当前目录执行的任务（例如：按日期归档图片、清理临时文件）...",

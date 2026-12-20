@@ -1392,6 +1392,7 @@ impl QuickLookPreview {
                         is_dir: item.is_dir,
                         uncompressed_size: item.size,
                         compressed_size: 0,
+                        store_name: item.store_name.unwrap_or_default(),
                     })
                     .collect();
                 self.content = PreviewContent::Archive {
@@ -1980,7 +1981,17 @@ impl QuickLookPreview {
                             .num_columns(2)
                             .show(ui, |ui| {
                                 for item in entries.iter() {
-                                    ui.monospace(&item.name);
+                                    let row = ui
+                                        .monospace(&item.name)
+                                        .interact(egui::Sense::click_and_drag());
+                                    if row.drag_started() && !item.store_name.is_empty() {
+                                        ui.ctx().data_mut(|data| {
+                                            data.insert_temp(
+                                                egui::Id::new("archive_drag_member"),
+                                                item.store_name.clone(),
+                                            );
+                                        });
+                                    }
                                     ui.small(format_bytes(item.uncompressed_size));
                                     ui.end_row();
                                 }
@@ -2215,8 +2226,10 @@ fn load_media_preview(
 ) {
     let text = I18n::new(lang);
     let within_cap = file_size <= 32 * 1024 * 1024;
-    let bytes = if within_cap {
-        match preview_bytes(path, crate::fs_safe::PREVIEW_BINARY_LIMIT) {
+    // Video and a sound too large to decode are shown as hex. Hex is one page.
+    let hex_only = cat == FileCategory::Video || !within_cap;
+    let bytes = if hex_only {
+        match preview_head(path, crate::fs_safe::HEX_PREVIEW_LIMIT as usize) {
             Ok(bytes) => bytes,
             Err(err) => {
                 return (
@@ -2227,7 +2240,7 @@ fn load_media_preview(
             }
         }
     } else {
-        match preview_head(path, 65_536) {
+        match preview_bytes(path, crate::fs_safe::PREVIEW_BINARY_LIMIT) {
             Ok(bytes) => bytes,
             Err(err) => {
                 return (
@@ -2238,9 +2251,11 @@ fn load_media_preview(
             }
         }
     };
-    // A video stays hex until frames arrive. An undecoded sound is hex too.
+    // A video stays hex until frames arrive. Hex shows one page, so only that
+    // page is kept.
     if cat == FileCategory::Video {
-        return (hex_content(&bytes), None, None);
+        let page = bytes.len().min(crate::fs_safe::HEX_PREVIEW_LIMIT as usize);
+        return (hex_content(&bytes[..page]), None, None);
     }
     let ext = path
         .extension()
@@ -2248,8 +2263,9 @@ fn load_media_preview(
         .unwrap_or("")
         .to_ascii_lowercase();
     if !within_cap {
+        let page = bytes.len().min(crate::fs_safe::HEX_PREVIEW_LIMIT as usize);
         return (
-            hex_content(&bytes),
+            hex_content(&bytes[..page]),
             None,
             Some(text.preview_unavailable().to_string()),
         );
@@ -2282,7 +2298,8 @@ fn load_media_preview(
                 None,
             );
         }
-        return (hex_content(&bytes), None, Some("wav".into()));
+        let page = bytes.len().min(crate::fs_safe::HEX_PREVIEW_LIMIT as usize);
+        return (hex_content(&bytes[..page]), None, Some("wav".into()));
     }
     match crate::audio_decode::decode(&bytes, &ext) {
         Ok(clip) => {
@@ -2317,7 +2334,10 @@ fn load_media_preview(
                 None,
             )
         }
-        Err(err) => (hex_content(&bytes), None, Some(err)),
+        Err(err) => {
+            let page = bytes.len().min(crate::fs_safe::HEX_PREVIEW_LIMIT as usize);
+            (hex_content(&bytes[..page]), None, Some(err))
+        }
     }
 }
 
@@ -2463,7 +2483,9 @@ fn preview_read_limit(entry: &FileEntry) -> u64 {
                 crate::fs_safe::PREVIEW_TEXT_LIMIT
             }
             FileCategory::Executable | FileCategory::Binary | FileCategory::Video => hex,
-            FileCategory::Audio if entry.size > crate::fs_safe::PREVIEW_BINARY_LIMIT => 65_536,
+            FileCategory::Audio if entry.size > crate::fs_safe::PREVIEW_BINARY_LIMIT => {
+                crate::fs_safe::HEX_PREVIEW_LIMIT
+            }
             FileCategory::Image
             | FileCategory::Pdf
             | FileCategory::Archive
@@ -2708,7 +2730,7 @@ mod tests {
                 hex_dump,
                 head_bytes,
             } => {
-                assert_eq!(head_bytes, 4096);
+                assert_eq!(head_bytes, crate::fs_safe::HEX_PREVIEW_LIMIT as usize);
                 match &page {
                     PreviewContent::BinaryHex { hex_dump: want, .. } => assert_eq!(&hex_dump, want),
                     other => panic!("page was not hex: {other:?}"),
@@ -2732,7 +2754,7 @@ mod tests {
                 hex_dump,
                 head_bytes,
             } => {
-                assert_eq!(head_bytes, 4096);
+                assert_eq!(head_bytes, crate::fs_safe::HEX_PREVIEW_LIMIT as usize);
                 match &page {
                     PreviewContent::BinaryHex { hex_dump: want, .. } => assert_eq!(&hex_dump, want),
                     other => panic!("page was not hex: {other:?}"),
@@ -3570,7 +3592,7 @@ mod tests {
                 hex_dump,
                 head_bytes,
             } => {
-                assert_eq!(head_bytes, 4096);
+                assert_eq!(head_bytes, crate::fs_safe::HEX_PREVIEW_LIMIT as usize);
                 assert!(hex_dump.len() <= 4096 / 16 * 90);
             }
             other => panic!("a long buffer was not hex: {other:?}"),
@@ -3585,11 +3607,16 @@ mod tests {
         let blob = tmp.path().join("blob.zzz");
         std::fs::write(&blob, vec![0xFFu8; 200_000]).unwrap();
         let blob_entry = entry(&blob);
-        assert_eq!(preview_read_limit(&blob_entry), 4096);
+        assert_eq!(
+            preview_read_limit(&blob_entry),
+            crate::fs_safe::HEX_PREVIEW_LIMIT
+        );
         preview.load_entry(&ctx, &blob_entry, true);
         preview.finish_read(&ctx);
         match &preview.content {
-            PreviewContent::BinaryHex { head_bytes, .. } => assert_eq!(*head_bytes, 4096),
+            PreviewContent::BinaryHex { head_bytes, .. } => {
+                assert_eq!(*head_bytes, crate::fs_safe::HEX_PREVIEW_LIMIT as usize)
+            }
             other => panic!("the unknown bytes were not hex: {other:?}"),
         }
         let video = tmp.path().join("clip.mp4");
@@ -3598,11 +3625,16 @@ mod tests {
             .set_len(6 * 1024 * 1024)
             .unwrap();
         let video_entry = entry(&video);
-        assert_eq!(preview_read_limit(&video_entry), 4096);
+        assert_eq!(
+            preview_read_limit(&video_entry),
+            crate::fs_safe::HEX_PREVIEW_LIMIT
+        );
         preview.load_entry(&ctx, &video_entry, true);
         preview.finish_read(&ctx);
         match &preview.content {
-            PreviewContent::BinaryHex { head_bytes, .. } => assert_eq!(*head_bytes, 4096),
+            PreviewContent::BinaryHex { head_bytes, .. } => {
+                assert_eq!(*head_bytes, crate::fs_safe::HEX_PREVIEW_LIMIT as usize)
+            }
             other => panic!("the video was not one hex page: {other:?}"),
         }
     }

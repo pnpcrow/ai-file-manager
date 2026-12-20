@@ -53,9 +53,8 @@ impl FileCategory {
             | "java" | "kt" | "cs" | "html" | "htm" | "css" | "scss" | "json" | "toml" | "yaml"
             | "yml" | "xml" | "sql" | "sh" | "bash" | "ps1" | "vue" | "svelte" | "rb" | "php"
             | "swift" | "dart" | "lua" => Self::Code,
-            "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "bz2" | "xz" | "zst" | "cab" | "iso" => {
-                Self::Archive
-            }
+            "zip" | "tar" | "gz" | "tgz" | "txz" | "tbz2" | "tzst" | "7z" | "rar" | "bz2"
+            | "xz" | "zst" | "cab" | "iso" => Self::Archive,
             "exe" | "msi" | "bat" | "cmd" | "com" | "dll" | "sys" | "so" | "dylib" | "app"
             | "bin" => Self::Executable,
             _ => Self::Binary,
@@ -1459,6 +1458,9 @@ fn directory_is_empty(path: &Path) -> bool {
 
 // Core File Operations
 pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<u64, CopyReport> {
+    if !dst.is_absolute() {
+        return Err(CopyReport::plain("destination is not an absolute path"));
+    }
     if !src.exists() {
         return Err(CopyReport::plain(format!(
             "Source does not exist: {}",
@@ -4840,6 +4842,9 @@ pub(crate) fn clear_noreplace_hook() {
 }
 
 pub fn move_path(src: &Path, dst: &Path) -> Result<(), CopyReport> {
+    if !dst.is_absolute() {
+        return Err(CopyReport::plain("destination is not an absolute path"));
+    }
     if fs::symlink_metadata(src).is_err() {
         return Err(CopyReport::plain(format!(
             "Source does not exist: {}",
@@ -5531,6 +5536,8 @@ pub struct ZipEntryInfo {
     pub is_dir: bool,
     pub uncompressed_size: u64,
     pub compressed_size: u64,
+    /// Name stored in the archive, used to pull this one member out.
+    pub store_name: String,
 }
 
 pub fn inspect_zip_archive(zip_path: &Path) -> Result<Vec<ZipEntryInfo>, String> {
@@ -5544,6 +5551,7 @@ pub fn inspect_zip_archive(zip_path: &Path) -> Result<Vec<ZipEntryInfo>, String>
                 is_dir: entry.is_dir(),
                 uncompressed_size: entry.size(),
                 compressed_size: entry.compressed_size(),
+                store_name: entry.name().to_string(),
             });
         }
     }
@@ -6426,6 +6434,17 @@ fn copy_unix_mode(from: &Path, file: &fs::File) -> Result<(), String> {
     }
 }
 
+fn replace_words(kind: crate::nofollow::ReplaceKind) -> &'static str {
+    match kind {
+        crate::nofollow::ReplaceKind::Missing => "the file is gone",
+        crate::nofollow::ReplaceKind::Ready => "the file is ready",
+        crate::nofollow::ReplaceKind::ReadOnly => "the file is read-only",
+        crate::nofollow::ReplaceKind::Link => "the file is a link",
+        crate::nofollow::ReplaceKind::Special => "the file is not a regular file",
+        crate::nofollow::ReplaceKind::HardLink(_) => "the file has another name",
+    }
+}
+
 fn combine_over(
     output_path: &Path,
     base_str: &str,
@@ -6501,7 +6520,7 @@ fn combine_over(
         other => {
             let _ = fs::remove_file(&tmp);
             return Err(match other {
-                Ok(kind) => format!("the file changed: {kind:?}"),
+                Ok(kind) => format!("the file changed: {}", replace_words(kind)),
                 Err(err) => err.to_string(),
             });
         }
@@ -11601,5 +11620,35 @@ mod combine_mode_tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600, "combine widened 0600 to {mode:o}");
+    }
+}
+
+#[cfg(test)]
+mod relative_destination_tests {
+    use super::*;
+
+    #[test]
+    fn copy_and_move_refuse_a_relative_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("note.txt");
+        std::fs::write(&src, b"note").unwrap();
+        let copy_err = copy_path_recursive(&src, Path::new("relative-copy.txt")).unwrap_err();
+        assert!(copy_err.to_string().contains("absolute"), "{copy_err}");
+        let move_err = move_path(&src, Path::new("relative-move.txt")).unwrap_err();
+        assert!(move_err.to_string().contains("absolute"), "{move_err}");
+        assert_eq!(std::fs::read(&src).unwrap(), b"note");
+        assert!(!Path::new("relative-copy.txt").exists());
+        assert!(!Path::new("relative-move.txt").exists());
+    }
+
+    #[test]
+    fn short_archive_names_are_archives() {
+        for name in ["pack.txz", "pack.tbz2", "pack.tzst", "pack.tar.xz"] {
+            assert_eq!(
+                FileCategory::from_path(Path::new(name), false),
+                FileCategory::Archive,
+                "{name}"
+            );
+        }
     }
 }

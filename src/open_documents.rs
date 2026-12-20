@@ -97,6 +97,12 @@ pub fn path_from_url(url: &str) -> Result<PathBuf, Rejected> {
     if parsed.scheme() != "file" {
         return Err(Rejected::NotFileUrl);
     }
+    // `file://server/share/a` is a UNC path. Windows `to_file_path` accepts it;
+    // a host other than localhost is not a local file.
+    match parsed.host_str() {
+        None | Some("") | Some("localhost") => {}
+        Some(_) => return Err(Rejected::NotLocal),
+    }
     parsed.to_file_path().map_err(|_| Rejected::NotLocal)
 }
 

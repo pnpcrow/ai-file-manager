@@ -651,6 +651,8 @@ fn unix_open(path: &Path, kind: OpenKind) -> Result<File, OpenError> {
 
 #[cfg(unix)]
 fn unix_device(path: &Path) -> Option<u64> {
+    // A link in the middle stops the walk. Following it would name a device
+    // the path does not state on its own, so the id stays empty.
     unix_walk(path, WalkEnd::Stat).ok()?.device
 }
 
@@ -1376,24 +1378,37 @@ fn device_of(path: &Path) -> Option<u64> {
     windows_volume_key(path)
 }
 
-#[cfg(windows)]
-fn windows_volume_key(path: &Path) -> Option<u64> {
-    let text = path.to_string_lossy();
-    let text = text
-        .strip_prefix(r"\\?\")
-        .unwrap_or(text.as_ref())
-        .to_string();
+/// Drive letter, or `\\server\share` with the server and share lowercased.
+/// `\\?\UNC\` and `\\.\UNC\` name the same share as `\\server\share`.
+#[cfg(any(windows, test))]
+pub(crate) fn volume_key_text(path: &str) -> Option<String> {
+    let mut text = path.replace('/', "\\");
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        text = format!(r"\\{rest}");
+    } else if let Some(rest) = text.strip_prefix(r"\\.\UNC\") {
+        text = format!(r"\\{rest}");
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        text = rest.to_string();
+    }
     if let Some(rest) = text.strip_prefix(r"\\") {
         let mut parts = rest.split('\\').filter(|part| !part.is_empty());
-        let server = parts.next()?;
-        let share = parts.next()?;
-        return Some(hash_key(&format!(r"\\{server}\{share}")));
+        let server = parts.next()?.to_ascii_lowercase();
+        let share = parts.next()?.to_ascii_lowercase();
+        if server == "." || server == "?" {
+            return None;
+        }
+        return Some(format!(r"\\{server}\{share}"));
     }
     let bytes = text.as_bytes();
     if bytes.len() >= 2 && bytes[1] == b':' {
-        return Some(hash_key(&text[..2].to_ascii_uppercase()));
+        return Some(text[..2].to_ascii_uppercase());
     }
     None
+}
+
+#[cfg(windows)]
+fn windows_volume_key(path: &Path) -> Option<u64> {
+    volume_key_text(&path.to_string_lossy()).map(|text| hash_key(&text))
 }
 
 #[cfg(windows)]
@@ -2651,5 +2666,28 @@ mod tests {
             device_of(Path::new(r"\\server\share\a")),
             device_of(Path::new(r"\\server\other\a"))
         );
+    }
+
+    #[test]
+    fn unc_prefixes_and_letter_case_name_the_same_share() {
+        let plain = volume_key_text(r"\\Server\Share\a");
+        assert_eq!(plain.as_deref(), Some(r"\\server\share"));
+        assert_eq!(volume_key_text(r"\\?\UNC\Server\Share\a"), plain);
+        assert_eq!(volume_key_text(r"\\.\UNC\server\SHARE\b"), plain);
+        assert_eq!(volume_key_text(r"\\?\C:\folder"), Some("C:".into()));
+        assert_eq!(volume_key_text(r"c:\folder"), Some("C:".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_middle_leaves_the_device_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("note.txt"), b"x").unwrap();
+        let link = tmp.path().join("via");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(device_id(&real.join("note.txt")).is_some());
+        assert_eq!(device_id(&link.join("note.txt")), None);
     }
 }

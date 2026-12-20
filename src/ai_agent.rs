@@ -547,6 +547,10 @@ pub struct LargeAiAgent {
     pub prompt_input: String,
     /// Set by the panel's settings button; the app opens the settings window.
     pub show_settings_panel: bool,
+    /// The empty state asked for the local model hub.
+    pub show_model_hub: bool,
+    /// Plan row the user clicked. The app selects that file.
+    pub plan_focus: Option<PathBuf>,
     pub pending_review: Option<PendingScriptReview>,
     /// A JSON action plan waiting for the user (the default instead of a script).
     pub plan_review: Option<PendingPlanReview>,
@@ -590,6 +594,8 @@ impl Default for LargeAiAgent {
         Self {
             prompt_input: String::new(),
             show_settings_panel: false,
+            show_model_hub: false,
+            plan_focus: None,
             pending_review: None,
             plan_review: None,
             execution_history: Vec::new(),
@@ -2106,6 +2112,57 @@ impl LargeAiAgent {
         // Local without a usable model: no input, an install button instead.
         let controls = prompt_controls(local.as_ref(), self.is_busy(), self.can_retry);
         let blocked = !controls.input;
+        if blocked {
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
+                crate::icon::draw_app_logo(ui, 48.0);
+                ui.add_space(8.0);
+                ui.label(i18n.pick([
+                    "AI 작업에는 모델이 필요합니다",
+                    "AI tasks need a model",
+                    "AI 作業にはモデルが必要です",
+                    "AI 任务需要模型",
+                    "Las tareas de IA necesitan un modelo",
+                    "KI-Aufgaben brauchen ein Modell",
+                ]));
+                ui.label(i18n.pick([
+                    "정리는 규칙으로 계속할 수 있습니다",
+                    "Organizing still works from the rules",
+                    "整理はルールで続けられます",
+                    "整理仍可按规则继续",
+                    "Organizar sigue funcionando con las reglas",
+                    "Ordnen geht weiter über die Regeln",
+                ]));
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(i18n.pick([
+                            "모델 받기",
+                            "Get a model",
+                            "モデルを入手",
+                            "获取模型",
+                            "Obtener un modelo",
+                            "Modell holen",
+                        ]))
+                        .clicked()
+                    {
+                        self.show_model_hub = true;
+                    }
+                    if ui
+                        .button(i18n.pick([
+                            "연결 추가",
+                            "Add a connection",
+                            "接続を追加",
+                            "添加连接",
+                            "Añadir una conexión",
+                            "Verbindung hinzufügen",
+                        ]))
+                        .clicked()
+                    {
+                        self.show_settings_panel = true;
+                    }
+                });
+            });
+        }
         // Where the request goes, in a card with the connection settings at its side.
         crate::ui_kit::card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -2204,13 +2261,18 @@ impl LargeAiAgent {
         });
 
         // Multiline Prompt Input Box
-        let prompt = ui.add_enabled(
-            !blocked,
-            egui::TextEdit::multiline(&mut self.prompt_input)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .hint_text(i18n.ai_prompt_placeholder()),
-        );
+        let prompt = ui
+            .horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.add_enabled(
+                    !blocked,
+                    egui::TextEdit::singleline(&mut self.prompt_input)
+                        .desired_width(f32::INFINITY)
+                        .min_size(egui::vec2(0.0, 32.0))
+                        .hint_text(i18n.ai_prompt_placeholder()),
+                )
+            })
+            .inner;
         crate::ui_kit::name_if_empty(&prompt, i18n.ai_prompt_placeholder());
 
         let mut generate = false;
@@ -2472,15 +2534,50 @@ impl LargeAiAgent {
                     .stroke(egui::Stroke::new(1.5_f32, tone.color(&crate::ui_kit::Palette::of(ui))))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(i18n.pick(["작업 계획 검토 (실행 전 필수)", "Plan review (required before it runs)", "作業計画のレビュー (実行前に必須)", "审查操作计划 (执行前必需)", "Revisión del plan (obligatoria antes de ejecutar)", "Planprüfung (vor dem Ausführen Pflicht)"]));
+                            let n = review.checked.changes().len();
+                        ui.strong(
+                            i18n.pick([
+                                "변경 {n}건 · 승인 필요",
+                                "{n} changes · approval needed",
+                                "変更 {n} 件 · 承認が必要",
+                                "更改 {n} 项 · 需要批准",
+                                "{n} cambios · hace falta aprobación",
+                                "{n} Änderungen · Freigabe nötig",
+                            ])
+                            .replace("{n}", &n.to_string()),
+                        );
                             ui.small(format!("[{}]", review.provider_used));
                         });
                         ui.label(&review.explanation);
                         ui.separator();
                         ui.strong(i18n.pick(["실행하면 바뀌는 것 (이 목록 그대로만 실행):", "What running it changes (exactly this list):", "実行すると変わるもの (この一覧どおりに実行):", "执行后会改变的内容 (严格按此列表执行):", "Qué cambia al ejecutarlo (exactamente esta lista):", "Was das Ausführen ändert (genau diese Liste):"]));
-                        for c in review.checked.changes() {
-                            ui.label(format!("• {}", c.describe(&review.working_dir, lang)));
+                        let changes = review.checked.changes();
+                        for c in &changes {
+                            let line = format!("• {}", c.describe(&review.working_dir, lang));
+                            if ui.selectable_label(false, line).clicked() {
+                                self.plan_focus = c.from.clone().or_else(|| Some(c.to.clone()));
+                            }
                         }
+                        let overwrites = changes.iter().any(|c| c.to.exists() && c.from.as_ref() != Some(&c.to));
+                        ui.label(if overwrites {
+                            i18n.pick([
+                                "덮어쓰는 파일이 있습니다 · 실행 취소 가능",
+                                "Some files will be overwritten · undo is available",
+                                "上書きするファイルがあります · 元に戻せます",
+                                "有文件会被覆盖 · 可以撤销",
+                                "Algunos archivos se sobrescribirán · se puede deshacer",
+                                "Einige Dateien werden überschrieben · Rückgängig ist möglich",
+                            ])
+                        } else {
+                            i18n.pick([
+                                "덮어쓰는 파일 없음 · 실행 취소 가능",
+                                "No files overwritten · undo is available",
+                                "上書きするファイルなし · 元に戻せます",
+                                "没有覆盖文件 · 可以撤销",
+                                "Ningún archivo se sobrescribe · se puede deshacer",
+                                "Keine Datei wird überschrieben · Rückgängig ist möglich",
+                            ])
+                        });
                         for p in &review.checked.problems {
                             ui.colored_label(
                                 crate::ui_kit::Palette::of(ui).danger,
