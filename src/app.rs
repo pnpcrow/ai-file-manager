@@ -787,6 +787,8 @@ pub struct AiCommanderApp {
     external_drag_running: bool,
     /// Folder rows and tabs that can receive `list_drag` this frame.
     drop_spots: Vec<crate::file_drag::Spot>,
+    /// Settings tab labels. A drop here is refused even when another tab is active.
+    settings_drop_blocks: Vec<(usize, egui::Rect)>,
     /// The press that may become `list_drag`, or a touch scroll.
     /// Held until the button comes up so a long still press stays a click.
     list_press: Option<ListPress>,
@@ -1471,6 +1473,7 @@ impl AiCommanderApp {
             list_drag: None,
             external_drag_running: false,
             drop_spots: Vec::new(),
+            settings_drop_blocks: Vec::new(),
             list_press: None,
             primary_press_at: HashMap::new(),
             secondary_press_at: HashMap::new(),
@@ -2582,7 +2585,32 @@ impl AiCommanderApp {
                 .interact_pos()
                 .or_else(|| input.pointer.latest_pos())
         })?;
+        if self.on_settings_drop_block(window_id, pos) {
+            return None;
+        }
         crate::file_drag::spot_at(&self.drop_spots, window_id, pos)
+    }
+
+    fn on_settings_drop_block(&self, window_id: usize, pos: egui::Pos2) -> bool {
+        self.settings_drop_blocks
+            .iter()
+            .any(|(id, rect)| *id == window_id && rect.contains(pos))
+    }
+
+    fn screen_point(&self, ctx: &egui::Context, px: (i32, i32)) -> Option<egui::Pos2> {
+        let (inner, scale) = ctx.input(|input| {
+            let viewport = input.viewport();
+            let scale = viewport
+                .native_pixels_per_point
+                .filter(|scale| scale.is_finite() && *scale > 0.0)
+                .unwrap_or_else(|| input.pixels_per_point());
+            (viewport.inner_rect, scale)
+        });
+        let inner = inner?;
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        Some(crate::file_drag::client_point(px, inner.min, scale))
     }
 
     fn gesture_window(drag: &ListDrag) -> usize {
@@ -2753,6 +2781,15 @@ impl AiCommanderApp {
         window_id: usize,
         sources: &[PathBuf],
     ) -> crate::file_drag::InWindowTarget {
+        let pointer = ctx.input(|input| {
+            input
+                .pointer
+                .interact_pos()
+                .or_else(|| input.pointer.latest_pos())
+        });
+        if pointer.is_some_and(|pos| self.on_settings_drop_block(window_id, pos)) {
+            return crate::file_drag::InWindowTarget::Refused;
+        }
         let Some(dest) = self
             .drop_target(ctx, window_id)
             .map(|spot| spot.dest.clone())
@@ -2884,6 +2921,15 @@ impl AiCommanderApp {
         let Some(queued) = Self::take_platform_queued_drop(window_id) else {
             return false;
         };
+        if let Some(px) = queued.screen_px {
+            if self
+                .screen_point(ctx, px)
+                .is_some_and(|pos| self.on_settings_drop_block(window_id, pos))
+            {
+                self.note_refused_drop("settings-tab", "ole", window_id);
+                return true;
+            }
+        }
         let spot = queued
             .screen_px
             .and_then(|px| self.spot_from_screen_px(ctx, window_id, px));
@@ -2979,6 +3025,16 @@ impl AiCommanderApp {
             return;
         }
         let mods = self.drag_mods(ctx);
+        let pointer = ctx.input(|input| {
+            input
+                .pointer
+                .interact_pos()
+                .or_else(|| input.pointer.latest_pos())
+        });
+        if pointer.is_some_and(|pos| self.on_settings_drop_block(window_id, pos)) {
+            self.note_refused_drop("settings-tab", "winit", window_id);
+            return;
+        }
         let spot = self
             .drop_target(ctx, window_id)
             .map(|spot| spot.dest.clone());
@@ -4103,6 +4159,17 @@ impl AiCommanderApp {
             .get(win_idx)
             .map(|win| win.window_id)
             .unwrap_or(0);
+        let pointer = ctx.input(|input| {
+            input
+                .pointer
+                .interact_pos()
+                .or_else(|| input.pointer.latest_pos())
+        });
+        if pointer.is_some_and(|pos| self.on_settings_drop_block(window_id, pos)) {
+            self.note_refused_drop("settings-tab", "archive", window_id);
+            let _ = std::fs::remove_dir_all(&temp);
+            return;
+        }
         let dest = self
             .drop_target(ctx, window_id)
             .map(|spot| spot.dest.clone())
@@ -5380,7 +5447,7 @@ impl AiCommanderApp {
             .is_some_and(|win| !win.active_pane().active_tab().actionable_paths().is_empty());
         let (space, trigger_trash, trigger_permanent, trigger_undo, cut_files) =
             ctx.input_mut(|i| {
-                let space = crate::preview::consume_plain_space(i);
+                let space = crate::preview::consume_plain_space(&mut self.preview.space_held, i);
                 // `consume_key` ignores an extra Shift, so Shift+Delete is checked
                 // first. Alt stays out. A window with nothing to delete does not
                 // take the key, so another window in the same frame still can.
@@ -7528,6 +7595,10 @@ impl AiCommanderApp {
                     tab_labels.iter().map(|(_, dest)| dest.is_some()).collect();
                 for (index, (_, dest)) in tab_labels.iter().enumerate() {
                     let Some(dest) = dest else {
+                        let rect = tab_drop_rect(strip, &labels, &droppable, index);
+                        if rect.width() > 0.0 && rect.height() > 0.0 {
+                            self.settings_drop_blocks.push((window_id, rect));
+                        }
                         continue;
                     };
                     let rect = tab_drop_rect(strip, &labels, &droppable, index);
@@ -11606,6 +11677,7 @@ impl AiCommanderApp {
         self.ai_settings.begin_frame();
         self.preview.lang = self.config.language;
         self.drop_spots.clear();
+        self.settings_drop_blocks.clear();
         self.note_pointer_press_times(ctx);
         self.note_lost_primary(ctx);
         self.sync_touch_menu_delay(ctx);
@@ -15688,6 +15760,84 @@ mod quick_look_cursor_tests {
             "the waiting cursor move is dropped with the preview"
         );
         assert_eq!(app.preview.current_path, shown);
+    }
+
+    /// Root Space opens Quick Look. The Quick Look viewport then sees Space
+    /// again as `repeat: false`. That hold must not close the preview. After
+    /// the key comes up, the next press closes it.
+    #[test]
+    fn a_held_space_on_the_quick_look_viewport_does_not_close_it() {
+        let result = std::thread::spawn(held_space_on_quick_look_viewport).join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn held_space_on_quick_look_viewport() {
+        let (_tmp, mut app) = files_app(1);
+        let ctx = egui::Context::default();
+        let tab = app.window_mgr.windows[0].active_pane_mut().active_tab_mut();
+        let index = tab
+            .entries
+            .iter()
+            .position(|entry| entry.name == "a.txt")
+            .expect("a.txt");
+        tab.selected_idx = index;
+        tab.select_only(index);
+        let ql = egui::ViewportId::from_hash_of("macos_finder_quick_look_native_window");
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(Vec::<egui::Event>::new()));
+        let feed = pending.clone();
+        ctx.set_embed_viewports(false);
+        let _restore_embed = RestoreEmbed(ctx.clone());
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let mut input = egui::RawInput {
+                viewport_id: viewport.ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            input.viewports.entry(viewport.ids.this).or_default();
+            if viewport.ids.this == ql {
+                input.events = feed.lock().unwrap_or_else(|err| err.into_inner()).clone();
+            }
+            let _ = ctx.run(input, |ctx| (viewport.viewport_ui_cb)(ctx));
+        });
+        let root = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let space = |pressed: bool| egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(root(Vec::new()), |ctx| app.frame(ctx));
+        let _ = ctx.run(root(vec![space(true)]), |ctx| app.frame(ctx));
+        assert!(app.preview.open, "root Space did not open Quick Look");
+        *pending.lock().unwrap() = vec![space(true)];
+        let _ = ctx.run(root(Vec::new()), |ctx| app.frame(ctx));
+        pending.lock().unwrap().clear();
+        assert!(
+            app.preview.open,
+            "Quick Look closed on a Space hold reported as a fresh press"
+        );
+        *pending.lock().unwrap() = vec![space(false)];
+        let _ = ctx.run(root(Vec::new()), |ctx| app.frame(ctx));
+        *pending.lock().unwrap() = vec![space(true)];
+        let _ = ctx.run(root(Vec::new()), |ctx| app.frame(ctx));
+        pending.lock().unwrap().clear();
+        assert!(
+            !app.preview.open,
+            "Space after release did not close Quick Look"
+        );
     }
 
     /// The close test joins its viewport thread and then runs the frame
@@ -36949,7 +37099,15 @@ mod settings_destination_tests {
             .expect("AccessKit is on")
     }
 
-    fn named_center(update: &egui::accesskit::TreeUpdate, name: &str) -> egui::Pos2 {
+    /// The tab strip sits below the menu. A menu item can share the tab's name,
+    /// so a drop on the tab uses the lowest control with that name.
+    fn tab_named_center(update: &egui::accesskit::TreeUpdate, name: &str) -> egui::Pos2 {
+        *named_centers(update, name)
+            .last()
+            .expect("named_centers is not empty")
+    }
+
+    fn named_centers(update: &egui::accesskit::TreeUpdate, name: &str) -> Vec<egui::Pos2> {
         let mut hits: Vec<egui::Pos2> = update
             .nodes
             .iter()
@@ -36966,7 +37124,7 @@ mod settings_destination_tests {
             .collect();
         assert!(!hits.is_empty(), "no control named {name}");
         hits.sort_by(|left, right| left.y.total_cmp(&right.y));
-        hits[0]
+        hits
     }
 
     fn queue_drop_at(file: &std::path::Path, at: egui::Pos2) {
@@ -37013,7 +37171,7 @@ mod settings_destination_tests {
                 .settings
         );
 
-        let settings_at = named_center(&update, "설정");
+        let settings_at = tab_named_center(&update, "설정");
         queue_drop_at(&file, settings_at);
         let _ = drop_frame(&mut app, &ctx);
         assert!(
@@ -37039,7 +37197,7 @@ mod settings_destination_tests {
             app.status_text
         );
 
-        let folder_at = named_center(&update, "drop-target");
+        let folder_at = tab_named_center(&update, "drop-target");
         queue_drop_at(&file, folder_at);
         let _ = drop_frame(&mut app, &ctx);
         assert!(
@@ -37049,6 +37207,151 @@ mod settings_destination_tests {
         );
         assert!(!home.join("note.txt").exists());
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+
+    /// `pane` is active and the settings tab is not. A drop on the settings
+    /// label is refused. A drop on `drop-target` still lands in that folder.
+    #[test]
+    fn a_drop_on_an_inactive_settings_tab_is_refused() {
+        let _lease = crate::file_drag::lease_drop_queue();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("pane");
+        let other = tmp.path().join("drop-target");
+        let inbox = tmp.path().join("inbox");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::create_dir(&inbox).unwrap();
+        let file = inbox.join("note.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::SinglePane;
+        config.layout.show_nav_sidebar = false;
+        let mut app = AiCommanderApp::with_config(home.clone(), config);
+        app.window_mgr.create_tab_in_window(0, 0, &other, false);
+        app.open_settings_tab(0);
+        let home_tab = app.window_mgr.windows[0].panes[0]
+            .tabs
+            .iter()
+            .position(|tab| tab.current_dir == home)
+            .expect("pane tab");
+        app.window_mgr.windows[0].panes[0].active_tab = home_tab;
+        let ctx = egui::Context::default();
+        let _ = drop_frame(&mut app, &ctx);
+        let update = drop_frame(&mut app, &ctx);
+        assert!(
+            !app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .settings
+        );
+        assert_eq!(
+            app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .current_dir,
+            home
+        );
+
+        let settings_at = tab_named_center(&update, "설정");
+        queue_drop_at(&file, settings_at);
+        let _ = drop_frame(&mut app, &ctx);
+        assert!(
+            !home.join("note.txt").exists() && !other.join("note.txt").exists(),
+            "inactive settings label drop wrote a file"
+        );
+        assert!(
+            app.status_text.contains("설정"),
+            "inactive settings label: {}",
+            app.status_text
+        );
+
+        let folder_at = tab_named_center(&update, "drop-target");
+        queue_drop_at(&file, folder_at);
+        let _ = drop_frame(&mut app, &ctx);
+        assert!(
+            other.join("note.txt").exists(),
+            "folder tab drop missed drop-target: {}",
+            app.status_text
+        );
+        assert!(!home.join("note.txt").exists());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+
+    fn settings_frame(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        width: f32,
+        height: f32,
+    ) -> egui::accesskit::TreeUpdate {
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            predicted_dt: 1.0,
+            ..Default::default()
+        };
+        let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        viewport.inner_rect = Some(screen);
+        viewport.native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+    }
+
+    fn node_bounds(update: &egui::accesskit::TreeUpdate, needle: &str) -> egui::Rect {
+        update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                let name = node.name()?;
+                if !name.contains(needle) {
+                    return None;
+                }
+                let bounds = node.bounds()?;
+                Some(egui::Rect::from_min_max(
+                    egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                    egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+                ))
+            })
+            .unwrap_or_else(|| panic!("no control containing {needle}"))
+    }
+
+    fn assert_local_ai_hub_stacks(width: f32, height: f32) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::SinglePane;
+        config.layout.show_nav_sidebar = false;
+        config.language = crate::config::Language::Korean;
+        let mut app = AiCommanderApp::with_config(home, config);
+        app.open_settings_tab(0);
+        app.ai_settings.section = Some(4);
+        let ctx = egui::Context::default();
+        let _ = settings_frame(&mut app, &ctx, width, height);
+        let update = settings_frame(&mut app, &ctx, width, height);
+        let intro = node_bounds(&update, "기능을 켤 때");
+        let server = node_bounds(&update, "로컬 AI 서버");
+        assert!(
+            server.top() >= intro.bottom() - 1.0,
+            "{width}x{height}: server {server:?} is not below intro {intro:?}"
+        );
+        assert!(
+            server.right() <= width && intro.right() <= width,
+            "{width}x{height}: hub text leaves the window: intro {intro:?} server {server:?}"
+        );
+        assert!(
+            intro.width() < width - 220.0,
+            "{width}x{height}: intro did not wrap: {intro:?}"
+        );
+    }
+
+    /// Section 4 stacks the local AI hub under the guide, inside the body.
+    #[test]
+    fn local_ai_settings_stack_the_hub_under_the_guide() {
+        assert_local_ai_hub_stacks(1280.0, 800.0);
+        assert_local_ai_hub_stacks(1920.0, 1080.0);
     }
 
     #[test]

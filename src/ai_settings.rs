@@ -280,11 +280,15 @@ impl AiSettingsWindow {
                 .id_salt("settings_section")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let (body_changed, body_event) = self.section_body(ui, data, current);
-                    changed |= body_changed;
-                    if body_event.is_some() {
-                        event = body_event;
-                    }
+                    // The parent is `horizontal_top`, and ScrollArea hands that
+                    // layout to its content. The section body is a column.
+                    ui.vertical(|ui| {
+                        let (body_changed, body_event) = self.section_body(ui, data, current);
+                        changed |= body_changed;
+                        if body_event.is_some() {
+                            event = body_event;
+                        }
+                    });
                 });
         });
         current = picked;

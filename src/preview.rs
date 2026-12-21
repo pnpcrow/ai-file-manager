@@ -174,6 +174,10 @@ pub struct QuickLookPreview {
     /// Pointer on the Quick Look viewport from the last frame it was drawn.
     /// Archive drag reads this because that viewport has its own button state.
     pub(crate) drag_sight: Option<QuickLookDragSight>,
+    /// Space is down and its press has already toggled Quick Look. A later
+    /// viewport can see that same hold as `repeat: false`, so the flag is
+    /// shared by the root and Quick Look rather than read from one viewport.
+    pub(crate) space_held: bool,
 }
 
 /// Button and pointer on the Quick Look viewport.
@@ -185,26 +189,57 @@ pub(crate) struct QuickLookDragSight {
     pub inner: Option<egui::Rect>,
 }
 
-/// Spend a plain Space press. A repeat while the key stays down is consumed
-/// and does not count, so Quick Look toggles once.
-pub(crate) fn consume_plain_space(input: &mut egui::InputState) -> bool {
+/// Spend a plain Space press. The first press toggles. While `held` stays
+/// set, a later press is consumed and does not toggle, even when this
+/// viewport reports `repeat: false`. A Space release on any viewport clears
+/// `held`. Windows also clears it when the key is up, in case the release
+/// was missed.
+pub(crate) fn consume_plain_space(held: &mut bool, input: &mut egui::InputState) -> bool {
+    #[cfg(all(windows, not(test)))]
+    if space_key_up() {
+        *held = false;
+    }
     let mut pressed = false;
+    let mut released = false;
     input.events.retain(|event| match event {
         egui::Event::Key {
             key: egui::Key::Space,
-            pressed: true,
-            repeat,
+            pressed: false,
             modifiers,
             ..
         } if *modifiers == egui::Modifiers::NONE => {
-            if !*repeat {
-                pressed = true;
-            }
+            released = true;
+            false
+        }
+        egui::Event::Key {
+            key: egui::Key::Space,
+            pressed: true,
+            modifiers,
+            ..
+        } if *modifiers == egui::Modifiers::NONE => {
+            pressed = true;
             false
         }
         _ => true,
     });
-    pressed
+    if released {
+        *held = false;
+    }
+    if !pressed || *held {
+        return false;
+    }
+    *held = true;
+    true
+}
+
+#[cfg(all(windows, not(test)))]
+fn space_key_up() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+    // VK_SPACE. The high bit is set while the key is down.
+    unsafe { GetAsyncKeyState(0x20) >= 0 }
 }
 
 /// "이미지 설명" in Quick Look: one image at a time, asked only when the user clicks.
@@ -397,6 +432,7 @@ impl Default for QuickLookPreview {
             folder_rx: None,
             folder_cancel: None,
             drag_sight: None,
+            space_held: false,
         }
     }
 }
@@ -1524,7 +1560,7 @@ impl QuickLookPreview {
                     // shortcut pass return at `shortcuts_blocked` before any
                     // window spends Space, so a child cannot open Quick Look
                     // again. This viewport still has to see Space and close.
-                    let space = consume_plain_space(i);
+                    let space = consume_plain_space(&mut self.space_held, i);
                     let escape = i.key_pressed(egui::Key::Escape);
                     if escape {
                         // This viewport keeps its own Escape. Spend it here so a
