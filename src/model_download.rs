@@ -604,7 +604,10 @@ mod tests {
     fn safe_child_path_stays_inside_base() {
         let tmp = tempfile::tempdir().unwrap();
         let p = safe_child_path(tmp.path(), "model.gguf").unwrap();
-        assert_eq!(p.parent().unwrap(), tmp.path().canonicalize().unwrap());
+        assert_eq!(
+            p.parent().unwrap(),
+            dunce::canonicalize(tmp.path()).unwrap()
+        );
         assert!(safe_child_path(tmp.path(), "../model.gguf").is_err());
         assert!(safe_child_path(tmp.path(), "..\\model.gguf").is_err());
         assert!(safe_child_path(tmp.path(), "/tmp/model.gguf").is_err());

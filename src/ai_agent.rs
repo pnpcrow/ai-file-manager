@@ -543,10 +543,23 @@ pub fn consent_text(conn: &ConnectionProfile, feature: AiFeature, lang: Language
     }
 }
 
+/// One line in the AI panel transcript.
+#[derive(Debug, Clone)]
+pub struct ChatLine {
+    pub user: bool,
+    pub text: String,
+}
+
 pub struct LargeAiAgent {
     pub prompt_input: String,
+    /// User requests and answers, oldest first.
+    pub chat: Vec<ChatLine>,
     /// Set by the panel's settings button; the app opens the settings window.
     pub show_settings_panel: bool,
+    /// The empty state asked for the local model hub.
+    pub show_model_hub: bool,
+    /// Plan row the user clicked. The app selects that file.
+    pub plan_focus: Option<PathBuf>,
     pub pending_review: Option<PendingScriptReview>,
     /// A JSON action plan waiting for the user (the default instead of a script).
     pub plan_review: Option<PendingPlanReview>,
@@ -589,7 +602,10 @@ impl Default for LargeAiAgent {
     fn default() -> Self {
         Self {
             prompt_input: String::new(),
+            chat: Vec::new(),
             show_settings_panel: false,
+            show_model_hub: false,
+            plan_focus: None,
             pending_review: None,
             plan_review: None,
             execution_history: Vec::new(),
@@ -762,7 +778,7 @@ impl LargeAiAgent {
         active_dir: &Path,
         target_dir: Option<&Path>,
         selected_paths: &[PathBuf],
-        entries: &[FileEntry],
+        _entries: &[FileEntry],
         lang: Language,
     ) {
         let prompt = self.prompt_input.trim().to_string();
@@ -783,20 +799,27 @@ impl LargeAiAgent {
         }
 
         if self.job.is_some() {
-            self.status_message = Some(
-                I18n::new(lang)
-                    .pick([
-                        "⏳ 이전 요청을 처리하는 중입니다.",
-                        "⏳ The previous request is still running.",
-                        "⏳ 前のリクエストを処理しています。",
-                        "⏳ 正在处理上一个请求。",
-                        "⏳ La solicitud anterior sigue en curso.",
-                        "⏳ Die vorherige Anfrage läuft noch.",
-                    ])
-                    .to_string(),
-            );
+            let refused = I18n::new(lang)
+                .pick([
+                    "⏳ 이전 요청을 처리하는 중입니다.",
+                    "⏳ The previous request is still running.",
+                    "⏳ 前のリクエストを処理しています。",
+                    "⏳ 正在处理上一个请求。",
+                    "⏳ La solicitud anterior sigue en curso.",
+                    "⏳ Die vorherige Anfrage läuft noch.",
+                ])
+                .to_string();
+            self.status_message = Some(refused.clone());
+            self.chat.push(ChatLine {
+                user: false,
+                text: refused,
+            });
             return;
         }
+        self.chat.push(ChatLine {
+            user: true,
+            text: prompt.clone(),
+        });
         self.can_retry = false;
         self.pending_consent = None;
 
@@ -811,31 +834,17 @@ impl LargeAiAgent {
                 return;
             }
             FeatureRoute::Off => {
-                let (exp, code) = synthesize_local_agent_script(
-                    &prompt,
-                    active_dir,
-                    target_dir,
-                    selected_paths,
-                    entries,
-                    lang,
-                );
-                let tag = I18n::new(lang).pick([
-                    "[규칙 템플릿]",
-                    "[Rule template]",
-                    "[ルールテンプレート]",
-                    "[规则模板]",
-                    "[Plantilla de reglas]",
-                    "[Regelvorlage]",
-                ]);
-                // The templates are PowerShell.
-                self.queue_review(
-                    ai_cfg,
-                    prompt,
-                    active_dir.to_path_buf(),
-                    "Rule template script".to_string(),
-                    format!("{} {}", tag, exp),
-                    (code, Shell::PowerShell),
-                    lang,
+                self.status_message = Some(
+                    I18n::new(lang)
+                        .pick([
+                            "스크립트 생성이 꺼져 있습니다. 모델을 고르거나 연결을 추가하세요.",
+                            "Script generation is off. Choose a model or add a connection.",
+                            "スクリプト生成はオフです。モデルを選ぶか接続を追加してください。",
+                            "脚本生成已关闭。请选择模型或添加连接。",
+                            "La generación de scripts está desactivada. Elige un modelo o añade una conexión.",
+                            "Die Skripterzeugung ist aus. Wählen Sie ein Modell oder fügen Sie eine Verbindung hinzu.",
+                        ])
+                        .to_string(),
                 );
                 return;
             }
@@ -1311,6 +1320,10 @@ impl LargeAiAgent {
         } else {
             format!("{by} {summary}")
         };
+        self.chat.push(ChatLine {
+            user: false,
+            text: explanation.clone(),
+        });
         self.pending_review = None;
         self.plan_review = Some(PendingPlanReview {
             prompt,
@@ -1623,6 +1636,10 @@ impl LargeAiAgent {
         let mut audit = audit;
         add_exec_risks(&mut audit, (&script_code, shell), &plan, &working_dir, lang);
         let shown = Shown::of(&script_code, &plan, &working_dir, shell);
+        self.chat.push(ChatLine {
+            user: false,
+            text: explanation.clone(),
+        });
         self.plan_review = None;
         self.pending_review = Some(PendingScriptReview {
             prompt,
@@ -2103,155 +2120,238 @@ impl LargeAiAgent {
         };
         let local = (ai_cfg.routes.script == FeatureRoute::Local)
             .then(|| hub.local_model_line(Feature::Script));
-        // Local without a usable model: no input, an install button instead.
-        let controls = prompt_controls(local.as_ref(), self.is_busy(), self.can_retry);
-        let blocked = !controls.input;
-        // Where the request goes, in a card with the connection settings at its side.
-        crate::ui_kit::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                crate::explorer_ui::section_title(ui, i18n.ai_route_heading());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let gear = crate::ui_icons::icon(ui, VectorIcon::Settings, 16.0, p.text_2)
-                        .interact(egui::Sense::click());
-                    crate::ui_kit::speak_as(
-                        &gear,
-                        egui::WidgetType::Button,
-                        i18n.ai_connections_button(),
-                        None,
-                    );
-                    if gear.on_hover_text(i18n.ai_connections_button()).clicked() {
+        // No usable model: scripts are off, the local model is not ready, or the
+        // chosen connection is gone. The empty state is the only prompt then.
+        let missing_model = match &ai_cfg.routes.script {
+            FeatureRoute::Off => true,
+            FeatureRoute::Local => !local.as_ref().is_some_and(|line| line.is_ready()),
+            FeatureRoute::External(_) => script_conn.is_none(),
+        };
+        let blocked = missing_model;
+        if blocked {
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
+                crate::icon::draw_app_logo(ui, 48.0);
+                ui.add_space(8.0);
+                ui.label(i18n.pick([
+                    "AI 작업에는 모델이 필요합니다",
+                    "AI tasks need a model",
+                    "AI 作業にはモデルが必要です",
+                    "AI 任务需要模型",
+                    "Las tareas de IA necesitan un modelo",
+                    "KI-Aufgaben brauchen ein Modell",
+                ]));
+                ui.label(i18n.pick([
+                    "정리는 규칙으로 계속할 수 있습니다",
+                    "Organizing still works from the rules",
+                    "整理はルールで続けられます",
+                    "整理仍可按规则继续",
+                    "Organizar sigue funcionando con las reglas",
+                    "Ordnen geht weiter über die Regeln",
+                ]));
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(i18n.pick([
+                            "모델 받기",
+                            "Get a model",
+                            "モデルを入手",
+                            "获取模型",
+                            "Obtener un modelo",
+                            "Modell holen",
+                        ]))
+                        .clicked()
+                    {
+                        self.show_model_hub = true;
+                    }
+                    if ui
+                        .button(i18n.pick([
+                            "연결 추가",
+                            "Add a connection",
+                            "接続を追加",
+                            "添加连接",
+                            "Añadir una conexión",
+                            "Verbindung hinzufügen",
+                        ]))
+                        .clicked()
+                    {
                         self.show_settings_panel = true;
                     }
                 });
             });
-            match script_conn {
-                Some(c) => {
-                    ui.horizontal_wrapped(|ui| {
-                        if c.is_external() {
-                            crate::ui_kit::chip(ui, i18n.ai_route_external(), Tone::Warning);
-                        } else {
-                            crate::ui_kit::chip(ui, i18n.ai_route_this_pc(), Tone::Accent);
-                        }
-                        ui.label(
-                            egui::RichText::new(format!("{} · {}", c.name, c.model))
-                                .small()
-                                .color(p.text_2),
-                        );
-                    });
-                    if let Some(left) = self
-                        .health
-                        .disconnected_for(&c.id, std::time::Instant::now())
-                    {
-                        ui.horizontal_wrapped(|ui| {
-                            crate::ui_kit::toned(
-                                ui,
-                                i18n.ai_disconnected(left.as_secs()),
-                                Tone::Danger,
-                            );
-                            if ui.small_button(i18n.ai_reconnect()).clicked() {
-                                self.health.reconnect(&c.id);
-                            }
-                        });
-                    }
-                }
-                None if local.is_some() => {
-                    let line = local.as_ref().expect("checked above");
-                    ui.horizontal_wrapped(|ui| {
-                        crate::ui_kit::chip(ui, i18n.ai_route_local(), Tone::Accent);
-                        let (tone, text) = line.chip(lang);
-                        crate::ui_kit::chip(ui, text, tone);
-                    });
-                    if blocked {
-                        ui.horizontal_wrapped(|ui| {
-                            crate::ui_kit::hint(ui, line.detail(lang));
-                            if line.can_install()
-                                && ui.button(i18n.ai_install_script_model()).clicked()
-                            {
-                                hub.ask_install(Feature::Script);
-                            }
-                        });
-                    }
-                }
-                None => {
-                    ui.horizontal_wrapped(|ui| {
-                        crate::ui_kit::chip(ui, i18n.ai_route_rules(), Tone::Neutral);
-                        crate::ui_kit::hint(ui, i18n.ai_route_rules_hint());
-                    });
-                }
-            }
-            ui.horizontal(|ui| {
-                crate::ui_icons::icon(ui, VectorIcon::Folder, 14.0, p.text_3);
-                crate::ui_kit::hint(
-                    ui,
-                    i18n.ai_context_line(&active_dir.display().to_string(), selected_paths.len()),
-                );
-            });
-        });
-        ui.add_space(6.0);
-
-        // Built-in prompt templates.
-        ui.horizontal_wrapped(|ui| {
-            for tpl in crate::ai_runtime::builtin_agent_prompt_templates() {
-                let chip = tpl.badge(i18n);
-                let full_prompt = tpl.prompt(i18n);
-                if ui
-                    .add(egui::Button::new(egui::RichText::new(chip).small()).rounding(10.0))
-                    .clicked()
-                {
-                    self.prompt_input = full_prompt.to_string();
-                }
-            }
-        });
-
-        // Multiline Prompt Input Box
-        let prompt = ui.add_enabled(
-            !blocked,
-            egui::TextEdit::multiline(&mut self.prompt_input)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .hint_text(i18n.ai_prompt_placeholder()),
-        );
-        crate::ui_kit::name_if_empty(&prompt, i18n.ai_prompt_placeholder());
-
+        }
         let mut generate = false;
-        ui.horizontal_wrapped(|ui| {
-            if crate::ui_kit::primary_button(ui, controls.generate, i18n.ai_generate_script_btn())
+        if !blocked {
+            let controls = prompt_controls(local.as_ref(), self.is_busy(), self.can_retry);
+            // Where the request goes, in a card with the connection settings at its side.
+            crate::ui_kit::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    crate::explorer_ui::section_title(ui, i18n.ai_route_heading());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let gear = crate::ui_icons::icon(ui, VectorIcon::Settings, 16.0, p.text_2)
+                            .interact(egui::Sense::click());
+                        crate::ui_kit::speak_as(
+                            &gear,
+                            egui::WidgetType::Button,
+                            i18n.ai_connections_button(),
+                            None,
+                        );
+                        if gear.on_hover_text(i18n.ai_connections_button()).clicked() {
+                            self.show_settings_panel = true;
+                        }
+                    });
+                });
+                match script_conn {
+                    Some(c) => {
+                        ui.horizontal_wrapped(|ui| {
+                            if c.is_external() {
+                                crate::ui_kit::chip(ui, i18n.ai_route_external(), Tone::Warning);
+                            } else {
+                                crate::ui_kit::chip(ui, i18n.ai_route_this_pc(), Tone::Accent);
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("{} · {}", c.name, c.model))
+                                    .small()
+                                    .color(p.text_2),
+                            );
+                        });
+                        if let Some(left) = self
+                            .health
+                            .disconnected_for(&c.id, std::time::Instant::now())
+                        {
+                            ui.horizontal_wrapped(|ui| {
+                                crate::ui_kit::toned(
+                                    ui,
+                                    i18n.ai_disconnected(left.as_secs()),
+                                    Tone::Danger,
+                                );
+                                if ui.small_button(i18n.ai_reconnect()).clicked() {
+                                    self.health.reconnect(&c.id);
+                                }
+                            });
+                        }
+                    }
+                    None if local.is_some() => {
+                        let line = local.as_ref().expect("checked above");
+                        ui.horizontal_wrapped(|ui| {
+                            crate::ui_kit::chip(ui, i18n.ai_route_local(), Tone::Accent);
+                            let (tone, text) = line.chip(lang);
+                            crate::ui_kit::chip(ui, text, tone);
+                        });
+                        if blocked {
+                            ui.horizontal_wrapped(|ui| {
+                                crate::ui_kit::hint(ui, line.detail(lang));
+                                if line.can_install()
+                                    && ui.button(i18n.ai_install_script_model()).clicked()
+                                {
+                                    hub.ask_install(Feature::Script);
+                                }
+                            });
+                        }
+                    }
+                    None => {
+                        ui.horizontal_wrapped(|ui| {
+                            crate::ui_kit::chip(ui, i18n.ai_route_rules(), Tone::Neutral);
+                            crate::ui_kit::hint(ui, i18n.ai_route_rules_hint());
+                        });
+                    }
+                }
+                ui.horizontal(|ui| {
+                    crate::ui_icons::icon(ui, VectorIcon::Folder, 14.0, p.text_3);
+                    crate::ui_kit::hint(
+                        ui,
+                        i18n.ai_context_line(
+                            &active_dir.display().to_string(),
+                            selected_paths.len(),
+                        ),
+                    );
+                });
+            });
+            ui.add_space(6.0);
+
+            // Built-in prompt templates.
+            ui.horizontal_wrapped(|ui| {
+                for tpl in crate::ai_runtime::builtin_agent_prompt_templates() {
+                    let chip = tpl.badge(i18n);
+                    let full_prompt = tpl.prompt(i18n);
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new(chip).small()).rounding(10.0))
+                        .clicked()
+                    {
+                        self.prompt_input = full_prompt.to_string();
+                    }
+                }
+            });
+
+            // Multiline Prompt Input Box. Enter sends; Shift+Enter inserts a line.
+            let prompt_id = ui.make_persistent_id("ai_prompt");
+            if ui.memory(|memory| memory.has_focus(prompt_id)) {
+                let submit = ui.input_mut(|input| {
+                    !input.modifiers.shift
+                        && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                });
+                if submit {
+                    generate = true;
+                }
+            }
+            let prompt = ui
+                .horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.add_enabled(
+                        !blocked,
+                        egui::TextEdit::multiline(&mut self.prompt_input)
+                            .id(prompt_id)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(2)
+                            .min_size(egui::vec2(0.0, 32.0))
+                            .hint_text(i18n.ai_prompt_placeholder()),
+                    )
+                })
+                .inner;
+            crate::ui_kit::name_if_empty(&prompt, i18n.ai_prompt_placeholder());
+
+            ui.horizontal_wrapped(|ui| {
+                if crate::ui_kit::primary_button(
+                    ui,
+                    controls.generate,
+                    i18n.ai_generate_script_btn(),
+                )
                 .clicked()
-            {
+                {
+                    generate = true;
+                }
+                if self.is_busy() {
+                    ui.spinner();
+                }
+                if self.is_preparing() {
+                    crate::ui_kit::hint(ui, i18n.ai_preparing_script_model());
+                }
+                if script_conn.is_some() {
+                    ui.toggle_value(&mut self.show_preview, i18n.ai_preview_sent());
+                }
+            });
+            if self.show_preview && script_conn.is_some() {
+                let preview = ScriptPayload::new(
+                    Ask::of(ai_cfg),
+                    self.prompt_input.trim(),
+                    active_dir,
+                    target_dir,
+                    selected_paths,
+                )
+                .preview();
+                egui::ScrollArea::vertical()
+                    .id_salt("ai_send_preview")
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        ui.monospace(preview);
+                    });
+            }
+
+            if let Some(msg) = &self.status_message {
+                crate::ui_kit::hint(ui, msg.as_str());
+            }
+            if controls.retry && ui.small_button(i18n.ai_try_again()).clicked() {
                 generate = true;
             }
-            if self.is_busy() {
-                ui.spinner();
-            }
-            if self.is_preparing() {
-                crate::ui_kit::hint(ui, i18n.ai_preparing_script_model());
-            }
-            if script_conn.is_some() {
-                ui.toggle_value(&mut self.show_preview, i18n.ai_preview_sent());
-            }
-        });
-        if self.show_preview && script_conn.is_some() {
-            let preview = ScriptPayload::new(
-                Ask::of(ai_cfg),
-                self.prompt_input.trim(),
-                active_dir,
-                target_dir,
-                selected_paths,
-            )
-            .preview();
-            egui::ScrollArea::vertical()
-                .id_salt("ai_send_preview")
-                .max_height(160.0)
-                .show(ui, |ui| {
-                    ui.monospace(preview);
-                });
-        }
-
-        if let Some(msg) = &self.status_message {
-            crate::ui_kit::hint(ui, msg.as_str());
-        }
-        if controls.retry && ui.small_button(i18n.ai_try_again()).clicked() {
-            generate = true;
         }
 
         if let Some(req) = self.pending_consent.clone() {
@@ -2325,7 +2425,7 @@ impl LargeAiAgent {
             }
         }
 
-        if generate {
+        if generate && !blocked {
             self.request_script_generation(
                 ai_cfg,
                 active_dir,
@@ -2340,6 +2440,21 @@ impl LargeAiAgent {
 
         // Mandatory Script Security Review Gate & Execution History
         egui::ScrollArea::vertical().show(ui, |ui| {
+            for line in &self.chat {
+                let fill = if line.user {
+                    crate::ui_kit::Palette::of(ui).bg_subtle
+                } else {
+                    crate::ui_kit::Palette::of(ui).bg_surface
+                };
+                egui::Frame::none()
+                    .fill(fill)
+                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .rounding(8.0)
+                    .show(ui, |ui| {
+                        ui.label(&line.text);
+                    });
+                ui.add_space(4.0);
+            }
             let mut trigger_execute = false;
             let execution_enabled = self.execution_enabled;
             let mut trigger_reject = false;
@@ -2472,15 +2587,51 @@ impl LargeAiAgent {
                     .stroke(egui::Stroke::new(1.5_f32, tone.color(&crate::ui_kit::Palette::of(ui))))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(i18n.pick(["작업 계획 검토 (실행 전 필수)", "Plan review (required before it runs)", "作業計画のレビュー (実行前に必須)", "审查操作计划 (执行前必需)", "Revisión del plan (obligatoria antes de ejecutar)", "Planprüfung (vor dem Ausführen Pflicht)"]));
+                            let n = review.checked.changes().len();
+                        ui.strong(
+                            i18n.pick([
+                                "변경 {n}건 · 승인 필요 · {scope}",
+                                "{n} changes · approval needed · {scope}",
+                                "変更 {n} 件 · 承認が必要 · {scope}",
+                                "更改 {n} 项 · 需要批准 · {scope}",
+                                "{n} cambios · hace falta aprobación · {scope}",
+                                "{n} Änderungen · Freigabe nötig · {scope}",
+                            ])
+                            .replace("{n}", &n.to_string())
+                            .replace("{scope}", &review.working_dir.display().to_string()),
+                        );
                             ui.small(format!("[{}]", review.provider_used));
                         });
                         ui.label(&review.explanation);
                         ui.separator();
                         ui.strong(i18n.pick(["실행하면 바뀌는 것 (이 목록 그대로만 실행):", "What running it changes (exactly this list):", "実行すると変わるもの (この一覧どおりに実行):", "执行后会改变的内容 (严格按此列表执行):", "Qué cambia al ejecutarlo (exactamente esta lista):", "Was das Ausführen ändert (genau diese Liste):"]));
-                        for c in review.checked.changes() {
-                            ui.label(format!("• {}", c.describe(&review.working_dir, lang)));
+                        let changes = review.checked.changes();
+                        for c in &changes {
+                            let line = format!("• {}", c.describe(&review.working_dir, lang));
+                            if ui.selectable_label(false, line).clicked() {
+                                self.plan_focus = c.from.clone().or_else(|| Some(c.to.clone()));
+                            }
                         }
+                        let overwrites = changes.iter().any(|c| c.to.exists() && c.from.as_ref() != Some(&c.to));
+                        ui.label(if overwrites {
+                            i18n.pick([
+                                "덮어쓰는 파일이 있습니다 · 실행 취소 가능",
+                                "Some files will be overwritten · undo is available",
+                                "上書きするファイルがあります · 元に戻せます",
+                                "有文件会被覆盖 · 可以撤销",
+                                "Algunos archivos se sobrescribirán · se puede deshacer",
+                                "Einige Dateien werden überschrieben · Rückgängig ist möglich",
+                            ])
+                        } else {
+                            i18n.pick([
+                                "덮어쓰는 파일 없음 · 실행 취소 가능",
+                                "No files overwritten · undo is available",
+                                "上書きするファイルなし · 元に戻せます",
+                                "没有覆盖文件 · 可以撤销",
+                                "Ningún archivo se sobrescribe · se puede deshacer",
+                                "Keine Datei wird überschrieben · Rückgängig ist möglich",
+                            ])
+                        });
                         for p in &review.checked.problems {
                             ui.colored_label(
                                 crate::ui_kit::Palette::of(ui).danger,
@@ -2601,7 +2752,7 @@ impl LargeAiAgent {
             // Execution History Log
             if !self.execution_history.is_empty() {
                 ui.add_space(8.0);
-                ui.strong(i18n.pick(["최근 승인 및 실행된 스크립트 결과 로그", "Executed Script Audit Log", "最近承認・実行したスクリプトのログ", "最近批准并执行的脚本日志", "Registro de scripts ejecutados", "Protokoll ausgeführter Skripte"]));
+                ui.strong(i18n.pick(["결과", "Result", "結果", "结果", "Resultado", "Ergebnis"]));
                 let mut undo = None;
                 for (i, rec) in self.execution_history.iter().enumerate() {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -3495,6 +3646,7 @@ fn add_exec_risks(
 // LOCAL SMART SCRIPT SYNTHESIZER & CLOUD / LOCAL LLM API ADAPTERS
 // ============================================================================
 
+#[cfg(test)]
 pub(crate) fn synthesize_local_agent_script(
     prompt: &str,
     active_dir: &Path,
@@ -3957,6 +4109,7 @@ fn build_system_instruction(
 }
 
 /// `p` as a PowerShell single-quoted string.
+#[cfg(test)]
 fn ps_quote(p: &Path) -> String {
     format!("'{}'", p.to_string_lossy().replace('\'', "''"))
 }
@@ -4368,7 +4521,6 @@ mod tests {
             && agent.wait_execution(Language::Korean, Duration::from_secs(60))
     }
 
-    #[cfg(unix)]
     fn confirm_risk(agent: &mut LargeAiAgent) {
         let review = agent.pending_review.as_mut().unwrap();
         review.user_confirmed_high_risk = true;
@@ -4376,6 +4528,7 @@ mod tests {
 
     /// An agent keeping its runs in `tmp/runs`, reviewing `script` for `tmp/work`.
     fn reviewed(tmp: &Path, script: &str) -> (LargeAiAgent, PathBuf) {
+        let tmp = dunce::simplified(tmp);
         let work = tmp.join("work");
         std::fs::create_dir_all(work.join("docs")).unwrap();
         std::fs::write(work.join("a.txt"), "a").unwrap();
@@ -4938,6 +5091,7 @@ mod tests {
             "New-Item -ItemType File -Path 'n.txt'\nRemove-Item -LiteralPath 'a.txt'",
         );
         assert!(agent.pending_review.as_ref().unwrap().plan.can_run());
+        confirm_risk(&mut agent);
         assert!(run(&mut agent));
         assert!(work.join("n.txt").exists());
         assert!(!work.join("a.txt").exists());
@@ -4955,6 +5109,7 @@ mod tests {
             "Remove-Item -LiteralPath 'a.txt'\nStart-Sleep -Seconds 60\nNew-Item -ItemType File -Path 'after.txt'",
         );
         agent.script_timeout = Duration::from_secs(5);
+        confirm_risk(&mut agent);
         assert!(agent.approve_and_execute_pending(Language::Korean));
         assert!(agent.wait_execution(Language::Korean, Duration::from_secs(40)));
         assert!(work.join("a.txt").exists());
@@ -5242,8 +5397,37 @@ mod tests {
             ..LargeAiAgent::default()
         };
         agent.request_script_generation(&cfg, &work, Some(&work), &[], &[], Language::Korean);
-        let review = agent.pending_review.as_ref().unwrap();
-        assert_eq!(review.shell, Shell::PowerShell);
+        assert!(agent.pending_review.is_none());
+        assert!(agent
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("꺼져"));
+    }
+
+    #[test]
+    fn a_busy_request_does_not_append_the_new_prompt() {
+        let (tx, rx) = mpsc::channel::<Result<String, ScriptError>>();
+        let mut agent = LargeAiAgent {
+            prompt_input: "두 번째".into(),
+            job: Some(job(rx, false)),
+            ..LargeAiAgent::default()
+        };
+        let dir = std::env::temp_dir();
+        agent.request_script_generation(
+            &AiConfig::default(),
+            &dir,
+            Some(&dir),
+            &[],
+            &[],
+            Language::Korean,
+        );
+        assert!(agent.chat.iter().all(|line| line.text != "두 번째"));
+        assert!(agent
+            .chat
+            .iter()
+            .any(|line| !line.user && line.text.contains("이전 요청")));
+        drop(tx);
     }
 
     #[test]
@@ -6193,7 +6377,7 @@ mod tests {
     #[test]
     fn the_rule_template_script_is_labelled_in_the_users_language() {
         let dir = std::env::temp_dir();
-        for (is_ko, tag) in [(true, "[규칙 템플릿] "), (false, "[Rule template] ")] {
+        for is_ko in [true, false] {
             let mut agent = LargeAiAgent {
                 prompt_input: "Move all PDFs into a Documents folder".to_string(),
                 ..LargeAiAgent::default()
@@ -6210,13 +6394,13 @@ mod tests {
                     Language::English
                 },
             );
-            let review = agent.pending_review.expect("rule template script");
-            assert!(
-                review.explanation.starts_with(tag),
-                "{}",
-                review.explanation
-            );
-            assert_eq!(review.provider_used, "Rule template script");
+            assert!(agent.pending_review.is_none());
+            let status = agent.status_message.clone().unwrap_or_default();
+            if is_ko {
+                assert!(status.contains("꺼져"), "{status}");
+            } else {
+                assert!(status.contains("off"), "{status}");
+            }
         }
     }
 

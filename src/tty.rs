@@ -1421,7 +1421,7 @@ mod winjob {
     /// Puts a suspended `child` in a kill-on-close job and resumes it.
     /// `None` means the process could not be resumed and has been killed.
     pub fn tie(child: &mut Child) -> Option<Tied> {
-        let job = create().and_then(|job| if assign(&job, child) { Some(job) } else { None });
+        let job = create().filter(|job| assign(job, child));
         if resume(child) {
             Some(Tied { job })
         } else {

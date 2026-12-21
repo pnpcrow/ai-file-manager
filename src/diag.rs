@@ -19,14 +19,34 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-fn log_path() -> Option<&'static Path> {
+#[cfg(test)]
+static TEST_LOG: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Point the diagnostic log at `path` for one test. `None` restores the env.
+#[cfg(test)]
+pub fn set_test_log(path: Option<PathBuf>) {
+    *TEST_LOG.lock().unwrap_or_else(|err| err.into_inner()) = path;
+    let mut guard = log_file().lock().unwrap_or_else(|err| err.into_inner());
+    guard.file = None;
+    guard.failed = false;
+}
+
+fn log_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_LOG
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+    {
+        return Some(path);
+    }
     static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
     PATH.get_or_init(|| {
         std::env::var_os("AIFM_DIAG_LOG")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     })
-    .as_deref()
+    .clone()
 }
 
 /// `true` when `AIFM_DIAG_LOG` names a file. The variable is read once.
@@ -130,6 +150,7 @@ pub fn record(line: impl FnOnce() -> String) {
     let Some(path) = log_path() else {
         return;
     };
+    let path = path.as_path();
     let text = stamp_line(now_ms(), thread_number(), &line());
     let mut guard = log_file().lock().unwrap_or_else(|err| err.into_inner());
     if guard.failed {

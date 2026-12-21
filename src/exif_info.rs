@@ -332,10 +332,8 @@ fn read_main(
         HEIGHT | PIXEL_Y if main => {
             facts.height = facts.height.or_else(|| int_value(cur, kind, n, raw));
         }
-        EXIF_IFD | GPS_IFD => {
-            if kind == 4 && n == 1 {
-                nested.push((raw as usize, tag == GPS_IFD));
-            }
+        EXIF_IFD | GPS_IFD if kind == 4 && n == 1 => {
+            nested.push((raw as usize, tag == GPS_IFD));
         }
         _ => {}
     }

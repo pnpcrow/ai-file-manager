@@ -331,7 +331,9 @@ fn utf16_path(bytes: &[u8]) -> Option<String> {
         return None;
     }
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .take_while(|unit| *unit != 0)
         .collect();
@@ -610,10 +612,7 @@ fn mount_top(path: &Path, dev: u64) -> Option<PathBuf> {
         path.parent()?.to_path_buf()
     };
     let mut cur = start;
-    loop {
-        let Some(parent) = cur.parent() else {
-            break;
-        };
+    while let Some(parent) = cur.parent() {
         if parent.as_os_str().is_empty() || parent == cur {
             break;
         }
@@ -2652,7 +2651,7 @@ mod tests {
         fs::write(&stored, b"body").unwrap();
         fs::write(&info, recycle_v2(&original.to_string_lossy(), 11)).unwrap();
         let found = newest_recycle_item(
-            &[info.clone()],
+            std::slice::from_ref(&info),
             &std::collections::HashSet::new(),
             &original,
         )

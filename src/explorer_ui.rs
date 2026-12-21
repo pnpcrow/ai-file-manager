@@ -250,7 +250,12 @@ pub fn nav_drive(
         );
         let text_left = rect.left() + 10.0 + ICON + 10.0;
         let g = painter.layout_no_wrap(label.to_string(), font(ui, egui::TextStyle::Body), p.text);
-        painter.galley(
+        // A long drive line must not paint past the row and widen the panel.
+        let clip = Rect::from_min_max(
+            Pos2::new(text_left, rect.top()),
+            Pos2::new(rect.right() - 4.0, rect.top() + NAV_ROW),
+        );
+        painter.with_clip_rect(clip).galley(
             Pos2::new(text_left, rect.top() + (NAV_ROW - g.size().y) / 2.0),
             g,
             p.text,
@@ -261,7 +266,7 @@ pub fn nav_drive(
                 Pos2::new(rect.right() - 8.0, rect.bottom() - 2.0),
             );
             painter.rect_filled(bar, 2.0, p.bg_subtle);
-            painter.rect_stroke(bar, 2.0, Stroke::new(1.0, p.border));
+            painter.rect_stroke(bar, 2.0, Stroke::new(1.0_f32, p.border));
             let fill = bar.shrink(1.0);
             let filled = Rect::from_min_max(
                 fill.min,
@@ -1145,7 +1150,10 @@ mod tests {
         let file = entry("a.txt", false);
         let folder = entry("sub", true);
         let entries = [file.clone(), folder.clone()];
-        assert!(!selection_has_folder(&entries, &[file.path.clone()]));
+        assert!(!selection_has_folder(
+            &entries,
+            std::slice::from_ref(&file.path)
+        ));
         assert!(selection_has_folder(
             &entries,
             &[file.path.clone(), folder.path.clone()]

@@ -200,9 +200,14 @@ impl AiSettingsWindow {
             .is_some_and(|at| at.elapsed() >= Duration::from_millis(400));
         if due || !self.seen_this_frame {
             let i18n = I18n::new(cfg.language);
-            self.persist(cfg, &i18n);
-            self.dirty = false;
-            self.dirty_at = None;
+            if self.persist(cfg, &i18n) {
+                self.dirty = false;
+                self.dirty_at = None;
+            } else {
+                // Keep the edit and wait before the next try so a failed
+                // save does not spin the frame loop.
+                self.dirty_at = Some(Instant::now());
+            }
         } else {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
@@ -221,9 +226,12 @@ impl AiSettingsWindow {
         self.seen_this_frame = true;
         let focused = data.ctx.memory(|mem| mem.focused());
         if self.dirty && self.last_focus.is_some() && focused != self.last_focus {
-            self.persist(data.cfg, &i18n);
-            self.dirty = false;
-            self.dirty_at = None;
+            if self.persist(data.cfg, &i18n) {
+                self.dirty = false;
+                self.dirty_at = None;
+            } else {
+                self.dirty_at = Some(Instant::now());
+            }
         }
         let mut changed = self.poll_tests(data.cfg, data.health);
         if !self.running.is_empty() {
@@ -272,11 +280,15 @@ impl AiSettingsWindow {
                 .id_salt("settings_section")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let (body_changed, body_event) = self.section_body(ui, data, current);
-                    changed |= body_changed;
-                    if body_event.is_some() {
-                        event = body_event;
-                    }
+                    // The parent is `horizontal_top`, and ScrollArea hands that
+                    // layout to its content. The section body is a column.
+                    ui.vertical(|ui| {
+                        let (body_changed, body_event) = self.section_body(ui, data, current);
+                        changed |= body_changed;
+                        if body_event.is_some() {
+                            event = body_event;
+                        }
+                    });
                 });
         });
         current = picked;
@@ -292,12 +304,16 @@ impl AiSettingsWindow {
         event
     }
 
-    pub(crate) fn persist(&mut self, cfg: &mut AppConfig, i18n: &I18n) {
+    pub(crate) fn persist(&mut self, cfg: &mut AppConfig, i18n: &I18n) -> bool {
         match cfg.save() {
-            Ok(()) => self.unsaved = false,
+            Ok(()) => {
+                self.unsaved = false;
+                true
+            }
             Err(err) => {
                 self.unsaved = true;
                 self.notice = Some(crate::config::fill_in(i18n.settings_save_failed(), &[&err]));
+                false
             }
         }
     }
@@ -1382,12 +1398,12 @@ fn off_note(feature: AiFeature, lang: Language) -> Option<&'static str> {
             "Regeln klassifizieren, wenn kein Modell verwendet wird",
         ])),
         AiFeature::Script => Some(i18n.pick([
-            "끄면 규칙 템플릿 스크립트를 씁니다",
-            "When off, rule template scripts are used",
-            "オフのときは、ルールテンプレートのスクリプトを使います",
-            "关闭时使用规则模板脚本",
-            "Cuando está desactivado, se usan scripts de plantilla de reglas",
-            "Wenn aus, werden Skripte aus Regelvorlagen verwendet",
+            "끄면 스크립트를 만들지 않습니다",
+            "When off, no script is generated",
+            "オフのときは、スクリプトを作りません",
+            "关闭时不生成脚本",
+            "Cuando está desactivado, no se genera ningún script",
+            "Wenn aus, wird kein Skript erzeugt",
         ])),
         _ => None,
     }

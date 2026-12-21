@@ -787,6 +787,8 @@ pub struct AiCommanderApp {
     external_drag_running: bool,
     /// Folder rows and tabs that can receive `list_drag` this frame.
     drop_spots: Vec<crate::file_drag::Spot>,
+    /// Settings tab labels. A drop here is refused even when another tab is active.
+    settings_drop_blocks: Vec<(usize, egui::Rect)>,
     /// The press that may become `list_drag`, or a touch scroll.
     /// Held until the button comes up so a long still press stays a click.
     list_press: Option<ListPress>,
@@ -817,12 +819,22 @@ pub struct AiCommanderApp {
     /// and no text field wants the key. One slot, so the key and Shift+F10 in
     /// the same frame still open one menu.
     menu_key_window: Option<usize>,
+    /// GNOME hamburger menu is open.
+    gnome_menu_open: bool,
+    /// Archive member being extracted for a drag that is still held.
+    archive_prep: Option<ArchivePrep>,
+    /// Temp folder kept while a name conflict still needs the extracted files.
+    archive_hold: Option<PathBuf>,
+    /// Preview line for the plan row the user clicked.
+    plan_preview: Option<String>,
     /// The list whose folder background menu is open. That list keeps painting
     /// it. Cleared when egui closes the menu.
     open_background_menu: Option<KeyboardBackgroundMenu>,
     /// A refresh changed the list while the button was still down. Releasing
     /// must not apply the band or clear the restored selection.
     list_drag_cancelled: bool,
+    /// Escape cancelled a list drag this frame. Quick Look must not close on it.
+    escape_spent_on_drag: bool,
     /// `max_click_duration` from before a finger asked for the 2s menu.
     /// Restored when that touch ends, or when an abandoned touch passes
     /// [`ABANDONED_TOUCH_LIMIT`]. Until that limit, a focus loss keeps the
@@ -1060,6 +1072,12 @@ struct ListGesture<'a> {
     language: crate::config::Language,
 }
 
+/// Menu clicks collected while the bar is drawn, then applied once.
+struct MenuPending<'a> {
+    builtin: &'a mut Option<ToolbarActionKind>,
+    custom: &'a mut Option<crate::config::CustomMenuCommandType>,
+}
+
 /// A primary-button drag that started on a file list.
 enum ListDrag {
     /// Started on a file name. [`crate::tabs_windows::TabState::begin_row_drag`]
@@ -1118,7 +1136,8 @@ struct AiUiFlight {
 
 /// Whether two tab labels sit on the same wrapped row.
 fn same_tab_row(label: egui::Rect, other: egui::Rect) -> bool {
-    (other.center().y - label.center().y).abs() <= 1.0
+    let row = label.height().max(other.height()).max(1.0);
+    (other.center().y - label.center().y).abs() <= row * 0.5
 }
 
 /// Vertical span of the row `label` is on: the labels on that row, plus the
@@ -1230,10 +1249,11 @@ fn tab_drop_rect(
         None => label.right(),
     };
     let (top, bottom) = tab_row_band(strip, labels, label);
-    egui::Rect::from_min_max(
-        egui::pos2(left, top),
-        egui::pos2(right.max(left), bottom.max(top)),
-    )
+    // A zero-width span includes its edge, so the next tab would take the drop.
+    if right <= left || bottom <= top {
+        return egui::Rect::NOTHING;
+    }
+    egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
 }
 
 /// Screen pixels of the cursor, from `GetCursorPos`. `None` when the call
@@ -1257,8 +1277,49 @@ fn cursor_screen_px() -> Option<(i32, i32)> {
     Some((point.x, point.y))
 }
 
-/// `GetCursorPos` against this viewport. `None` when the point or the window
-/// rectangle is not available. `Some(true)` means the cursor is outside.
+/// Archive-drag offer: button down, extraction ready, not yet handed over,
+/// and the cursor outside every app window.
+fn archive_drag_should_offer(
+    primary_down: bool,
+    outside_app: bool,
+    ready: bool,
+    offered: bool,
+) -> bool {
+    primary_down && outside_app && ready && !offered
+}
+
+/// A release copies only when the cursor is still inside an app window.
+fn archive_drag_release_copies(outside_app: bool) -> bool {
+    !outside_app
+}
+
+#[cfg(all(windows, not(test)))]
+fn left_button_down() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+    // VK_LBUTTON. The high bit is set while the button is down.
+    unsafe { GetAsyncKeyState(0x01) < 0 }
+}
+
+/// Whether `cursor` in screen pixels sits outside `rect` given in monitor points.
+#[cfg(all(windows, not(test)))]
+fn screen_px_outside_rect(cursor: (i32, i32), rect: egui::Rect, scale: f32) -> bool {
+    if !scale.is_finite() || scale <= 0.0 {
+        return false;
+    }
+    let left = px_round(rect.left() * scale);
+    let top = px_round(rect.top() * scale);
+    let right = px_round(rect.right() * scale);
+    let bottom = px_round(rect.bottom() * scale);
+    crate::file_drag::screen_point_outside(
+        cursor,
+        (left, top),
+        (right.saturating_sub(left), bottom.saturating_sub(top)),
+    )
+}
+
 fn screen_cursor_outside(ctx: &egui::Context) -> Option<bool> {
     #[cfg(not(windows))]
     {
@@ -1317,6 +1378,28 @@ fn handoff_notice(lang: Language) -> &'static str {
     ])
 }
 
+/// One archive member extracted on a worker while the drag is still held.
+struct ArchivePrep {
+    member: String,
+    temp: PathBuf,
+    rx: std::sync::mpsc::Receiver<Result<(PathBuf, PathBuf), String>>,
+    ready: Option<Result<(PathBuf, PathBuf), String>>,
+    offered: bool,
+}
+
+/// How long the UI waits for an archive extract before it gives up.
+const ARCHIVE_PREP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The pointer left the window: hover is gone after a point was seen, or
+/// the platform sent `PointerGone`.
+fn archive_pointer_left_window(
+    hover: Option<egui::Pos2>,
+    latest: Option<egui::Pos2>,
+    pointer_gone: bool,
+) -> bool {
+    pointer_gone || (hover.is_none() && latest.is_some())
+}
+
 impl AiCommanderApp {
     pub fn new(initial_dir: PathBuf) -> Self {
         Self::with_config(initial_dir, AppConfig::load())
@@ -1347,6 +1430,7 @@ impl AiCommanderApp {
         if let Some(text) = needle3.backup_failure_notice() {
             needle3.announce_persisted_issue("store:backup", text);
         }
+        crate::archive_extract::sweep_stale_temps();
         let status_text = match config.save_blocked_reason() {
             Some(reason) if config.language == Language::Korean => format!(
                 "⚠ 설정 파일을 읽지 못했고 백업도 만들지 못해, 원본을 지키려고 이번 실행에서는 설정을 저장하지 않습니다. ({reason})"
@@ -1403,6 +1487,7 @@ impl AiCommanderApp {
             list_drag: None,
             external_drag_running: false,
             drop_spots: Vec::new(),
+            settings_drop_blocks: Vec::new(),
             list_press: None,
             primary_press_at: HashMap::new(),
             secondary_press_at: HashMap::new(),
@@ -1411,8 +1496,13 @@ impl AiCommanderApp {
             keyboard_row_menu: None,
             keyboard_background_menu: None,
             menu_key_window: None,
+            gnome_menu_open: false,
+            archive_prep: None,
+            archive_hold: None,
+            plan_preview: None,
             open_background_menu: None,
             list_drag_cancelled: false,
+            escape_spent_on_drag: false,
             saved_click_duration: None,
             live_touch_ids: HashMap::new(),
             abandoned_touch_ids: HashMap::new(),
@@ -1503,7 +1593,15 @@ impl AiCommanderApp {
     /// folder that is not on screen is not handed to the new window.
     pub fn open_window(&mut self, from: usize, dir: Option<PathBuf>) -> usize {
         let show_hidden = self.config.layout.show_hidden_files;
-        let visible = dir.unwrap_or_else(|| self.active_dir(from));
+        let visible = dir.unwrap_or_else(|| {
+            let pane = self
+                .window_mgr
+                .windows
+                .get(from)
+                .map(|win| win.active_pane)
+                .unwrap_or(0);
+            self.folder_for_new_tab(from, pane)
+        });
         let right = self.target_dir(from).unwrap_or_else(|| visible.clone());
         let id = self
             .window_mgr
@@ -1797,6 +1895,47 @@ impl AiCommanderApp {
             .get(win_idx)
             .map(|w| w.active_pane().active_tab().current_dir.clone())
             .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// Folder a new tab or window should open. A settings tab has no folder,
+    /// so the nearest folder tab on the same pane is used, then the last
+    /// folder that pane visited, then the home folder.
+    fn folder_for_new_tab(&self, win_idx: usize, pane_idx: usize) -> PathBuf {
+        let home = || dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let Some(pane) = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .and_then(|win| win.panes.get(pane_idx))
+        else {
+            return home();
+        };
+        let active = pane.active_tab();
+        if !active.settings && active.current_dir.is_absolute() {
+            return active.current_dir.clone();
+        }
+        let active_idx = pane.active_tab;
+        let mut nearest: Option<(usize, PathBuf)> = None;
+        for (index, tab) in pane.tabs.iter().enumerate() {
+            if tab.settings || !tab.current_dir.is_absolute() {
+                continue;
+            }
+            let distance = index.abs_diff(active_idx);
+            if nearest.as_ref().is_none_or(|(best, _)| distance < *best) {
+                nearest = Some((distance, tab.current_dir.clone()));
+            }
+        }
+        if let Some((_, dir)) = nearest {
+            return dir;
+        }
+        for tab in pane.tabs.iter().rev() {
+            if let Some(prev) = tab.history_back.last() {
+                if prev.is_absolute() {
+                    return prev.clone();
+                }
+            }
+        }
+        home()
     }
 
     fn active_is_settings(&self, win_idx: usize) -> bool {
@@ -2460,7 +2599,32 @@ impl AiCommanderApp {
                 .interact_pos()
                 .or_else(|| input.pointer.latest_pos())
         })?;
+        if self.on_settings_drop_block(window_id, pos) {
+            return None;
+        }
         crate::file_drag::spot_at(&self.drop_spots, window_id, pos)
+    }
+
+    fn on_settings_drop_block(&self, window_id: usize, pos: egui::Pos2) -> bool {
+        self.settings_drop_blocks
+            .iter()
+            .any(|(id, rect)| *id == window_id && rect.contains(pos))
+    }
+
+    fn screen_point(&self, ctx: &egui::Context, px: (i32, i32)) -> Option<egui::Pos2> {
+        let (inner, scale) = ctx.input(|input| {
+            let viewport = input.viewport();
+            let scale = viewport
+                .native_pixels_per_point
+                .filter(|scale| scale.is_finite() && *scale > 0.0)
+                .unwrap_or_else(|| input.pixels_per_point());
+            (viewport.inner_rect, scale)
+        });
+        let inner = inner?;
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        Some(crate::file_drag::client_point(px, inner.min, scale))
     }
 
     fn gesture_window(drag: &ListDrag) -> usize {
@@ -2566,6 +2730,7 @@ impl AiCommanderApp {
                 crate::os_drag::finish();
             }
         }
+        self.finish_archive_drag(ctx, win_idx);
         if win_idx == 0 {
             self.take_os_file_drop(ctx);
         } else {
@@ -2630,6 +2795,15 @@ impl AiCommanderApp {
         window_id: usize,
         sources: &[PathBuf],
     ) -> crate::file_drag::InWindowTarget {
+        let pointer = ctx.input(|input| {
+            input
+                .pointer
+                .interact_pos()
+                .or_else(|| input.pointer.latest_pos())
+        });
+        if pointer.is_some_and(|pos| self.on_settings_drop_block(window_id, pos)) {
+            return crate::file_drag::InWindowTarget::Refused;
+        }
         let Some(dest) = self
             .drop_target(ctx, window_id)
             .map(|spot| spot.dest.clone())
@@ -2670,8 +2844,19 @@ impl AiCommanderApp {
         window_id: usize,
         px: (i32, i32),
     ) -> Option<PathBuf> {
-        let inner = ctx.input(|input| input.viewport().inner_rect)?;
-        let pos = crate::file_drag::client_point(px, inner.min, ctx.pixels_per_point());
+        let (inner, scale) = ctx.input(|input| {
+            let viewport = input.viewport();
+            let scale = viewport
+                .native_pixels_per_point
+                .filter(|scale| scale.is_finite() && *scale > 0.0)
+                .unwrap_or_else(|| input.pixels_per_point());
+            (viewport.inner_rect, scale)
+        });
+        let inner = inner?;
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let pos = crate::file_drag::client_point(px, inner.min, scale);
         self.drop_spots
             .iter()
             .rev()
@@ -2680,13 +2865,15 @@ impl AiCommanderApp {
     }
 
     /// The OLE queue on Windows, and the same queue directly everywhere else.
-    fn take_platform_queued_drop() -> Option<crate::file_drag::QueuedDrop> {
+    /// A drop that named a window is taken only by that window.
+    fn take_platform_queued_drop(window_id: usize) -> Option<crate::file_drag::QueuedDrop> {
         #[cfg(windows)]
         {
-            crate::ole_drag::take_incoming()
+            crate::ole_drag::take_incoming_for(crate::ole_drag::hwnd_for(window_id))
         }
         #[cfg(not(windows))]
         {
+            let _ = window_id;
             crate::file_drag::take_queued_drop()
         }
     }
@@ -2723,16 +2910,9 @@ impl AiCommanderApp {
         if ctx.viewport_id() != viewport {
             return;
         }
-        let dropped = ctx.input(|input| !input.raw.dropped_files.is_empty());
-        if self.active_is_settings(win_idx) {
-            let queued = win_idx == 0 && Self::take_platform_queued_drop().is_some();
-            if queued || dropped {
-                let via = if queued { "ole" } else { "winit" };
-                self.note_refused_drop("settings-tab", via, window_id);
-            }
-            return;
-        }
-        if win_idx == 0 && self.take_queued_file_drop(ctx, window_id) {
+        // A settings tab refuses a drop on itself. A drop on another folder
+        // tab still lands in that tab's folder, so the spot is read first.
+        if self.take_queued_file_drop(ctx, window_id) {
             return;
         }
         self.take_winit_file_drop(ctx, win_idx, window_id);
@@ -2752,19 +2932,34 @@ impl AiCommanderApp {
     /// folder. Without an inner rect the active folder is used, not the stale
     /// egui pointer left behind by `DoDragDrop`.
     fn take_queued_file_drop(&mut self, ctx: &egui::Context, window_id: usize) -> bool {
-        let Some(queued) = Self::take_platform_queued_drop() else {
+        let Some(queued) = Self::take_platform_queued_drop(window_id) else {
             return false;
         };
+        if let Some(px) = queued.screen_px {
+            if self
+                .screen_point(ctx, px)
+                .is_some_and(|pos| self.on_settings_drop_block(window_id, pos))
+            {
+                self.note_refused_drop("settings-tab", "ole", window_id);
+                return true;
+            }
+        }
         let spot = queued
             .screen_px
             .and_then(|px| self.spot_from_screen_px(ctx, window_id, px));
+        let win_idx = self
+            .window_mgr
+            .windows
+            .iter()
+            .position(|win| win.window_id == window_id)
+            .unwrap_or(0);
         let active = {
-            let dir = self.active_dir(0);
+            let dir = self.active_dir(win_idx);
             dir.is_absolute().then_some(dir)
         };
         let dest = crate::file_drag::destination_for_os_drop(spot, active);
         let Some(dest) = dest else {
-            let empty = self.active_dir(0).as_os_str().is_empty();
+            let empty = self.active_dir(win_idx).as_os_str().is_empty();
             self.note_refused_drop(
                 if empty {
                     "settings-tab"
@@ -2799,7 +2994,38 @@ impl AiCommanderApp {
                 format!("drop_consume via=ole window={window_id} paths={count} client={client}")
             });
         }
-        self.apply_explorer_drop(queued.paths, dest, queued.mods);
+        let mods = if queued.copy_only {
+            crate::file_drag::Mods {
+                ctrl: true,
+                shift: false,
+                alt: false,
+            }
+        } else {
+            queued.mods
+        };
+        self.apply_explorer_drop(queued.paths, dest, mods);
+        #[cfg(windows)]
+        {
+            let failed = crate::ole_drag::take_virtual_failures();
+            if !failed.is_empty() {
+                let i18n = I18n::new(self.config.language);
+                self.status_text = format!(
+                    "{}: {}",
+                    i18n.pick([
+                        "받지 못한 항목",
+                        "Items not taken",
+                        "受け取れなかった項目",
+                        "未能接收的项目",
+                        "Elementos no recibidos",
+                        "Nicht übernommene Einträge",
+                    ]),
+                    failed.join(", ")
+                );
+            }
+            if self.needle3.pending_conflicts.is_empty() {
+                crate::ole_drag::release_virtual_dirs();
+            }
+        }
         true
     }
 
@@ -2812,16 +3038,17 @@ impl AiCommanderApp {
         if sources.is_empty() {
             return;
         }
-        let copy_only = win_idx != 0;
-        let mods = if copy_only {
-            crate::file_drag::Mods {
-                ctrl: true,
-                shift: false,
-                alt: false,
-            }
-        } else {
-            self.drag_mods(ctx)
-        };
+        let mods = self.drag_mods(ctx);
+        let pointer = ctx.input(|input| {
+            input
+                .pointer
+                .interact_pos()
+                .or_else(|| input.pointer.latest_pos())
+        });
+        if pointer.is_some_and(|pos| self.on_settings_drop_block(window_id, pos)) {
+            self.note_refused_drop("settings-tab", "winit", window_id);
+            return;
+        }
         let spot = self
             .drop_target(ctx, window_id)
             .map(|spot| spot.dest.clone());
@@ -2881,10 +3108,32 @@ impl AiCommanderApp {
             }
         };
         let effect = jobs[0].effect;
+        let mixed = jobs.iter().any(|job| job.effect != effect);
+        if mixed {
+            let moves: Vec<PathBuf> = jobs
+                .iter()
+                .filter(|job| job.effect == crate::file_drag::Effect::Move)
+                .map(|job| job.source.clone())
+                .collect();
+            let copies: Vec<PathBuf> = jobs
+                .iter()
+                .filter(|job| job.effect == crate::file_drag::Effect::Copy)
+                .map(|job| job.source.clone())
+                .collect();
+            let opener = self.window_mgr.windows.first().map(|win| win.window_id);
+            if !moves.is_empty() {
+                self.transfer_into(true, moves, dest.clone(), opener, true);
+            }
+            if !copies.is_empty() {
+                self.transfer_into(false, copies, dest, opener, true);
+            }
+            return;
+        }
         match effect {
             crate::file_drag::Effect::Link => {
                 let mut names_full = false;
                 let mut failed = false;
+                let mut made = 0usize;
                 for job in jobs {
                     let Some(name) = job.source.file_name() else {
                         continue;
@@ -2913,8 +3162,12 @@ impl AiCommanderApp {
                                 continue;
                             }
                             if let Err(err) = std::io::Write::write_all(&mut file, &bytes) {
+                                drop(file);
+                                let _ = std::fs::remove_file(&link_path);
                                 failed = true;
                                 self.status_text = err.to_string();
+                            } else {
+                                made += 1;
                             }
                         }
                         Err(err) => {
@@ -2925,7 +3178,14 @@ impl AiCommanderApp {
                 }
                 if names_full && !failed {
                     let i18n = I18n::new(self.config.language);
-                    self.status_text = i18n.status_shortcut_names_full().to_string();
+                    self.status_text = if made > 0 {
+                        i18n.status_shortcuts_partial(made)
+                    } else {
+                        i18n.status_shortcut_names_full().to_string()
+                    };
+                } else if !failed && made > 0 {
+                    let i18n = I18n::new(self.config.language);
+                    self.status_text = i18n.status_shortcuts_partial(made);
                 }
                 self.window_mgr
                     .refresh_all_windows(self.config.layout.show_hidden_files);
@@ -2992,6 +3252,7 @@ impl AiCommanderApp {
                 return file_clipboard::TransferCounts::default();
             }
         }
+        let skipped_same = if is_move { plan.same_place.len() } else { 0 };
         if !is_move {
             let mut names_full = false;
             for source in &plan.same_place {
@@ -3069,6 +3330,13 @@ impl AiCommanderApp {
             } else {
                 format!("Copied {} item(s) to {}", completed, dst_dir.display())
             };
+            if skipped_same > 0 {
+                self.status_text = format!(
+                    "{} · {}",
+                    self.status_text,
+                    i18n.status_same_folder_skipped(skipped_same)
+                );
+            }
             self.window_mgr
                 .refresh_all_windows(self.config.layout.show_hidden_files);
         }
@@ -3784,6 +4052,1088 @@ impl AiCommanderApp {
         }
     }
 
+    /// A plan-card row selects the same file. The preview says where it goes.
+    fn select_plan_path(&mut self, path: &Path) {
+        self.select_restored(&[path.to_path_buf()]);
+        let dest = self.large_ai.plan_review.as_ref().and_then(|review| {
+            review
+                .checked
+                .changes()
+                .into_iter()
+                .find(|change| change.from.as_deref() == Some(path) || change.to == path)
+        });
+        if let Some(change) = dest {
+            let i18n = I18n::new(self.config.language);
+            self.plan_preview = Some(format!(
+                "{} → {}",
+                i18n.pick([
+                    "적용하면",
+                    "If applied",
+                    "適用すると",
+                    "应用后",
+                    "Si se aplica",
+                    "Nach dem Anwenden",
+                ]),
+                change.to.display()
+            ));
+        }
+    }
+
+    /// A member dragged out of the archive preview is extracted, then copied
+    /// into the folder under the pointer. The archive file is only read.
+    /// Extraction starts while the button is still down. Leaving the window
+    /// hands the top path to the OS drag, the same way a list row does.
+    fn finish_archive_drag(&mut self, ctx: &egui::Context, win_idx: usize) {
+        if self.archive_hold.is_some() && self.needle3.pending_conflicts.is_empty() {
+            if let Some(dir) = self.archive_hold.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            #[cfg(windows)]
+            crate::ole_drag::release_virtual_dirs();
+        }
+        let member = ctx.data(|data| data.get_temp::<String>(egui::Id::new("archive_drag_member")));
+        let (down, outside) = self.archive_drag_pointer(ctx);
+        if let Some(member) = member.clone() {
+            let same = self
+                .archive_prep
+                .as_ref()
+                .is_some_and(|prep| prep.member == member);
+            if !same {
+                self.start_archive_prep(member);
+            }
+        }
+        if let Some(prep) = self.archive_prep.as_mut() {
+            Self::poll_archive_prep(prep);
+            if prep.ready.is_none() {
+                ctx.request_repaint();
+            }
+        }
+        // Extraction can finish after the pointer has left. Keep frames coming
+        // while the button is down and the file has not been handed to the OS,
+        // so DoDragDrop can still start.
+        if down && self.archive_prep.as_ref().is_some_and(|prep| !prep.offered) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
+        let ready_to_offer = self.archive_prep.as_ref().is_some_and(|prep| {
+            !prep.offered && matches!(prep.ready, Some(Ok((_, ref top))) if top.exists())
+        });
+        let offered = self.archive_prep.as_ref().is_some_and(|prep| prep.offered);
+        if archive_drag_should_offer(down, outside, ready_to_offer, offered) {
+            let top = self
+                .archive_prep
+                .as_ref()
+                .and_then(|prep| match &prep.ready {
+                    Some(Ok((_, top))) => Some(top.clone()),
+                    _ => None,
+                });
+            if let Some(top) = top {
+                let offered = crate::os_drag::offer(vec![top], crate::file_drag::Effect::Copy);
+                if offered != crate::os_drag::Offered::Skipped {
+                    if let Some(prep) = self.archive_prep.as_mut() {
+                        prep.offered = true;
+                    }
+                }
+            }
+            return;
+        }
+        if down {
+            return;
+        }
+        let Some(member) = member else {
+            if self.archive_prep.as_ref().is_some_and(|prep| prep.offered) {
+                self.clear_archive_prep(true);
+            }
+            return;
+        };
+        ctx.data_mut(|data| data.remove::<String>(egui::Id::new("archive_drag_member")));
+        let ready = self.take_archive_ready();
+        let Some(ready) = ready else {
+            return;
+        };
+        let (temp, top) = match ready {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.status_text = err;
+                return;
+            }
+        };
+        // Released outside the app: Explorer either took the file or the drag
+        // was cancelled. Do not copy into the current folder.
+        if !archive_drag_release_copies(outside) {
+            let _ = std::fs::remove_dir_all(&temp);
+            return;
+        }
+        let _ = member;
+        let window_id = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .map(|win| win.window_id)
+            .unwrap_or(0);
+        let pointer = ctx.input(|input| {
+            input
+                .pointer
+                .interact_pos()
+                .or_else(|| input.pointer.latest_pos())
+        });
+        if pointer.is_some_and(|pos| self.on_settings_drop_block(window_id, pos)) {
+            self.note_refused_drop("settings-tab", "archive", window_id);
+            let _ = std::fs::remove_dir_all(&temp);
+            return;
+        }
+        let dest = self
+            .drop_target(ctx, window_id)
+            .map(|spot| spot.dest.clone())
+            .unwrap_or_else(|| self.active_dir(win_idx));
+        if !dest.is_absolute() {
+            self.note_refused_dest(dest.as_os_str().is_empty());
+            let _ = std::fs::remove_dir_all(&temp);
+            return;
+        }
+        if !top.exists() {
+            let _ = std::fs::remove_dir_all(&temp);
+            return;
+        }
+        let opener = self.window_mgr.windows.first().map(|win| win.window_id);
+        let waiting = self.needle3.pending_conflicts.len();
+        self.transfer_into(false, vec![top], dest, opener, true);
+        if self.needle3.pending_conflicts.len() == waiting {
+            let _ = std::fs::remove_dir_all(&temp);
+        } else {
+            self.archive_hold = Some(temp);
+        }
+    }
+
+    /// Button and "outside the app" for an archive drag.
+    ///
+    /// Quick Look on Windows is its own viewport, so the root window's pointer
+    /// does not see the button held there. The sight recorded while Quick Look
+    /// draws is the source. A unit test does not read the real mouse.
+    fn archive_drag_pointer(&self, ctx: &egui::Context) -> (bool, bool) {
+        let sight = self.preview.drag_sight;
+        let mut down = ctx.input(|input| input.pointer.primary_down());
+        if let Some(sight) = sight {
+            down |= sight.primary_down;
+        }
+        #[cfg(all(windows, not(test)))]
+        {
+            down |= left_button_down();
+        }
+        (down, self.archive_cursor_outside_app(ctx, sight))
+    }
+
+    fn archive_cursor_outside_app(
+        &self,
+        ctx: &egui::Context,
+        sight: Option<crate::preview::QuickLookDragSight>,
+    ) -> bool {
+        #[cfg(all(windows, not(test)))]
+        {
+            if let Some(cursor) = cursor_screen_px() {
+                return self.screen_cursor_outside_app(ctx, cursor, sight);
+            }
+        }
+        if let Some(sight) = sight {
+            if archive_pointer_left_window(sight.hover, sight.pos, false) {
+                return true;
+            }
+            if let Some(pos) = sight.hover.or(sight.pos) {
+                return self.archive_pos_outside_app(ctx, pos, Some(sight));
+            }
+        }
+        let (hover, latest, gone) = ctx.input(|input| {
+            (
+                input.pointer.hover_pos(),
+                input.pointer.latest_pos(),
+                input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::PointerGone)),
+            )
+        });
+        if archive_pointer_left_window(hover, latest, gone) {
+            return true;
+        }
+        let Some(pos) = hover.or(latest) else {
+            // The pointer left the viewport while the button is still the
+            // caller's concern. A missing point alone is not a release outside.
+            return false;
+        };
+        self.archive_pos_outside_app(ctx, pos, sight)
+    }
+
+    fn archive_pos_outside_app(
+        &self,
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+        sight: Option<crate::preview::QuickLookDragSight>,
+    ) -> bool {
+        if ctx.screen_rect().contains(pos) {
+            return false;
+        }
+        if let Some(rect) = sight.and_then(|sight| sight.inner) {
+            if rect.contains(pos) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(all(windows, not(test)))]
+    fn screen_cursor_outside_app(
+        &self,
+        ctx: &egui::Context,
+        cursor: (i32, i32),
+        sight: Option<crate::preview::QuickLookDragSight>,
+    ) -> bool {
+        let scale = ctx.input(|input| {
+            input
+                .viewport()
+                .native_pixels_per_point
+                .filter(|scale| scale.is_finite() && *scale > 0.0)
+                .unwrap_or_else(|| input.pixels_per_point())
+        });
+        let mut rects = Vec::new();
+        if let Some(rect) = ctx.input(|input| input.viewport().inner_rect) {
+            rects.push(rect);
+        } else {
+            rects.push(ctx.screen_rect());
+        }
+        for win in &self.window_mgr.windows {
+            if win.window_id
+                == self
+                    .window_mgr
+                    .windows
+                    .first()
+                    .map(|w| w.window_id)
+                    .unwrap_or(0)
+            {
+                continue;
+            }
+            let id = Self::secondary_viewport(win.window_id);
+            if let Some(rect) = ctx.input_for(id, |input| input.viewport().inner_rect) {
+                rects.push(rect);
+            }
+        }
+        if let Some(rect) = sight.and_then(|sight| sight.inner) {
+            rects.push(rect);
+        }
+        rects
+            .iter()
+            .all(|rect| screen_px_outside_rect(cursor, *rect, scale))
+    }
+
+    fn start_archive_prep(&mut self, member: String) {
+        self.clear_archive_prep(true);
+        let Some(archive) = self.preview.current_path.clone() else {
+            return;
+        };
+        if let Some(err) = crate::archive_extract::refuse_drag(&archive) {
+            self.status_text = crate::archive_extract::refuse_text(&err, self.config.language);
+            return;
+        }
+        let temp = match crate::archive_extract::fresh_temp_dir() {
+            Ok(temp) => temp,
+            Err(err) => {
+                self.status_text = crate::archive_extract::refuse_text(&err, self.config.language);
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let member_for_thread = member.clone();
+        let temp_for_thread = temp.clone();
+        let lang = self.config.language;
+        std::thread::spawn(move || {
+            let result = match crate::archive_extract::extract_top(
+                &archive,
+                &member_for_thread,
+                &temp_for_thread,
+            ) {
+                Ok(top) => Ok((temp_for_thread, top)),
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&temp_for_thread);
+                    Err(crate::archive_extract::refuse_text(&err, lang))
+                }
+            };
+            let _ = tx.send(result);
+        });
+        self.archive_prep = Some(ArchivePrep {
+            member,
+            temp,
+            rx,
+            ready: None,
+            offered: false,
+        });
+    }
+
+    fn poll_archive_prep(prep: &mut ArchivePrep) {
+        if prep.ready.is_some() {
+            return;
+        }
+        match prep.rx.try_recv() {
+            Ok(done) => prep.ready = Some(done),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let _ = std::fs::remove_dir_all(&prep.temp);
+                prep.ready = Some(Err("archive extract stopped".into()));
+            }
+        }
+    }
+
+    fn wait_archive_prep(prep: &mut ArchivePrep) {
+        let deadline = std::time::Instant::now() + ARCHIVE_PREP_WAIT;
+        while prep.ready.is_none() {
+            Self::poll_archive_prep(prep);
+            if prep.ready.is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = std::fs::remove_dir_all(&prep.temp);
+                prep.ready = Some(Err("archive extract timed out".into()));
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn take_archive_ready(&mut self) -> Option<Result<(PathBuf, PathBuf), String>> {
+        let prep = self.archive_prep.as_mut()?;
+        Self::wait_archive_prep(prep);
+        let ready = prep.ready.clone();
+        if matches!(ready, Some(Err(_))) {
+            let _ = std::fs::remove_dir_all(&prep.temp);
+        }
+        self.archive_prep = None;
+        ready
+    }
+
+    fn clear_archive_prep(&mut self, delete: bool) {
+        let Some(mut prep) = self.archive_prep.take() else {
+            return;
+        };
+        Self::wait_archive_prep(&mut prep);
+        if delete {
+            let temp = match &prep.ready {
+                Some(Ok((temp, _))) => temp.clone(),
+                _ => prep.temp.clone(),
+            };
+            let _ = std::fs::remove_dir_all(temp);
+        }
+    }
+
+    fn draw_menu_bar_items(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        win_idx: usize,
+        i18n: &I18n,
+        show_hidden: bool,
+        pending: &mut MenuPending<'_>,
+    ) {
+        let sections_snapshot = self.config.menubar.sections.clone();
+        let custom_entries_snapshot = self.config.menubar.custom_entries.clone();
+        let pending_builtin_action = &mut pending.builtin;
+        let pending_custom_cmd = &mut pending.custom;
+        // Render user-configured Menu Bar sections in order
+        for sec_item in &sections_snapshot {
+            if !sec_item.visible {
+                continue;
+            }
+            match sec_item.section {
+                BuiltInMenuSection::File => {
+                    ui.menu_button(sec_item.section.name(i18n), |ui| {
+                        ui.set_min_width(210.0);
+                        if ui.button(i18n.menu_new_tab()).clicked() {
+                            let p = self.window_mgr.windows[win_idx].active_pane;
+                            let dir = self.folder_for_new_tab(win_idx, p);
+                            self.window_mgr
+                                .create_tab_in_window(win_idx, p, &dir, show_hidden);
+                            ui.close_menu();
+                        }
+                        if ui.button(i18n.menu_new_window()).clicked() {
+                            **pending_builtin_action = Some(ToolbarActionKind::NewWindow);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button(i18n.fn_f7_mkdir()).clicked() {
+                            **pending_builtin_action = Some(ToolbarActionKind::NewFolder);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(i18n.pick([
+                                "새 텍스트 파일 만들기 (Shift+F4)",
+                                "New Text File (Shift+F4)",
+                                "新しいテキストファイル (Shift+F4)",
+                                "新建文本文件 (Shift+F4)",
+                                "Nuevo archivo de texto (Shift+F4)",
+                                "Neue Textdatei (Shift+F4)",
+                            ]))
+                            .clicked()
+                        {
+                            **pending_builtin_action = Some(ToolbarActionKind::NewFile);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button(i18n.menu_refresh_all()).clicked() {
+                            self.window_mgr.refresh_all_windows(show_hidden);
+                            ui.close_menu();
+                        }
+                    });
+                }
+                BuiltInMenuSection::Edit => {
+                    ui.menu_button(sec_item.section.name(i18n), |ui| {
+                        ui.set_min_width(280.0);
+                        if ui.button(i18n.menu_copy()).clicked() {
+                            **pending_builtin_action = Some(ToolbarActionKind::Copy);
+                            ui.close_menu();
+                        }
+                        if ui.button(i18n.menu_cut()).clicked() {
+                            self.put_selection_on_clipboard(win_idx, ClipboardOp::Cut);
+                            ui.close_menu();
+                        }
+                        if ui.button(i18n.menu_paste()).clicked() {
+                            self.paste_into_active(win_idx);
+                            ui.close_menu();
+                        }
+                        // The other tab is not there in one pane, so these stay off.
+                        let side_copy =
+                            self.config.layout.pane_orientation != PaneOrientation::SinglePane;
+                        if ui
+                            .add_enabled(
+                                side_copy,
+                                egui::Button::new(i18n.menu_copy_to_other_tab()),
+                            )
+                            .clicked()
+                        {
+                            self.perform_copy_or_move(win_idx, false);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(
+                                side_copy,
+                                egui::Button::new(i18n.menu_move_to_other_tab()),
+                            )
+                            .clicked()
+                        {
+                            **pending_builtin_action = Some(ToolbarActionKind::Move);
+                            ui.close_menu();
+                        }
+                        if ui.button(i18n.fn_f8_delete()).clicked() {
+                            **pending_builtin_action = Some(ToolbarActionKind::Delete);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .button(i18n.pick([
+                                "전체 선택 (Ctrl+A)",
+                                "Select All (Ctrl+A)",
+                                "すべて選択 (Ctrl+A)",
+                                "全选 (Ctrl+A)",
+                                "Seleccionar todo (Ctrl+A)",
+                                "Alles auswählen (Strg+A)",
+                            ]))
+                            .clicked()
+                        {
+                            self.window_mgr.windows[win_idx]
+                                .active_pane_mut()
+                                .active_tab_mut()
+                                .select_all_files();
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(i18n.pick([
+                                "선택 반전 (Num*)",
+                                "Invert Selection (Num*)",
+                                "選択を反転 (Num*)",
+                                "反向选择 (Num*)",
+                                "Invertir selección (Num*)",
+                                "Auswahl umkehren (Num*)",
+                            ]))
+                            .clicked()
+                        {
+                            self.window_mgr.windows[win_idx]
+                                .active_pane_mut()
+                                .active_tab_mut()
+                                .invert_selection();
+                            ui.close_menu();
+                        }
+                    });
+                }
+                BuiltInMenuSection::View => {
+                    ui.menu_button(sec_item.section.name(i18n), |ui| {
+                        ui.set_min_width(240.0);
+                        if ui
+                            .button(i18n.pick([
+                                "Quick Look 미리보기 창 (Space)",
+                                "Quick Look Preview (Space)",
+                                "クイックルック プレビュー (Space)",
+                                "快速查看预览 (Space)",
+                                "Vista rápida (Espacio)",
+                                "Schnellansicht (Leertaste)",
+                            ]))
+                            .clicked()
+                        {
+                            **pending_builtin_action = Some(ToolbarActionKind::QuickPreview);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        let is_single =
+                            self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+                        if ui
+                            .selectable_label(
+                                is_single,
+                                i18n.pick([
+                                    "일반 탐색기 모드 (단일 패널)",
+                                    "Standard Explorer (Single Pane)",
+                                    "標準エクスプローラー (シングルペイン)",
+                                    "标准资源管理器 (单窗格)",
+                                    "Explorador estándar (un panel)",
+                                    "Standard-Explorer (ein Bereich)",
+                                ]),
+                            )
+                            .clicked()
+                        {
+                            self.config.layout.pane_orientation = PaneOrientation::SinglePane;
+                            let _ = self.config.save();
+                            ui.close_menu();
+                        }
+                        if ui
+                            .selectable_label(
+                                !is_single,
+                                i18n.pick([
+                                    "듀얼 커맨더 모드 (좌/우 2패널)",
+                                    "Dual-Pane Commander Mode",
+                                    "デュアルペイン コマンダーモード",
+                                    "双窗格指挥官模式",
+                                    "Modo Commander de dos paneles",
+                                    "Zweifenster-Commander-Modus",
+                                ]),
+                            )
+                            .clicked()
+                        {
+                            self.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+                            let _ = self.config.save();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .checkbox(
+                                &mut self.config.layout.show_button_labels,
+                                i18n.pick([
+                                    "아이콘 옆에 텍스트 라벨 표시",
+                                    "Show Button Text Labels",
+                                    "ボタンにテキストラベルを表示",
+                                    "按钮显示文字标签",
+                                    "Mostrar etiquetas de texto en botones",
+                                    "Textbeschriftungen an Schaltflächen",
+                                ]),
+                            )
+                            .changed()
+                        {
+                            let _ = self.config.save();
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.config.layout.borderless_buttons,
+                                i18n.pick([
+                                    "버튼 테두리 제거 (모던 플랫 스타일)",
+                                    "Borderless Flat Buttons",
+                                    "枠なしフラットボタン",
+                                    "无边框扁平按钮",
+                                    "Botones planos sin borde",
+                                    "Flache Schaltflächen ohne Rahmen",
+                                ]),
+                            )
+                            .changed()
+                        {
+                            let _ = self.config.save();
+                        }
+                        ui.separator();
+                        let _ = ui.checkbox(
+                            &mut self.config.layout.show_toolbar,
+                            i18n.pick([
+                                "빠른 실행 툴바 표시",
+                                "Show Action Toolbar",
+                                "アクションツールバーを表示",
+                                "显示操作工具栏",
+                                "Mostrar barra de acciones",
+                                "Aktionsleiste anzeigen",
+                            ]),
+                        );
+                        let _ = ui.checkbox(
+                            &mut self.config.layout.show_drive_bar,
+                            i18n.pick([
+                                "드라이브/즐겨찾기 바 표시",
+                                "Show Drive Bar",
+                                "ドライブバーを表示",
+                                "显示驱动器栏",
+                                "Mostrar barra de unidades",
+                                "Laufwerksleiste anzeigen",
+                            ]),
+                        );
+                        let _ = ui.checkbox(
+                            &mut self.config.layout.show_breadcrumbs,
+                            i18n.pick([
+                                "경로 브레드크럼 바 표시",
+                                "Show Breadcrumbs",
+                                "パンくずリストを表示",
+                                "显示路径导航",
+                                "Mostrar ruta de navegación",
+                                "Pfadleiste anzeigen",
+                            ]),
+                        );
+                        let _ = ui.checkbox(
+                            &mut self.config.layout.show_function_key_bar,
+                            i18n.pick([
+                                "하단 기능키 바 (F3~F8) 표시",
+                                "Show Bottom Function Bar (F3-F8)",
+                                "下部ファンクションバーを表示 (F3-F8)",
+                                "显示底部功能键栏 (F3-F8)",
+                                "Mostrar barra de funciones inferior (F3-F8)",
+                                "Untere Funktionsleiste anzeigen (F3-F8)",
+                            ]),
+                        );
+                        if ui
+                            .checkbox(
+                                &mut self.config.layout.show_hidden_files,
+                                i18n.pick([
+                                    "숨김 파일 표시",
+                                    "Show Hidden Files",
+                                    "隠しファイルを表示",
+                                    "显示隐藏文件",
+                                    "Mostrar archivos ocultos",
+                                    "Versteckte Dateien anzeigen",
+                                ]),
+                            )
+                            .changed()
+                        {
+                            let sh = self.config.layout.show_hidden_files;
+                            self.window_mgr.refresh_all_windows(sh);
+                            let _ = self.config.save();
+                        }
+                        ui.separator();
+                        if ui
+                            .button(i18n.pick([
+                                "메뉴바 및 툴바 구성 편집...",
+                                "Customize Menu Bar & Toolbar...",
+                                "メニューバーとツールバーを編集...",
+                                "自定义菜单栏和工具栏...",
+                                "Personalizar barra de menús y herramientas...",
+                                "Menü- und Symbolleiste anpassen...",
+                            ]))
+                            .clicked()
+                        {
+                            self.open_theme_editor(win_idx, 2);
+                            ui.close_menu();
+                        }
+                    });
+                }
+                BuiltInMenuSection::Tools => {
+                    ui.menu_button(sec_item.section.name(i18n), |ui| {
+                        ui.set_min_width(230.0);
+                        if ui
+                            .button(i18n.pick([
+                                "파일 및 본문 검색 (Alt+F7)",
+                                "Find Files & Content (Alt+F7)",
+                                "ファイルと内容を検索 (Alt+F7)",
+                                "查找文件和内容 (Alt+F7)",
+                                "Buscar archivos y contenido (Alt+F7)",
+                                "Dateien und Inhalte suchen (Alt+F7)",
+                            ]))
+                            .clicked()
+                        {
+                            **pending_builtin_action = Some(ToolbarActionKind::SearchFiles);
+                            ui.close_menu();
+                        }
+                        // Sync and file compare read the other pane. One pane leaves them off.
+                        let both_panes =
+                            self.config.layout.pane_orientation != PaneOrientation::SinglePane;
+                        if ui
+                            .add_enabled(
+                                both_panes,
+                                egui::Button::new(i18n.pick([
+                                    "좌/우 폴더 비교 및 동기화",
+                                    "Compare & Sync Directories",
+                                    "フォルダーの比較と同期",
+                                    "比较并同步文件夹",
+                                    "Comparar y sincronizar carpetas",
+                                    "Ordner vergleichen und synchronisieren",
+                                ])),
+                            )
+                            .clicked()
+                        {
+                            **pending_builtin_action = Some(ToolbarActionKind::DirectorySync);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(
+                                both_panes,
+                                egui::Button::new(i18n.pick([
+                                    "좌/우 파일 상세 비교 (SHA-256 & Diff)",
+                                    "Compare Left & Right File (Diff)",
+                                    "左右のファイルを比較 (Diff)",
+                                    "比较左右文件 (Diff)",
+                                    "Comparar archivo izquierdo y derecho (Diff)",
+                                    "Linke und rechte Datei vergleichen (Diff)",
+                                ])),
+                            )
+                            .clicked()
+                        {
+                            **pending_builtin_action = Some(ToolbarActionKind::FileCompare);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(i18n.pick([
+                                "SHA-256 / MD5 체크섬 계산",
+                                "Calculate SHA-256 / MD5 Checksums",
+                                "SHA-256 / MD5 チェックサムを計算",
+                                "计算 SHA-256 / MD5 校验和",
+                                "Calcular sumas SHA-256 / MD5",
+                                "SHA-256-/MD5-Prüfsummen berechnen",
+                            ]))
+                            .clicked()
+                        {
+                            **pending_builtin_action = Some(ToolbarActionKind::Checksum);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .button(i18n.pick([
+                                "선택 항목 ZIP 압축 (Alt+F5)",
+                                "Pack Selected to ZIP (Alt+F5)",
+                                "選択項目を ZIP に圧縮 (Alt+F5)",
+                                "将所选项压缩为 ZIP (Alt+F5)",
+                                "Comprimir selección en ZIP (Alt+F5)",
+                                "Auswahl als ZIP packen (Alt+F5)",
+                            ]))
+                            .clicked()
+                        {
+                            **pending_builtin_action = Some(ToolbarActionKind::PackZip);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(i18n.pick([
+                                "현재 폴더에서 내장 터미널 열기",
+                                "Open Built-in Terminal Here",
+                                "ここで内蔵ターミナルを開く",
+                                "在此打开内置终端",
+                                "Abrir terminal integrado aquí",
+                                "Integriertes Terminal hier öffnen",
+                            ]))
+                            .clicked()
+                        {
+                            **pending_builtin_action = Some(ToolbarActionKind::OpenTerminal);
+                            ui.close_menu();
+                        }
+                    });
+                }
+                BuiltInMenuSection::AiAgents => {
+                    ui.menu_button(sec_item.section.name(i18n), |ui| {
+                        ui.set_min_width(250.0);
+                        ui.small(i18n.pick([
+                            "규칙 기반 정리 (로컬 모델 분류는 예정)",
+                            "Rule-based tools (local model classification planned)",
+                            "ルールベースのツール (ローカルモデル分類は予定)",
+                            "基于规则的工具 (本地模型分类计划中)",
+                            "Herramientas por reglas (clasificación con modelo local prevista)",
+                            "Regelbasierte Werkzeuge (Klassifizierung mit lokalem Modell geplant)",
+                        ]));
+                        let organize = if self.needle3.organize_answer_held() {
+                            ui.add_enabled(false, egui::Button::new(i18n.needle3_auto_organize()))
+                        } else {
+                            ui.button(i18n.needle3_auto_organize())
+                        };
+                        if organize.clicked() {
+                            **pending_builtin_action = Some(ToolbarActionKind::AiOrganize);
+                            ui.close_menu();
+                        }
+                        if ui.button(i18n.needle3_smart_rename()).clicked() {
+                            **pending_builtin_action = Some(ToolbarActionKind::AiRename);
+                            ui.close_menu();
+                        }
+                        if ui.button(i18n.needle3_conflict_resolver()).clicked() {
+                            **pending_builtin_action = Some(ToolbarActionKind::AiConflict);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(i18n.pick([
+                                "로컬 AI 모델 다운로드 (실행은 예정)",
+                                "Local AI Model Downloads (running planned)",
+                                "ローカル AI モデルのダウンロード (実行は予定)",
+                                "本地 AI 模型下载 (运行计划中)",
+                                "Descargas de modelos de IA local (ejecución prevista)",
+                                "Lokale KI-Modelle herunterladen (Ausführung geplant)",
+                            ]))
+                            .clicked()
+                        {
+                            **pending_builtin_action = Some(ToolbarActionKind::AiModelHub);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.small(i18n.pick([
+                            "대형 AI 에이전트 & 스크립트 보안 게이트",
+                            "Large AI Agent & Script Security Gate",
+                            "大規模 AI エージェントとスクリプト安全ゲート",
+                            "大型 AI 代理与脚本安全关卡",
+                            "Agente de IA grande y control de seguridad de scripts",
+                            "Große KI und Skript-Sicherheitsprüfung",
+                        ]));
+                        if ui
+                            .button(i18n.pick([
+                                "AI 프롬프트 사이드바 표시/숨기기",
+                                "Toggle Large AI Prompt Sidebar",
+                                "AI プロンプトサイドバーの表示切替",
+                                "显示/隐藏 AI 提示侧栏",
+                                "Mostrar u ocultar la barra lateral de IA",
+                                "KI-Seitenleiste ein-/ausblenden",
+                            ]))
+                            .clicked()
+                        {
+                            **pending_builtin_action = Some(ToolbarActionKind::AiSidebarToggle);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(i18n.pick([
+                                "AI 연결 설정...",
+                                "AI Connection Settings...",
+                                "AI 接続設定...",
+                                "AI 连接设置...",
+                                "Ajustes de conexión de IA...",
+                                "KI-Verbindungseinstellungen...",
+                            ]))
+                            .clicked()
+                        {
+                            self.ai_settings.section = Some(3);
+                            self.open_settings_tab(win_idx);
+                            ui.close_menu();
+                        }
+                    });
+                }
+                BuiltInMenuSection::Bookmarks => {
+                    ui.menu_button(sec_item.section.name(i18n), |ui| {
+                        ui.set_min_width(210.0);
+                        let cur_dir = self.active_dir(win_idx);
+                        let already = self.config.bookmarks.contains(&cur_dir);
+                        if ui
+                            .button(if already {
+                                i18n.pick([
+                                    "현재 폴더 즐겨찾기 해제",
+                                    "Remove Current Folder Bookmark",
+                                    "現在のフォルダーのブックマークを解除",
+                                    "取消收藏当前文件夹",
+                                    "Quitar marcador de la carpeta actual",
+                                    "Lesezeichen des aktuellen Ordners entfernen",
+                                ])
+                            } else {
+                                i18n.pick([
+                                    "+ 현재 폴더 즐겨찾기 추가",
+                                    "+ Bookmark Current Folder",
+                                    "+ 現在のフォルダーをブックマーク",
+                                    "+ 收藏当前文件夹",
+                                    "+ Marcar la carpeta actual",
+                                    "+ Aktuellen Ordner merken",
+                                ])
+                            })
+                            .clicked()
+                        {
+                            if already {
+                                self.config.bookmarks.retain(|p| p != &cur_dir);
+                            } else {
+                                self.config.bookmarks.push(cur_dir);
+                            }
+                            let _ = self.config.save();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        for bm in self.config.bookmarks.clone() {
+                            let label = bm.to_string_lossy().to_string();
+                            if ui.button(label).clicked() {
+                                self.window_mgr.windows[win_idx]
+                                    .active_pane_mut()
+                                    .active_tab_mut()
+                                    .navigate_to(bm, show_hidden);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                }
+                BuiltInMenuSection::Terminal => {
+                    ui.menu_button(sec_item.section.name(i18n), |ui| {
+                        ui.set_min_width(210.0);
+                        if ui.button(i18n.tty_new_in_current_dir()).clicked() {
+                            if let Some(dir) = self.destination_dir(win_idx) {
+                                self.terminal_mut(win_idx).open_new_session_in_dir(dir);
+                            }
+                            if self.config.layout.tty_position == DockPosition::Hidden {
+                                self.config.layout.tty_position = DockPosition::Bottom;
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button(i18n.tty_sync_dir()).clicked() {
+                            if let Some(dir) = self.destination_dir(win_idx) {
+                                self.terminal_mut(win_idx)
+                                    .active_session_mut()
+                                    .set_cwd(&dir);
+                            }
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(i18n.pick([
+                                "내장 터미널 표시/숨기기 토글",
+                                "Toggle Built-in TTY Dock",
+                                "内蔵ターミナルの表示切替",
+                                "显示/隐藏内置终端",
+                                "Mostrar u ocultar el terminal integrado",
+                                "Integriertes Terminal ein-/ausblenden",
+                            ]))
+                            .clicked()
+                        {
+                            **pending_builtin_action = Some(ToolbarActionKind::OpenTerminal);
+                            ui.close_menu();
+                        }
+                    });
+                }
+                BuiltInMenuSection::Settings => {
+                    ui.menu_button(sec_item.section.name(i18n), |ui| {
+                        ui.set_min_width(230.0);
+                        if ui
+                            .button(i18n.pick([
+                                "메뉴바 및 툴바 구성 편집...",
+                                "Customize Menu Bar & Toolbar...",
+                                "メニューバーとツールバーを編集...",
+                                "自定义菜单栏和工具栏...",
+                                "Personalizar barra de menús y herramientas...",
+                                "Menü- und Symbolleiste anpassen...",
+                            ]))
+                            .clicked()
+                        {
+                            self.open_theme_editor(win_idx, 2);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(i18n.pick([
+                                "테마 및 레이아웃 스튜디오...",
+                                "Theme & Layout Studio...",
+                                "テーマとレイアウト スタジオ...",
+                                "主题与布局工作室...",
+                                "Estudio de tema y diseño...",
+                                "Design- und Layout-Studio...",
+                            ]))
+                            .clicked()
+                        {
+                            self.open_theme_editor(win_idx, 0);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.menu_button(
+                            i18n.pick([
+                                "테마 프리셋 변경",
+                                "Theme Presets",
+                                "テーマのプリセット",
+                                "主题预设",
+                                "Temas predefinidos",
+                                "Design-Vorlagen",
+                            ]),
+                            |ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.config.theme_follows_system,
+                                        i18n.theme_follow_system(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.config.theme_follows_system = true;
+                                    let _ = self.config.save();
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                for preset in crate::config::ThemeColors::presets() {
+                                    if ui
+                                        .selectable_label(
+                                            self.config.theme.name == preset.name,
+                                            &preset.name,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.choose_theme(ctx, preset);
+                                        ui.close_menu();
+                                    }
+                                }
+                            },
+                        );
+                        ui.menu_button(i18n.menu_language(), |ui| {
+                            for &lang in Language::all() {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.config.language,
+                                        lang,
+                                        lang.display_name(),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = self.config.save();
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        ui.separator();
+                        if ui.button(i18n.notices_menu()).clicked() {
+                            self.modal = ModalDialog::OpenSourceNotices;
+                            ui.close_menu();
+                        }
+                    });
+                }
+            }
+        }
+
+        // Render user-created Custom Menu Bar items directly on the menu bar.
+        // Copy and move need the other pane, so those entries stay off.
+        for custom in custom_entries_snapshot {
+            if !custom.show_in_menubar {
+                continue;
+            }
+            let enabled = !self.custom_side_copy_disabled(&custom.command);
+            if ui
+                .add_enabled(enabled, egui::Button::new(&custom.label))
+                .on_hover_text(&custom.tooltip)
+                .clicked()
+            {
+                **pending_custom_cmd = Some(custom.command.clone());
+            }
+        }
+
+        // Quick "+" button right on the Menu Bar to add/hide menus
+        if explorer_action_button(
+            ui,
+            VectorIcon::CustomizeSliders,
+            i18n.pick([
+                "메뉴바 및 툴바 편집",
+                "Customize Menu Bar",
+                "メニューバーを編集",
+                "自定义菜单栏",
+                "Personalizar barra de menús",
+                "Menüleiste anpassen",
+            ]),
+            "",
+            i18n.pick([
+                "상단 메뉴바의 메뉴와 툴바 아이콘을 추가·숨기기·순서 변경합니다",
+                "Add, hide, or reorder top menus and toolbar icons",
+                "上部メニューとツールバーのアイコンを追加・非表示・並べ替えします",
+                "添加、隐藏或重新排序顶部菜单和工具栏图标",
+                "Añade, oculta o reordena los menús y los iconos de la barra",
+                "Menüs und Symbolleisten-Symbole hinzufügen, ausblenden oder umsortieren",
+            ]),
+            false,
+            true,
+            Some(self.theme_editor.open && self.theme_editor.active_tab == 2),
+            None,
+        )
+        .clicked()
+        {
+            self.open_theme_editor(win_idx, 2);
+        }
+    }
+
     /// After a refresh, the restored names are the selection, like Explorer.
     fn select_restored(&mut self, paths: &[PathBuf]) {
         for win in &mut self.window_mgr.windows {
@@ -4077,7 +5427,9 @@ impl AiCommanderApp {
     /// for itself. The button-up path then clears the cancelled flag, and the
     /// next name drag and rubber band can start.
     fn cancel_list_drag_on_escape(&mut self, ctx: &egui::Context, win_idx: usize) {
-        if self.modal_open() || !ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if self.modal_open()
+            || !ctx.input(|input| input.focused && input.key_pressed(egui::Key::Escape))
+        {
             return;
         }
         let Some(window_id) = self
@@ -4114,6 +5466,12 @@ impl AiCommanderApp {
         self.list_drag = None;
         self.list_press = None;
         self.list_drag_cancelled = true;
+        // The same Escape must not also close Quick Look, a dialog, or a rename.
+        // Quick Look reads its own viewport input, so the root consume is not enough.
+        self.escape_spent_on_drag = true;
+        ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        });
         crate::win_drag_cursor::set_for_window(window_id, None);
         if crate::diag::enabled() {
             crate::diag::record(move || format!("drag_cancel window={window_id} reason=escape"));
@@ -4165,23 +5523,47 @@ impl AiCommanderApp {
             .windows
             .get(win_idx)
             .is_some_and(|win| !win.active_pane().active_tab().actionable_paths().is_empty());
-        let (space, trigger_trash, trigger_permanent, trigger_undo) = ctx.input_mut(|i| {
-            let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
-            // `consume_key` ignores an extra Shift, so Shift+Delete is checked
-            // first. Alt stays out. A window with nothing to delete does not
-            // take the key, so another window in the same frame still can.
-            let allow = !i.modifiers.alt && targets_ready;
-            let permanent = allow
-                && (i.consume_key(egui::Modifiers::SHIFT, egui::Key::Delete)
-                    || i.consume_key(egui::Modifiers::SHIFT, egui::Key::F8));
-            let trash = allow
-                && (i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
-                    || i.consume_key(egui::Modifiers::NONE, egui::Key::F8));
-            let undo = !i.modifiers.shift
-                && !i.modifiers.alt
-                && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
-            (space, trash, permanent, undo)
-        });
+        let (space, trigger_trash, trigger_permanent, trigger_undo, cut_files) =
+            ctx.input_mut(|i| {
+                let space = crate::preview::consume_plain_space(&mut self.preview.space_held, i);
+                // `consume_key` ignores an extra Shift, so Shift+Delete is checked
+                // first. Alt stays out. A window with nothing to delete does not
+                // take the key, so another window in the same frame still can.
+                // Windows turns Shift+Delete into `Event::Cut` and sends no key.
+                let allow = !i.modifiers.alt && targets_ready;
+                let cut_shift = allow
+                    && i.modifiers.shift
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.command
+                    && i.events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Cut));
+                if cut_shift {
+                    i.events.retain(|event| !matches!(event, egui::Event::Cut));
+                }
+                let permanent = allow
+                    && (cut_shift
+                        || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Delete)
+                        || i.consume_key(egui::Modifiers::SHIFT, egui::Key::F8));
+                let trash = allow
+                    && (i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::F8));
+                let undo = !i.modifiers.shift
+                    && !i.modifiers.alt
+                    && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+                // Ctrl+X is `Event::Cut`. Spend it here so a later window does not
+                // cut the same selection again. A text field returned above.
+                let cut_files = !i.modifiers.shift
+                    && !i.modifiers.alt
+                    && (i.modifiers.ctrl || i.modifiers.command)
+                    && i.events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Cut));
+                if cut_files {
+                    i.events.retain(|event| !matches!(event, egui::Event::Cut));
+                }
+                (space, trash, permanent, undo, cut_files)
+            });
         let page = self.rows_for_page(ctx, win_idx);
         ctx.input(|i| {
             if space {
@@ -4228,10 +5610,19 @@ impl AiCommanderApp {
                 trigger_row_menu = true;
             }
             if window_focused && menu_key {
-                trigger_row_menu = true;
+                if crate::chrome::current().menu == crate::chrome::MenuPlace::Hamburger {
+                    self.gnome_menu_open = true;
+                } else {
+                    trigger_row_menu = true;
+                }
             }
             if file_action.is_none() {
                 file_action = pressed_pane_action(i);
+                // Ctrl+X is `Event::Cut` on every platform this app ships, and
+                // the key event is not sent. A text field never reaches here.
+                if file_action.is_none() && cut_files {
+                    file_action = Some(file_clipboard::PaneAction::Cut);
+                }
                 // Ctrl+F5 / Ctrl+F6 are the other-pane copy and move.
                 // One pane has no other pane, so those keys do not count.
                 match file_action {
@@ -4257,6 +5648,9 @@ impl AiCommanderApp {
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::T) {
                 trigger_new_tab = true;
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::J) {
+                self.execute_toolbar_action(ToolbarActionKind::AiSidebarToggle, ctx, win_idx);
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::N) {
                 trigger_new_win = true;
@@ -4455,18 +5849,25 @@ impl AiCommanderApp {
             self.undo_latest_file_op();
         }
         if trigger_new_tab {
-            let dir = self.active_dir(win_idx);
             let active_pane = self
                 .window_mgr
                 .windows
                 .get(win_idx)
                 .map(|w| w.active_pane)
                 .unwrap_or(0);
+            let dir = self.folder_for_new_tab(win_idx, active_pane);
             self.window_mgr
                 .create_tab_in_window(win_idx, active_pane, &dir, show_hidden);
         }
         if trigger_new_win {
-            self.open_window(win_idx, None);
+            let pane = self
+                .window_mgr
+                .windows
+                .get(win_idx)
+                .map(|w| w.active_pane)
+                .unwrap_or(0);
+            let dir = self.folder_for_new_tab(win_idx, pane);
+            self.open_window(win_idx, Some(dir));
         }
 
         // While Quick Look is open, only the window that opened it may change the
@@ -4854,7 +6255,6 @@ impl AiCommanderApp {
     ) {
         let i18n = I18n::new(self.config.language);
         let show_hidden = self.config.layout.show_hidden_files;
-        let sections_snapshot = self.config.menubar.sections.clone();
         let custom_entries_snapshot = self.config.menubar.custom_entries.clone();
         let mut pending_builtin_action: Option<ToolbarActionKind> = None;
         let mut pending_custom_cmd: Option<CustomMenuCommandType> = None;
@@ -4863,685 +6263,106 @@ impl AiCommanderApp {
             ui.set_min_height(crate::explorer_ui::TITLE_BAR_HEIGHT);
             crate::icon::draw_app_logo(ui, 20.0);
             ui.add_space(4.0);
-            let title_resp = ui.add(
-                egui::Label::new(
-                    egui::RichText::new(i18n.app_title())
-                        .strong()
-                        .color(ThemeEngine::to_color32(self.config.theme.accent)),
-                )
-                .sense(egui::Sense::click_and_drag()),
-            );
-            ThemeEngine::handle_titlebar_drag(ctx, &title_resp);
-            ui.add_space(6.0);
-
-            // Render user-configured Menu Bar sections in order
-            for sec_item in &sections_snapshot {
-                if !sec_item.visible {
-                    continue;
-                }
-                match sec_item.section {
-                    BuiltInMenuSection::File => {
-                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
-                            ui.set_min_width(210.0);
-                            if ui.button(i18n.menu_new_tab()).clicked() {
-                                let dir = self.active_dir(win_idx);
-                                let p = self.window_mgr.windows[win_idx].active_pane;
-                                self.window_mgr
-                                    .create_tab_in_window(win_idx, p, &dir, show_hidden);
-                                ui.close_menu();
-                            }
-                            if ui.button(i18n.menu_new_window()).clicked() {
-                                pending_builtin_action = Some(ToolbarActionKind::NewWindow);
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui.button(i18n.fn_f7_mkdir()).clicked() {
-                                pending_builtin_action = Some(ToolbarActionKind::NewFolder);
-                                ui.close_menu();
-                            }
-                            if ui
-                                .button(i18n.pick([
-                                    "새 텍스트 파일 만들기 (Shift+F4)",
-                                    "New Text File (Shift+F4)",
-                                    "新しいテキストファイル (Shift+F4)",
-                                    "新建文本文件 (Shift+F4)",
-                                    "Nuevo archivo de texto (Shift+F4)",
-                                    "Neue Textdatei (Shift+F4)",
-                                ]))
-                                .clicked()
-                            {
-                                pending_builtin_action = Some(ToolbarActionKind::NewFile);
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui.button(i18n.menu_refresh_all()).clicked() {
-                                self.window_mgr.refresh_all_windows(show_hidden);
-                                ui.close_menu();
-                            }
-                        });
-                    }
-                    BuiltInMenuSection::Edit => {
-                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
-                            ui.set_min_width(280.0);
-                            if ui.button(i18n.menu_copy()).clicked() {
-                                pending_builtin_action = Some(ToolbarActionKind::Copy);
-                                ui.close_menu();
-                            }
-                            if ui.button(i18n.menu_cut()).clicked() {
-                                self.put_selection_on_clipboard(win_idx, ClipboardOp::Cut);
-                                ui.close_menu();
-                            }
-                            if ui.button(i18n.menu_paste()).clicked() {
-                                self.paste_into_active(win_idx);
-                                ui.close_menu();
-                            }
-                            // The other tab is not there in one pane, so these stay off.
-                            let side_copy =
-                                self.config.layout.pane_orientation != PaneOrientation::SinglePane;
-                            if ui
-                                .add_enabled(
-                                    side_copy,
-                                    egui::Button::new(i18n.menu_copy_to_other_tab()),
-                                )
-                                .clicked()
-                            {
-                                self.perform_copy_or_move(win_idx, false);
-                                ui.close_menu();
-                            }
-                            if ui
-                                .add_enabled(
-                                    side_copy,
-                                    egui::Button::new(i18n.menu_move_to_other_tab()),
-                                )
-                                .clicked()
-                            {
-                                pending_builtin_action = Some(ToolbarActionKind::Move);
-                                ui.close_menu();
-                            }
-                            if ui.button(i18n.fn_f8_delete()).clicked() {
-                                pending_builtin_action = Some(ToolbarActionKind::Delete);
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui
-                                .button(i18n.pick([
-                                    "전체 선택 (Ctrl+A)",
-                                    "Select All (Ctrl+A)",
-                                    "すべて選択 (Ctrl+A)",
-                                    "全选 (Ctrl+A)",
-                                    "Seleccionar todo (Ctrl+A)",
-                                    "Alles auswählen (Strg+A)",
-                                ]))
-                                .clicked()
-                            {
-                                self.window_mgr.windows[win_idx]
-                                    .active_pane_mut()
-                                    .active_tab_mut()
-                                    .select_all_files();
-                                ui.close_menu();
-                            }
-                            if ui
-                                .button(i18n.pick([
-                                    "선택 반전 (Num*)",
-                                    "Invert Selection (Num*)",
-                                    "選択を反転 (Num*)",
-                                    "反向选择 (Num*)",
-                                    "Invertir selección (Num*)",
-                                    "Auswahl umkehren (Num*)",
-                                ]))
-                                .clicked()
-                            {
-                                self.window_mgr.windows[win_idx]
-                                    .active_pane_mut()
-                                    .active_tab_mut()
-                                    .invert_selection();
-                                ui.close_menu();
-                            }
-                        });
-                    }
-                    BuiltInMenuSection::View => {
-                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
-                            ui.set_min_width(240.0);
-                            if ui
-                                .button(i18n.pick([
-                                    "Quick Look 미리보기 창 (Space)",
-                                    "Quick Look Preview (Space)",
-                                    "クイックルック プレビュー (Space)",
-                                    "快速查看预览 (Space)",
-                                    "Vista rápida (Espacio)",
-                                    "Schnellansicht (Leertaste)",
-                                ]))
-                                .clicked()
-                            {
-                                pending_builtin_action = Some(ToolbarActionKind::QuickPreview);
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            let is_single =
-                                self.config.layout.pane_orientation == PaneOrientation::SinglePane;
-                            if ui
-                                .selectable_label(
-                                    is_single,
-                                    i18n.pick([
-                                        "일반 탐색기 모드 (단일 패널)",
-                                        "Standard Explorer (Single Pane)",
-                                        "標準エクスプローラー (シングルペイン)",
-                                        "标准资源管理器 (单窗格)",
-                                        "Explorador estándar (un panel)",
-                                        "Standard-Explorer (ein Bereich)",
-                                    ]),
-                                )
-                                .clicked()
-                            {
-                                self.config.layout.pane_orientation = PaneOrientation::SinglePane;
-                                let _ = self.config.save();
-                                ui.close_menu();
-                            }
-                            if ui
-                                .selectable_label(
-                                    !is_single,
-                                    i18n.pick([
-                                        "듀얼 커맨더 모드 (좌/우 2패널)",
-                                        "Dual-Pane Commander Mode",
-                                        "デュアルペイン コマンダーモード",
-                                        "双窗格指挥官模式",
-                                        "Modo Commander de dos paneles",
-                                        "Zweifenster-Commander-Modus",
-                                    ]),
-                                )
-                                .clicked()
-                            {
-                                self.config.layout.pane_orientation =
-                                    PaneOrientation::HorizontalDual;
-                                let _ = self.config.save();
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui
-                                .checkbox(
-                                    &mut self.config.layout.show_button_labels,
-                                    i18n.pick([
-                                        "아이콘 옆에 텍스트 라벨 표시",
-                                        "Show Button Text Labels",
-                                        "ボタンにテキストラベルを表示",
-                                        "按钮显示文字标签",
-                                        "Mostrar etiquetas de texto en botones",
-                                        "Textbeschriftungen an Schaltflächen",
-                                    ]),
-                                )
-                                .changed()
-                            {
-                                let _ = self.config.save();
-                            }
-                            if ui
-                                .checkbox(
-                                    &mut self.config.layout.borderless_buttons,
-                                    i18n.pick([
-                                        "버튼 테두리 제거 (모던 플랫 스타일)",
-                                        "Borderless Flat Buttons",
-                                        "枠なしフラットボタン",
-                                        "无边框扁平按钮",
-                                        "Botones planos sin borde",
-                                        "Flache Schaltflächen ohne Rahmen",
-                                    ]),
-                                )
-                                .changed()
-                            {
-                                let _ = self.config.save();
-                            }
-                            ui.separator();
-                            let _ = ui.checkbox(
-                                &mut self.config.layout.show_toolbar,
-                                i18n.pick([
-                                    "빠른 실행 툴바 표시",
-                                    "Show Action Toolbar",
-                                    "アクションツールバーを表示",
-                                    "显示操作工具栏",
-                                    "Mostrar barra de acciones",
-                                    "Aktionsleiste anzeigen",
-                                ]),
-                            );
-                            let _ = ui.checkbox(
-                                &mut self.config.layout.show_drive_bar,
-                                i18n.pick([
-                                    "드라이브/즐겨찾기 바 표시",
-                                    "Show Drive Bar",
-                                    "ドライブバーを表示",
-                                    "显示驱动器栏",
-                                    "Mostrar barra de unidades",
-                                    "Laufwerksleiste anzeigen",
-                                ]),
-                            );
-                            let _ = ui.checkbox(
-                                &mut self.config.layout.show_breadcrumbs,
-                                i18n.pick([
-                                    "경로 브레드크럼 바 표시",
-                                    "Show Breadcrumbs",
-                                    "パンくずリストを表示",
-                                    "显示路径导航",
-                                    "Mostrar ruta de navegación",
-                                    "Pfadleiste anzeigen",
-                                ]),
-                            );
-                            let _ = ui.checkbox(
-                                &mut self.config.layout.show_function_key_bar,
-                                i18n.pick([
-                                    "하단 기능키 바 (F3~F8) 표시",
-                                    "Show Bottom Function Bar (F3-F8)",
-                                    "下部ファンクションバーを表示 (F3-F8)",
-                                    "显示底部功能键栏 (F3-F8)",
-                                    "Mostrar barra de funciones inferior (F3-F8)",
-                                    "Untere Funktionsleiste anzeigen (F3-F8)",
-                                ]),
-                            );
-                            if ui
-                                .checkbox(
-                                    &mut self.config.layout.show_hidden_files,
-                                    i18n.pick([
-                                        "숨김 파일 표시",
-                                        "Show Hidden Files",
-                                        "隠しファイルを表示",
-                                        "显示隐藏文件",
-                                        "Mostrar archivos ocultos",
-                                        "Versteckte Dateien anzeigen",
-                                    ]),
-                                )
-                                .changed()
-                            {
-                                let sh = self.config.layout.show_hidden_files;
-                                self.window_mgr.refresh_all_windows(sh);
-                                let _ = self.config.save();
-                            }
-                            ui.separator();
-                            if ui
-                                .button(i18n.pick([
-                                    "메뉴바 및 툴바 구성 편집...",
-                                    "Customize Menu Bar & Toolbar...",
-                                    "メニューバーとツールバーを編集...",
-                                    "自定义菜单栏和工具栏...",
-                                    "Personalizar barra de menús y herramientas...",
-                                    "Menü- und Symbolleiste anpassen...",
-                                ]))
-                                .clicked()
-                            {
-                                self.open_theme_editor(win_idx, 2);
-                                ui.close_menu();
-                            }
-                        });
-                    }
-                    BuiltInMenuSection::Tools => {
-                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
-                            ui.set_min_width(230.0);
-                            if ui
-                                .button(i18n.pick([
-                                    "파일 및 본문 검색 (Alt+F7)",
-                                    "Find Files & Content (Alt+F7)",
-                                    "ファイルと内容を検索 (Alt+F7)",
-                                    "查找文件和内容 (Alt+F7)",
-                                    "Buscar archivos y contenido (Alt+F7)",
-                                    "Dateien und Inhalte suchen (Alt+F7)",
-                                ]))
-                                .clicked()
-                            {
-                                pending_builtin_action = Some(ToolbarActionKind::SearchFiles);
-                                ui.close_menu();
-                            }
-                            // Sync and file compare read the other pane. One pane leaves them off.
-                            let both_panes =
-                                self.config.layout.pane_orientation != PaneOrientation::SinglePane;
-                            if ui
-                                .add_enabled(
-                                    both_panes,
-                                    egui::Button::new(i18n.pick([
-                                        "좌/우 폴더 비교 및 동기화",
-                                        "Compare & Sync Directories",
-                                        "フォルダーの比較と同期",
-                                        "比较并同步文件夹",
-                                        "Comparar y sincronizar carpetas",
-                                        "Ordner vergleichen und synchronisieren",
-                                    ])),
-                                )
-                                .clicked()
-                            {
-                                pending_builtin_action = Some(ToolbarActionKind::DirectorySync);
-                                ui.close_menu();
-                            }
-                            if ui
-                                .add_enabled(
-                                    both_panes,
-                                    egui::Button::new(i18n.pick([
-                                        "좌/우 파일 상세 비교 (SHA-256 & Diff)",
-                                        "Compare Left & Right File (Diff)",
-                                        "左右のファイルを比較 (Diff)",
-                                        "比较左右文件 (Diff)",
-                                        "Comparar archivo izquierdo y derecho (Diff)",
-                                        "Linke und rechte Datei vergleichen (Diff)",
-                                    ])),
-                                )
-                                .clicked()
-                            {
-                                pending_builtin_action = Some(ToolbarActionKind::FileCompare);
-                                ui.close_menu();
-                            }
-                            if ui
-                                .button(i18n.pick([
-                                    "SHA-256 / MD5 체크섬 계산",
-                                    "Calculate SHA-256 / MD5 Checksums",
-                                    "SHA-256 / MD5 チェックサムを計算",
-                                    "计算 SHA-256 / MD5 校验和",
-                                    "Calcular sumas SHA-256 / MD5",
-                                    "SHA-256-/MD5-Prüfsummen berechnen",
-                                ]))
-                                .clicked()
-                            {
-                                pending_builtin_action = Some(ToolbarActionKind::Checksum);
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui
-                                .button(i18n.pick([
-                                    "선택 항목 ZIP 압축 (Alt+F5)",
-                                    "Pack Selected to ZIP (Alt+F5)",
-                                    "選択項目を ZIP に圧縮 (Alt+F5)",
-                                    "将所选项压缩为 ZIP (Alt+F5)",
-                                    "Comprimir selección en ZIP (Alt+F5)",
-                                    "Auswahl als ZIP packen (Alt+F5)",
-                                ]))
-                                .clicked()
-                            {
-                                pending_builtin_action = Some(ToolbarActionKind::PackZip);
-                                ui.close_menu();
-                            }
-                            if ui
-                                .button(i18n.pick([
-                                    "현재 폴더에서 내장 터미널 열기",
-                                    "Open Built-in Terminal Here",
-                                    "ここで内蔵ターミナルを開く",
-                                    "在此打开内置终端",
-                                    "Abrir terminal integrado aquí",
-                                    "Integriertes Terminal hier öffnen",
-                                ]))
-                                .clicked()
-                            {
-                                pending_builtin_action = Some(ToolbarActionKind::OpenTerminal);
-                                ui.close_menu();
-                            }
-                        });
-                    }
-                    BuiltInMenuSection::AiAgents => {
-                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
-                            ui.set_min_width(250.0);
-                            ui.small(i18n.pick(["규칙 기반 정리 (로컬 모델 분류는 예정)", "Rule-based tools (local model classification planned)", "ルールベースのツール (ローカルモデル分類は予定)", "基于规则的工具 (本地模型分类计划中)", "Herramientas por reglas (clasificación con modelo local prevista)", "Regelbasierte Werkzeuge (Klassifizierung mit lokalem Modell geplant)"]));
-                            let organize = if self.needle3.organize_answer_held() {
-                                ui.add_enabled(
-                                    false,
-                                    egui::Button::new(i18n.needle3_auto_organize()),
-                                )
-                            } else {
-                                ui.button(i18n.needle3_auto_organize())
-                            };
-                            if organize.clicked() {
-                                pending_builtin_action = Some(ToolbarActionKind::AiOrganize);
-                                ui.close_menu();
-                            }
-                            if ui.button(i18n.needle3_smart_rename()).clicked() {
-                                pending_builtin_action = Some(ToolbarActionKind::AiRename);
-                                ui.close_menu();
-                            }
-                            if ui.button(i18n.needle3_conflict_resolver()).clicked() {
-                                pending_builtin_action = Some(ToolbarActionKind::AiConflict);
-                                ui.close_menu();
-                            }
-                            if ui
-                                .button(i18n.pick(["로컬 AI 모델 다운로드 (실행은 예정)", "Local AI Model Downloads (running planned)", "ローカル AI モデルのダウンロード (実行は予定)", "本地 AI 模型下载 (运行计划中)", "Descargas de modelos de IA local (ejecución prevista)", "Lokale KI-Modelle herunterladen (Ausführung geplant)"]))
-                                .clicked()
-                            {
-                                pending_builtin_action = Some(ToolbarActionKind::AiModelHub);
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            ui.small(i18n.pick(["대형 AI 에이전트 & 스크립트 보안 게이트", "Large AI Agent & Script Security Gate", "大規模 AI エージェントとスクリプト安全ゲート", "大型 AI 代理与脚本安全关卡", "Agente de IA grande y control de seguridad de scripts", "Große KI und Skript-Sicherheitsprüfung"]));
-                            if ui
-                                .button(i18n.pick(["AI 프롬프트 사이드바 표시/숨기기", "Toggle Large AI Prompt Sidebar", "AI プロンプトサイドバーの表示切替", "显示/隐藏 AI 提示侧栏", "Mostrar u ocultar la barra lateral de IA", "KI-Seitenleiste ein-/ausblenden"]))
-                                .clicked()
-                            {
-                                pending_builtin_action = Some(ToolbarActionKind::AiSidebarToggle);
-                                ui.close_menu();
-                            }
-                            if ui
-                                .button(i18n.pick(["AI 연결 설정...", "AI Connection Settings...", "AI 接続設定...", "AI 连接设置...", "Ajustes de conexión de IA...", "KI-Verbindungseinstellungen..."]))
-                                .clicked()
-                            {
-                                self.ai_settings.section = Some(3);
-                                self.open_settings_tab(win_idx);
-                                ui.close_menu();
-                            }
-                        });
-                    }
-                    BuiltInMenuSection::Bookmarks => {
-                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
-                            ui.set_min_width(210.0);
-                            let cur_dir = self.active_dir(win_idx);
-                            let already = self.config.bookmarks.contains(&cur_dir);
-                            if ui
-                                .button(if already {
-                                    i18n.pick([
-                                        "현재 폴더 즐겨찾기 해제",
-                                        "Remove Current Folder Bookmark",
-                                        "現在のフォルダーのブックマークを解除",
-                                        "取消收藏当前文件夹",
-                                        "Quitar marcador de la carpeta actual",
-                                        "Lesezeichen des aktuellen Ordners entfernen",
-                                    ])
-                                } else {
-                                    i18n.pick([
-                                        "+ 현재 폴더 즐겨찾기 추가",
-                                        "+ Bookmark Current Folder",
-                                        "+ 現在のフォルダーをブックマーク",
-                                        "+ 收藏当前文件夹",
-                                        "+ Marcar la carpeta actual",
-                                        "+ Aktuellen Ordner merken",
-                                    ])
-                                })
-                                .clicked()
-                            {
-                                if already {
-                                    self.config.bookmarks.retain(|p| p != &cur_dir);
-                                } else {
-                                    self.config.bookmarks.push(cur_dir);
-                                }
-                                let _ = self.config.save();
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            for bm in self.config.bookmarks.clone() {
-                                let label = bm.to_string_lossy().to_string();
-                                if ui.button(label).clicked() {
-                                    self.window_mgr.windows[win_idx]
-                                        .active_pane_mut()
-                                        .active_tab_mut()
-                                        .navigate_to(bm, show_hidden);
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                    }
-                    BuiltInMenuSection::Terminal => {
-                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
-                            ui.set_min_width(210.0);
-                            if ui.button(i18n.tty_new_in_current_dir()).clicked() {
-                                if let Some(dir) = self.destination_dir(win_idx) {
-                                    self.terminal_mut(win_idx).open_new_session_in_dir(dir);
-                                }
-                                if self.config.layout.tty_position == DockPosition::Hidden {
-                                    self.config.layout.tty_position = DockPosition::Bottom;
-                                }
-                                ui.close_menu();
-                            }
-                            if ui.button(i18n.tty_sync_dir()).clicked() {
-                                if let Some(dir) = self.destination_dir(win_idx) {
-                                    self.terminal_mut(win_idx)
-                                        .active_session_mut()
-                                        .set_cwd(&dir);
-                                }
-                                ui.close_menu();
-                            }
-                            if ui
-                                .button(i18n.pick([
-                                    "내장 터미널 표시/숨기기 토글",
-                                    "Toggle Built-in TTY Dock",
-                                    "内蔵ターミナルの表示切替",
-                                    "显示/隐藏内置终端",
-                                    "Mostrar u ocultar el terminal integrado",
-                                    "Integriertes Terminal ein-/ausblenden",
-                                ]))
-                                .clicked()
-                            {
-                                pending_builtin_action = Some(ToolbarActionKind::OpenTerminal);
-                                ui.close_menu();
-                            }
-                        });
-                    }
-                    BuiltInMenuSection::Settings => {
-                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
-                            ui.set_min_width(230.0);
-                            if ui
-                                .button(i18n.pick([
-                                    "메뉴바 및 툴바 구성 편집...",
-                                    "Customize Menu Bar & Toolbar...",
-                                    "メニューバーとツールバーを編集...",
-                                    "自定义菜单栏和工具栏...",
-                                    "Personalizar barra de menús y herramientas...",
-                                    "Menü- und Symbolleiste anpassen...",
-                                ]))
-                                .clicked()
-                            {
-                                self.open_theme_editor(win_idx, 2);
-                                ui.close_menu();
-                            }
-                            if ui
-                                .button(i18n.pick([
-                                    "테마 및 레이아웃 스튜디오...",
-                                    "Theme & Layout Studio...",
-                                    "テーマとレイアウト スタジオ...",
-                                    "主题与布局工作室...",
-                                    "Estudio de tema y diseño...",
-                                    "Design- und Layout-Studio...",
-                                ]))
-                                .clicked()
-                            {
-                                self.open_theme_editor(win_idx, 0);
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            ui.menu_button(
-                                i18n.pick([
-                                    "테마 프리셋 변경",
-                                    "Theme Presets",
-                                    "テーマのプリセット",
-                                    "主题预设",
-                                    "Temas predefinidos",
-                                    "Design-Vorlagen",
-                                ]),
-                                |ui| {
-                                    if ui
-                                        .selectable_label(
-                                            self.config.theme_follows_system,
-                                            i18n.theme_follow_system(),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.config.theme_follows_system = true;
-                                        let _ = self.config.save();
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    for preset in crate::config::ThemeColors::presets() {
-                                        if ui
-                                            .selectable_label(
-                                                self.config.theme.name == preset.name,
-                                                &preset.name,
-                                            )
-                                            .clicked()
-                                        {
-                                            self.choose_theme(ctx, preset);
-                                            ui.close_menu();
-                                        }
-                                    }
-                                },
-                            );
-                            ui.menu_button(i18n.menu_language(), |ui| {
-                                for &lang in Language::all() {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.config.language,
-                                            lang,
-                                            lang.display_name(),
-                                        )
-                                        .clicked()
-                                    {
-                                        let _ = self.config.save();
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-                            ui.separator();
-                            if ui.button(i18n.notices_menu()).clicked() {
-                                self.modal = ModalDialog::OpenSourceNotices;
-                                ui.close_menu();
-                            }
-                        });
-                    }
-                }
+            let chrome = crate::chrome::current();
+            if chrome.menu != crate::chrome::MenuPlace::BelowTitle {
+                let title_resp = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(i18n.app_title())
+                            .strong()
+                            .color(ThemeEngine::to_color32(self.config.theme.accent)),
+                    )
+                    .sense(egui::Sense::click_and_drag()),
+                );
+                ThemeEngine::handle_titlebar_drag(ctx, &title_resp);
+                ui.add_space(6.0);
+            } else {
+                let title = i18n.app_title();
+                let title_w = (ui.available_width() - 96.0).max(40.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(title_w, crate::explorer_ui::TITLE_BAR_HEIGHT),
+                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                    |ui| {
+                        let title_resp = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(title)
+                                    .strong()
+                                    .color(ThemeEngine::to_color32(self.config.theme.accent)),
+                            )
+                            .sense(egui::Sense::click_and_drag()),
+                        );
+                        ThemeEngine::handle_titlebar_drag(ctx, &title_resp);
+                    },
+                );
             }
 
-            // Render user-created Custom Menu Bar items directly on the menu bar.
-            // Copy and move need the other pane, so those entries stay off.
-            for custom in &custom_entries_snapshot {
-                if !custom.show_in_menubar {
-                    continue;
+            if chrome.tools == crate::chrome::ToolPlace::HeaderBar {
+                if ui.button("←").clicked() {
+                    let show_hidden = self.config.layout.show_hidden_files;
+                    if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+                        win.active_pane_mut().active_tab_mut().go_back(show_hidden);
+                    }
                 }
-                let enabled = !self.custom_side_copy_disabled(&custom.command);
+                if ui.button("→").clicked() {
+                    let show_hidden = self.config.layout.show_hidden_files;
+                    if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+                        win.active_pane_mut()
+                            .active_tab_mut()
+                            .go_forward(show_hidden);
+                    }
+                }
+                let show_hidden = self.config.layout.show_hidden_files;
+                if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+                    let tab = win.active_pane_mut().active_tab_mut();
+                    if tab.path_input.is_empty() {
+                        tab.path_input = tab.current_dir.display().to_string();
+                    }
+                    let path_resp = ui.add(
+                        egui::TextEdit::singleline(&mut tab.path_input)
+                            .desired_width(220.0)
+                            .min_size(egui::vec2(90.0, 26.0)),
+                    );
+                    crate::ui_kit::speak_as(
+                        &path_resp,
+                        egui::WidgetType::TextEdit,
+                        i18n.path_field(),
+                        None,
+                    );
+                    if path_resp.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        let target = PathBuf::from(tab.path_input.trim());
+                        tab.navigate_to(target, show_hidden);
+                    }
+                }
                 if ui
-                    .add_enabled(enabled, egui::Button::new(&custom.label))
-                    .on_hover_text(&custom.tooltip)
+                    .button(i18n.pick(["검색", "Search", "検索", "搜索", "Buscar", "Suchen"]))
                     .clicked()
                 {
-                    pending_custom_cmd = Some(custom.command.clone());
+                    pending_builtin_action = Some(ToolbarActionKind::SearchFiles);
+                }
+                if ui
+                    .button(i18n.pick(["보기", "View", "表示", "查看", "Ver", "Ansicht"]))
+                    .clicked()
+                {
+                    pending_builtin_action = Some(ToolbarActionKind::PaneModeToggle);
+                }
+                if ui.button("AI").clicked() {
+                    pending_builtin_action = Some(ToolbarActionKind::AiSidebarToggle);
                 }
             }
-
-            // Quick "+" button right on the Menu Bar to add/hide menus
-            if explorer_action_button(
-                ui,
-                VectorIcon::CustomizeSliders,
-                i18n.pick([
-                    "메뉴바 및 툴바 편집",
-                    "Customize Menu Bar",
-                    "メニューバーを編集",
-                    "自定义菜单栏",
-                    "Personalizar barra de menús",
-                    "Menüleiste anpassen",
-                ]),
-                "",
-                i18n.pick([
-                    "상단 메뉴바의 메뉴와 툴바 아이콘을 추가·숨기기·순서 변경합니다",
-                    "Add, hide, or reorder top menus and toolbar icons",
-                    "上部メニューとツールバーのアイコンを追加・非表示・並べ替えします",
-                    "添加、隐藏或重新排序顶部菜单和工具栏图标",
-                    "Añade, oculta o reordena los menús y los iconos de la barra",
-                    "Menüs und Symbolleisten-Symbole hinzufügen, ausblenden oder umsortieren",
-                ]),
-                false,
-                true,
-                Some(self.theme_editor.open && self.theme_editor.active_tab == 2),
-                None,
-            )
-            .clicked()
-            {
-                self.open_theme_editor(win_idx, 2);
+            if chrome.menu == crate::chrome::MenuPlace::TitleBar {
+                self.draw_menu_bar_items(
+                    ui,
+                    ctx,
+                    win_idx,
+                    &i18n,
+                    show_hidden,
+                    &mut MenuPending {
+                        builtin: &mut pending_builtin_action,
+                        custom: &mut pending_custom_cmd,
+                    },
+                );
             }
-
             // Interactive Chromeless Titlebar Drag Area
             let drag_w = (ui.available_width() - 96.0).max(20.0);
             let (_, drag_resp) =
@@ -5553,8 +6374,17 @@ impl AiCommanderApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let close_name =
                     i18n.pick(["닫기", "Close", "閉じる", "关闭", "Cerrar", "Schließen"]);
+                let close_glyph =
+                    if crate::chrome::current().menu == crate::chrome::MenuPlace::BelowTitle {
+                        "×"
+                    } else {
+                        "✕"
+                    };
                 let close = ui
-                    .button(egui::RichText::new("✕").color(crate::ui_kit::Palette::of(ui).danger))
+                    .button(
+                        egui::RichText::new(close_glyph)
+                            .color(crate::ui_kit::Palette::of(ui).danger),
+                    )
                     .on_hover_text(close_name);
                 if crate::ui_kit::named(close, egui::WidgetType::Button, close_name, None).clicked()
                 {
@@ -5567,6 +6397,10 @@ impl AiCommanderApp {
                         }
                     }
                 }
+                let chrome = crate::chrome::current();
+                if !chrome.captions.contains(&crate::chrome::Caption::Maximize) {
+                    return;
+                }
                 let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                 let max_name = i18n.pick([
                     "최대화 / 원래 크기로",
@@ -5576,9 +6410,19 @@ impl AiCommanderApp {
                     "Maximizar / Restaurar",
                     "Maximieren / Wiederherstellen",
                 ]);
-                let max = ui
-                    .button(if is_max { "❐" } else { "□" })
-                    .on_hover_text(max_name);
+                let max_glyph =
+                    if crate::chrome::current().menu == crate::chrome::MenuPlace::BelowTitle {
+                        if is_max {
+                            "∨"
+                        } else {
+                            "∧"
+                        }
+                    } else if is_max {
+                        "❐"
+                    } else {
+                        "□"
+                    };
+                let max = ui.button(max_glyph).on_hover_text(max_name);
                 if crate::ui_kit::named(max, egui::WidgetType::Button, max_name, None).clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
                 }
@@ -5590,15 +6434,42 @@ impl AiCommanderApp {
                     "Minimizar",
                     "Minimieren",
                 ]);
-                let min = ui.button("─").on_hover_text(min_name);
+                let min_glyph =
+                    if crate::chrome::current().menu == crate::chrome::MenuPlace::BelowTitle {
+                        "∨"
+                    } else {
+                        "─"
+                    };
+                let min = ui.button(min_glyph).on_hover_text(min_name);
                 if crate::ui_kit::named(min, egui::WidgetType::Button, min_name, None).clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
             });
         });
 
+        let chrome = crate::chrome::current();
+        let show_outer_menus = chrome.menu == crate::chrome::MenuPlace::BelowTitle
+            || (chrome.menu == crate::chrome::MenuPlace::Hamburger && self.gnome_menu_open);
+        if show_outer_menus {
+            egui::menu::bar(ui, |ui| {
+                self.draw_menu_bar_items(
+                    ui,
+                    ctx,
+                    win_idx,
+                    &i18n,
+                    show_hidden,
+                    &mut MenuPending {
+                        builtin: &mut pending_builtin_action,
+                        custom: &mut pending_custom_cmd,
+                    },
+                );
+            });
+        }
+
         // Modern Explorer Action Toolbar (Vector Icons, Borderless Option, Show/Hide Labels + Rich Hover Tooltips)
-        if self.config.layout.show_toolbar {
+        if self.config.layout.show_toolbar
+            && crate::chrome::current().tools != crate::chrome::ToolPlace::HeaderBar
+        {
             ui.add_space(1.0);
             let show_labels = self.config.layout.show_button_labels;
             let borderless = self.config.layout.borderless_buttons;
@@ -5826,7 +6697,7 @@ impl AiCommanderApp {
             });
         }
 
-        if self.config.layout.show_status_bar {
+        if self.config.layout.show_status_bar && crate::chrome::current().status_bar {
             let p = crate::ui_kit::Palette::of(ui);
             let (items, selected, anchor) = self
                 .window_mgr
@@ -6000,6 +6871,8 @@ impl AiCommanderApp {
                 )
                 .show(ctx, |ui| {
                     crate::ui_kit::inert_behind_modal(ui, inert);
+                    // Content wider than the panel must wrap or clip, not grow the stored width.
+                    ui.set_max_width(ui.available_width());
                     self.render_nav_sidebar(ui, ctx, win_idx);
                 });
         }
@@ -6009,7 +6882,28 @@ impl AiCommanderApp {
             self.render_ai_panel(ctx, inert);
         }
         // What the preview may take beside the AI panel, keeping the file list usable.
-        let room = ctx.available_rect().width() - crate::explorer_ui::LIST_MIN_WIDTH;
+        // The window width is the budget: `available_rect` can still be the full
+        // window on the frame the side panels are placed, and a wider font then
+        // lets the preview take the list's minimum.
+        let mut room = ctx.screen_rect().width() - crate::explorer_ui::LIST_MIN_WIDTH;
+        if self.config.layout.show_nav_sidebar {
+            let nav = egui::containers::panel::PanelState::load(
+                ctx,
+                egui::Id::new(chrome_id("nav", window_id)),
+            )
+            .map(|state| state.rect.width())
+            .unwrap_or(crate::explorer_ui::NAV_WIDTH);
+            room -= nav;
+        }
+        if ai_shown {
+            let ai = egui::containers::panel::PanelState::load(
+                ctx,
+                egui::Id::new(chrome_id("ai_panel", self.window_mgr.windows[0].window_id)),
+            )
+            .map(|state| state.rect.width())
+            .unwrap_or(self.config.layout.ai_sidebar_width);
+            room -= ai;
+        }
         if preview_pane_shown(
             self.config.layout.show_preview_pane,
             self.config.layout.pane_orientation,
@@ -6047,12 +6941,40 @@ impl AiCommanderApp {
         let window_id = window.window_id;
         let current = window.active_pane().active_tab().current_dir.clone();
         let mut go: Option<PathBuf> = None;
+        if crate::chrome::current().menu == crate::chrome::MenuPlace::Hamburger {
+            let menu_name = i18n.pick([
+                "주 메뉴",
+                "Main menu",
+                "メインメニュー",
+                "主菜单",
+                "Menú principal",
+                "Hauptmenü",
+            ]);
+            let ham = ui.button("≡").on_hover_text(menu_name);
+            crate::ui_kit::speak_as(&ham, egui::WidgetType::Button, menu_name, None);
+            if ham.clicked() {
+                self.gnome_menu_open = !self.gnome_menu_open;
+            }
+        }
+        let settings_in_sidebar = crate::chrome::current().settings_in_sidebar;
+        let settings_reserve = if settings_in_sidebar {
+            ui.spacing().interact_size.y + ui.spacing().item_spacing.y + 8.0
+        } else {
+            0.0
+        };
+        let scroll_max = (ui.available_height() - settings_reserve).max(0.0);
         egui::ScrollArea::vertical()
             .id_salt(chrome_id("nav_scroll", window_id))
             .auto_shrink([false, false])
+            .max_height(scroll_max)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
-                section_title(ui, i18n.nav_quick_access());
+                let heading = if crate::chrome::current().places {
+                    i18n.pick(["Places", "Places", "場所", "位置", "Lugares", "Orte"])
+                } else {
+                    i18n.nav_quick_access()
+                };
+                section_title(ui, heading);
                 for (icon, label, dir) in quick_access(&i18n) {
                     if nav_item(ui, icon, label, current == dir, None)
                         .on_hover_text(dir.display().to_string())
@@ -6120,6 +7042,28 @@ impl AiCommanderApp {
                     }
                 }
             });
+        if settings_in_sidebar {
+            let label = i18n.pick([
+                "설정",
+                "Settings",
+                "設定",
+                "设置",
+                "Ajustes",
+                "Einstellungen",
+            ]);
+            let name = i18n.pick([
+                "사이드바 설정",
+                "Sidebar settings",
+                "サイドバーの設定",
+                "侧栏设置",
+                "Ajustes de la barra lateral",
+                "Seitenleisten-Einstellungen",
+            ]);
+            let settings = ui.button(label);
+            if crate::ui_kit::named(settings, egui::WidgetType::Button, name, None).clicked() {
+                self.open_settings_tab(win_idx);
+            }
+        }
         if let Some(dir) = go {
             let show_hidden = self.config.layout.show_hidden_files;
             self.window_mgr.windows[win_idx]
@@ -6158,6 +7102,8 @@ impl AiCommanderApp {
             )
             .show(ctx, |ui| {
                 crate::ui_kit::inert_behind_modal(ui, inert);
+                // Content wider than the panel must wrap or clip, not grow the stored width.
+                ui.set_max_width(ui.available_width());
                 ui.horizontal(|ui| {
                     crate::ui_icons::icon(ui, VectorIcon::Sparkles, 16.0, palette.accent);
                     ui.label(
@@ -6165,6 +7111,29 @@ impl AiCommanderApp {
                             .strong()
                             .color(palette.text),
                     );
+                    let model = self
+                        .needle3
+                        .runtime
+                        .local_model_line(crate::llm::manifest::Feature::Script);
+                    let chip = match model.name.as_deref() {
+                        Some(name) if model.is_ready() => {
+                            format!(
+                                "{} · {name}",
+                                i18n.pick(["로컬", "Local", "ローカル", "本地", "Local", "Lokal"])
+                            )
+                        }
+                        _ => i18n
+                            .pick([
+                                "모델 없음",
+                                "No model",
+                                "モデルなし",
+                                "无模型",
+                                "Sin modelo",
+                                "Kein Modell",
+                            ])
+                            .to_string(),
+                    };
+                    ui.label(egui::RichText::new(chip).small().color(palette.text_2));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let x = crate::ui_icons::icon(ui, VectorIcon::CloseX, 16.0, palette.text_2)
                             .interact(egui::Sense::click());
@@ -6200,6 +7169,14 @@ impl AiCommanderApp {
         if std::mem::take(&mut self.large_ai.show_settings_panel) {
             self.ai_settings.section = Some(3);
             self.open_settings_tab(0);
+        }
+        if std::mem::take(&mut self.large_ai.show_model_hub) {
+            // Settings section 4 is 「로컬 AI 모델」.
+            self.ai_settings.section = Some(4);
+            self.open_settings_tab(0);
+        }
+        if let Some(path) = self.large_ai.plan_focus.take() {
+            self.select_plan_path(&path);
         }
         if std::mem::take(&mut self.large_ai.save_requested) {
             if let Err(e) = self.config.save() {
@@ -6356,6 +7333,9 @@ impl AiCommanderApp {
                 Some(Err(())) => {}
                 None => lines.class_pending = true,
             }
+        }
+        if let Some(line) = &self.plan_preview {
+            ui.label(line);
         }
         let action = egui::ScrollArea::vertical()
             .id_salt(chrome_id("preview_scroll", window_id))
@@ -6701,6 +7681,10 @@ impl AiCommanderApp {
                     tab_labels.iter().map(|(_, dest)| dest.is_some()).collect();
                 for (index, (_, dest)) in tab_labels.iter().enumerate() {
                     let Some(dest) = dest else {
+                        let rect = tab_drop_rect(strip, &labels, &droppable, index);
+                        if rect.width() > 0.0 && rect.height() > 0.0 {
+                            self.settings_drop_blocks.push((window_id, rect));
+                        }
                         continue;
                     };
                     let rect = tab_drop_rect(strip, &labels, &droppable, index);
@@ -6753,10 +7737,7 @@ impl AiCommanderApp {
                     .create_tab_in_window(win_idx, pane_idx, &dup_dir, show_hidden);
             }
             if create_new_tab {
-                let cur = self.window_mgr.windows[win_idx].panes[pane_idx]
-                    .active_tab()
-                    .current_dir
-                    .clone();
+                let cur = self.folder_for_new_tab(win_idx, pane_idx);
                 self.window_mgr
                     .create_tab_in_window(win_idx, pane_idx, &cur, show_hidden);
             }
@@ -6814,47 +7795,51 @@ impl AiCommanderApp {
             let tab = self.window_mgr.windows[win_idx].panes[pane_idx].active_tab_mut();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if explorer_action_button(
-                    ui,
-                    VectorIcon::Back,
-                    i18n.pick(["뒤로", "Back", "戻る", "后退", "Atrás", "Zurück"]),
-                    i18n.pick([
-                        "이전 폴더로 이동",
-                        "Go back to previous directory",
-                        "前のフォルダーに戻る",
-                        "返回上一个文件夹",
-                        "Volver a la carpeta anterior",
-                        "Zum vorherigen Ordner",
-                    ]),
-                    "Alt+Left",
-                    show_labels,
-                    borderless,
-                    None,
-                    None,
-                )
-                .clicked()
+                let header_tools =
+                    crate::chrome::current().tools == crate::chrome::ToolPlace::HeaderBar;
+                if !header_tools
+                    && explorer_action_button(
+                        ui,
+                        VectorIcon::Back,
+                        i18n.pick(["뒤로", "Back", "戻る", "后退", "Atrás", "Zurück"]),
+                        i18n.pick([
+                            "이전 폴더로 이동",
+                            "Go back to previous directory",
+                            "前のフォルダーに戻る",
+                            "返回上一个文件夹",
+                            "Volver a la carpeta anterior",
+                            "Zum vorherigen Ordner",
+                        ]),
+                        "Alt+Left",
+                        show_labels,
+                        borderless,
+                        None,
+                        None,
+                    )
+                    .clicked()
                 {
                     tab.go_back(show_hidden);
                 }
-                if explorer_action_button(
-                    ui,
-                    VectorIcon::Forward,
-                    i18n.pick(["앞으로", "Forward", "進む", "前进", "Adelante", "Vor"]),
-                    i18n.pick([
-                        "다음 폴더로 이동",
-                        "Go forward to next directory",
-                        "次のフォルダーに進む",
-                        "前往下一个文件夹",
-                        "Ir a la carpeta siguiente",
-                        "Zum nächsten Ordner",
-                    ]),
-                    "Alt+Right",
-                    show_labels,
-                    borderless,
-                    None,
-                    None,
-                )
-                .clicked()
+                if !header_tools
+                    && explorer_action_button(
+                        ui,
+                        VectorIcon::Forward,
+                        i18n.pick(["앞으로", "Forward", "進む", "前进", "Adelante", "Vor"]),
+                        i18n.pick([
+                            "다음 폴더로 이동",
+                            "Go forward to next directory",
+                            "次のフォルダーに進む",
+                            "前往下一个文件夹",
+                            "Ir a la carpeta siguiente",
+                            "Zum nächsten Ordner",
+                        ]),
+                        "Alt+Right",
+                        show_labels,
+                        borderless,
+                        None,
+                        None,
+                    )
+                    .clicked()
                 {
                     tab.go_forward(show_hidden);
                 }
@@ -6911,12 +7896,14 @@ impl AiCommanderApp {
                 }
                 // The path shows as clickable folders; clicking beside them (or
                 // turning breadcrumbs off) gives a field to type a path.
+                // GNOME already has the path in the header bar.
                 let edit_id = egui::Id::new(("aifm-path-edit", window_id, pane_idx));
                 let field_id = edit_id.with("field");
                 let editing = !self.config.layout.show_breadcrumbs
                     || ui.data(|d| d.get_temp::<bool>(edit_id).unwrap_or(false));
                 let path_w = (ui.available_width() - 190.0).max(90.0);
-                if editing {
+                if header_tools {
+                } else if editing {
                     let path_resp = ui.add(
                         egui::TextEdit::singleline(&mut tab.path_input)
                             .id(field_id)
@@ -7173,6 +8160,21 @@ impl AiCommanderApp {
                             let row_out =
                                 crate::explorer_ui::file_row(ui, columns, row_h, &row, &i18n);
                             let resp = row_out.response;
+                            if self.large_ai.plan_review.as_ref().is_some_and(|review| {
+                                review.checked.changes().iter().any(|change| {
+                                    change.kind == crate::script_safety::ChangeKind::Move
+                                        && change.from.as_deref() == Some(entry.path.as_path())
+                                })
+                            }) {
+                                ui.small(i18n.pick([
+                                    "이동",
+                                    "Move",
+                                    "移動",
+                                    "移动",
+                                    "Mover",
+                                    "Verschieben",
+                                ]));
+                            }
                             if entry.is_dir {
                                 self.drop_spots.push(crate::file_drag::Spot {
                                     rect: resp.rect,
@@ -10045,7 +11047,7 @@ fn draw_delete_buttons(
                     .rounding(7.0)
                     .min_size(egui::vec2(0.0, crate::ui_kit::CLICK_MIN_HEIGHT));
                     if is_default {
-                        widget = widget.stroke(egui::Stroke::new(2.0, p.accent));
+                        widget = widget.stroke(egui::Stroke::new(2.0_f32, p.accent));
                     }
                     let response =
                         crate::ui_kit::named(ui.add(widget), egui::WidgetType::Button, label, None);
@@ -10281,7 +11283,16 @@ impl eframe::App for AiCommanderApp {
             pressed
         };
         #[cfg(windows)]
-        crate::ole_drag::install_from_frame(frame);
+        {
+            let windows: Vec<(usize, &str)> = self
+                .window_mgr
+                .windows
+                .iter()
+                .filter(|win| win.open)
+                .map(|win| (win.window_id, win.title.as_str()))
+                .collect();
+            crate::ole_drag::sync(frame, &windows);
+        }
         if let Some(window_id) = pressed {
             self.note_menu_key(window_id);
         }
@@ -10748,9 +11759,11 @@ impl AiCommanderApp {
 
     fn frame(&mut self, ctx: &egui::Context) {
         crate::file_drag::remember_repaint_context(ctx);
+        self.escape_spent_on_drag = false;
         self.ai_settings.begin_frame();
         self.preview.lang = self.config.language;
         self.drop_spots.clear();
+        self.settings_drop_blocks.clear();
         self.note_pointer_press_times(ctx);
         self.note_lost_primary(ctx);
         self.sync_touch_menu_delay(ctx);
@@ -10857,6 +11870,7 @@ impl AiCommanderApp {
             &self.config.ai,
             &mut self.needle3.runtime,
             &self.needle3.health,
+            self.escape_spent_on_drag,
         ) {
             self.window_mgr.refresh_all_windows(show_hidden);
         }
@@ -12100,14 +13114,24 @@ mod modal_focus_tests {
             let ctx = egui::Context::default();
             run_at(&mut app, &ctx, &[], width);
             run_at(&mut app, &ctx, &[], width);
-            assert!(panel_shown(&ctx, "ai_panel_0"), "{width}");
-            assert_eq!(panel_shown(&ctx, "preview_0"), preview, "{width}");
+            let nav = panel_width(&ctx, "nav_0");
+            let ai = panel_width(&ctx, "ai_panel_0");
+            let preview_w = panel_width(&ctx, "preview_0");
+            let mut room = width - LIST_MIN_WIDTH;
+            if let Some(nav) = nav {
+                room -= nav;
+            }
+            if let Some(ai) = ai {
+                room -= ai;
+            }
+            let widths =
+                format!("{width}: nav={nav:?} ai={ai:?} preview={preview_w:?} room={room}");
+            assert!(panel_shown(&ctx, "ai_panel_0"), "{widths}");
+            assert_eq!(panel_shown(&ctx, "preview_0"), preview, "{widths}");
             if preview {
-                let used = panel_width(&ctx, "nav_0").unwrap()
-                    + panel_width(&ctx, "ai_panel_0").unwrap()
-                    + panel_width(&ctx, "preview_0").unwrap();
-                assert!(used + LIST_MIN_WIDTH <= width + 1.0, "{width}: {used}");
-                assert!(panel_width(&ctx, "preview_0").unwrap() >= PREVIEW_MIN_WIDTH - 1.0);
+                let used = nav.unwrap() + ai.unwrap() + preview_w.unwrap();
+                assert!(used + LIST_MIN_WIDTH <= width + 1.0, "{widths}: {used}");
+                assert!(preview_w.unwrap() >= PREVIEW_MIN_WIDTH - 1.0, "{widths}");
             }
         }
     }
@@ -12674,14 +13698,36 @@ mod modal_focus_tests {
             );
         };
         has(Role::Button, "a.txt");
+        // `/` is spoken as 루트. Windows has no `/` drive; the sidebar names
+        // each drive by its path, and that row is the root the reader hears.
+        #[cfg(not(windows))]
         has(Role::Button, "루트");
+        #[cfg(windows)]
+        {
+            let drive = app
+                .available_drives
+                .first()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default();
+            assert!(
+                heard.iter().any(|(_, name, _)| *name == drive),
+                "drive root {drive} missing: {heard:?}"
+            );
+        }
         has(Role::Button, "복사");
         has(Role::Button, "밝은/어두운 테마 바꾸기");
         has(Role::Button, "AI 패널 닫기");
-        has(Role::Button, "AI 연결 설정");
+        // No model is selected, so the panel offers adding a connection
+        // instead of the connection-settings gear.
+        has(Role::Button, "연결 추가");
         has(Role::Button, "닫기");
-        has(Role::Button, "최소화");
-        has(Role::Button, "최대화 / 원래 크기로");
+        let chrome = crate::chrome::current();
+        if chrome.captions.contains(&crate::chrome::Caption::Minimize) {
+            has(Role::Button, "최소화");
+            has(Role::Button, "최대화 / 원래 크기로");
+        } else {
+            has(Role::Button, "닫기");
+        }
         has(Role::Button, "터미널 높이 축소");
         has(Role::Button, "터미널 높이 확대");
         assert!(
@@ -12699,6 +13745,633 @@ mod modal_focus_tests {
             let unnamed = ui_kit::heard_unnamed(&ctx, |ctx| app.frame(ctx));
             assert!(unnamed.is_empty(), "theme {tab}: {unnamed:?}");
         }
+    }
+
+    fn heard_has(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) -> bool {
+        ui_kit::heard(ctx, |ctx| app.frame(ctx))
+            .iter()
+            .any(|(_, heard, _)| heard == name)
+    }
+
+    #[test]
+    fn the_plan_card_shows_the_waiting_plan_and_apply_does_not_run_first() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        let before = std::fs::read(root.join("a.txt")).unwrap();
+        let answer =
+            r#"{"summary":"rename","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#;
+        let checked = crate::action_plan::check(answer, &root);
+        assert!(checked.can_run(), "{:?}", checked.problems);
+        app.large_ai.plan_review = Some(crate::ai_agent::PendingPlanReview {
+            prompt: "rename".into(),
+            provider_used: "test".into(),
+            explanation: "plan".into(),
+            answer: answer.into(),
+            working_dir: root.clone(),
+            checked,
+            user_confirmed_trash: false,
+        });
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        assert!(
+            heard_has(&mut app, &ctx, "적용 안 함") || heard_has(&mut app, &ctx, "Don't apply")
+        );
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), before);
+        assert!(!root.join("b.txt").exists());
+        app.large_ai.plan_review = None;
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), before);
+    }
+
+    #[test]
+    fn a_plan_row_click_keeps_the_preview_and_names_the_destination() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        app.select_plan_path(&root.join("a.txt"));
+        app.large_ai.plan_review = Some(crate::ai_agent::PendingPlanReview {
+            prompt: "p".into(),
+            provider_used: "test".into(),
+            explanation: "plan".into(),
+            answer: "{}".into(),
+            working_dir: root.clone(),
+            checked: crate::action_plan::check(
+                r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#,
+                &root,
+            ),
+            user_confirmed_trash: false,
+        });
+        app.select_plan_path(&root.join("a.txt"));
+        let line = app.plan_preview.clone().unwrap_or_default();
+        assert!(line.contains("b.txt"), "{line}");
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        assert!(panel_shown(&ctx, "preview_0"));
+    }
+
+    #[test]
+    fn no_model_copy_and_ctrl_j_open_the_panel() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        app.config.ai.routes.script = crate::config::FeatureRoute::Local;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            focused: true,
+            modifiers: egui::Modifiers::CTRL,
+            events: vec![egui::Event::Key {
+                key: egui::Key::J,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+        assert!(app.ai_panel_open);
+        run(&mut app, &ctx, &[]);
+        assert!(heard_has(&mut app, &ctx, "AI 작업에는 모델이 필요합니다"));
+        app.ai_panel_open = false;
+        let closed = egui::Context::default();
+        run(&mut app, &closed, &[]);
+        assert!(!panel_shown(&closed, "ai_panel_0"));
+        assert!(panel_shown(&closed, "preview_0"));
+    }
+
+    /// Default script route is off, so the panel asks for a model and hides Send.
+    #[test]
+    fn the_default_ai_panel_asks_for_a_model_and_hides_send() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        assert_eq!(
+            app.config.ai.routes.script,
+            crate::config::FeatureRoute::Off
+        );
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        assert!(heard_has(&mut app, &ctx, "AI 작업에는 모델이 필요합니다"));
+        assert!(
+            !heard_has(&mut app, &ctx, "보내기"),
+            "Send stayed on the panel with no model"
+        );
+    }
+
+    #[test]
+    fn gnome_main_menu_reaches_settings_and_the_file_menu() {
+        let _desktop = crate::chrome::hold_test_desktop(crate::design::Desktop::Gnome);
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        app.gnome_menu_open = true;
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        let heard = ui_kit::heard(&ctx, |ctx| app.frame(ctx));
+        assert!(
+            heard
+                .iter()
+                .any(|(_, name, _)| name == "파일" || name == "File"),
+            "{heard:?}"
+        );
+        assert!(
+            heard
+                .iter()
+                .any(|(_, name, _)| name == "설정" || name == "Settings"),
+            "{heard:?}"
+        );
+        assert!(
+            heard
+                .iter()
+                .any(|(_, name, _)| name == "경로" || name == "Path"),
+            "header path missing: {heard:?}"
+        );
+    }
+
+    #[test]
+    fn kde_permanent_delete_enter_leaves_the_file() {
+        let _desktop = crate::chrome::hold_test_desktop(crate::design::Desktop::Kde);
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        app.delete_desktop_override = Some(crate::design::Desktop::Kde);
+        let file = tmp.path().join("files").join("a.txt");
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .marked_paths
+            .insert(file.clone());
+        let win = &app.window_mgr.windows[0];
+        let pane = win.active_pane.min(1);
+        let window_id = win.window_id;
+        let tab_id = win.panes[pane].active_tab().id;
+        app.modal = super::ModalDialog::ConfirmDelete {
+            targets: vec![file.clone()],
+            source: super::DeleteOrigin::Selection,
+            window_id,
+            pane,
+            tab_id,
+            prompt: crate::design::DeletePrompt::Permanent,
+        };
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[egui::Key::Enter]);
+        run(&mut app, &ctx, &[]);
+        assert!(file.exists(), "Enter deleted the file on KDE chrome");
+        let heard = ui_kit::heard(&ctx, |ctx| app.frame(ctx));
+        assert!(
+            heard.iter().any(|(_, name, _)| name == "Places"),
+            "{heard:?}"
+        );
+    }
+
+    #[test]
+    fn a_delete_writes_the_status_line() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let file = tmp.path().join("files").join("a.txt");
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .marked_paths
+            .insert(file.clone());
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .marked_paths
+            .insert(file.clone());
+        run(&mut app, &ctx, &[egui::Key::F8]);
+        assert!(!file.exists(), "F8 left the file");
+        assert!(
+            app.status_text.contains("휴지통") || app.status_text.contains("삭제"),
+            "status {:?}",
+            app.status_text
+        );
+    }
+
+    #[test]
+    fn a_new_window_uses_the_same_chrome_layout() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        let before = crate::chrome::current();
+        app.open_window(0, None);
+        assert_eq!(crate::chrome::current(), before);
+        assert_eq!(app.window_mgr.windows.len(), 2);
+    }
+
+    #[test]
+    fn a_settings_tab_uses_the_last_folder_for_a_new_tab() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        let folder = app.active_dir(0);
+        app.open_settings_tab(0);
+        assert_eq!(app.folder_for_new_tab(0, 0), folder);
+    }
+
+    #[test]
+    fn escape_cancels_a_drag_only_on_the_focused_window_and_logs_it() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        let window_id = app.window_mgr.windows[0].window_id;
+        app.list_drag = Some(super::ListDrag::Row {
+            window_id,
+            pane_idx: 0,
+            sources: Vec::new(),
+        });
+        let log = std::env::temp_dir().join(format!("aifm-drag-cancel-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        crate::diag::set_test_log(Some(log.clone()));
+        let ctx = egui::Context::default();
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let held = egui::Event::PointerButton {
+            pos: egui::pos2(40.0, 80.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut input = egui::RawInput {
+            focused: false,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            events: vec![held.clone(), escape.clone()],
+            ..Default::default()
+        };
+        let _ = ctx.run(input.clone(), |ctx| app.frame(ctx));
+        assert!(app.list_drag.is_some(), "an unfocused window took Escape");
+        input.focused = true;
+        input.events = vec![escape];
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+        crate::diag::set_test_log(None);
+        assert!(app.list_drag.is_none());
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        assert!(text.contains("drag_cancel"), "{text}");
+    }
+
+    /// Escape that cancels a drag leaves Quick Look open. A later Escape closes it.
+    #[test]
+    fn escape_that_cancels_a_drag_leaves_quick_look_open() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        {
+            let tab = app.window_mgr.windows[0].active_pane_mut().active_tab_mut();
+            let index = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "a.txt")
+                .expect("a.txt");
+            tab.selected_idx = index;
+            tab.select_only(index);
+        }
+        let entry = app.selected_entry(0).expect("a selected file");
+        app.open_quick_look(&ctx, 0, &entry, false);
+        run(&mut app, &ctx, &[]);
+        assert!(app.preview.open);
+        let window_id = app.window_mgr.windows[0].window_id;
+        app.list_drag = Some(super::ListDrag::Row {
+            window_id,
+            pane_idx: 0,
+            sources: Vec::new(),
+        });
+        let escape = |ctx: &egui::Context, app: &mut AiCommanderApp| {
+            let input = egui::RawInput {
+                focused: true,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.frame(ctx));
+        };
+        escape(&ctx, &mut app);
+        assert!(app.list_drag.is_none(), "Escape did not cancel the drag");
+        assert!(app.preview.open, "the drag Escape also closed Quick Look");
+        escape(&ctx, &mut app);
+        assert!(!app.preview.open, "Escape no longer closes Quick Look");
+    }
+
+    #[test]
+    fn an_archive_drop_inside_the_app_leaves_the_archive_unchanged() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let dir = tmp.path().join("files");
+        let zip_path = dir.join("pack.zip");
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("hello.txt", options).unwrap();
+            use std::io::Write;
+            zip.write_all(b"hello").unwrap();
+            zip.finish().unwrap();
+        }
+        let bytes = cursor.into_inner();
+        std::fs::write(&zip_path, &bytes).unwrap();
+        app.preview.current_path = Some(zip_path.clone());
+        let ctx = egui::Context::default();
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        for _ in 0..40 {
+            run(&mut app, &ctx, &[]);
+            if dir.join("hello.txt").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read(&zip_path).unwrap(), bytes);
+        assert_eq!(std::fs::read(dir.join("hello.txt")).unwrap(), b"hello");
+    }
+
+    fn write_drag_zip(dir: &std::path::Path) -> std::path::PathBuf {
+        let zip_path = dir.join("pack.zip");
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("hello.txt", options).unwrap();
+            use std::io::Write;
+            zip.write_all(b"hello").unwrap();
+            zip.finish().unwrap();
+        }
+        std::fs::write(&zip_path, cursor.into_inner()).unwrap();
+        zip_path
+    }
+
+    fn sight(down: bool, pos: egui::Pos2) -> crate::preview::QuickLookDragSight {
+        crate::preview::QuickLookDragSight {
+            primary_down: down,
+            pos: Some(pos),
+            hover: Some(pos),
+            inner: None,
+        }
+    }
+
+    fn wait_archive_ready(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        for _ in 0..40 {
+            app.preview.drag_sight = Some(sight(true, egui::pos2(40.0, 40.0)));
+            app.finish_archive_drag(ctx, 0);
+            if app
+                .archive_prep
+                .as_ref()
+                .is_some_and(|prep| prep.ready.is_some())
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("archive prep did not finish");
+    }
+
+    #[test]
+    fn archive_drag_offers_only_outside_the_app_with_the_button_down() {
+        assert!(super::archive_drag_should_offer(true, true, true, false));
+        assert!(!super::archive_drag_should_offer(true, false, true, false));
+        assert!(!super::archive_drag_should_offer(false, true, true, false));
+        assert!(!super::archive_drag_should_offer(true, true, false, false));
+        assert!(!super::archive_drag_should_offer(true, true, true, true));
+        assert!(!super::archive_drag_release_copies(true));
+        assert!(super::archive_drag_release_copies(false));
+    }
+
+    /// Quick Look holds the button. The root window does not see that press.
+    /// The cursor outside the app still hands the file to the OS drag.
+    #[test]
+    fn a_quick_look_archive_drag_outside_the_app_calls_offer() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Finished));
+        wait_archive_ready(&mut app, &ctx);
+        app.preview.drag_sight = Some(sight(true, egui::pos2(4000.0, 4000.0)));
+        app.finish_archive_drag(&ctx, 0);
+        assert_eq!(crate::os_drag::offer_calls(), 1);
+        assert!(
+            !dir.join("hello.txt").exists(),
+            "an outside drag copied into the folder"
+        );
+        crate::os_drag::force_next_offer(None);
+    }
+
+    #[test]
+    fn releasing_an_archive_drag_outside_the_app_copies_nothing() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        wait_archive_ready(&mut app, &ctx);
+        app.preview.drag_sight = Some(sight(false, egui::pos2(4000.0, 4000.0)));
+        app.finish_archive_drag(&ctx, 0);
+        assert!(
+            !dir.join("hello.txt").exists(),
+            "release outside copied into the current folder"
+        );
+        assert!(app.archive_prep.is_none());
+    }
+
+    #[test]
+    fn releasing_an_archive_drag_inside_the_app_copies_the_member() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        wait_archive_ready(&mut app, &ctx);
+        app.preview.drag_sight = Some(sight(false, egui::pos2(40.0, 40.0)));
+        app.finish_archive_drag(&ctx, 0);
+        assert_eq!(std::fs::read(dir.join("hello.txt")).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn a_drag_whose_hover_left_the_window_is_outside() {
+        assert!(super::archive_pointer_left_window(
+            None,
+            Some(egui::pos2(40.0, 40.0)),
+            false
+        ));
+        assert!(super::archive_pointer_left_window(
+            Some(egui::pos2(40.0, 40.0)),
+            Some(egui::pos2(40.0, 40.0)),
+            true
+        ));
+        assert!(!super::archive_pointer_left_window(
+            Some(egui::pos2(40.0, 40.0)),
+            Some(egui::pos2(40.0, 40.0)),
+            false
+        ));
+        assert!(!super::archive_pointer_left_window(None, None, false));
+    }
+
+    #[test]
+    fn a_quick_look_drag_with_no_hover_offers_outside() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Finished));
+        wait_archive_ready(&mut app, &ctx);
+        app.preview.drag_sight = Some(crate::preview::QuickLookDragSight {
+            primary_down: true,
+            pos: Some(egui::pos2(40.0, 40.0)),
+            hover: None,
+            inner: None,
+        });
+        app.finish_archive_drag(&ctx, 0);
+        assert_eq!(crate::os_drag::offer_calls(), 1);
+        crate::os_drag::force_next_offer(None);
+    }
+
+    #[test]
+    fn sidebar_settings_stays_above_the_status_bar_and_opens_on_click() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            predicted_dt: 1.0,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| app.frame(ctx));
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let settings = update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                if node.name() == Some("사이드바 설정") {
+                    node.bounds()
+                } else {
+                    None
+                }
+            })
+            .expect("sidebar settings");
+        let status_top = 1000.0 - f64::from(crate::explorer_ui::STATUS_BAR_HEIGHT);
+        assert!(
+            settings.y1 <= status_top,
+            "settings {settings:?} overlaps the status bar at {status_top}"
+        );
+        let at = egui::pos2(
+            ((settings.x0 + settings.x1) / 2.0) as f32,
+            ((settings.y0 + settings.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (i, event) in [egui::Event::PointerMoved(at), button(true), button(false)]
+            .into_iter()
+            .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                time: Some(100.0 + 0.05 * i as f64),
+                predicted_dt: 1.0 / 60.0,
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.frame(ctx));
+        }
+        run(&mut app, &ctx, &[]);
+        assert!(
+            app.window_mgr.windows[0]
+                .panes
+                .iter()
+                .any(|pane| pane.tabs.iter().any(|tab| tab.settings)),
+            "clicking sidebar settings did not open a settings tab"
+        );
+    }
+
+    #[test]
+    fn a_settings_tab_drawn_between_folders_is_not_named_as_a_folder_drop() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        app.open_settings_tab(0);
+        run(&mut app, &ctx, &[]);
+        let heard = ui_kit::heard(&ctx, |ctx| app.frame(ctx));
+        assert!(
+            heard
+                .iter()
+                .any(|(_, name, _)| name.contains("설정") || name.contains("Settings")),
+            "{heard:?}"
+        );
+        let win = &app.window_mgr.windows[0];
+        assert!(win.panes[win.active_pane].active_tab().settings);
     }
 }
 
@@ -14297,6 +15970,84 @@ mod quick_look_cursor_tests {
             "the waiting cursor move is dropped with the preview"
         );
         assert_eq!(app.preview.current_path, shown);
+    }
+
+    /// Root Space opens Quick Look. The Quick Look viewport then sees Space
+    /// again as `repeat: false`. That hold must not close the preview. After
+    /// the key comes up, the next press closes it.
+    #[test]
+    fn a_held_space_on_the_quick_look_viewport_does_not_close_it() {
+        let result = std::thread::spawn(held_space_on_quick_look_viewport).join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn held_space_on_quick_look_viewport() {
+        let (_tmp, mut app) = files_app(1);
+        let ctx = egui::Context::default();
+        let tab = app.window_mgr.windows[0].active_pane_mut().active_tab_mut();
+        let index = tab
+            .entries
+            .iter()
+            .position(|entry| entry.name == "a.txt")
+            .expect("a.txt");
+        tab.selected_idx = index;
+        tab.select_only(index);
+        let ql = egui::ViewportId::from_hash_of("macos_finder_quick_look_native_window");
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(Vec::<egui::Event>::new()));
+        let feed = pending.clone();
+        ctx.set_embed_viewports(false);
+        let _restore_embed = RestoreEmbed(ctx.clone());
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let mut input = egui::RawInput {
+                viewport_id: viewport.ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            input.viewports.entry(viewport.ids.this).or_default();
+            if viewport.ids.this == ql {
+                input.events = feed.lock().unwrap_or_else(|err| err.into_inner()).clone();
+            }
+            let _ = ctx.run(input, |ctx| (viewport.viewport_ui_cb)(ctx));
+        });
+        let root = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let space = |pressed: bool| egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(root(Vec::new()), |ctx| app.frame(ctx));
+        let _ = ctx.run(root(vec![space(true)]), |ctx| app.frame(ctx));
+        assert!(app.preview.open, "root Space did not open Quick Look");
+        *pending.lock().unwrap() = vec![space(true)];
+        let _ = ctx.run(root(Vec::new()), |ctx| app.frame(ctx));
+        pending.lock().unwrap().clear();
+        assert!(
+            app.preview.open,
+            "Quick Look closed on a Space hold reported as a fresh press"
+        );
+        *pending.lock().unwrap() = vec![space(false)];
+        let _ = ctx.run(root(Vec::new()), |ctx| app.frame(ctx));
+        *pending.lock().unwrap() = vec![space(true)];
+        let _ = ctx.run(root(Vec::new()), |ctx| app.frame(ctx));
+        pending.lock().unwrap().clear();
+        assert!(
+            !app.preview.open,
+            "Space after release did not close Quick Look"
+        );
     }
 
     /// The close test joins its viewport thread and then runs the frame
@@ -17127,6 +18878,106 @@ mod range_selection_tests {
         assert_eq!(
             marked(&app, 0, 0),
             ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]
+        );
+    }
+
+    /// Holding Space repeats the key. The repeat must not close Quick Look.
+    #[test]
+    fn a_space_repeat_leaves_quick_look_open() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Space),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(app.preview.open, "Space did not open Quick Look");
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Space),
+            egui::Modifiers::NONE,
+            true,
+        );
+        assert!(app.preview.open, "a Space repeat closed Quick Look");
+    }
+
+    /// A press and drag on a list row does not close Quick Look.
+    #[test]
+    fn pressing_and_dragging_a_row_leaves_quick_look_open() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Space),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(app.preview.open);
+        let update = tree(&mut app, &ctx);
+        let at = centers(&update, "b.txt", egui::accesskit::Role::Button)
+            .into_iter()
+            .next()
+            .expect("b.txt");
+        let down = egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0 / 60.0,
+            events: vec![egui::Event::PointerMoved(at), down],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+        let moved = at + egui::vec2(30.0, 24.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0 / 60.0,
+            events: vec![egui::Event::PointerMoved(moved)],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+        assert!(app.preview.open, "pressing a list row closed Quick Look");
+    }
+
+    /// [모델 받기] opens Settings on 로컬 AI 모델, not the organize tool.
+    #[test]
+    fn get_a_model_opens_the_local_ai_settings_section() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        app.ai_panel_open = true;
+        app.ai_settings.open = false;
+        app.config.language = crate::config::Language::Korean;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_named(
+            &mut app,
+            &ctx,
+            "모델 받기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        run(&mut app, &ctx);
+        assert!(
+            app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .settings,
+            "settings tab did not open"
+        );
+        assert_eq!(app.ai_settings.section, Some(4));
+        assert!(
+            !app.needle3.open_modal,
+            "the organize tool opened instead of settings"
         );
     }
 
@@ -20456,6 +22307,52 @@ mod range_selection_tests {
             "Enter closed the Shift+Delete question: {:?}",
             app.modal
         );
+    }
+
+    fn send_cut(app: &mut AiCommanderApp, ctx: &egui::Context, modifiers: egui::Modifiers) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0 / 60.0,
+            modifiers,
+            events: vec![egui::Event::Cut],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    /// Windows reports Shift+Delete as Cut. The permanent question still opens,
+    /// and the file stays until that question is confirmed.
+    #[test]
+    fn cut_with_shift_asks_before_a_permanent_delete() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        app.hold_delete_prompt = true;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        send_cut(&mut app, &ctx, egui::Modifiers::SHIFT);
+        assert!(file.exists(), "Cut with Shift deleted the file");
+        match &app.modal {
+            ModalDialog::ConfirmDelete { prompt, .. } => {
+                assert_eq!(*prompt, crate::design::DeletePrompt::Permanent);
+            }
+            other => panic!("Cut with Shift did not open the permanent question: {other:?}"),
+        }
+    }
+
+    /// Ctrl+X arrives as Cut. The file list cuts once, and the file stays put.
+    #[test]
+    fn cut_with_ctrl_cuts_the_selection_once() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        send_cut(&mut app, &ctx, primary());
+        assert!(file.exists(), "Cut removed the file");
+        assert!(matches!(app.modal, ModalDialog::None));
+        let cut = crate::i18n::I18n::new(app.config.language).status_clipboard_cut(1);
+        assert_eq!(app.status_text, cut);
     }
 
     /// A second window on another folder does not clear the first window's
@@ -29686,6 +31583,8 @@ mod drag_selection_tests {
                     assert_eq!(target, source);
                     assert_ne!(target, link);
                     assert!(!copy.exists(), "a shortcut also wrote a copy");
+                    let i18n = crate::i18n::I18n::new(app.config.language);
+                    assert_eq!(app.status_text, i18n.status_shortcuts_partial(1));
                 }
                 _ => {
                     assert!(!copy.exists(), "{kind} wrote a copy");
@@ -29816,7 +31715,9 @@ mod drag_selection_tests {
         app.open_window(0, Some(dst.clone()));
         let ctx = egui::Context::default();
         child_drop(&mut app, &ctx, file.clone());
-        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        // A secondary window now follows the same keys as the root. With no
+        // key down, a drop on the same volume is a move.
+        assert!(!file.exists());
         assert_eq!(std::fs::read(dst.join("note.txt")).unwrap(), b"keep");
     }
 
@@ -30500,18 +32401,16 @@ mod single_pane_copy_tests {
     }
 
     fn script_for(app: &AiCommanderApp, active: &std::path::Path) -> String {
-        let mut agent = crate::ai_agent::LargeAiAgent::default();
-        agent.prompt_input = "hello there".to_string();
         let target = app.target_dir(0);
-        agent.request_script_generation(
-            &app.config.ai,
+        crate::ai_agent::synthesize_local_agent_script(
+            "hello there",
             active,
             target.as_deref(),
             &[],
             &[],
             crate::config::Language::Korean,
-        );
-        agent.pending_review.unwrap().script_code
+        )
+        .1
     }
 
     fn ctrl_key() -> egui::Modifiers {
@@ -30988,15 +32887,29 @@ mod single_pane_copy_tests {
         );
         app.large_ai.prompt_input = "안녕".to_string();
         app.large_ai.pending_review = None;
-        let generate = I18n::new(app.config.language).ai_generate_script_btn();
-        click_named(&mut app, &ctx, generate);
-        let template = app
-            .large_ai
-            .pending_review
-            .as_ref()
-            .expect("the open AI panel did not write a rule template")
-            .script_code
-            .clone();
+        // With no model the panel does not offer Send. Asking anyway is refused.
+        let target = app.target_dir(0);
+        app.large_ai.request_script_generation(
+            &app.config.ai,
+            &visible,
+            target.as_deref(),
+            &[],
+            &[],
+            app.config.language,
+        );
+        assert!(
+            app.large_ai.pending_review.is_none(),
+            "the Off route wrote a script"
+        );
+        let template = crate::ai_agent::synthesize_local_agent_script(
+            "안녕",
+            &visible,
+            target.as_deref(),
+            &[],
+            &[],
+            app.config.language,
+        )
+        .1;
         assert!(
             template.contains("$ActiveDir"),
             "the open AI panel did not write a rule template"
@@ -35095,7 +37008,7 @@ mod settings_destination_tests {
                 .settings
         );
 
-        file_clipboard::set_files(&[file.clone()], ClipboardOp::Copy).unwrap();
+        file_clipboard::set_files(std::slice::from_ref(&file), ClipboardOp::Copy).unwrap();
         app.paste_into_active(0);
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
         assert!(
@@ -35229,6 +37142,8 @@ mod settings_destination_tests {
             paths: vec![file.clone()],
             mods: crate::file_drag::Mods::default(),
             screen_px: Some((10, 30)),
+            copy_only: false,
+            hwnd: None,
         });
         let ctx = egui::Context::default();
         let mut input = egui::RawInput {
@@ -35346,6 +37261,8 @@ mod settings_destination_tests {
             paths: vec![file.clone()],
             mods: crate::file_drag::Mods::default(),
             screen_px: None,
+            copy_only: false,
+            hwnd: None,
         });
         let ctx = egui::Context::default();
         let input = egui::RawInput {
@@ -35376,6 +37293,278 @@ mod settings_destination_tests {
         let _ = ctx.run(input, |ctx| app.take_os_file_drop(ctx));
         assert!(!tmp.path().join("note.txt").exists());
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+
+    fn drop_frame(app: &mut AiCommanderApp, ctx: &egui::Context) -> egui::accesskit::TreeUpdate {
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            predicted_dt: 1.0,
+            ..Default::default()
+        };
+        let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        viewport.inner_rect = Some(screen);
+        viewport.native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+    }
+
+    /// The tab strip sits below the menu. A menu item can share the tab's name,
+    /// so a drop on the tab uses the lowest control with that name.
+    fn tab_named_center(update: &egui::accesskit::TreeUpdate, name: &str) -> egui::Pos2 {
+        *named_centers(update, name)
+            .last()
+            .expect("named_centers is not empty")
+    }
+
+    fn named_centers(update: &egui::accesskit::TreeUpdate, name: &str) -> Vec<egui::Pos2> {
+        let mut hits: Vec<egui::Pos2> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                if node.name() != Some(name) {
+                    return None;
+                }
+                let bounds = node.bounds()?;
+                Some(egui::pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                ))
+            })
+            .collect();
+        assert!(!hits.is_empty(), "no control named {name}");
+        hits.sort_by(|left, right| left.y.total_cmp(&right.y));
+        hits
+    }
+
+    fn queue_drop_at(file: &std::path::Path, at: egui::Pos2) {
+        crate::file_drag::push_queued_drop(crate::file_drag::QueuedDrop {
+            paths: vec![file.to_path_buf()],
+            mods: crate::file_drag::Mods {
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
+            screen_px: Some((at.x.round() as i32, at.y.round() as i32)),
+            copy_only: true,
+            hwnd: None,
+        });
+    }
+
+    /// Settings is the active tab. A drop on its label or on the settings page
+    /// is refused. A drop on another folder tab still lands in that folder.
+    #[test]
+    fn a_drop_on_the_settings_tab_or_page_is_refused() {
+        let _lease = crate::file_drag::lease_drop_queue();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home-tab");
+        let other = tmp.path().join("drop-target");
+        let inbox = tmp.path().join("inbox");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::create_dir(&inbox).unwrap();
+        let file = inbox.join("note.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::SinglePane;
+        config.layout.show_nav_sidebar = false;
+        let mut app = AiCommanderApp::with_config(home.clone(), config);
+        app.window_mgr.create_tab_in_window(0, 0, &other, false);
+        app.open_settings_tab(0);
+        let ctx = egui::Context::default();
+        let _ = drop_frame(&mut app, &ctx);
+        let update = drop_frame(&mut app, &ctx);
+        assert!(
+            app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .settings
+        );
+
+        let settings_at = tab_named_center(&update, "설정");
+        queue_drop_at(&file, settings_at);
+        let _ = drop_frame(&mut app, &ctx);
+        assert!(
+            !home.join("note.txt").exists() && !other.join("note.txt").exists(),
+            "settings label drop wrote a file"
+        );
+        assert!(
+            app.status_text.contains("설정"),
+            "settings label: {}",
+            app.status_text
+        );
+
+        let body = egui::pos2(640.0, 420.0);
+        queue_drop_at(&file, body);
+        let _ = drop_frame(&mut app, &ctx);
+        assert!(
+            !home.join("note.txt").exists() && !other.join("note.txt").exists(),
+            "settings page drop wrote a file"
+        );
+        assert!(
+            app.status_text.contains("설정"),
+            "settings page: {}",
+            app.status_text
+        );
+
+        let folder_at = tab_named_center(&update, "drop-target");
+        queue_drop_at(&file, folder_at);
+        let _ = drop_frame(&mut app, &ctx);
+        assert!(
+            other.join("note.txt").exists(),
+            "folder tab drop missed drop-target: {}",
+            app.status_text
+        );
+        assert!(!home.join("note.txt").exists());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+
+    /// `pane` is active and the settings tab is not. A drop on the settings
+    /// label is refused. A drop on `drop-target` still lands in that folder.
+    #[test]
+    fn a_drop_on_an_inactive_settings_tab_is_refused() {
+        let _lease = crate::file_drag::lease_drop_queue();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("pane");
+        let other = tmp.path().join("drop-target");
+        let inbox = tmp.path().join("inbox");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::create_dir(&inbox).unwrap();
+        let file = inbox.join("note.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::SinglePane;
+        config.layout.show_nav_sidebar = false;
+        let mut app = AiCommanderApp::with_config(home.clone(), config);
+        app.window_mgr.create_tab_in_window(0, 0, &other, false);
+        app.open_settings_tab(0);
+        let home_tab = app.window_mgr.windows[0].panes[0]
+            .tabs
+            .iter()
+            .position(|tab| tab.current_dir == home)
+            .expect("pane tab");
+        app.window_mgr.windows[0].panes[0].active_tab = home_tab;
+        let ctx = egui::Context::default();
+        let _ = drop_frame(&mut app, &ctx);
+        let update = drop_frame(&mut app, &ctx);
+        assert!(
+            !app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .settings
+        );
+        assert_eq!(
+            app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .current_dir,
+            home
+        );
+
+        let settings_at = tab_named_center(&update, "설정");
+        queue_drop_at(&file, settings_at);
+        let _ = drop_frame(&mut app, &ctx);
+        assert!(
+            !home.join("note.txt").exists() && !other.join("note.txt").exists(),
+            "inactive settings label drop wrote a file"
+        );
+        assert!(
+            app.status_text.contains("설정"),
+            "inactive settings label: {}",
+            app.status_text
+        );
+
+        let folder_at = tab_named_center(&update, "drop-target");
+        queue_drop_at(&file, folder_at);
+        let _ = drop_frame(&mut app, &ctx);
+        assert!(
+            other.join("note.txt").exists(),
+            "folder tab drop missed drop-target: {}",
+            app.status_text
+        );
+        assert!(!home.join("note.txt").exists());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+
+    fn settings_frame(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        width: f32,
+        height: f32,
+    ) -> egui::accesskit::TreeUpdate {
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            predicted_dt: 1.0,
+            ..Default::default()
+        };
+        let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        viewport.inner_rect = Some(screen);
+        viewport.native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+    }
+
+    fn node_bounds(update: &egui::accesskit::TreeUpdate, needle: &str) -> egui::Rect {
+        update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                let name = node.name()?;
+                if !name.contains(needle) {
+                    return None;
+                }
+                let bounds = node.bounds()?;
+                Some(egui::Rect::from_min_max(
+                    egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                    egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+                ))
+            })
+            .unwrap_or_else(|| panic!("no control containing {needle}"))
+    }
+
+    fn assert_local_ai_hub_stacks(width: f32, height: f32) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::SinglePane;
+        config.layout.show_nav_sidebar = false;
+        config.language = crate::config::Language::Korean;
+        let mut app = AiCommanderApp::with_config(home, config);
+        app.open_settings_tab(0);
+        app.ai_settings.section = Some(4);
+        let ctx = egui::Context::default();
+        let _ = settings_frame(&mut app, &ctx, width, height);
+        let update = settings_frame(&mut app, &ctx, width, height);
+        let intro = node_bounds(&update, "기능을 켤 때");
+        let server = node_bounds(&update, "로컬 AI 서버");
+        assert!(
+            server.top() >= intro.bottom() - 1.0,
+            "{width}x{height}: server {server:?} is not below intro {intro:?}"
+        );
+        assert!(
+            server.right() <= width && intro.right() <= width,
+            "{width}x{height}: hub text leaves the window: intro {intro:?} server {server:?}"
+        );
+        assert!(
+            intro.width() < width - 220.0,
+            "{width}x{height}: intro did not wrap: {intro:?}"
+        );
+    }
+
+    /// Section 4 stacks the local AI hub under the guide, inside the body.
+    #[test]
+    fn local_ai_settings_stack_the_hub_under_the_guide() {
+        assert_local_ai_hub_stacks(1280.0, 800.0);
+        assert_local_ai_hub_stacks(1920.0, 1080.0);
     }
 
     #[test]

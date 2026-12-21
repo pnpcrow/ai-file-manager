@@ -273,8 +273,21 @@ pub fn download_pinned(
         return Err(Fail::Hash);
     }
     let dest = installed_path(root, spec);
+    // The pin records the archive hash and the executable size, not a second
+    // hash of the executable. A regular file of that size is the install that
+    // already passed the archive hash. A link is not skipped.
+    if installed_matches(&dest, spec.exe_bytes) {
+        return Ok(dest);
+    }
     extract_ffmpeg(&blob, spec, &dest)?;
     Ok(dest)
+}
+
+fn installed_matches(dest: &Path, exe_bytes: u64) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dest) else {
+        return false;
+    };
+    meta.file_type().is_file() && !meta.file_type().is_symlink() && meta.len() == exe_bytes
 }
 
 fn from_fetch(err: FetchError) -> Fail {

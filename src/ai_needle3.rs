@@ -6308,19 +6308,14 @@ fn push_plain(out: &mut PathBuf, component: Component<'_>) {
 
 /// A symlink, or on Windows a junction or any other reparse point.
 fn metadata_is_link(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
+    let link = meta.file_type().is_symlink();
     #[cfg(windows)]
-    {
+    let link = {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+        link || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    };
+    link
 }
 
 /// `lstat` every component that sits in front of a `..` in `dest` as given.

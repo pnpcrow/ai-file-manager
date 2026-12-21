@@ -171,6 +171,81 @@ pub struct QuickLookPreview {
     folder_gen: u64,
     folder_rx: Option<std::sync::mpsc::Receiver<crate::folder_scan::Msg>>,
     folder_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Pointer on the Quick Look viewport from the last frame it was drawn.
+    /// Archive drag reads this because that viewport has its own button state.
+    pub(crate) drag_sight: Option<QuickLookDragSight>,
+    /// Space is down and its press has already toggled Quick Look. A later
+    /// viewport can see that same hold as `repeat: false`, so the flag is
+    /// shared by the root and Quick Look rather than read from one viewport.
+    pub(crate) space_held: bool,
+}
+
+/// Button and pointer on the Quick Look viewport.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QuickLookDragSight {
+    pub primary_down: bool,
+    pub pos: Option<egui::Pos2>,
+    /// Hover point this frame. `None` after the pointer leaves the viewport,
+    /// even when `pos` still holds the last point inside.
+    pub hover: Option<egui::Pos2>,
+    /// Inner rect in monitor points, when the viewport reported one.
+    pub inner: Option<egui::Rect>,
+}
+
+/// Spend a plain Space press. The first press toggles. While `held` stays
+/// set, a later press is consumed and does not toggle, even when this
+/// viewport reports `repeat: false`. A Space release on any viewport clears
+/// `held`. Windows also clears it when the key is up, in case the release
+/// was missed.
+pub(crate) fn consume_plain_space(held: &mut bool, input: &mut egui::InputState) -> bool {
+    #[cfg(all(windows, not(test)))]
+    if space_key_up() {
+        *held = false;
+    }
+    if input.viewport().focused == Some(false) {
+        *held = false;
+    }
+    let mut pressed = false;
+    let mut released = false;
+    input.events.retain(|event| match event {
+        egui::Event::Key {
+            key: egui::Key::Space,
+            pressed: false,
+            modifiers,
+            ..
+        } if *modifiers == egui::Modifiers::NONE => {
+            released = true;
+            false
+        }
+        egui::Event::Key {
+            key: egui::Key::Space,
+            pressed: true,
+            modifiers,
+            ..
+        } if *modifiers == egui::Modifiers::NONE => {
+            pressed = true;
+            false
+        }
+        _ => true,
+    });
+    if released {
+        *held = false;
+    }
+    if !pressed || *held {
+        return false;
+    }
+    *held = true;
+    true
+}
+
+#[cfg(all(windows, not(test)))]
+fn space_key_up() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+    // VK_SPACE. The high bit is set while the key is down.
+    unsafe { GetAsyncKeyState(0x20) >= 0 }
 }
 
 /// "이미지 설명" in Quick Look: one image at a time, asked only when the user clicks.
@@ -362,6 +437,8 @@ impl Default for QuickLookPreview {
             folder_gen: 0,
             folder_rx: None,
             folder_cancel: None,
+            drag_sight: None,
+            space_held: false,
         }
     }
 }
@@ -390,6 +467,7 @@ impl QuickLookPreview {
         self.pending_cursor_delta = 0;
         self.opener = None;
         self.describe.keep_only(None);
+        self.drag_sight = None;
     }
 
     /// Called every frame or when selection changes in the active pane so Arrow keys / Mouse clicks
@@ -1392,6 +1470,7 @@ impl QuickLookPreview {
                         is_dir: item.is_dir,
                         uncompressed_size: item.size,
                         compressed_size: 0,
+                        store_name: item.store_name.unwrap_or_default(),
                     })
                     .collect();
                 self.content = PreviewContent::Archive {
@@ -1418,9 +1497,11 @@ impl QuickLookPreview {
         ai: &AiConfig,
         hub: &mut ModelInstallerHub,
         health: &ConnectionHealth,
+        escape_spent_on_drag: bool,
     ) -> bool {
         if !self.open {
             self.describe.keep_only(None);
+            self.drag_sight = None;
             return false;
         }
         self.poll_read(ctx, false);
@@ -1472,6 +1553,12 @@ impl QuickLookPreview {
             {
                 win_open = false;
             }
+            self.drag_sight = Some(QuickLookDragSight {
+                primary_down: vp_ctx.input(|i| i.pointer.primary_down()),
+                pos: vp_ctx.input(|i| i.pointer.latest_pos()),
+                hover: vp_ctx.input(|i| i.pointer.hover_pos()),
+                inner: vp_ctx.input(|i| i.viewport().inner_rect),
+            });
             let ffmpeg_dialog = !matches!(self.ffmpeg, FfmpegOffer::Idle);
             let mut decline_ffmpeg = false;
             if !vp_ctx.wants_keyboard_input() {
@@ -1480,11 +1567,17 @@ impl QuickLookPreview {
                     // shortcut pass return at `shortcuts_blocked` before any
                     // window spends Space, so a child cannot open Quick Look
                     // again. This viewport still has to see Space and close.
-                    let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+                    let space = consume_plain_space(&mut self.space_held, i);
                     let escape = i.key_pressed(egui::Key::Escape);
+                    if escape {
+                        // This viewport keeps its own Escape. Spend it here so a
+                        // drag cancel on the root does not close Quick Look, and
+                        // so the key does not reach a later handler.
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                    }
                     if ffmpeg_dialog && escape {
                         decline_ffmpeg = true;
-                    } else if space || escape {
+                    } else if space || (escape && !escape_spent_on_drag) {
                         win_open = false;
                     } else if i.key_pressed(egui::Key::ArrowDown) {
                         self.pending_cursor_delta = 1;
@@ -1980,7 +2073,17 @@ impl QuickLookPreview {
                             .num_columns(2)
                             .show(ui, |ui| {
                                 for item in entries.iter() {
-                                    ui.monospace(&item.name);
+                                    let row = ui
+                                        .monospace(&item.name)
+                                        .interact(egui::Sense::click_and_drag());
+                                    if row.drag_started() && !item.store_name.is_empty() {
+                                        ui.ctx().data_mut(|data| {
+                                            data.insert_temp(
+                                                egui::Id::new("archive_drag_member"),
+                                                item.store_name.clone(),
+                                            );
+                                        });
+                                    }
                                     ui.small(format_bytes(item.uncompressed_size));
                                     ui.end_row();
                                 }
@@ -2215,8 +2318,10 @@ fn load_media_preview(
 ) {
     let text = I18n::new(lang);
     let within_cap = file_size <= 32 * 1024 * 1024;
-    let bytes = if within_cap {
-        match preview_bytes(path, crate::fs_safe::PREVIEW_BINARY_LIMIT) {
+    // Video and a sound too large to decode are shown as hex. Hex is one page.
+    let hex_only = cat == FileCategory::Video || !within_cap;
+    let bytes = if hex_only {
+        match preview_head(path, crate::fs_safe::HEX_PREVIEW_LIMIT as usize) {
             Ok(bytes) => bytes,
             Err(err) => {
                 return (
@@ -2227,7 +2332,7 @@ fn load_media_preview(
             }
         }
     } else {
-        match preview_head(path, 65_536) {
+        match preview_bytes(path, crate::fs_safe::PREVIEW_BINARY_LIMIT) {
             Ok(bytes) => bytes,
             Err(err) => {
                 return (
@@ -2238,9 +2343,11 @@ fn load_media_preview(
             }
         }
     };
-    // A video stays hex until frames arrive. An undecoded sound is hex too.
+    // A video stays hex until frames arrive. Hex shows one page, so only that
+    // page is kept.
     if cat == FileCategory::Video {
-        return (hex_content(&bytes), None, None);
+        let page = bytes.len().min(crate::fs_safe::HEX_PREVIEW_LIMIT as usize);
+        return (hex_content(&bytes[..page]), None, None);
     }
     let ext = path
         .extension()
@@ -2248,8 +2355,9 @@ fn load_media_preview(
         .unwrap_or("")
         .to_ascii_lowercase();
     if !within_cap {
+        let page = bytes.len().min(crate::fs_safe::HEX_PREVIEW_LIMIT as usize);
         return (
-            hex_content(&bytes),
+            hex_content(&bytes[..page]),
             None,
             Some(text.preview_unavailable().to_string()),
         );
@@ -2282,7 +2390,8 @@ fn load_media_preview(
                 None,
             );
         }
-        return (hex_content(&bytes), None, Some("wav".into()));
+        let page = bytes.len().min(crate::fs_safe::HEX_PREVIEW_LIMIT as usize);
+        return (hex_content(&bytes[..page]), None, Some("wav".into()));
     }
     match crate::audio_decode::decode(&bytes, &ext) {
         Ok(clip) => {
@@ -2317,7 +2426,10 @@ fn load_media_preview(
                 None,
             )
         }
-        Err(err) => (hex_content(&bytes), None, Some(err)),
+        Err(err) => {
+            let page = bytes.len().min(crate::fs_safe::HEX_PREVIEW_LIMIT as usize);
+            (hex_content(&bytes[..page]), None, Some(err))
+        }
     }
 }
 
@@ -2463,7 +2575,9 @@ fn preview_read_limit(entry: &FileEntry) -> u64 {
                 crate::fs_safe::PREVIEW_TEXT_LIMIT
             }
             FileCategory::Executable | FileCategory::Binary | FileCategory::Video => hex,
-            FileCategory::Audio if entry.size > crate::fs_safe::PREVIEW_BINARY_LIMIT => 65_536,
+            FileCategory::Audio if entry.size > crate::fs_safe::PREVIEW_BINARY_LIMIT => {
+                crate::fs_safe::HEX_PREVIEW_LIMIT
+            }
             FileCategory::Image
             | FileCategory::Pdf
             | FileCategory::Archive
@@ -2708,7 +2822,7 @@ mod tests {
                 hex_dump,
                 head_bytes,
             } => {
-                assert_eq!(head_bytes, 4096);
+                assert_eq!(head_bytes, crate::fs_safe::HEX_PREVIEW_LIMIT as usize);
                 match &page {
                     PreviewContent::BinaryHex { hex_dump: want, .. } => assert_eq!(&hex_dump, want),
                     other => panic!("page was not hex: {other:?}"),
@@ -2732,7 +2846,7 @@ mod tests {
                 hex_dump,
                 head_bytes,
             } => {
-                assert_eq!(head_bytes, 4096);
+                assert_eq!(head_bytes, crate::fs_safe::HEX_PREVIEW_LIMIT as usize);
                 match &page {
                     PreviewContent::BinaryHex { hex_dump: want, .. } => assert_eq!(&hex_dump, want),
                     other => panic!("page was not hex: {other:?}"),
@@ -3570,7 +3684,7 @@ mod tests {
                 hex_dump,
                 head_bytes,
             } => {
-                assert_eq!(head_bytes, 4096);
+                assert_eq!(head_bytes, crate::fs_safe::HEX_PREVIEW_LIMIT as usize);
                 assert!(hex_dump.len() <= 4096 / 16 * 90);
             }
             other => panic!("a long buffer was not hex: {other:?}"),
@@ -3585,11 +3699,16 @@ mod tests {
         let blob = tmp.path().join("blob.zzz");
         std::fs::write(&blob, vec![0xFFu8; 200_000]).unwrap();
         let blob_entry = entry(&blob);
-        assert_eq!(preview_read_limit(&blob_entry), 4096);
+        assert_eq!(
+            preview_read_limit(&blob_entry),
+            crate::fs_safe::HEX_PREVIEW_LIMIT
+        );
         preview.load_entry(&ctx, &blob_entry, true);
         preview.finish_read(&ctx);
         match &preview.content {
-            PreviewContent::BinaryHex { head_bytes, .. } => assert_eq!(*head_bytes, 4096),
+            PreviewContent::BinaryHex { head_bytes, .. } => {
+                assert_eq!(*head_bytes, crate::fs_safe::HEX_PREVIEW_LIMIT as usize)
+            }
             other => panic!("the unknown bytes were not hex: {other:?}"),
         }
         let video = tmp.path().join("clip.mp4");
@@ -3598,11 +3717,16 @@ mod tests {
             .set_len(6 * 1024 * 1024)
             .unwrap();
         let video_entry = entry(&video);
-        assert_eq!(preview_read_limit(&video_entry), 4096);
+        assert_eq!(
+            preview_read_limit(&video_entry),
+            crate::fs_safe::HEX_PREVIEW_LIMIT
+        );
         preview.load_entry(&ctx, &video_entry, true);
         preview.finish_read(&ctx);
         match &preview.content {
-            PreviewContent::BinaryHex { head_bytes, .. } => assert_eq!(*head_bytes, 4096),
+            PreviewContent::BinaryHex { head_bytes, .. } => {
+                assert_eq!(*head_bytes, crate::fs_safe::HEX_PREVIEW_LIMIT as usize)
+            }
             other => panic!("the video was not one hex page: {other:?}"),
         }
     }
@@ -4080,5 +4204,27 @@ mod tests {
         } else {
             Ok(())
         }
+    }
+
+    #[test]
+    fn losing_focus_clears_a_held_space() {
+        let ctx = egui::Context::default();
+        let mut held = true;
+        let viewport = egui::ViewportInfo {
+            focused: Some(false),
+            ..Default::default()
+        };
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(egui::ViewportId::ROOT, viewport);
+        let input = egui::RawInput {
+            viewports,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            ctx.input_mut(|state| {
+                let _ = consume_plain_space(&mut held, state);
+            });
+        });
+        assert!(!held, "focus loss left Space held");
     }
 }

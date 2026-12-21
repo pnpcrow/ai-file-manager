@@ -1034,4 +1034,32 @@ mod tests {
         let err = read(&image).unwrap_err();
         assert_eq!(err.fail, super::super::read::Fail::Limit);
     }
+
+    #[test]
+    fn a_broken_child_is_skipped_and_the_next_desktop_is_still_read() {
+        let desktop = b"[Desktop Entry]\nName=Kept App\n";
+        let root = dir_inode(1, 0, 0);
+        let body = file_inode(2, desktop.len() as u32);
+        let mut inodes = vec![root, body];
+        let list = listing(&[
+            Ent {
+                offset: 60_000,
+                number: 9,
+                kind: 2,
+                name: "gone.desktop",
+            },
+            Ent {
+                offset: inodes[0].len() as u16,
+                number: 2,
+                kind: 2,
+                name: "app.desktop",
+            },
+        ]);
+        let size = (list.len() + 3) as u16;
+        inodes[0][24..26].copy_from_slice(&size.to_le_bytes());
+        let image = assemble(&inodes, &[list], &[(1, desktop.to_vec())]);
+        let found = read(&image).unwrap();
+        let parsed = super::super::desktop::parse_bytes(found.desktop.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed.name.plain.as_deref(), Some("Kept App"));
+    }
 }

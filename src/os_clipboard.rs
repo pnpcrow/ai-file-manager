@@ -711,7 +711,7 @@ fn string_bytes(text: &str) -> Vec<u8> {
     out.extend_from_slice(&(len as u32).to_ne_bytes());
     out.extend_from_slice(text.as_bytes());
     out.push(0);
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
     out

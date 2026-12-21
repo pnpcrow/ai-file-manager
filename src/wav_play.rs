@@ -106,10 +106,12 @@ pub fn decode_wav(bytes: &[u8]) -> Option<Pcm> {
             .map(|byte| (i16::from(*byte) - 128) << 8)
             .collect(),
         16 => {
-            if data.len() % 2 != 0 {
+            if !data.len().is_multiple_of(2) {
                 return None;
             }
-            data.chunks_exact(2)
+            data.as_chunks::<2>()
+                .0
+                .iter()
                 .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
                 .collect()
         }

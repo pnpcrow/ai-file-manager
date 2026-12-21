@@ -960,7 +960,7 @@ fn conditions(
                         .color(ui_kit::Palette::of(ui).text_2),
                 )
                 .stroke(egui::Stroke::new(
-                    1.0,
+                    1.0_f32,
                     ui_kit::Palette::of(ui).border_strong,
                 ))
                 .fill(egui::Color32::TRANSPARENT)

@@ -2495,6 +2495,36 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::Arc;
 
+    /// A child that stays up while the stand-in answers HTTP in this process.
+    /// Windows has no `sleep` or `false` on PATH.
+    fn stay_up() -> std::process::Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/C", "ping -n 3600 127.0.0.1 >NUL"]);
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("3600");
+            cmd
+        }
+    }
+
+    fn fail_now() -> std::process::Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/C", "exit 1"]);
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new("false")
+        }
+    }
+
     /// Sends the hook onward and removes it. Drop runs on assertion failure too.
     struct Release {
         go: Option<mpsc::Sender<()>>,
@@ -3274,11 +3304,9 @@ mod tests {
                         std::thread::spawn(move || answer(stream, &alias));
                     }
                 });
-                let mut cmd = Command::new("sleep");
-                cmd.arg("3600");
-                cmd
+                stay_up()
             } else {
-                Command::new("false")
+                fail_now()
             }
         }
 
@@ -3299,6 +3327,8 @@ mod tests {
             .join("llama-server");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"not run").unwrap();
+        #[cfg(windows)]
+        std::fs::write(exe.with_extension("exe"), b"not run").unwrap();
         let mut state = InstalledState::default();
         state.runtimes.insert(
             "llama-b0-test".into(),
@@ -3306,7 +3336,11 @@ mod tests {
                 tag: "b0".into(),
                 platform: "test".into(),
                 archive_sha256: "0".repeat(64),
-                exe_rel_path: "bin/llama-server".into(),
+                exe_rel_path: if cfg!(windows) {
+                    "bin/llama-server.exe".into()
+                } else {
+                    "bin/llama-server".into()
+                },
             },
         );
         state.save(&layout).unwrap();
@@ -3645,11 +3679,9 @@ mod tests {
                         std::thread::spawn(move || answer(stream, &alias));
                     }
                 });
-                let mut cmd = Command::new("sleep");
-                cmd.arg("3600");
-                cmd
+                stay_up()
             } else {
-                Command::new("false")
+                fail_now()
             }
         }
 
@@ -3664,6 +3696,8 @@ mod tests {
             .join("llama-server");
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::write(&exe, b"not run").unwrap();
+        #[cfg(windows)]
+        fs::write(exe.with_extension("exe"), b"not run").unwrap();
         let mut state = InstalledState::default();
         state.runtimes.insert(
             "llama-b0-test".into(),
@@ -3671,7 +3705,11 @@ mod tests {
                 tag: "b0".into(),
                 platform: "test".into(),
                 archive_sha256: "0".repeat(64),
-                exe_rel_path: "bin/llama-server".into(),
+                exe_rel_path: if cfg!(windows) {
+                    "bin/llama-server.exe".into()
+                } else {
+                    "bin/llama-server".into()
+                },
             },
         );
         state.save(&layout).unwrap();

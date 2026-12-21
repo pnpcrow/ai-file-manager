@@ -135,8 +135,6 @@ pub fn plan(sources: &[PathBuf], dest_dir: &Path, mods: Mods) -> Result<Vec<Job>
     if crate::nofollow::refuse_link_overwrite(dest_dir) {
         return Err(Refuse::Link(dest_dir.to_path_buf()));
     }
-    let same = same_volume(&sources[0], dest_dir);
-    let effect = effect(mods, same);
     let mut jobs = Vec::new();
     for source in sources {
         let Some(name) = source.file_name() else {
@@ -145,11 +143,18 @@ pub fn plan(sources: &[PathBuf], dest_dir: &Path, mods: Mods) -> Result<Vec<Job>
         if name.is_empty() {
             continue;
         }
+        let same = same_volume(source, dest_dir);
+        let effect = effect(mods, same);
         let dest = match effect {
-            Effect::Link => dest_dir.join(shortcut_name(name)),
+            Effect::Link => unused_shortcut_beside(dest_dir, name, source)
+                .unwrap_or_else(|| dest_dir.join(shortcut_name(name))),
             Effect::Copy | Effect::Move => dest_dir.join(name),
         };
         match crate::nofollow::walk(&dest) {
+            crate::nofollow::Walk::Link if effect == Effect::Link => {
+                // The first shortcut name is a link. The next free name is used
+                // when one exists; a full list is reported by the drop itself.
+            }
             crate::nofollow::Walk::Link => {
                 eprintln!(
                     "ai-file-manager: refused overwrite through a link: {}",
@@ -637,6 +642,10 @@ pub struct QueuedDrop {
     pub mods: Mods,
     /// Screen pixels. `None` when the drop did not carry a point.
     pub screen_px: Option<(i32, i32)>,
+    /// Virtual files are always copied, whatever the keys say.
+    pub copy_only: bool,
+    /// The window that received the drop. `None` when the drop did not name one.
+    pub hwnd: Option<isize>,
 }
 
 fn queued_drops() -> &'static std::sync::Mutex<Vec<QueuedDrop>> {
@@ -705,9 +714,21 @@ pub fn push_queued_drop(drop: QueuedDrop) {
 
 /// The newest queued drop, if one is waiting.
 pub fn take_queued_drop() -> Option<QueuedDrop> {
+    take_queued_drop_for(None)
+}
+
+/// The newest drop for `hwnd`. A drop that named no window is taken by the
+/// first caller. A drop for another window stays queued.
+pub fn take_queued_drop_for(hwnd: Option<isize>) -> Option<QueuedDrop> {
     queue_gate();
     let mut queue = queued_drops().lock().unwrap_or_else(|err| err.into_inner());
-    queue.pop()
+    let index = match hwnd {
+        None => queue.len().checked_sub(1),
+        Some(hwnd) => queue
+            .iter()
+            .rposition(|drop| drop.hwnd.is_none() || drop.hwnd == Some(hwnd)),
+    }?;
+    Some(queue.remove(index))
 }
 
 /// Puts a drop back. [`take_queued_drop`] pops from the back, so this is the
@@ -744,7 +765,7 @@ pub enum OsDrop<T> {
     Apply { item: T, dest: PathBuf },
 }
 
-/// Pairs a drop that [`crate::ole_drag::take_incoming`] already removed with the
+/// Pairs a drop that [`crate::ole_drag::take_incoming_for`] already removed with the
 /// folder under the pointer.
 ///
 /// A missing folder is [`OsDrop::Keep`]. The caller puts the paths back on the
@@ -917,7 +938,7 @@ mod tests {
             PathBuf::from("/tmp/notes.txt")
         };
         for dest in [Path::new(""), Path::new("."), Path::new("right")] {
-            let err = plan(&[source.clone()], dest, Mods::default()).unwrap_err();
+            let err = plan(std::slice::from_ref(&source), dest, Mods::default()).unwrap_err();
             assert!(matches!(err, Refuse::NotAbsolute), "{dest:?} {err:?}");
         }
     }
@@ -1020,6 +1041,8 @@ mod tests {
         assert_eq!(at_one, egui::pos2(100.0, 50.0));
         let at_half = client_point((150, 75), egui::pos2(0.0, 0.0), 1.5);
         assert_eq!(at_half, egui::pos2(100.0, 50.0));
+        let shifted = client_point((165, 105), egui::pos2(10.0, 20.0), 1.5);
+        assert_eq!(shifted, egui::pos2(100.0, 50.0));
         let negative = client_point((-15, 30), egui::pos2(0.0, 0.0), 1.5);
         assert_eq!(negative, egui::pos2(-10.0, 20.0));
     }
@@ -1163,7 +1186,7 @@ mod tests {
             crate::fs_safe::skip_environment("no absolute directory on another volume");
             return;
         };
-        let jobs = plan(&[file.clone()], foreign, Mods::default()).expect("plan");
+        let jobs = plan(std::slice::from_ref(&file), foreign, Mods::default()).expect("plan");
         assert_eq!(jobs[0].effect, Effect::Copy);
         let shifted = plan(
             &[file],
@@ -1184,6 +1207,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let kept = tmp.path().join("note - 복사본.txt");
         std::fs::write(&kept, b"old").unwrap();
+        assert_eq!(
+            unused_copy_beside(tmp.path(), OsStr::new("note.txt")).unwrap(),
+            tmp.path().join("note - 복사본 (2).txt")
+        );
         std::fs::write(tmp.path().join("note - 복사본 (2).txt"), b"old-2").unwrap();
         assert_eq!(
             unused_copy_beside_within(tmp.path(), OsStr::new("note.txt"), 3),
@@ -1216,6 +1243,8 @@ mod tests {
             paths: vec![path.clone()],
             mods,
             screen_px: Some((3, 4)),
+            copy_only: false,
+            hwnd: None,
         };
         let applied = accept_queued(Some(item.clone()), None, restore_queued_drop);
         assert_eq!(applied, Accepted::Kept);
@@ -1223,6 +1252,47 @@ mod tests {
         assert_eq!(got.paths, vec![path]);
         assert_eq!(got.mods, mods);
         assert_eq!(got.screen_px, Some((3, 4)));
+    }
+
+    #[test]
+    fn a_drop_for_another_window_stays_queued() {
+        let _gate = lease_drop_queue();
+        push_queued_drop(QueuedDrop {
+            paths: vec![PathBuf::from("a")],
+            mods: Mods::default(),
+            screen_px: None,
+            copy_only: false,
+            hwnd: Some(11),
+        });
+        push_queued_drop(QueuedDrop {
+            paths: vec![PathBuf::from("b")],
+            mods: Mods::default(),
+            screen_px: None,
+            copy_only: false,
+            hwnd: Some(22),
+        });
+        let got = take_queued_drop_for(Some(11)).expect("window 11");
+        assert_eq!(got.paths, vec![PathBuf::from("a")]);
+        let rest = take_queued_drop_for(Some(22)).expect("window 22");
+        assert_eq!(rest.paths, vec![PathBuf::from("b")]);
+    }
+
+    #[test]
+    fn a_folder_and_a_name_without_an_extension_get_copy_names() {
+        use std::ffi::OsStr;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("docs")).unwrap();
+        std::fs::create_dir(tmp.path().join("docs - 복사본")).unwrap();
+        assert_eq!(
+            unused_copy_beside(tmp.path(), OsStr::new("docs")).unwrap(),
+            tmp.path().join("docs - 복사본 (2)")
+        );
+        std::fs::write(tmp.path().join("README"), b"x").unwrap();
+        std::fs::write(tmp.path().join("README - 복사본"), b"y").unwrap();
+        assert_eq!(
+            unused_copy_beside(tmp.path(), OsStr::new("README")).unwrap(),
+            tmp.path().join("README - 복사본 (2)")
+        );
     }
 
     fn outside_pointer() -> PointerPlace {

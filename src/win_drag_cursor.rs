@@ -754,6 +754,10 @@ mod tests {
     fn cursor_resource_is_a_32_by_32_cursor() {
         let bytes = cursor_resource(&cursor_pixels(false));
         assert_eq!(&bytes[0..4], &[1, 0, 1, 0]);
+        // GetIconInfo reports the hotspot stored in the cursor resource.
+        let hot_x = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
+        let hot_y = u16::from_le_bytes(bytes[2..4].try_into().unwrap());
+        assert_eq!((hot_x, hot_y), (1, 1));
         let width = i32::from_le_bytes(bytes[8..12].try_into().unwrap());
         let height = i32::from_le_bytes(bytes[12..16].try_into().unwrap());
         assert_eq!(width, 32);
