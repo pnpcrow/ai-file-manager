@@ -10,6 +10,7 @@
 use crate::file_clipboard::{decode_hdrop, encode_hdrop};
 use crate::file_drag::{self, Effect, Mods};
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -1112,6 +1113,30 @@ impl Drop for MediumGuard {
     }
 }
 
+/// Copy an `HGLOBAL` medium. `None` when `tymed` is not `TYMED_HGLOBAL`.
+/// A successful `GlobalLock` is always paired with `GlobalUnlock`, including
+/// when the block is empty.
+fn hglobal_bytes(medium: &STGMEDIUM) -> Option<Vec<u8>> {
+    if medium.tymed != TYMED_HGLOBAL.0 as u32 {
+        return None;
+    }
+    unsafe {
+        let global = std::ptr::read(&medium.u.hGlobal);
+        let size = GlobalSize(global);
+        let ptr = GlobalLock(global);
+        if ptr.is_null() {
+            return None;
+        }
+        let owned = if size == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(ptr as *const u8, size).to_vec()
+        };
+        let _ = GlobalUnlock(global);
+        Some(owned)
+    }
+}
+
 fn paths_of(data: &IDataObject) -> (Vec<PathBuf>, bool) {
     let format = FORMATETC {
         cfFormat: 15,
@@ -1122,22 +1147,11 @@ fn paths_of(data: &IDataObject) -> (Vec<PathBuf>, bool) {
     };
     if let Ok(medium) = unsafe { data.GetData(&format) } {
         let guard = MediumGuard(medium);
-        let bytes = unsafe {
-            let global = std::ptr::read(&guard.0.u.hGlobal);
-            let size = GlobalSize(global);
-            let ptr = GlobalLock(global);
-            if ptr.is_null() || size == 0 {
-                Vec::new()
-            } else {
-                let slice = std::slice::from_raw_parts(ptr as *const u8, size);
-                let owned = slice.to_vec();
-                let _ = GlobalUnlock(global);
-                owned
+        if let Some(bytes) = hglobal_bytes(&guard.0) {
+            let paths = decode_hdrop(&bytes).unwrap_or_default();
+            if !paths.is_empty() {
+                return (paths, false);
             }
-        };
-        let paths = decode_hdrop(&bytes).unwrap_or_default();
-        if !paths.is_empty() {
-            return (paths, false);
         }
     }
     (virtual_paths(data), true)
@@ -1185,44 +1199,43 @@ fn virtual_paths(data: &IDataObject) -> Vec<PathBuf> {
         return Vec::new();
     };
     let guard = MediumGuard(medium);
-    let names = unsafe {
-        let global = std::ptr::read(&guard.0.u.hGlobal);
-        let size = GlobalSize(global);
-        if size < 4 {
-            return Vec::new();
-        }
-        let ptr = GlobalLock(global);
-        if ptr.is_null() {
-            return Vec::new();
-        }
-        let count = std::ptr::read_unaligned(ptr as *const u32) as usize;
-        let stride = std::mem::size_of::<FileDescriptorW>();
-        let fit = size.saturating_sub(4) / stride;
-        let mut names = Vec::new();
-        let base = (ptr as *const u8).add(4) as *const FileDescriptorW;
-        for index in 0..count.min(500).min(fit) {
-            let item = std::ptr::read_unaligned(base.add(index));
-            let c_file_name = item.c_file_name;
-            let len = c_file_name
-                .iter()
-                .position(|unit| *unit == 0)
-                .unwrap_or(c_file_name.len());
-            names.push(String::from_utf16_lossy(&c_file_name[..len]));
-        }
-        let _ = GlobalUnlock(global);
-        names
+    let Some(bytes) = hglobal_bytes(&guard.0) else {
+        return Vec::new();
     };
+    if bytes.len() < 4 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4])) as usize;
+    let stride = std::mem::size_of::<FileDescriptorW>();
+    let fit = bytes.len().saturating_sub(4) / stride;
+    let mut names = Vec::new();
+    for index in 0..count.min(500).min(fit) {
+        let start = 4 + index * stride;
+        let item =
+            unsafe { std::ptr::read_unaligned(bytes[start..].as_ptr() as *const FileDescriptorW) };
+        let c_file_name = item.c_file_name;
+        let len = c_file_name
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(c_file_name.len());
+        names.push(String::from_utf16_lossy(&c_file_name[..len]));
+    }
     let Ok(dir) = crate::archive_extract::fresh_temp_dir() else {
         return Vec::new();
     };
     remember_virtual_dir(dir.clone());
     let mut written = Vec::new();
     let mut failed = Vec::new();
+    let mut seen = BTreeSet::new();
     for (index, name) in names.iter().enumerate() {
         let Ok(leaf) = crate::virtual_files::safe_leaf(name) else {
             failed.push(name.clone());
             continue;
         };
+        if !seen.insert(leaf.clone()) {
+            failed.push(name.clone());
+            continue;
+        }
         let Some(bytes) = virtual_bytes(data, contents, index as i32) else {
             failed.push(name.clone());
             continue;
@@ -1231,8 +1244,13 @@ fn virtual_paths(data: &IDataObject) -> Vec<PathBuf> {
             failed.push(name.clone());
             continue;
         }
-        let path = dir.join(leaf);
-        if std::fs::write(&path, bytes).is_ok() {
+        let path = dir.join(&leaf);
+        let wrote = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(&bytes));
+        if wrote.is_ok() {
             written.push(path);
         } else {
             failed.push(name.clone());
@@ -1314,21 +1332,11 @@ fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u
     let guard = MediumGuard(medium);
     let tymed = guard.0.tymed;
     if tymed == TYMED_HGLOBAL.0 as u32 {
-        return unsafe {
-            let global = std::ptr::read(&guard.0.u.hGlobal);
-            let size = GlobalSize(global);
-            if !crate::virtual_files::within_cap(size as u64) {
-                return None;
-            }
-            let ptr = GlobalLock(global);
-            if ptr.is_null() {
-                return None;
-            }
-            let slice = std::slice::from_raw_parts(ptr as *const u8, size);
-            let owned = slice.to_vec();
-            let _ = GlobalUnlock(global);
-            Some(owned)
-        };
+        let owned = hglobal_bytes(&guard.0)?;
+        if !crate::virtual_files::within_cap(owned.len() as u64) {
+            return None;
+        }
+        return Some(owned);
     }
     if tymed == TYMED_ISTREAM.0 as u32 {
         // Union field read; borrowing through the place avoids a needless &* reborrow.
@@ -1344,8 +1352,14 @@ fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u
                     Some(&mut read),
                 )
             };
-            if hr.is_err() || read == 0 {
+            if hr.is_err() {
+                return None;
+            }
+            if read == 0 {
                 break;
+            }
+            if (read as usize) > buf.len() {
+                return None;
             }
             if !crate::virtual_files::within_cap(out.len() as u64 + read as u64) {
                 return None;
@@ -1357,11 +1371,18 @@ fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u
     if tymed == TYMED_FILE.0 as u32 {
         let wide = unsafe { std::ptr::read(&guard.0.u.lpszFileName) };
         let path = unsafe { wide.to_string().ok()? };
-        let len = std::fs::metadata(&path).ok()?.len();
-        if !crate::virtual_files::within_cap(len) {
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
             return None;
         }
-        return std::fs::read(path).ok();
+        if !crate::virtual_files::within_cap(meta.len()) {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        if !crate::virtual_files::within_cap(bytes.len() as u64) {
+            return None;
+        }
+        return Some(bytes);
     }
     None
 }
@@ -1392,5 +1413,14 @@ mod tests {
             assert_eq!(hr, S_FALSE);
             assert_eq!(fetched, 0);
         }
+    }
+
+    #[test]
+    fn a_medium_that_is_not_hglobal_is_not_read_as_hglobal() {
+        let medium = STGMEDIUM {
+            tymed: windows::Win32::System::Com::TYMED_ISTREAM.0 as u32,
+            ..Default::default()
+        };
+        assert!(hglobal_bytes(&medium).is_none());
     }
 }

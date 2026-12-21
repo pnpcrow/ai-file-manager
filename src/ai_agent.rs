@@ -778,7 +778,7 @@ impl LargeAiAgent {
         active_dir: &Path,
         target_dir: Option<&Path>,
         selected_paths: &[PathBuf],
-        entries: &[FileEntry],
+        _entries: &[FileEntry],
         lang: Language,
     ) {
         let prompt = self.prompt_input.trim().to_string();
@@ -798,26 +798,28 @@ impl LargeAiAgent {
             return;
         }
 
+        if self.job.is_some() {
+            let refused = I18n::new(lang)
+                .pick([
+                    "⏳ 이전 요청을 처리하는 중입니다.",
+                    "⏳ The previous request is still running.",
+                    "⏳ 前のリクエストを処理しています。",
+                    "⏳ 正在处理上一个请求。",
+                    "⏳ La solicitud anterior sigue en curso.",
+                    "⏳ Die vorherige Anfrage läuft noch.",
+                ])
+                .to_string();
+            self.status_message = Some(refused.clone());
+            self.chat.push(ChatLine {
+                user: false,
+                text: refused,
+            });
+            return;
+        }
         self.chat.push(ChatLine {
             user: true,
             text: prompt.clone(),
         });
-
-        if self.job.is_some() {
-            self.status_message = Some(
-                I18n::new(lang)
-                    .pick([
-                        "⏳ 이전 요청을 처리하는 중입니다.",
-                        "⏳ The previous request is still running.",
-                        "⏳ 前のリクエストを処理しています。",
-                        "⏳ 正在处理上一个请求。",
-                        "⏳ La solicitud anterior sigue en curso.",
-                        "⏳ Die vorherige Anfrage läuft noch.",
-                    ])
-                    .to_string(),
-            );
-            return;
-        }
         self.can_retry = false;
         self.pending_consent = None;
 
@@ -832,31 +834,17 @@ impl LargeAiAgent {
                 return;
             }
             FeatureRoute::Off => {
-                let (exp, code) = synthesize_local_agent_script(
-                    &prompt,
-                    active_dir,
-                    target_dir,
-                    selected_paths,
-                    entries,
-                    lang,
-                );
-                let tag = I18n::new(lang).pick([
-                    "[규칙 템플릿]",
-                    "[Rule template]",
-                    "[ルールテンプレート]",
-                    "[规则模板]",
-                    "[Plantilla de reglas]",
-                    "[Regelvorlage]",
-                ]);
-                // The templates are PowerShell.
-                self.queue_review(
-                    ai_cfg,
-                    prompt,
-                    active_dir.to_path_buf(),
-                    "Rule template script".to_string(),
-                    format!("{} {}", tag, exp),
-                    (code, Shell::PowerShell),
-                    lang,
+                self.status_message = Some(
+                    I18n::new(lang)
+                        .pick([
+                            "스크립트 생성이 꺼져 있습니다. 모델을 고르거나 연결을 추가하세요.",
+                            "Script generation is off. Choose a model or add a connection.",
+                            "スクリプト生成はオフです。モデルを選ぶか接続を追加してください。",
+                            "脚本生成已关闭。请选择模型或添加连接。",
+                            "La generación de scripts está desactivada. Elige un modelo o añade una conexión.",
+                            "Die Skripterzeugung ist aus. Wählen Sie ein Modell oder fügen Sie eine Verbindung hinzu.",
+                        ])
+                        .to_string(),
                 );
                 return;
             }
@@ -2294,14 +2282,26 @@ impl LargeAiAgent {
                 }
             });
 
-            // Multiline Prompt Input Box
+            // Multiline Prompt Input Box. Enter sends; Shift+Enter inserts a line.
+            let prompt_id = ui.make_persistent_id("ai_prompt");
+            if ui.memory(|memory| memory.has_focus(prompt_id)) {
+                let submit = ui.input_mut(|input| {
+                    !input.modifiers.shift
+                        && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                });
+                if submit {
+                    generate = true;
+                }
+            }
             let prompt = ui
                 .horizontal(|ui| {
                     ui.add_space(10.0);
                     ui.add_enabled(
                         !blocked,
-                        egui::TextEdit::singleline(&mut self.prompt_input)
+                        egui::TextEdit::multiline(&mut self.prompt_input)
+                            .id(prompt_id)
                             .desired_width(f32::INFINITY)
+                            .desired_rows(2)
                             .min_size(egui::vec2(0.0, 32.0))
                             .hint_text(i18n.ai_prompt_placeholder()),
                     )
@@ -3646,6 +3646,7 @@ fn add_exec_risks(
 // LOCAL SMART SCRIPT SYNTHESIZER & CLOUD / LOCAL LLM API ADAPTERS
 // ============================================================================
 
+#[cfg(test)]
 pub(crate) fn synthesize_local_agent_script(
     prompt: &str,
     active_dir: &Path,
@@ -4108,6 +4109,7 @@ fn build_system_instruction(
 }
 
 /// `p` as a PowerShell single-quoted string.
+#[cfg(test)]
 fn ps_quote(p: &Path) -> String {
     format!("'{}'", p.to_string_lossy().replace('\'', "''"))
 }
@@ -5395,8 +5397,37 @@ mod tests {
             ..LargeAiAgent::default()
         };
         agent.request_script_generation(&cfg, &work, Some(&work), &[], &[], Language::Korean);
-        let review = agent.pending_review.as_ref().unwrap();
-        assert_eq!(review.shell, Shell::PowerShell);
+        assert!(agent.pending_review.is_none());
+        assert!(agent
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("꺼져"));
+    }
+
+    #[test]
+    fn a_busy_request_does_not_append_the_new_prompt() {
+        let (tx, rx) = mpsc::channel::<Result<String, ScriptError>>();
+        let mut agent = LargeAiAgent {
+            prompt_input: "두 번째".into(),
+            job: Some(job(rx, false)),
+            ..LargeAiAgent::default()
+        };
+        let dir = std::env::temp_dir();
+        agent.request_script_generation(
+            &AiConfig::default(),
+            &dir,
+            Some(&dir),
+            &[],
+            &[],
+            Language::Korean,
+        );
+        assert!(agent.chat.iter().all(|line| line.text != "두 번째"));
+        assert!(agent
+            .chat
+            .iter()
+            .any(|line| !line.user && line.text.contains("이전 요청")));
+        drop(tx);
     }
 
     #[test]
@@ -6346,7 +6377,7 @@ mod tests {
     #[test]
     fn the_rule_template_script_is_labelled_in_the_users_language() {
         let dir = std::env::temp_dir();
-        for (is_ko, tag) in [(true, "[규칙 템플릿] "), (false, "[Rule template] ")] {
+        for is_ko in [true, false] {
             let mut agent = LargeAiAgent {
                 prompt_input: "Move all PDFs into a Documents folder".to_string(),
                 ..LargeAiAgent::default()
@@ -6363,13 +6394,13 @@ mod tests {
                     Language::English
                 },
             );
-            let review = agent.pending_review.expect("rule template script");
-            assert!(
-                review.explanation.starts_with(tag),
-                "{}",
-                review.explanation
-            );
-            assert_eq!(review.provider_used, "Rule template script");
+            assert!(agent.pending_review.is_none());
+            let status = agent.status_message.clone().unwrap_or_default();
+            if is_ko {
+                assert!(status.contains("꺼져"), "{status}");
+            } else {
+                assert!(status.contains("off"), "{status}");
+            }
         }
     }
 

@@ -1670,12 +1670,12 @@ impl I18n {
 
     pub fn ai_route_rules_hint(&self) -> &'static str {
         self.pick([
-            "규칙 템플릿으로 스크립트를 만듭니다.",
-            "Scripts come from rule templates.",
-            "ルールのテンプレートからスクリプトを作ります。",
-            "将用规则模板生成脚本。",
-            "Los scripts salen de plantillas de reglas.",
-            "Skripte entstehen aus Regelvorlagen.",
+            "스크립트 생성이 꺼져 있습니다.",
+            "Script generation is off.",
+            "スクリプト生成はオフです。",
+            "脚本生成已关闭。",
+            "La generación de scripts está desactivada.",
+            "Die Skripterzeugung ist aus.",
         ])
     }
 

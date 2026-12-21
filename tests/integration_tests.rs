@@ -335,7 +335,7 @@ fn test_large_ai_agent_and_script_security_gate() {
     assert!(audit_out.touches_outside_workspace);
     assert!(audit_out.blocked_by_policy);
 
-    // 4. End-to-end Script Generation into Pending Review Gate
+    // 4. Script generation stays off until a model or connection is chosen.
     let cfg = AppConfig::default();
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "현재 폴더의 확장자별 통계를 보여줘".to_string();
@@ -347,9 +347,12 @@ fn test_large_ai_agent_and_script_security_gate() {
         &[],
         ai_file_manager::config::Language::Korean,
     );
-    assert!(agent.pending_review.is_some());
-    let rev = agent.pending_review.as_ref().unwrap();
-    assert_eq!(rev.audit.overall_risk, SecurityRiskLevel::LowSafe);
+    assert!(agent.pending_review.is_none());
+    assert!(agent
+        .status_message
+        .as_deref()
+        .unwrap_or("")
+        .contains("꺼져"));
 }
 
 #[test]
@@ -783,7 +786,7 @@ fn test_external_ai_failure_does_not_fall_back_to_rule_template() {
     assert!(agent.pending_review.is_none());
     assert!(agent.can_retry);
 
-    // The rule template script runs only when explicitly selected, and says so.
+    // Off refuses the request. It does not write a rule template.
     let ai_cfg = AppConfig::default().ai;
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "Move all PDFs into a Documents folder".to_string();
@@ -795,9 +798,12 @@ fn test_external_ai_failure_does_not_fall_back_to_rule_template() {
         &[],
         ai_file_manager::config::Language::Korean,
     );
-    let review = agent.pending_review.expect("rule template script expected");
-    assert_eq!(review.provider_used, "Rule template script");
-    assert!(review.explanation.starts_with("[규칙 템플릿]"));
+    assert!(agent.pending_review.is_none());
+    assert!(agent
+        .status_message
+        .as_deref()
+        .unwrap_or("")
+        .contains("꺼져"));
 }
 
 #[test]

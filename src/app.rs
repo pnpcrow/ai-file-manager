@@ -1381,9 +1381,23 @@ fn handoff_notice(lang: Language) -> &'static str {
 /// One archive member extracted on a worker while the drag is still held.
 struct ArchivePrep {
     member: String,
+    temp: PathBuf,
     rx: std::sync::mpsc::Receiver<Result<(PathBuf, PathBuf), String>>,
     ready: Option<Result<(PathBuf, PathBuf), String>>,
     offered: bool,
+}
+
+/// How long the UI waits for an archive extract before it gives up.
+const ARCHIVE_PREP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The pointer left the window: hover is gone after a point was seen, or
+/// the platform sent `PointerGone`.
+fn archive_pointer_left_window(
+    hover: Option<egui::Pos2>,
+    latest: Option<egui::Pos2>,
+    pointer_gone: bool,
+) -> bool {
+    pointer_gone || (hover.is_none() && latest.is_some())
 }
 
 impl AiCommanderApp {
@@ -4089,12 +4103,9 @@ impl AiCommanderApp {
             }
         }
         if let Some(prep) = self.archive_prep.as_mut() {
+            Self::poll_archive_prep(prep);
             if prep.ready.is_none() {
-                if let Ok(done) = prep.rx.try_recv() {
-                    prep.ready = Some(done);
-                } else {
-                    ctx.request_repaint();
-                }
+                ctx.request_repaint();
             }
         }
         // Extraction can finish after the pointer has left. Keep frames coming
@@ -4222,14 +4233,41 @@ impl AiCommanderApp {
                 return self.screen_cursor_outside_app(ctx, cursor, sight);
             }
         }
-        let pos = sight
-            .and_then(|sight| sight.pos)
-            .or_else(|| ctx.input(|input| input.pointer.latest_pos()));
-        let Some(pos) = pos else {
+        if let Some(sight) = sight {
+            if archive_pointer_left_window(sight.hover, sight.pos, false) {
+                return true;
+            }
+            if let Some(pos) = sight.hover.or(sight.pos) {
+                return self.archive_pos_outside_app(ctx, pos, Some(sight));
+            }
+        }
+        let (hover, latest, gone) = ctx.input(|input| {
+            (
+                input.pointer.hover_pos(),
+                input.pointer.latest_pos(),
+                input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::PointerGone)),
+            )
+        });
+        if archive_pointer_left_window(hover, latest, gone) {
+            return true;
+        }
+        let Some(pos) = hover.or(latest) else {
             // The pointer left the viewport while the button is still the
             // caller's concern. A missing point alone is not a release outside.
             return false;
         };
+        self.archive_pos_outside_app(ctx, pos, sight)
+    }
+
+    fn archive_pos_outside_app(
+        &self,
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+        sight: Option<crate::preview::QuickLookDragSight>,
+    ) -> bool {
         if ctx.screen_rect().contains(pos) {
             return false;
         }
@@ -4294,37 +4332,77 @@ impl AiCommanderApp {
             self.status_text = crate::archive_extract::refuse_text(&err, self.config.language);
             return;
         }
+        let temp = match crate::archive_extract::fresh_temp_dir() {
+            Ok(temp) => temp,
+            Err(err) => {
+                self.status_text = crate::archive_extract::refuse_text(&err, self.config.language);
+                return;
+            }
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         let member_for_thread = member.clone();
+        let temp_for_thread = temp.clone();
         let lang = self.config.language;
         std::thread::spawn(move || {
-            let result = (|| {
-                let temp = crate::archive_extract::fresh_temp_dir()
-                    .map_err(|err| crate::archive_extract::refuse_text(&err, lang))?;
-                match crate::archive_extract::extract_top(&archive, &member_for_thread, &temp) {
-                    Ok(top) => Ok((temp, top)),
-                    Err(err) => {
-                        let _ = std::fs::remove_dir_all(&temp);
-                        Err(crate::archive_extract::refuse_text(&err, lang))
-                    }
+            let result = match crate::archive_extract::extract_top(
+                &archive,
+                &member_for_thread,
+                &temp_for_thread,
+            ) {
+                Ok(top) => Ok((temp_for_thread, top)),
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&temp_for_thread);
+                    Err(crate::archive_extract::refuse_text(&err, lang))
                 }
-            })();
+            };
             let _ = tx.send(result);
         });
         self.archive_prep = Some(ArchivePrep {
             member,
+            temp,
             rx,
             ready: None,
             offered: false,
         });
     }
 
+    fn poll_archive_prep(prep: &mut ArchivePrep) {
+        if prep.ready.is_some() {
+            return;
+        }
+        match prep.rx.try_recv() {
+            Ok(done) => prep.ready = Some(done),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let _ = std::fs::remove_dir_all(&prep.temp);
+                prep.ready = Some(Err("archive extract stopped".into()));
+            }
+        }
+    }
+
+    fn wait_archive_prep(prep: &mut ArchivePrep) {
+        let deadline = std::time::Instant::now() + ARCHIVE_PREP_WAIT;
+        while prep.ready.is_none() {
+            Self::poll_archive_prep(prep);
+            if prep.ready.is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = std::fs::remove_dir_all(&prep.temp);
+                prep.ready = Some(Err("archive extract timed out".into()));
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn take_archive_ready(&mut self) -> Option<Result<(PathBuf, PathBuf), String>> {
         let prep = self.archive_prep.as_mut()?;
-        if prep.ready.is_none() {
-            prep.ready = prep.rx.recv().ok();
-        }
+        Self::wait_archive_prep(prep);
         let ready = prep.ready.clone();
+        if matches!(ready, Some(Err(_))) {
+            let _ = std::fs::remove_dir_all(&prep.temp);
+        }
         self.archive_prep = None;
         ready
     }
@@ -4333,13 +4411,13 @@ impl AiCommanderApp {
         let Some(mut prep) = self.archive_prep.take() else {
             return;
         };
-        if prep.ready.is_none() {
-            prep.ready = prep.rx.recv().ok();
-        }
+        Self::wait_archive_prep(&mut prep);
         if delete {
-            if let Some(Ok((temp, _))) = prep.ready {
-                let _ = std::fs::remove_dir_all(temp);
-            }
+            let temp = match &prep.ready {
+                Some(Ok((temp, _))) => temp.clone(),
+                _ => prep.temp.clone(),
+            };
+            let _ = std::fs::remove_dir_all(temp);
         }
     }
 
@@ -6878,9 +6956,17 @@ impl AiCommanderApp {
                 self.gnome_menu_open = !self.gnome_menu_open;
             }
         }
+        let settings_in_sidebar = crate::chrome::current().settings_in_sidebar;
+        let settings_reserve = if settings_in_sidebar {
+            ui.spacing().interact_size.y + ui.spacing().item_spacing.y + 8.0
+        } else {
+            0.0
+        };
+        let scroll_max = (ui.available_height() - settings_reserve).max(0.0);
         egui::ScrollArea::vertical()
             .id_salt(chrome_id("nav_scroll", window_id))
             .auto_shrink([false, false])
+            .max_height(scroll_max)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 let heading = if crate::chrome::current().places {
@@ -6956,7 +7042,7 @@ impl AiCommanderApp {
                     }
                 }
             });
-        if crate::chrome::current().settings_in_sidebar {
+        if settings_in_sidebar {
             let label = i18n.pick([
                 "설정",
                 "Settings",
@@ -13811,6 +13897,7 @@ mod modal_focus_tests {
         let _desktop = crate::chrome::hold_test_desktop(crate::design::Desktop::Kde);
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
+        app.delete_desktop_override = Some(crate::design::Desktop::Kde);
         let file = tmp.path().join("files").join("a.txt");
         app.window_mgr.windows[0]
             .active_pane_mut()
@@ -14038,6 +14125,7 @@ mod modal_focus_tests {
         crate::preview::QuickLookDragSight {
             primary_down: down,
             pos: Some(pos),
+            hover: Some(pos),
             inner: None,
         }
     }
@@ -14143,6 +14231,128 @@ mod modal_focus_tests {
         app.preview.drag_sight = Some(sight(false, egui::pos2(40.0, 40.0)));
         app.finish_archive_drag(&ctx, 0);
         assert_eq!(std::fs::read(dir.join("hello.txt")).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn a_drag_whose_hover_left_the_window_is_outside() {
+        assert!(super::archive_pointer_left_window(
+            None,
+            Some(egui::pos2(40.0, 40.0)),
+            false
+        ));
+        assert!(super::archive_pointer_left_window(
+            Some(egui::pos2(40.0, 40.0)),
+            Some(egui::pos2(40.0, 40.0)),
+            true
+        ));
+        assert!(!super::archive_pointer_left_window(
+            Some(egui::pos2(40.0, 40.0)),
+            Some(egui::pos2(40.0, 40.0)),
+            false
+        ));
+        assert!(!super::archive_pointer_left_window(None, None, false));
+    }
+
+    #[test]
+    fn a_quick_look_drag_with_no_hover_offers_outside() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Finished));
+        wait_archive_ready(&mut app, &ctx);
+        app.preview.drag_sight = Some(crate::preview::QuickLookDragSight {
+            primary_down: true,
+            pos: Some(egui::pos2(40.0, 40.0)),
+            hover: None,
+            inner: None,
+        });
+        app.finish_archive_drag(&ctx, 0);
+        assert_eq!(crate::os_drag::offer_calls(), 1);
+        crate::os_drag::force_next_offer(None);
+    }
+
+    #[test]
+    fn sidebar_settings_stays_above_the_status_bar_and_opens_on_click() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            predicted_dt: 1.0,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| app.frame(ctx));
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let settings = update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                if node.name() == Some("사이드바 설정") {
+                    node.bounds()
+                } else {
+                    None
+                }
+            })
+            .expect("sidebar settings");
+        let status_top = 1000.0 - f64::from(crate::explorer_ui::STATUS_BAR_HEIGHT);
+        assert!(
+            settings.y1 <= status_top,
+            "settings {settings:?} overlaps the status bar at {status_top}"
+        );
+        let at = egui::pos2(
+            ((settings.x0 + settings.x1) / 2.0) as f32,
+            ((settings.y0 + settings.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (i, event) in [egui::Event::PointerMoved(at), button(true), button(false)]
+            .into_iter()
+            .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                time: Some(100.0 + 0.05 * i as f64),
+                predicted_dt: 1.0 / 60.0,
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.frame(ctx));
+        }
+        run(&mut app, &ctx, &[]);
+        assert!(
+            app.window_mgr.windows[0]
+                .panes
+                .iter()
+                .any(|pane| pane.tabs.iter().any(|tab| tab.settings)),
+            "clicking sidebar settings did not open a settings tab"
+        );
     }
 
     #[test]
@@ -32191,18 +32401,16 @@ mod single_pane_copy_tests {
     }
 
     fn script_for(app: &AiCommanderApp, active: &std::path::Path) -> String {
-        let mut agent = crate::ai_agent::LargeAiAgent::default();
-        agent.prompt_input = "hello there".to_string();
         let target = app.target_dir(0);
-        agent.request_script_generation(
-            &app.config.ai,
+        crate::ai_agent::synthesize_local_agent_script(
+            "hello there",
             active,
             target.as_deref(),
             &[],
             &[],
             crate::config::Language::Korean,
-        );
-        agent.pending_review.unwrap().script_code
+        )
+        .1
     }
 
     fn ctrl_key() -> egui::Modifiers {
@@ -32679,8 +32887,7 @@ mod single_pane_copy_tests {
         );
         app.large_ai.prompt_input = "안녕".to_string();
         app.large_ai.pending_review = None;
-        // With no model the panel does not offer Send. The Off branch still
-        // writes the rule template when something else asks for a script.
+        // With no model the panel does not offer Send. Asking anyway is refused.
         let target = app.target_dir(0);
         app.large_ai.request_script_generation(
             &app.config.ai,
@@ -32690,13 +32897,19 @@ mod single_pane_copy_tests {
             &[],
             app.config.language,
         );
-        let template = app
-            .large_ai
-            .pending_review
-            .as_ref()
-            .expect("the Off route did not write a rule template")
-            .script_code
-            .clone();
+        assert!(
+            app.large_ai.pending_review.is_none(),
+            "the Off route wrote a script"
+        );
+        let template = crate::ai_agent::synthesize_local_agent_script(
+            "안녕",
+            &visible,
+            target.as_deref(),
+            &[],
+            &[],
+            app.config.language,
+        )
+        .1;
         assert!(
             template.contains("$ActiveDir"),
             "the open AI panel did not write a rule template"

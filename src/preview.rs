@@ -185,6 +185,9 @@ pub struct QuickLookPreview {
 pub(crate) struct QuickLookDragSight {
     pub primary_down: bool,
     pub pos: Option<egui::Pos2>,
+    /// Hover point this frame. `None` after the pointer leaves the viewport,
+    /// even when `pos` still holds the last point inside.
+    pub hover: Option<egui::Pos2>,
     /// Inner rect in monitor points, when the viewport reported one.
     pub inner: Option<egui::Rect>,
 }
@@ -197,6 +200,9 @@ pub(crate) struct QuickLookDragSight {
 pub(crate) fn consume_plain_space(held: &mut bool, input: &mut egui::InputState) -> bool {
     #[cfg(all(windows, not(test)))]
     if space_key_up() {
+        *held = false;
+    }
+    if input.viewport().focused == Some(false) {
         *held = false;
     }
     let mut pressed = false;
@@ -1550,6 +1556,7 @@ impl QuickLookPreview {
             self.drag_sight = Some(QuickLookDragSight {
                 primary_down: vp_ctx.input(|i| i.pointer.primary_down()),
                 pos: vp_ctx.input(|i| i.pointer.latest_pos()),
+                hover: vp_ctx.input(|i| i.pointer.hover_pos()),
                 inner: vp_ctx.input(|i| i.viewport().inner_rect),
             });
             let ffmpeg_dialog = !matches!(self.ffmpeg, FfmpegOffer::Idle);
@@ -4197,5 +4204,27 @@ mod tests {
         } else {
             Ok(())
         }
+    }
+
+    #[test]
+    fn losing_focus_clears_a_held_space() {
+        let ctx = egui::Context::default();
+        let mut held = true;
+        let viewport = egui::ViewportInfo {
+            focused: Some(false),
+            ..Default::default()
+        };
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(egui::ViewportId::ROOT, viewport);
+        let input = egui::RawInput {
+            viewports,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            ctx.input_mut(|state| {
+                let _ = consume_plain_space(&mut held, state);
+            });
+        });
+        assert!(!held, "focus loss left Space held");
     }
 }

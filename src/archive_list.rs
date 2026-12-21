@@ -241,6 +241,8 @@ fn read_limited(reader: &mut impl Read, max: usize) -> Result<Vec<u8>, ListError
 }
 
 /// A relative archive member with no empty, `.`, or `..` component.
+/// Each component also follows [`crate::fs_safe::leaf_name`]: `:`, control
+/// characters, Windows reserved names, and a trailing space or dot are refused.
 pub fn safe_store_name(name: &str) -> Option<String> {
     let name = name.trim_end_matches(['/', '\\']);
     if name.is_empty() || name.starts_with('/') || name.starts_with('\\') {
@@ -257,7 +259,8 @@ pub fn safe_store_name(name: &str) -> Option<String> {
         if component == "." {
             continue;
         }
-        parts.push(component);
+        let leaf = crate::fs_safe::leaf_name(component).ok()?;
+        parts.push(leaf);
     }
     if parts.is_empty() {
         None
@@ -579,6 +582,63 @@ mod tests {
         assert_eq!(listed[2].store_name.as_deref(), Some("ok.txt"));
         assert_eq!(safe_store_name("a/../../b"), None);
         assert_eq!(safe_store_name("a/./b").as_deref(), Some("a/b"));
+        assert_eq!(safe_store_name("file:stream"), None);
+        assert_eq!(safe_store_name("CON"), None);
+        assert_eq!(safe_store_name("NUL.txt"), None);
+        assert_eq!(safe_store_name("ok\u{0001}.txt"), None);
+        assert_eq!(safe_store_name("ok\0bad.txt"), None);
+        assert_eq!(safe_store_name("trail."), None);
+        assert_eq!(safe_store_name("trail "), None);
+    }
+
+    #[test]
+    fn a_nul_or_ads_name_is_listed_and_not_stored() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("file:stream", options).unwrap();
+            zip.start_file("ok\0bad.txt", options).unwrap();
+            zip.start_file("CON", options).unwrap();
+            zip.start_file("NUL.txt", options).unwrap();
+            zip.start_file("plain.txt", options).unwrap();
+            zip.finish().unwrap();
+        }
+        let listed = list_named("names.zip", &cursor.into_inner()).unwrap();
+        let stored: Vec<_> = listed
+            .iter()
+            .map(|item| (item.name.as_str(), item.store_name.as_deref()))
+            .collect();
+        assert!(
+            stored
+                .iter()
+                .any(|(name, store)| *name == "file:stream" && store.is_none()),
+            "{stored:?}"
+        );
+        assert!(
+            stored
+                .iter()
+                .any(|(name, store)| name.contains('\0') && store.is_none()),
+            "{stored:?}"
+        );
+        assert!(
+            stored
+                .iter()
+                .any(|(name, store)| *name == "CON" && store.is_none()),
+            "{stored:?}"
+        );
+        assert!(
+            stored
+                .iter()
+                .any(|(name, store)| *name == "NUL.txt" && store.is_none()),
+            "{stored:?}"
+        );
+        assert!(
+            stored
+                .iter()
+                .any(|(name, store)| *name == "plain.txt" && *store == Some("plain.txt")),
+            "{stored:?}"
+        );
     }
 
     fn tar_header(name: &str) -> [u8; 512] {

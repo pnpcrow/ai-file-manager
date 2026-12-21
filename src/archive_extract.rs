@@ -1,9 +1,10 @@
 //! Pull one archive member, or a folder and what sits under it, into a folder.
 //!
 //! The archive itself is only read. Names follow the same rules as the preview
-//! listing: `..`, an absolute path, a drive letter, and a link entry are
-//! refused. Size and count stop at the preview caps. rar and an encrypted
-//! member are refused before anything is written.
+//! listing: `..`, an absolute path, a drive letter, a colon, a control
+//! character, a Windows reserved name, and a link entry are refused. Size and
+//! count stop at the preview caps. rar and an encrypted member are refused
+//! before anything is written.
 
 use crate::archive_list::{safe_store_name, ListError, Listed, MAX_MEMBERS, MAX_UNCOMPRESSED};
 use std::io::{Cursor, Read, Write};
@@ -172,25 +173,54 @@ pub fn extract_member(
     let listed = crate::archive_list::list_named(file_name, &bytes)?;
     let wanted = select(&listed, &store)?;
     let mut written = Vec::new();
+    let mut created = Vec::new();
     let mut budget = MAX_UNCOMPRESSED;
-    for item in wanted {
-        let rel = item.store_name.as_deref().ok_or(ExtractError::UnsafeName)?;
-        if item.is_dir {
-            ensure_dir(&dest_dir.join(rel))?;
+    let outcome = (|| {
+        for item in wanted {
+            let rel = item.store_name.as_deref().ok_or(ExtractError::UnsafeName)?;
+            if rel_depth(rel) > UNPACK_MAX_DEPTH {
+                return Err(ExtractError::Broken(
+                    "archive path is nested too deeply".into(),
+                ));
+            }
+            if item.is_dir {
+                ensure_dir(&dest_dir.join(rel), rel_depth(rel), &mut created)?;
+                written.push(PathBuf::from(rel));
+                continue;
+            }
+            let payload = read_member(file_name, &bytes, item)?;
+            if payload.len() > budget {
+                return Err(ExtractError::Broken(
+                    "uncompressed archive is over the preview limit".into(),
+                ));
+            }
+            budget -= payload.len();
+            write_file(dest_dir, rel, &payload, &mut created)?;
             written.push(PathBuf::from(rel));
-            continue;
         }
-        let payload = read_member(file_name, &bytes, item)?;
-        if payload.len() > budget {
-            return Err(ExtractError::Broken(
-                "uncompressed archive is over the preview limit".into(),
-            ));
-        }
-        budget -= payload.len();
-        write_file(dest_dir, rel, &payload)?;
-        written.push(PathBuf::from(rel));
+        Ok(written)
+    })();
+    if outcome.is_err() {
+        rollback(&created);
     }
-    Ok(written)
+    outcome
+}
+
+/// Folders inside one extracted member path. A deeper name is refused.
+const UNPACK_MAX_DEPTH: usize = 64;
+
+fn rel_depth(rel: &str) -> usize {
+    rel.split('/').filter(|part| !part.is_empty()).count()
+}
+
+fn rollback(created: &[PathBuf]) {
+    for path in created.iter().rev() {
+        if path.is_dir() {
+            let _ = std::fs::remove_dir(path);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn read_archive(path: &Path) -> Result<Vec<u8>, ExtractError> {
@@ -297,7 +327,7 @@ fn member_encrypted(archive: &Path, store: &str) -> Result<bool, ExtractError> {
     }
     let bytes = read_archive(archive)?;
     if name.ends_with(".7z") {
-        return Ok(sevenz_needs_password(&bytes));
+        return sevenz_needs_password(&bytes);
     }
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|err| ExtractError::Broken(err.to_string()))?;
@@ -366,14 +396,27 @@ fn read_tar_member(bytes: &[u8], store: &str) -> Result<Vec<u8>, ExtractError> {
     Err(ExtractError::Missing)
 }
 
-fn sevenz_needs_password(bytes: &[u8]) -> bool {
-    sevenz_rust::SevenZReader::new(
+fn sevenz_open_error(err: sevenz_rust::Error) -> ExtractError {
+    match err {
+        sevenz_rust::Error::PasswordRequired | sevenz_rust::Error::MaybeBadPassword(_) => {
+            ExtractError::Encrypted
+        }
+        other => ExtractError::Broken(format!("7z: {other}")),
+    }
+}
+
+fn sevenz_needs_password(bytes: &[u8]) -> Result<bool, ExtractError> {
+    match sevenz_rust::SevenZReader::new(
         Cursor::new(bytes),
         bytes.len() as u64,
         sevenz_rust::Password::empty(),
-    )
-    .is_err()
-        && bytes.starts_with(&[b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C])
+    ) {
+        Ok(_) => Ok(false),
+        Err(err) => match sevenz_open_error(err) {
+            ExtractError::Encrypted => Ok(true),
+            other => Err(other),
+        },
+    }
 }
 
 fn read_7z_member(bytes: &[u8], store: &str) -> Result<Vec<u8>, ExtractError> {
@@ -382,7 +425,7 @@ fn read_7z_member(bytes: &[u8], store: &str) -> Result<Vec<u8>, ExtractError> {
         bytes.len() as u64,
         sevenz_rust::Password::empty(),
     )
-    .map_err(|_| ExtractError::Encrypted)?;
+    .map_err(sevenz_open_error)?;
     let mut found = None;
     let mut link = false;
     let mut over_limit = false;
@@ -553,7 +596,12 @@ fn read_limited(reader: &mut impl Read, max: usize) -> Result<Vec<u8>, ExtractEr
     }
 }
 
-fn ensure_dir(path: &Path) -> Result<(), ExtractError> {
+fn ensure_dir(path: &Path, depth: usize, created: &mut Vec<PathBuf>) -> Result<(), ExtractError> {
+    if depth > UNPACK_MAX_DEPTH {
+        return Err(ExtractError::Broken(
+            "archive path is nested too deeply".into(),
+        ));
+    }
     if path.exists() {
         return match crate::nofollow::walk(path) {
             crate::nofollow::Walk::Clear if path.is_dir() => Ok(()),
@@ -563,7 +611,7 @@ fn ensure_dir(path: &Path) -> Result<(), ExtractError> {
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
-            ensure_dir(parent)?;
+            ensure_dir(parent, depth.saturating_sub(1), created)?;
         }
         if let Some(parent) = path.parent() {
             match crate::nofollow::walk(parent) {
@@ -575,24 +623,39 @@ fn ensure_dir(path: &Path) -> Result<(), ExtractError> {
             }
         }
     }
-    std::fs::create_dir(path).map_err(|err| ExtractError::Broken(err.to_string()))
+    std::fs::create_dir(path).map_err(|err| ExtractError::Broken(err.to_string()))?;
+    created.push(path.to_path_buf());
+    Ok(())
 }
 
-fn write_file(dest_dir: &Path, rel: &str, bytes: &[u8]) -> Result<(), ExtractError> {
+fn write_file(
+    dest_dir: &Path,
+    rel: &str,
+    bytes: &[u8],
+    created: &mut Vec<PathBuf>,
+) -> Result<(), ExtractError> {
     let store = safe_store_name(rel).ok_or(ExtractError::UnsafeName)?;
+    if rel_depth(&store) > UNPACK_MAX_DEPTH {
+        return Err(ExtractError::Broken(
+            "archive path is nested too deeply".into(),
+        ));
+    }
     let mut path = dest_dir.to_path_buf();
+    let mut depth = 0usize;
     let mut parts = store.split('/').peekable();
     while let Some(part) = parts.next() {
         path.push(part);
+        depth += 1;
         if parts.peek().is_some() {
-            ensure_dir(&path)?;
+            ensure_dir(&path, depth, created)?;
         }
     }
     if let Some(parent) = path.parent() {
-        ensure_dir(parent)?;
+        ensure_dir(parent, depth.saturating_sub(1), created)?;
     }
     let mut file =
         crate::nofollow::create_new(&path).map_err(|err| ExtractError::Broken(err.to_string()))?;
+    created.push(path);
     file.write_all(bytes)
         .map_err(|err| ExtractError::Broken(err.to_string()))?;
     file.sync_all()
@@ -905,5 +968,91 @@ mod tests {
         std::fs::write(&zip_path, sample_zip("hello.txt", b"hello")).unwrap();
         let err = extract_member(&zip_path, "hello.txt", Path::new("relative")).unwrap_err();
         assert_eq!(err, ExtractError::NotAbsolute);
+    }
+
+    #[test]
+    fn a_broken_7z_is_not_classified_as_encrypted() {
+        let src = Path::new("tests/fixtures/hello.7z");
+        let mut bytes = std::fs::read(src).unwrap();
+        bytes.truncate(bytes.len() / 2);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("broken.7z");
+        std::fs::write(&path, bytes).unwrap();
+        let dest = tmp.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let err = extract_member(&path, "hello.txt", &dest).unwrap_err();
+        assert!(
+            matches!(err, ExtractError::Broken(_)),
+            "broken 7z classified as {err:?}"
+        );
+        assert_ne!(err, ExtractError::Encrypted);
+    }
+
+    #[test]
+    fn a_folder_extract_rolls_back_files_created_by_this_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.add_directory("docs/", options).unwrap();
+            zip.start_file("docs/a.txt", options).unwrap();
+            zip.write_all(b"aaa").unwrap();
+            zip.start_file("docs/b.txt", options).unwrap();
+            zip.write_all(b"bbb").unwrap();
+            zip.finish().unwrap();
+        }
+        let zip_path = tmp.path().join("pack.zip");
+        std::fs::write(&zip_path, cursor.into_inner()).unwrap();
+        let dest = tmp.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::create_dir(dest.join("docs")).unwrap();
+        std::fs::write(dest.join("docs/b.txt"), b"keep").unwrap();
+        let err = extract_member(&zip_path, "docs", &dest).unwrap_err();
+        assert!(matches!(err, ExtractError::Broken(_)), "{err:?}");
+        assert!(!dest.join("docs/a.txt").exists(), "earlier file was left");
+        assert_eq!(std::fs::read(dest.join("docs/b.txt")).unwrap(), b"keep");
+        assert!(
+            dest.join("docs").is_dir(),
+            "pre-existing folder was removed"
+        );
+    }
+
+    #[test]
+    fn a_path_deeper_than_the_unpack_cap_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deep: String = (0..UNPACK_MAX_DEPTH + 1)
+            .map(|i| format!("d{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let member = format!("{deep}/leaf.txt");
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(&member, options).unwrap();
+            zip.write_all(b"deep").unwrap();
+            zip.finish().unwrap();
+        }
+        let zip_path = tmp.path().join("deep.zip");
+        std::fs::write(&zip_path, cursor.into_inner()).unwrap();
+        let dest = tmp.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let err = extract_member(&zip_path, &member, &dest).unwrap_err();
+        assert!(matches!(err, ExtractError::Broken(_)), "{err:?}");
+        assert!(!dest.join("d0").exists());
+    }
+
+    #[test]
+    fn colon_reserved_and_control_names_are_refused_on_extract() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        for name in ["file:stream", "CON", "NUL.txt", "bad\u{0001}.txt"] {
+            let zip_path = tmp.path().join("bad.zip");
+            std::fs::write(&zip_path, sample_zip(name, b"no")).unwrap();
+            let err = extract_member(&zip_path, name, &dest).unwrap_err();
+            assert_eq!(err, ExtractError::UnsafeName, "{name:?} -> {err:?}");
+        }
     }
 }

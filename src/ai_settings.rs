@@ -1398,12 +1398,12 @@ fn off_note(feature: AiFeature, lang: Language) -> Option<&'static str> {
             "Regeln klassifizieren, wenn kein Modell verwendet wird",
         ])),
         AiFeature::Script => Some(i18n.pick([
-            "끄면 규칙 템플릿 스크립트를 씁니다",
-            "When off, rule template scripts are used",
-            "オフのときは、ルールテンプレートのスクリプトを使います",
-            "关闭时使用规则模板脚本",
-            "Cuando está desactivado, se usan scripts de plantilla de reglas",
-            "Wenn aus, werden Skripte aus Regelvorlagen verwendet",
+            "끄면 스크립트를 만들지 않습니다",
+            "When off, no script is generated",
+            "オフのときは、スクリプトを作りません",
+            "关闭时不生成脚本",
+            "Cuando está desactivado, no se genera ningún script",
+            "Wenn aus, wird kein Skript erzeugt",
         ])),
         _ => None,
     }

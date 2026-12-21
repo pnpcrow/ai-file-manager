@@ -2,8 +2,9 @@
 //!
 //! X11 uses the Xdnd messages a file manager already understands. Windows
 //! calls `DoDragDrop` and offers Copy, Move, and Link together, so Explorer
-//! picks from the keys. Wayland cannot see this process's `wl_surface` from
-//! a second client, so a drag that leaves the window stays inside the app.
+//! picks from the keys. A session with `WAYLAND_DISPLAY` set is treated as
+//! Wayland: this process cannot see its own `wl_surface` from a second
+//! client, so a drag that leaves the window stays inside the app.
 
 use crate::file_drag::Effect;
 use std::path::PathBuf;
@@ -105,6 +106,16 @@ pub fn pick_xdnd_target(leaf_to_root: &[(u32, bool)]) -> Option<u32> {
         .map(|(id, _)| *id)
 }
 
+/// Wayland (`WAYLAND_DISPLAY` set) does not start an Xdnd offer. X11 needs
+/// `DISPLAY`. Empty path lists are skipped on every unix session.
+pub fn skip_unix_offer(
+    wayland: Option<&std::ffi::OsStr>,
+    display: Option<&std::ffi::OsStr>,
+    paths_empty: bool,
+) -> bool {
+    paths_empty || wayland.is_some() || display.is_none()
+}
+
 /// Start one drag for `paths`. A second call while that drag is running
 /// does nothing. [`finish`] lets the next gesture start.
 ///
@@ -122,7 +133,11 @@ pub fn offer(paths: Vec<PathBuf>, effect: Effect) -> Offered {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if std::env::var_os("DISPLAY").is_none() || paths.is_empty() {
+        if skip_unix_offer(
+            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+            std::env::var_os("DISPLAY").as_deref(),
+            paths.is_empty(),
+        ) {
             log_offer("skip", &paths, effect, false);
             return Offered::Skipped;
         }
@@ -683,6 +698,19 @@ fn read_property(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wayland_or_a_missing_display_skips_the_xdnd_offer() {
+        use std::ffi::OsStr;
+        assert!(skip_unix_offer(
+            Some(OsStr::new("wayland-0")),
+            Some(OsStr::new(":0")),
+            false
+        ));
+        assert!(skip_unix_offer(None, None, false));
+        assert!(skip_unix_offer(None, Some(OsStr::new(":0")), true));
+        assert!(!skip_unix_offer(None, Some(OsStr::new(":0")), false));
+    }
 
     #[test]
     fn a_short_property_fragment_still_advances_the_offset() {
