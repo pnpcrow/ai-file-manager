@@ -825,6 +825,8 @@ pub struct AiCommanderApp {
     archive_prep: Option<ArchivePrep>,
     /// Temp folder kept while a name conflict still needs the extracted files.
     archive_hold: Option<PathBuf>,
+    /// Drop recorded while the archive extract was still running.
+    archive_drop: Option<ArchiveDropWait>,
     /// Preview line for the plan row the user clicked.
     plan_preview: Option<String>,
     /// The list whose folder background menu is open. That list keeps painting
@@ -1385,10 +1387,82 @@ struct ArchivePrep {
     rx: std::sync::mpsc::Receiver<Result<(PathBuf, PathBuf), String>>,
     ready: Option<Result<(PathBuf, PathBuf), String>>,
     offered: bool,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    started: std::time::Instant,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A drop that landed before the extract finished. The folder is the one
+/// under the pointer at release, not the folder later frames happen to show.
+struct ArchiveDropWait {
+    dest: Option<PathBuf>,
+    refused: Option<&'static str>,
+    outside: bool,
 }
 
 /// How long the UI waits for an archive extract before it gives up.
 const ARCHIVE_PREP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(test)]
+static TEST_ARCHIVE_PREP_WAIT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(30_000);
+
+fn archive_prep_wait() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        std::time::Duration::from_millis({
+            let ms = TEST_ARCHIVE_PREP_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if ms == 0 {
+                ARCHIVE_PREP_WAIT.as_millis() as u64
+            } else {
+                ms
+            }
+        })
+    }
+    #[cfg(not(test))]
+    {
+        ARCHIVE_PREP_WAIT
+    }
+}
+
+fn archive_prep_extracting_text(lang: Language) -> String {
+    I18n::new(lang)
+        .pick([
+            "압축 항목을 꺼내는 중…",
+            "Extracting the archive item…",
+            "書庫の項目を取り出しています…",
+            "正在取出压缩项…",
+            "Extrayendo el elemento del archivo…",
+            "Archiveintrag wird entpackt…",
+        ])
+        .to_string()
+}
+
+fn archive_prep_timeout_text(lang: Language) -> String {
+    I18n::new(lang)
+        .pick([
+            "압축 항목을 꺼내는 데 시간이 너무 걸려 멈췄습니다",
+            "Extracting the archive item took too long and was stopped",
+            "書庫の項目の取り出しに時間がかかりすぎたため停止しました",
+            "取出压缩项耗时过长，已停止",
+            "La extracción del elemento tardó demasiado y se detuvo",
+            "Das Entpacken des Archiveintrags hat zu lange gedauert und wurde gestoppt",
+        ])
+        .to_string()
+}
+
+fn archive_prep_stopped_text(lang: Language) -> String {
+    I18n::new(lang)
+        .pick([
+            "압축 항목 꺼내기가 중단되었습니다",
+            "Archive extract stopped",
+            "書庫の項目の取り出しが中断されました",
+            "压缩项取出已中断",
+            "La extracción del archivo se detuvo",
+            "Das Entpacken des Archivs wurde abgebrochen",
+        ])
+        .to_string()
+}
 
 /// The pointer left the window: hover is gone after a point was seen, or
 /// the platform sent `PointerGone`.
@@ -1499,6 +1573,7 @@ impl AiCommanderApp {
             gnome_menu_open: false,
             archive_prep: None,
             archive_hold: None,
+            archive_drop: None,
             plan_preview: None,
             open_background_menu: None,
             list_drag_cancelled: false,
@@ -4117,8 +4192,12 @@ impl AiCommanderApp {
                 self.start_archive_prep(member);
             }
         }
+        if self.archive_drop.is_some() {
+            self.finish_waiting_archive_drop(ctx);
+            return;
+        }
         if let Some(prep) = self.archive_prep.as_mut() {
-            Self::poll_archive_prep(prep);
+            Self::poll_archive_prep(prep, self.config.language);
             if prep.ready.is_none() {
                 ctx.request_repaint();
             }
@@ -4161,24 +4240,6 @@ impl AiCommanderApp {
             return;
         };
         ctx.data_mut(|data| data.remove::<String>(egui::Id::new("archive_drag_member")));
-        let ready = self.take_archive_ready();
-        let Some(ready) = ready else {
-            return;
-        };
-        let (temp, top) = match ready {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.status_text = err;
-                return;
-            }
-        };
-        // Released outside the app: Explorer either took the file or the drag
-        // was cancelled. Do not copy into the current folder.
-        if !archive_drag_release_copies(outside) {
-            let _ = std::fs::remove_dir_all(&temp);
-            return;
-        }
-        let _ = member;
         let window_id = self
             .window_mgr
             .windows
@@ -4191,20 +4252,96 @@ impl AiCommanderApp {
                 .interact_pos()
                 .or_else(|| input.pointer.latest_pos())
         });
-        if pointer.is_some_and(|pos| self.on_settings_drop_block(window_id, pos)) {
-            self.note_refused_drop("settings-tab", "archive", window_id);
+        let mut wait = ArchiveDropWait {
+            dest: None,
+            refused: None,
+            outside,
+        };
+        if !archive_drag_release_copies(outside) {
+            wait.outside = true;
+        } else if pointer.is_some_and(|pos| self.on_settings_drop_block(window_id, pos)) {
+            wait.refused = Some("settings-tab");
+        } else {
+            let dest = self
+                .drop_target(ctx, window_id)
+                .map(|spot| spot.dest.clone())
+                .unwrap_or_else(|| self.active_dir(win_idx));
+            if !dest.is_absolute() {
+                wait.refused = Some(if dest.as_os_str().is_empty() {
+                    "settings-tab"
+                } else {
+                    "not-absolute"
+                });
+            } else {
+                wait.dest = Some(dest);
+            }
+        }
+        let _ = member;
+        if self
+            .archive_prep
+            .as_ref()
+            .is_some_and(|prep| prep.ready.is_none())
+        {
+            self.status_text = archive_prep_extracting_text(self.config.language);
+            self.archive_drop = Some(wait);
+            ctx.request_repaint();
+            return;
+        }
+        self.complete_archive_drop(wait, window_id);
+    }
+
+    fn finish_waiting_archive_drop(&mut self, ctx: &egui::Context) {
+        let lang = self.config.language;
+        if let Some(prep) = self.archive_prep.as_mut() {
+            Self::poll_archive_prep(prep, lang);
+            if prep.ready.is_none() {
+                self.status_text = archive_prep_extracting_text(lang);
+                ctx.request_repaint();
+                return;
+            }
+        }
+        let Some(wait) = self.archive_drop.take() else {
+            return;
+        };
+        let window_id = self
+            .window_mgr
+            .windows
+            .first()
+            .map(|win| win.window_id)
+            .unwrap_or(0);
+        self.complete_archive_drop(wait, window_id);
+    }
+
+    fn complete_archive_drop(&mut self, wait: ArchiveDropWait, window_id: usize) {
+        let ready = self.take_archive_ready();
+        let Some(ready) = ready else {
+            self.archive_drop = Some(wait);
+            return;
+        };
+        let (temp, top) = match ready {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.status_text = err;
+                return;
+            }
+        };
+        if wait.outside || !archive_drag_release_copies(wait.outside) {
             let _ = std::fs::remove_dir_all(&temp);
             return;
         }
-        let dest = self
-            .drop_target(ctx, window_id)
-            .map(|spot| spot.dest.clone())
-            .unwrap_or_else(|| self.active_dir(win_idx));
-        if !dest.is_absolute() {
-            self.note_refused_dest(dest.as_os_str().is_empty());
+        if let Some(why) = wait.refused {
+            if why == "settings-tab" {
+                self.note_refused_drop("settings-tab", "archive", window_id);
+            } else {
+                self.note_refused_dest(false);
+            }
             let _ = std::fs::remove_dir_all(&temp);
             return;
         }
+        let Some(dest) = wait.dest else {
+            let _ = std::fs::remove_dir_all(&temp);
+            return;
+        };
         if !top.exists() {
             let _ = std::fs::remove_dir_all(&temp);
             return;
@@ -4358,19 +4495,35 @@ impl AiCommanderApp {
         let member_for_thread = member.clone();
         let temp_for_thread = temp.clone();
         let lang = self.config.language;
-        std::thread::spawn(move || {
-            let result = match crate::archive_extract::extract_top(
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_for_thread = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            #[cfg(test)]
+            crate::archive_extract::apply_test_extract_delay(&cancel_for_thread);
+            let result = match crate::archive_extract::extract_top_cancellable(
                 &archive,
                 &member_for_thread,
                 &temp_for_thread,
+                cancel_for_thread.clone(),
             ) {
-                Ok(top) => Ok((temp_for_thread, top)),
+                Ok(top) if !cancel_for_thread.load(std::sync::atomic::Ordering::Relaxed) => {
+                    Ok((temp_for_thread.clone(), top))
+                }
+                Ok(_) => {
+                    let _ = std::fs::remove_dir_all(&temp_for_thread);
+                    Err(archive_prep_stopped_text(lang))
+                }
                 Err(err) => {
                     let _ = std::fs::remove_dir_all(&temp_for_thread);
                     Err(crate::archive_extract::refuse_text(&err, lang))
                 }
             };
-            let _ = tx.send(result);
+            if cancel_for_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::remove_dir_all(&temp_for_thread);
+            }
+            if tx.send(result).is_err() {
+                let _ = std::fs::remove_dir_all(&temp_for_thread);
+            }
         });
         self.archive_prep = Some(ArchivePrep {
             member,
@@ -4378,61 +4531,60 @@ impl AiCommanderApp {
             rx,
             ready: None,
             offered: false,
+            cancel,
+            started: std::time::Instant::now(),
+            worker: Some(worker),
         });
+        self.archive_drop = None;
     }
 
-    fn poll_archive_prep(prep: &mut ArchivePrep) {
+    fn poll_archive_prep(prep: &mut ArchivePrep, lang: Language) {
         if prep.ready.is_some() {
             return;
         }
         match prep.rx.try_recv() {
             Ok(done) => prep.ready = Some(done),
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if prep.started.elapsed() >= archive_prep_wait() {
+                    prep.cancel
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    prep.ready = Some(Err(archive_prep_timeout_text(lang)));
+                }
+            }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                let _ = std::fs::remove_dir_all(&prep.temp);
-                prep.ready = Some(Err("archive extract stopped".into()));
+                prep.cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                prep.ready = Some(Err(archive_prep_stopped_text(lang)));
             }
-        }
-    }
-
-    fn wait_archive_prep(prep: &mut ArchivePrep) {
-        let deadline = std::time::Instant::now() + ARCHIVE_PREP_WAIT;
-        while prep.ready.is_none() {
-            Self::poll_archive_prep(prep);
-            if prep.ready.is_some() {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = std::fs::remove_dir_all(&prep.temp);
-                prep.ready = Some(Err("archive extract timed out".into()));
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
     fn take_archive_ready(&mut self) -> Option<Result<(PathBuf, PathBuf), String>> {
+        let lang = self.config.language;
         let prep = self.archive_prep.as_mut()?;
-        Self::wait_archive_prep(prep);
-        let ready = prep.ready.clone();
-        if matches!(ready, Some(Err(_))) {
-            let _ = std::fs::remove_dir_all(&prep.temp);
+        Self::poll_archive_prep(prep, lang);
+        if prep.ready.is_none() {
+            self.status_text = archive_prep_extracting_text(lang);
+            return None;
         }
+        let ready = prep.ready.clone();
         self.archive_prep = None;
         ready
     }
 
     fn clear_archive_prep(&mut self, delete: bool) {
-        let Some(mut prep) = self.archive_prep.take() else {
+        self.archive_drop = None;
+        let Some(prep) = self.archive_prep.take() else {
             return;
         };
-        Self::wait_archive_prep(&mut prep);
-        if delete {
-            let temp = match &prep.ready {
-                Some(Ok((temp, _))) => temp.clone(),
-                _ => prep.temp.clone(),
-            };
-            let _ = std::fs::remove_dir_all(temp);
+        prep.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(prep.rx);
+        // The worker deletes the folder once it sees the cancel or a closed
+        // channel. Joining here would stall the UI thread.
+        drop(prep.worker);
+        if !delete {
+            let _ = prep.temp;
         }
     }
 
@@ -14087,6 +14239,7 @@ mod modal_focus_tests {
 
     #[test]
     fn an_archive_drop_inside_the_app_leaves_the_archive_unchanged() {
+        let _prep = lock_archive_prep_tests();
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let dir = tmp.path().join("files");
@@ -14145,6 +14298,12 @@ mod modal_focus_tests {
         }
     }
 
+    fn lock_archive_prep_tests() -> std::sync::MutexGuard<'static, ()> {
+        crate::archive_extract::PREP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
     fn wait_archive_ready(app: &mut AiCommanderApp, ctx: &egui::Context) {
         for _ in 0..40 {
             app.preview.drag_sight = Some(sight(true, egui::pos2(40.0, 40.0)));
@@ -14176,6 +14335,7 @@ mod modal_focus_tests {
     /// The cursor outside the app still hands the file to the OS drag.
     #[test]
     fn a_quick_look_archive_drag_outside_the_app_calls_offer() {
+        let _prep = lock_archive_prep_tests();
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let dir = tmp.path().join("files");
@@ -14204,6 +14364,7 @@ mod modal_focus_tests {
 
     #[test]
     fn releasing_an_archive_drag_outside_the_app_copies_nothing() {
+        let _prep = lock_archive_prep_tests();
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let dir = tmp.path().join("files");
@@ -14229,6 +14390,7 @@ mod modal_focus_tests {
 
     #[test]
     fn releasing_an_archive_drag_inside_the_app_copies_the_member() {
+        let _prep = lock_archive_prep_tests();
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let dir = tmp.path().join("files");
@@ -14246,6 +14408,131 @@ mod modal_focus_tests {
         app.preview.drag_sight = Some(sight(false, egui::pos2(40.0, 40.0)));
         app.finish_archive_drag(&ctx, 0);
         assert_eq!(std::fs::read(dir.join("hello.txt")).unwrap(), b"hello");
+    }
+
+    fn archive_temp_named(temp: &std::path::Path) -> bool {
+        temp.exists()
+    }
+
+    #[test]
+    fn archive_prep_timeout_cancels_the_worker_and_leaves_no_temp() {
+        let _prep = lock_archive_prep_tests();
+        crate::archive_extract::TEST_EXTRACT_DELAY_MS
+            .store(2_000, std::sync::atomic::Ordering::Relaxed);
+        super::TEST_ARCHIVE_PREP_WAIT_MS.store(80, std::sync::atomic::Ordering::Relaxed);
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        app.config.language = Language::Korean;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        app.preview.drag_sight = Some(sight(true, egui::pos2(40.0, 40.0)));
+        app.finish_archive_drag(&ctx, 0);
+        let temp = app
+            .archive_prep
+            .as_ref()
+            .map(|prep| prep.temp.clone())
+            .expect("prep started");
+        let cancel = app.archive_prep.as_ref().unwrap().cancel.clone();
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(3) {
+            app.finish_archive_drag(&ctx, 0);
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            cancel.load(std::sync::atomic::Ordering::Relaxed),
+            "timeout did not cancel the worker"
+        );
+        let gone_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while archive_temp_named(&temp) && std::time::Instant::now() < gone_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!temp.exists(), "temp folder remained after cancel");
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        assert!(!temp.exists(), "temp folder came back after cancel");
+        crate::archive_extract::TEST_EXTRACT_DELAY_MS
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        super::TEST_ARCHIVE_PREP_WAIT_MS.store(30_000, std::sync::atomic::Ordering::Relaxed);
+        app.clear_archive_prep(true);
+    }
+
+    #[test]
+    fn archive_prep_does_not_block_the_ui_thread() {
+        let _prep = lock_archive_prep_tests();
+        crate::archive_extract::TEST_EXTRACT_DELAY_MS
+            .store(400, std::sync::atomic::Ordering::Relaxed);
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        app.preview.drag_sight = Some(sight(true, egui::pos2(40.0, 40.0)));
+        app.finish_archive_drag(&ctx, 0);
+        let started = std::time::Instant::now();
+        let ready = app.take_archive_ready();
+        let elapsed = started.elapsed();
+        assert!(ready.is_none(), "extract finished before the delay");
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "take_archive_ready blocked for {elapsed:?}"
+        );
+        crate::archive_extract::TEST_EXTRACT_DELAY_MS
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        app.clear_archive_prep(true);
+    }
+
+    #[test]
+    fn archive_prep_messages_follow_the_language() {
+        let langs = [
+            Language::Korean,
+            Language::English,
+            Language::Japanese,
+            Language::ChineseSimplified,
+            Language::Spanish,
+            Language::German,
+        ];
+        let extracting: Vec<_> = langs
+            .iter()
+            .map(|lang| super::archive_prep_extracting_text(*lang))
+            .collect();
+        let timeout: Vec<_> = langs
+            .iter()
+            .map(|lang| super::archive_prep_timeout_text(*lang))
+            .collect();
+        let stopped: Vec<_> = langs
+            .iter()
+            .map(|lang| super::archive_prep_stopped_text(*lang))
+            .collect();
+        assert_eq!(extracting[0], "압축 항목을 꺼내는 중…");
+        assert_eq!(
+            timeout[0],
+            "압축 항목을 꺼내는 데 시간이 너무 걸려 멈췄습니다"
+        );
+        assert!(stopped[0].contains("중단"));
+        for group in [&extracting, &timeout, &stopped] {
+            let unique: std::collections::BTreeSet<_> = group.iter().collect();
+            assert_eq!(unique.len(), 6, "{group:?}");
+            assert!(group.iter().all(|text| !text.is_empty()));
+        }
     }
 
     #[test]
@@ -14270,6 +14557,7 @@ mod modal_focus_tests {
 
     #[test]
     fn a_quick_look_drag_with_no_hover_offers_outside() {
+        let _prep = lock_archive_prep_tests();
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let dir = tmp.path().join("files");

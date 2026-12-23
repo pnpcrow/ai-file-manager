@@ -7,8 +7,64 @@
 //! before anything is written.
 
 use crate::archive_list::{safe_store_name, ListError, Listed, MAX_MEMBERS, MAX_UNCOMPRESSED};
+use std::cell::RefCell;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+thread_local! {
+    static EXTRACT_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) static TEST_EXTRACT_DELAY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn extract_cancelled() -> bool {
+    EXTRACT_CANCEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    })
+}
+
+fn check_extract_cancel() -> Result<(), ExtractError> {
+    if extract_cancelled() {
+        Err(ExtractError::Broken("archive extract cancelled".into()))
+    } else {
+        Ok(())
+    }
+}
+
+fn with_extract_cancel<T>(cancel: Option<Arc<AtomicBool>>, body: impl FnOnce() -> T) -> T {
+    EXTRACT_CANCEL.with(|slot| {
+        *slot.borrow_mut() = cancel;
+    });
+    let result = body();
+    EXTRACT_CANCEL.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    result
+}
+
+#[cfg(test)]
+pub(crate) fn apply_test_extract_delay(cancel: &AtomicBool) {
+    let delay = TEST_EXTRACT_DELAY_MS.load(Ordering::Relaxed);
+    if delay == 0 {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(delay);
+    while std::time::Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+pub(crate) static PREP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Why a member was not written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +170,22 @@ fn broken_needs_plain_words(err: &str) -> bool {
 /// A folder member's children stay inside that folder.
 pub fn extract_top(archive: &Path, member: &str, dest_dir: &Path) -> Result<PathBuf, ExtractError> {
     extract_member(archive, member, dest_dir)?;
+    extract_top_path(member, dest_dir)
+}
+
+/// Same as [`extract_top`], but stops when `cancel` is set and rolls back
+/// what this call wrote.
+pub fn extract_top_cancellable(
+    archive: &Path,
+    member: &str,
+    dest_dir: &Path,
+    cancel: Arc<AtomicBool>,
+) -> Result<PathBuf, ExtractError> {
+    extract_member_cancellable(archive, member, dest_dir, cancel)?;
+    extract_top_path(member, dest_dir)
+}
+
+fn extract_top_path(member: &str, dest_dir: &Path) -> Result<PathBuf, ExtractError> {
     let store = safe_store_name(member).ok_or(ExtractError::UnsafeName)?;
     let top = store.split('/').next().unwrap_or(store.as_str());
     Ok(dest_dir.join(top))
@@ -155,6 +227,28 @@ pub fn extract_member(
     member: &str,
     dest_dir: &Path,
 ) -> Result<Vec<PathBuf>, ExtractError> {
+    extract_member_inner(archive, member, dest_dir)
+}
+
+/// Same as [`extract_member`], but checks `cancel` before each member and
+/// each written chunk. A set flag rolls back this call and returns an error.
+pub fn extract_member_cancellable(
+    archive: &Path,
+    member: &str,
+    dest_dir: &Path,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<PathBuf>, ExtractError> {
+    with_extract_cancel(Some(cancel), || {
+        extract_member_inner(archive, member, dest_dir)
+    })
+}
+
+fn extract_member_inner(
+    archive: &Path,
+    member: &str,
+    dest_dir: &Path,
+) -> Result<Vec<PathBuf>, ExtractError> {
+    check_extract_cancel()?;
     if !dest_dir.is_absolute() {
         return Err(ExtractError::NotAbsolute);
     }
@@ -177,6 +271,7 @@ pub fn extract_member(
     let mut budget = MAX_UNCOMPRESSED;
     let outcome = (|| {
         for item in wanted {
+            check_extract_cancel()?;
             let rel = item.store_name.as_deref().ok_or(ExtractError::UnsafeName)?;
             if rel_depth(rel) > UNPACK_MAX_DEPTH {
                 return Err(ExtractError::Broken(
@@ -478,6 +573,9 @@ fn read_7z_member(bytes: &[u8], store: &str) -> Result<Vec<u8>, ExtractError> {
 fn drain_7z(data: &mut dyn Read, budget: &mut usize) -> Result<bool, sevenz_rust::Error> {
     let mut buf = [0u8; 8192];
     loop {
+        if extract_cancelled() {
+            return Err(sevenz_rust::Error::other("archive extract cancelled"));
+        }
         let read = data
             .read(&mut buf)
             .map_err(|err| sevenz_rust::Error::other(err.to_string()))?;
@@ -583,6 +681,7 @@ fn read_limited(reader: &mut impl Read, max: usize) -> Result<Vec<u8>, ExtractEr
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
+        check_extract_cancel()?;
         let n = reader
             .read(&mut buf)
             .map_err(|err| ExtractError::Broken(err.to_string()))?;
@@ -599,6 +698,7 @@ fn read_limited(reader: &mut impl Read, max: usize) -> Result<Vec<u8>, ExtractEr
 }
 
 fn ensure_dir(path: &Path, depth: usize, created: &mut Vec<PathBuf>) -> Result<(), ExtractError> {
+    check_extract_cancel()?;
     if depth > UNPACK_MAX_DEPTH {
         return Err(ExtractError::Broken(
             "archive path is nested too deeply".into(),
@@ -655,11 +755,15 @@ fn write_file(
     if let Some(parent) = path.parent() {
         ensure_dir(parent, depth.saturating_sub(1), created)?;
     }
+    check_extract_cancel()?;
     let mut file =
         crate::nofollow::create_new(&path).map_err(|err| ExtractError::Broken(err.to_string()))?;
     created.push(path);
-    file.write_all(bytes)
-        .map_err(|err| ExtractError::Broken(err.to_string()))?;
+    for chunk in bytes.chunks(8192) {
+        check_extract_cancel()?;
+        file.write_all(chunk)
+            .map_err(|err| ExtractError::Broken(err.to_string()))?;
+    }
     file.sync_all()
         .map_err(|err| ExtractError::Broken(err.to_string()))?;
     Ok(())
