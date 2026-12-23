@@ -14804,6 +14804,7 @@ mod modal_focus_tests {
     /// Tests that point `diag` at a file share one process-wide path. Hold this
     /// from before the path is set until the file has been read.
     static DIAG_LOG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static DIAG_LOG_TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     struct DiagLogGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
@@ -14815,11 +14816,9 @@ mod modal_focus_tests {
             let lock = DIAG_LOG_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            let path = std::env::temp_dir().join(format!(
-                "aifm-{name}-{}-{}.log",
-                std::process::id(),
-                std::thread::current().name().unwrap_or("test")
-            ));
+            let seq = DIAG_LOG_TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("aifm-{name}-{}-{seq}.log", std::process::id()));
             let _ = std::fs::remove_file(&path);
             crate::diag::set_test_log(Some(path.clone()));
             Self { _lock: lock, path }
