@@ -191,6 +191,51 @@ fn a_dropped_connection_resumes_with_range_and_if_range() {
 }
 
 #[test]
+fn pausing_then_resuming_sends_a_range_request() {
+    let data = body(80_000, 11);
+    let d = data.clone();
+    let srv = serve(move |req, n| {
+        if n == 0 {
+            let mut r = Reply::new(200, d.clone()).header("ETag", "\"v1\"");
+            r.cut_after = Some(30_000);
+            return r;
+        }
+        let start = range_start(req).expect("resume after pause must send Range") as usize;
+        assert_eq!(req.header("if-range"), Some("\"v1\""));
+        Reply::new(206, d[start..].to_vec())
+            .header("ETag", "\"v1\"")
+            .header(
+                "Content-Range",
+                &format!("bytes {}-{}/{}", start, d.len() - 1, d.len()),
+            )
+    });
+    let tmp = tempdir().unwrap();
+    let layout = Layout::new(tmp.path().to_path_buf());
+    let a = art(&srv.base, "/m.gguf", &data, false);
+    let ctl = Control::default();
+    let mut first = fetcher();
+    first.max_failures = 1;
+    assert!(matches!(
+        first.fetch(&layout, &a, "script", &ctl),
+        Err(FetchError::Paused(_))
+    ));
+    assert!(layout.part(&a.sha256).exists());
+    ctl.stop.store(fetch::PAUSE, Ordering::Relaxed);
+    assert_eq!(
+        fetcher().fetch(&layout, &a, "script", &ctl),
+        Err(FetchError::Stopped)
+    );
+    ctl.stop.store(fetch::RUN, Ordering::Relaxed);
+    let path = fetcher().fetch(&layout, &a, "script", &ctl).unwrap();
+    assert_eq!(fs::read(path).unwrap(), data);
+    let seen = srv.seen.lock().unwrap();
+    assert!(
+        seen.iter().skip(1).any(|r| range_start(r) == Some(30_000)),
+        "resume must ask for the bytes already kept: {seen:?}"
+    );
+}
+
+#[test]
 fn a_server_that_ignores_range_restarts_from_zero() {
     let data = body(40_000, 3);
     let d = data.clone();

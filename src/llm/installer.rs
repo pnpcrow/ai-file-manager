@@ -531,6 +531,15 @@ pub fn partial_downloads(layout: &Layout) -> Vec<(String, u64, String)> {
     out
 }
 
+/// Feature ids that still have an unfinished download on disk.
+pub fn partial_features(layout: &Layout) -> BTreeSet<String> {
+    partial_downloads(layout)
+        .into_iter()
+        .map(|(_, _, feature)| feature)
+        .filter(|feature| !feature.is_empty())
+        .collect()
+}
+
 /// Deletes every unfinished download. Refused with `lock::BUSY` while an install
 /// runs in any window.
 pub fn clear_partial_downloads(layout: &Layout) -> Result<u64, String> {

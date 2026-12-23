@@ -12,9 +12,95 @@ use crate::llm::store::{InstalledState, Layout};
 use crate::llm::supervisor::{self, RuntimeState};
 use crate::ui_kit::{self, Tone};
 use eframe::egui;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// How far back download speed is averaged for the remaining-time line.
+const SPEED_WINDOW: Duration = Duration::from_secs(5);
+
+/// Remaining-time phrase from recent `(when, downloaded bytes)` samples.
+/// Unknown speed is "남은 시간 계산 중"; under one second is "곧 끝남".
+pub(crate) fn remaining_text(
+    samples: &[(Instant, u64)],
+    remaining_bytes: u64,
+    lang: Language,
+) -> String {
+    let i18n = I18n::new(lang);
+    if remaining_bytes == 0 {
+        return i18n
+            .pick([
+                "곧 끝남",
+                "finishing soon",
+                "まもなく完了",
+                "即将完成",
+                "termina pronto",
+                "gleich fertig",
+            ])
+            .to_string();
+    }
+    let Some(&(last_at, last_bytes)) = samples.last() else {
+        return unknown_remaining(lang);
+    };
+    let window: Vec<(Instant, u64)> = samples
+        .iter()
+        .copied()
+        .filter(|(at, _)| last_at.saturating_duration_since(*at) <= SPEED_WINDOW)
+        .collect();
+    let Some(&(first_at, first_bytes)) = window.first() else {
+        return unknown_remaining(lang);
+    };
+    let elapsed = last_at.saturating_duration_since(first_at).as_secs_f64();
+    if window.len() < 2 || elapsed <= 0.0 || last_bytes <= first_bytes {
+        return unknown_remaining(lang);
+    }
+    let speed = (last_bytes - first_bytes) as f64 / elapsed;
+    if speed <= 0.0 {
+        return unknown_remaining(lang);
+    }
+    let secs = remaining_bytes as f64 / speed;
+    if secs < 1.0 {
+        return i18n
+            .pick([
+                "곧 끝남",
+                "finishing soon",
+                "まもなく完了",
+                "即将完成",
+                "termina pronto",
+                "gleich fertig",
+            ])
+            .to_string();
+    }
+    let whole = secs.ceil() as u64;
+    let minutes = whole / 60;
+    let seconds = whole % 60;
+    fill(
+        lang,
+        [
+            "남은 시간 약 {}분 {}초",
+            "about {} min {} s left",
+            "残り約 {} 分 {} 秒",
+            "大约剩余 {} 分 {} 秒",
+            "quedan unos {} min {} s",
+            "noch etwa {} Min. {} Sek.",
+        ],
+        [&minutes.to_string(), &seconds.to_string()],
+    )
+}
+
+fn unknown_remaining(lang: Language) -> String {
+    I18n::new(lang)
+        .pick([
+            "남은 시간 계산 중",
+            "estimating time left",
+            "残り時間を計算中",
+            "正在计算剩余时间",
+            "calculando el tiempo restante",
+            "Restzeit wird berechnet",
+        ])
+        .to_string()
+}
 
 // ============================================================================
 // 1. BUILT-IN READY-TO-USE TEMPLATES FOR ALL USER SCENARIOS
@@ -1227,6 +1313,11 @@ pub struct ModelInstallerHub {
     pub banner: Option<String>,
     /// A paused install, resumed only when the user clicks.
     pub paused: Option<Feature>,
+    /// Features that still have a `.part` on disk. Reloaded on [`Self::refresh`].
+    disk_partials: BTreeSet<String>,
+    /// Recent download samples for the remaining-time line.
+    speed: VecDeque<(Instant, u64)>,
+    speed_feature: Option<Feature>,
     /// Leftover model folders of earlier versions; looked up on first draw.
     pub legacy: Option<Vec<LegacyModels>>,
     state: Option<(Instant, Result<InstalledState, String>)>,
@@ -1259,6 +1350,9 @@ impl ModelInstallerHub {
             dialog: None,
             banner: None,
             paused: None,
+            disk_partials: BTreeSet::new(),
+            speed: VecDeque::new(),
+            speed_feature: None,
             legacy: None,
             state: None,
             started: false,
@@ -1350,6 +1444,41 @@ impl ModelInstallerHub {
 
     fn refresh(&mut self) {
         self.state = None;
+        self.reload_partials();
+    }
+
+    fn reload_partials(&mut self) {
+        self.disk_partials = self
+            .layout
+            .as_ref()
+            .map(installer::partial_features)
+            .unwrap_or_default();
+    }
+
+    /// Resume is offered for a pause in this run, or for a leftover `.part` of this feature.
+    pub(crate) fn offers_resume(&self, feature: Feature) -> bool {
+        self.paused == Some(feature) || self.disk_partials.contains(feature.id())
+    }
+
+    fn note_speed(&mut self, feature: Feature, downloaded: u64) {
+        if self.speed_feature != Some(feature) {
+            self.speed.clear();
+            self.speed_feature = Some(feature);
+        }
+        let now = Instant::now();
+        self.speed.push_back((now, downloaded));
+        while self
+            .speed
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > SPEED_WINDOW)
+        {
+            self.speed.pop_front();
+        }
+    }
+
+    fn clear_speed(&mut self) {
+        self.speed.clear();
+        self.speed_feature = None;
     }
 
     /// Once per app run: counts the launch (drops old previous versions). Writes only
@@ -1456,6 +1585,7 @@ impl ModelInstallerHub {
         self.paused = None;
         self.dialog = None;
         self.banner = None;
+        self.clear_speed();
     }
 
     /// Collects a finished install.
@@ -1481,6 +1611,7 @@ impl ModelInstallerHub {
         };
         let feature = job.feature;
         self.job = None;
+        self.clear_speed();
         self.refresh();
         if matches!(outcome, InstallOutcome::Installed) {
             // The next use starts the new files.
@@ -1666,7 +1797,10 @@ impl ModelInstallerHub {
                         .clicked()
                     {
                         match installer::clear_partial_downloads(&layout) {
-                            Ok(_) => self.paused = None,
+                            Ok(_) => {
+                                self.paused = None;
+                                self.disk_partials.clear();
+                            }
                             Err(e) => self.banner = Some(lock::localize(&e, lang).to_string()),
                         }
                         self.refresh();
@@ -1719,15 +1853,21 @@ impl ModelInstallerHub {
         let Some(job) = &self.job else {
             return;
         };
-        let dl = job.control.downloaded.load(Ordering::Relaxed);
-        let total = job.control.total.load(Ordering::Relaxed);
+        let feature = job.feature;
+        let control = Arc::clone(&job.control);
+        let dl = control.downloaded.load(Ordering::Relaxed);
+        let total = control.total.load(Ordering::Relaxed);
+        let stopping = control.stop_requested();
+        self.note_speed(feature, dl);
+        let remaining = total.saturating_sub(dl);
+        let samples: Vec<(Instant, u64)> = self.speed.iter().copied().collect();
+        let eta = remaining_text(&samples, remaining, i18n.lang);
         let frac = if total > 0 {
             (dl as f32 / total as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let mut stop = None;
-        let stopping = job.control.stop_requested();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong(
@@ -1739,12 +1879,23 @@ impl ModelInstallerHub {
                         "Instalando {}",
                         "{} wird installiert",
                     ])
-                    .replace("{}", job.feature.label(i18n.lang)),
+                    .replace("{}", feature.label(i18n.lang)),
                 );
-                ui.label(format!(
-                    "{:.1} MB / {:.1} MB",
-                    dl as f64 / 1e6,
-                    total as f64 / 1e6
+                ui.label(fill(
+                    i18n.lang,
+                    [
+                        "받는 중 {} MB / {} MB · {}",
+                        "Downloading {} MB / {} MB · {}",
+                        "受信中 {} MB / {} MB · {}",
+                        "正在下载 {} MB / {} MB · {}",
+                        "Descargando {} MB / {} MB · {}",
+                        "Lädt {} MB / {} MB · {}",
+                    ],
+                    [
+                        &format!("{:.1}", dl as f64 / 1e6),
+                        &format!("{:.1}", total as f64 / 1e6),
+                        &eta,
+                    ],
                 ));
                 if stopping {
                     // A stalled connection is noticed only when its read times out.
@@ -1758,7 +1909,7 @@ impl ModelInstallerHub {
                     ]));
                 } else if ui
                     .small_button(i18n.pick([
-                        "⏸ 일시 중지",
+                        "⏸ 일시 정지",
                         "⏸ Pause",
                         "⏸ 一時停止",
                         "⏸ 暂停",
@@ -1787,7 +1938,7 @@ impl ModelInstallerHub {
             ui.add(egui::ProgressBar::new(frac).show_percentage());
         });
         if let Some(code) = stop {
-            job.control.stop.store(code, Ordering::Relaxed);
+            control.stop.store(code, Ordering::Relaxed);
         }
         ctx.request_repaint_after(Duration::from_millis(100));
     }
@@ -2708,8 +2859,9 @@ impl ModelInstallerHub {
             .and_then(|s| s.record(feature))
             .is_some_and(|r| r.previous.is_some());
         let idle = !self.busy() && state.is_ok();
+        let resume = self.offers_resume(feature);
         ui.add_enabled_ui(idle, |ui| {
-            if self.paused == Some(feature)
+            if resume
                 && ui
                     .button(i18n.pick([
                         "이어 받기",
@@ -2724,6 +2876,7 @@ impl ModelInstallerHub {
                 self.start_install(feature, ctx);
             }
             let install_label = match &status {
+                FeatureStatus::NotInstalled if resume => None,
                 FeatureStatus::NotInstalled => Some(i18n.pick([
                     "설치…",
                     "Install…",
@@ -3555,6 +3708,89 @@ mod tests {
         assert_eq!(
             log.calls.lock().unwrap().as_slice(),
             ["systemone", "chat", "chat", "embeddings"]
+        );
+    }
+
+    fn write_partial(layout: &Layout, feature: Feature, sha: &str, bytes: &[u8]) {
+        std::fs::create_dir_all(layout.downloads_dir()).unwrap();
+        std::fs::write(layout.part(sha), bytes).unwrap();
+        let meta = crate::llm::fetch::PartMeta {
+            feature: feature.id().into(),
+            name: "m.gguf".into(),
+            size: 100,
+            sha256: sha.into(),
+            revision: None,
+            etag: Some("\"v1\"".into()),
+        };
+        std::fs::write(layout.part_meta(sha), serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn remaining_time_uses_the_recent_speed_and_handles_unknown_speed() {
+        let lang = Language::Korean;
+        assert_eq!(remaining_text(&[], 1_000, lang), "남은 시간 계산 중");
+        let t0 = Instant::now();
+        assert_eq!(
+            remaining_text(&[(t0, 100)], 1_000, lang),
+            "남은 시간 계산 중"
+        );
+        let samples = [(t0, 0), (t0 + Duration::from_secs(5), 5_000_000)];
+        let text = remaining_text(&samples, 10_000_000, lang);
+        assert!(
+            text.contains("0분") && text.contains("10초"),
+            "expected about 10 seconds, got {text}"
+        );
+        assert_eq!(remaining_text(&samples, 0, lang), "곧 끝남");
+        assert_eq!(remaining_text(&samples, 100, lang), "곧 끝남");
+        let stale = [(t0, 0), (t0 + Duration::from_secs(20), 5_000_000)];
+        assert_eq!(
+            remaining_text(&stale, 10_000_000, lang),
+            "남은 시간 계산 중",
+            "a single sample inside the five-second window is not a speed"
+        );
+    }
+
+    #[test]
+    fn a_partial_on_disk_offers_resume_for_its_own_feature_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::new(tmp.path().to_path_buf());
+        let sha = "a".repeat(64);
+        write_partial(&layout, Feature::Script, &sha, b"half");
+        let mut hub = ModelInstallerHub::new(Some(layout));
+        hub.refresh();
+        assert!(hub.offers_resume(Feature::Script));
+        assert!(!hub.offers_resume(Feature::Vision));
+        assert!(!hub.offers_resume(Feature::Classify));
+    }
+
+    #[test]
+    fn cancel_removes_the_partial_and_resume_is_not_offered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::new(tmp.path().to_path_buf());
+        let sha = "b".repeat(64);
+        write_partial(&layout, Feature::Script, &sha, b"half");
+        let mut hub = ModelInstallerHub::new(Some(layout.clone()));
+        hub.refresh();
+        assert!(hub.offers_resume(Feature::Script));
+
+        crate::llm::fetch::remove_part(&layout, &sha);
+        hub.paused = Some(Feature::Script);
+        hub.refresh();
+        hub.paused = None;
+        assert!(
+            !hub.offers_resume(Feature::Script),
+            "cancel deletes the partial, so resume must disappear"
+        );
+
+        write_partial(&layout, Feature::Script, &sha, b"half");
+        hub.refresh();
+        assert!(hub.offers_resume(Feature::Script));
+        installer::clear_partial_downloads(&layout).unwrap();
+        hub.paused = None;
+        hub.refresh();
+        assert!(
+            !hub.offers_resume(Feature::Script),
+            "cleaning unfinished downloads must hide resume"
         );
     }
 }
