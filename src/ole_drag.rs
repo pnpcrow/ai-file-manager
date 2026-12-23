@@ -1306,6 +1306,42 @@ pub fn release_virtual_dirs() {
     }
 }
 
+/// Delete only the remembered virtual folders that hold `paths`. A folder
+/// still named by an earlier drop, such as one waiting on a conflict dialog,
+/// stays.
+pub fn release_virtual_dirs_for(paths: &[PathBuf]) {
+    let mut dirs = virtual_dirs().lock().unwrap_or_else(|err| err.into_inner());
+    dirs.retain(|dir| {
+        let owned = paths
+            .iter()
+            .any(|path| path.parent() == Some(dir.as_path()) || path.starts_with(dir));
+        if owned {
+            let _ = std::fs::remove_dir_all(dir);
+            false
+        } else {
+            true
+        }
+    });
+}
+
+#[cfg(test)]
+pub fn remember_virtual_dir_for_tests(dir: PathBuf) {
+    remember_virtual_dir(dir);
+}
+
+#[cfg(test)]
+pub fn note_virtual_failures_for_tests(names: Vec<String>) {
+    note_virtual_failures(names);
+}
+
+#[cfg(test)]
+pub fn virtual_dirs_for_tests() -> Vec<PathBuf> {
+    virtual_dirs()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+}
+
 fn virtual_failures() -> &'static Mutex<Vec<String>> {
     static FAILED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     FAILED.get_or_init(|| Mutex::new(Vec::new()))

@@ -2918,6 +2918,18 @@ impl AiCommanderApp {
         self.take_winit_file_drop(ctx, win_idx, window_id);
     }
 
+    fn discard_refused_ole_drop(&mut self, paths: &[PathBuf]) {
+        #[cfg(windows)]
+        {
+            crate::ole_drag::release_virtual_dirs_for(paths);
+            let _ = crate::ole_drag::take_virtual_failures();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = paths;
+        }
+    }
+
     fn note_refused_drop(&mut self, why: &str, via: &str, window_id: usize) {
         let settings = why == "settings-tab";
         self.note_refused_dest(settings);
@@ -2941,6 +2953,7 @@ impl AiCommanderApp {
                 .is_some_and(|pos| self.on_settings_drop_block(window_id, pos))
             {
                 self.note_refused_drop("settings-tab", "ole", window_id);
+                self.discard_refused_ole_drop(&queued.paths);
                 return true;
             }
         }
@@ -2969,6 +2982,7 @@ impl AiCommanderApp {
                 "ole",
                 window_id,
             );
+            self.discard_refused_ole_drop(&queued.paths);
             return true;
         };
         if !dest.is_absolute() {
@@ -2982,6 +2996,7 @@ impl AiCommanderApp {
                 "ole",
                 window_id,
             );
+            self.discard_refused_ole_drop(&queued.paths);
             return true;
         }
         if crate::diag::enabled() {
@@ -37488,6 +37503,92 @@ mod settings_destination_tests {
         );
         assert!(!home.join("note.txt").exists());
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+
+    #[cfg(windows)]
+    fn remembered_virtual_drop(
+        name: &str,
+        body: &[u8],
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = crate::archive_extract::fresh_temp_dir().unwrap();
+        let file = dir.join(name);
+        std::fs::write(&file, body).unwrap();
+        crate::ole_drag::remember_virtual_dir_for_tests(dir.clone());
+        (dir, file)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_settings_tab_ole_drop_releases_virtual_dirs() {
+        let _lease = crate::file_drag::lease_drop_queue();
+        crate::ole_drag::release_virtual_dirs();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home-tab");
+        std::fs::create_dir(&home).unwrap();
+        let (held_dir, held_file) = remembered_virtual_drop("held.txt", b"held");
+        let (drop_dir, drop_file) = remembered_virtual_drop("note.txt", b"drop");
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::SinglePane;
+        config.layout.show_nav_sidebar = false;
+        let mut app = AiCommanderApp::with_config(home, config);
+        app.open_settings_tab(0);
+        app.needle3.pending_conflicts = vec![crate::ai_needle3::Needle3Engine::analyze_conflict(
+            &held_file,
+            &held_dir.join("held-dest.txt"),
+            true,
+            crate::config::Language::Korean,
+        )];
+        let ctx = egui::Context::default();
+        let _ = drop_frame(&mut app, &ctx);
+        let update = drop_frame(&mut app, &ctx);
+        let settings_at = tab_named_center(&update, "설정");
+        queue_drop_at(&drop_file, settings_at);
+        let _ = drop_frame(&mut app, &ctx);
+        assert!(
+            !drop_dir.exists(),
+            "refused settings drop left {}",
+            drop_dir.display()
+        );
+        assert!(
+            held_dir.exists() && held_file.exists(),
+            "a folder still needed by a conflict wait was removed"
+        );
+        assert!(
+            crate::ole_drag::virtual_dirs_for_tests()
+                .iter()
+                .any(|dir| dir == &held_dir),
+            "held virtual dir was forgotten"
+        );
+        let _ = std::fs::remove_dir_all(&held_dir);
+        crate::ole_drag::release_virtual_dirs();
+        let _ = held_file;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_drop_does_not_leak_failure_names() {
+        let _lease = crate::file_drag::lease_drop_queue();
+        crate::ole_drag::release_virtual_dirs();
+        let _ = crate::ole_drag::take_virtual_failures();
+        crate::ole_drag::note_virtual_failures_for_tests(vec!["too-big.bin".into()]);
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home-tab");
+        std::fs::create_dir(&home).unwrap();
+        let (drop_dir, drop_file) = remembered_virtual_drop("note.txt", b"drop");
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::SinglePane;
+        config.layout.show_nav_sidebar = false;
+        let mut app = AiCommanderApp::with_config(home, config);
+        app.open_settings_tab(0);
+        let ctx = egui::Context::default();
+        let _ = drop_frame(&mut app, &ctx);
+        let update = drop_frame(&mut app, &ctx);
+        let settings_at = tab_named_center(&update, "설정");
+        queue_drop_at(&drop_file, settings_at);
+        let _ = drop_frame(&mut app, &ctx);
+        assert!(crate::ole_drag::take_virtual_failures().is_empty());
+        assert!(!drop_dir.exists());
+        crate::ole_drag::release_virtual_dirs();
     }
 
     fn settings_frame(
