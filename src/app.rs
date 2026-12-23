@@ -1464,6 +1464,23 @@ fn archive_prep_stopped_text(lang: Language) -> String {
         .to_string()
 }
 
+/// `true` when `point` sits outside every known app viewport.
+/// Missing rects or a missing point keep `old_outside`.
+fn archive_point_outside_app(
+    point: Option<egui::Pos2>,
+    rects: &[egui::Rect],
+    rects_known: bool,
+    old_outside: bool,
+) -> bool {
+    if !rects_known || rects.is_empty() {
+        return old_outside;
+    }
+    let Some(point) = point else {
+        return old_outside;
+    };
+    rects.iter().all(|rect| !rect.contains(point))
+}
+
 /// The pointer left the window: hover is gone after a point was seen, or
 /// the platform sent `PointerGone`.
 fn archive_pointer_left_window(
@@ -4385,6 +4402,18 @@ impl AiCommanderApp {
                 return self.screen_cursor_outside_app(ctx, cursor, sight);
             }
         }
+        let old_outside = self.archive_cursor_outside_app_legacy(ctx, sight);
+        if let Some(outside) = self.archive_screen_point_outside_app(ctx, sight, old_outside) {
+            return outside;
+        }
+        old_outside
+    }
+
+    fn archive_cursor_outside_app_legacy(
+        &self,
+        ctx: &egui::Context,
+        sight: Option<crate::preview::QuickLookDragSight>,
+    ) -> bool {
         if let Some(sight) = sight {
             if archive_pointer_left_window(sight.hover, sight.pos, false) {
                 return true;
@@ -4412,6 +4441,61 @@ impl AiCommanderApp {
             return false;
         };
         self.archive_pos_outside_app(ctx, pos, sight)
+    }
+
+    /// Screen-space check across the root, sibling windows, and Quick Look.
+    /// `None` means the platform did not report window positions, so the
+    /// caller keeps the old rule. Wayland often has no global origin.
+    fn archive_screen_point_outside_app(
+        &self,
+        ctx: &egui::Context,
+        sight: Option<crate::preview::QuickLookDragSight>,
+        old_outside: bool,
+    ) -> Option<bool> {
+        let mut rects = Vec::new();
+        let mut points = Vec::new();
+        let root_inner = ctx.input(|input| input.viewport().inner_rect);
+        if let Some(rect) = root_inner {
+            rects.push(rect);
+            if let Some(pos) = ctx.input(|input| input.pointer.hover_pos()) {
+                points.push(rect.min + pos.to_vec2());
+            }
+        }
+        for win in &self.window_mgr.windows {
+            if win.window_id
+                == self
+                    .window_mgr
+                    .windows
+                    .first()
+                    .map(|w| w.window_id)
+                    .unwrap_or(0)
+            {
+                continue;
+            }
+            let id = Self::secondary_viewport(win.window_id);
+            if let Some(rect) = ctx.input_for(id, |input| input.viewport().inner_rect) {
+                rects.push(rect);
+                if let Some(pos) = ctx.input_for(id, |input| input.pointer.hover_pos()) {
+                    points.push(rect.min + pos.to_vec2());
+                }
+            }
+        }
+        if let Some(rect) = sight.and_then(|sight| sight.inner) {
+            rects.push(rect);
+            if let Some(pos) = sight.and_then(|sight| sight.hover) {
+                points.push(rect.min + pos.to_vec2());
+            }
+        }
+        if root_inner.is_none() && rects.is_empty() {
+            return None;
+        }
+        if rects.is_empty() {
+            return None;
+        }
+        let point = points
+            .into_iter()
+            .find(|pos| rects.iter().any(|rect| rect.contains(*pos)));
+        Some(archive_point_outside_app(point, &rects, true, old_outside))
     }
 
     fn archive_pos_outside_app(
@@ -14553,6 +14637,47 @@ mod modal_focus_tests {
             false
         ));
         assert!(!super::archive_pointer_left_window(None, None, false));
+    }
+
+    #[test]
+    fn a_point_over_a_sibling_viewport_is_inside_the_app() {
+        let root = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let sibling = egui::Rect::from_min_size(egui::pos2(500.0, 40.0), egui::vec2(320.0, 240.0));
+        let point = egui::pos2(560.0, 80.0);
+        assert!(!super::archive_point_outside_app(
+            Some(point),
+            &[root, sibling],
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn a_point_outside_every_viewport_is_outside() {
+        let root = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let sibling = egui::Rect::from_min_size(egui::pos2(500.0, 40.0), egui::vec2(320.0, 240.0));
+        assert!(super::archive_point_outside_app(
+            Some(egui::pos2(900.0, 900.0)),
+            &[root, sibling],
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn missing_rects_fall_back_to_the_old_rule() {
+        assert!(super::archive_point_outside_app(
+            Some(egui::pos2(10.0, 10.0)),
+            &[],
+            false,
+            true
+        ));
+        assert!(!super::archive_point_outside_app(
+            Some(egui::pos2(10.0, 10.0)),
+            &[],
+            false,
+            false
+        ));
     }
 
     #[test]
