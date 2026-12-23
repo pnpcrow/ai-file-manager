@@ -1380,20 +1380,22 @@ fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u
     if tymed == TYMED_FILE.0 as u32 {
         let wide = unsafe { std::ptr::read(&guard.0.u.lpszFileName) };
         let path = unsafe { wide.to_string().ok()? };
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            return None;
-        }
-        if !crate::virtual_files::within_cap(meta.len()) {
-            return None;
-        }
-        let bytes = std::fs::read(&path).ok()?;
-        if !crate::virtual_files::within_cap(bytes.len() as u64) {
-            return None;
-        }
-        return Some(bytes);
+        return tymed_file_bytes(Path::new(&path));
     }
     None
+}
+
+/// Read a `TYMED_FILE` path from one no-follow handle. A link, a special
+/// file, or more than [`crate::virtual_files::MAX_VIRTUAL_BYTES`] is refused.
+/// One extra byte is requested so a file that grew after the open is still
+/// caught.
+fn tymed_file_bytes(path: &Path) -> Option<Vec<u8>> {
+    let limit = crate::virtual_files::MAX_VIRTUAL_BYTES.saturating_add(1);
+    let capped = crate::fs_safe::read_capped(path, limit, false).ok()?;
+    if capped.truncated || !crate::virtual_files::within_cap(capped.bytes.len() as u64) {
+        return None;
+    }
+    Some(capped.bytes)
 }
 
 #[cfg(test)]
@@ -1484,5 +1486,68 @@ mod tests {
 
         let after = archive_temps();
         assert_eq!(before, after, "HGLOBAL cap check wrote a temp folder");
+    }
+
+    fn write_temp_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[cfg(windows)]
+    fn try_file_symlink(target: &Path, link: &Path) -> bool {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+            && std::fs::symlink_metadata(link)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false)
+    }
+
+    #[cfg(windows)]
+    fn try_dir_junction(target: &Path, link: &Path) -> bool {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status();
+        status.is_ok_and(|code| code.success())
+            && std::fs::symlink_metadata(link)
+                .map(|meta| meta.file_type().is_symlink() || !meta.is_file())
+                .unwrap_or(false)
+    }
+
+    #[test]
+    fn a_tymed_file_symlink_is_refused_without_following() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = write_temp_file(tmp.path(), "secret.txt", b"do-not-copy");
+        let link = tmp.path().join("alias.txt");
+        let made = try_file_symlink(&real, &link) || {
+            let folder = tmp.path().join("secret-dir");
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("secret.txt"), b"do-not-copy").unwrap();
+            try_dir_junction(&folder, &link)
+        };
+        assert!(
+            made,
+            "could not create a file symlink or a directory junction for the TYMED_FILE test"
+        );
+        assert!(
+            tymed_file_bytes(&link).is_none(),
+            "a TYMED_FILE link was followed"
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), b"do-not-copy");
+    }
+
+    #[test]
+    fn a_tymed_file_over_the_cap_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("big.bin");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(crate::virtual_files::MAX_VIRTUAL_BYTES + 1)
+            .unwrap();
+        drop(file);
+        assert!(tymed_file_bytes(&path).is_none());
+
+        let ok = write_temp_file(tmp.path(), "ok.bin", b"hello");
+        assert_eq!(tymed_file_bytes(&ok).as_deref(), Some(&b"hello"[..]));
     }
 }
