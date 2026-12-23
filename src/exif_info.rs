@@ -153,7 +153,8 @@ fn tiff_exif(file: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
     let be = header.starts_with(b"MM");
     let ifd0 = read_u32(&header, 4, be)? as u64;
     let mut ranges = vec![(0u64, 8u64)];
-    collect_ifd_ranges(file, ifd0, be, &mut ranges, true)?;
+    let mut seen = Vec::new();
+    collect_ifd_ranges(file, ifd0, be, &mut ranges, &mut seen, true)?;
     materialize_ranges(file, &ranges)
 }
 
@@ -162,11 +163,17 @@ fn collect_ifd_ranges(
     at: u64,
     be: bool,
     ranges: &mut Vec<(u64, u64)>,
+    seen: &mut Vec<u64>,
     main: bool,
 ) -> Option<()> {
-    if ranges.len() > MAX_SCAN_PARTS || at > MAX_SCAN_BYTES {
+    // A pointer back to an IFD already read is a cycle. Stop, as `walk_ifd` does.
+    if seen.contains(&at) {
+        return Some(());
+    }
+    if seen.len() >= MAX_IFDS || ranges.len() > MAX_SCAN_PARTS || at > MAX_SCAN_BYTES {
         return None;
     }
+    seen.push(at);
     let count_bytes = read_at(file, at, 2)?;
     let count = read_u16(&count_bytes, 0, be)? as usize;
     if count > MAX_ENTRIES {
@@ -193,7 +200,7 @@ fn collect_ifd_ranges(
         }
     }
     for off in nested {
-        collect_ifd_ranges(file, off, be, ranges, true)?;
+        collect_ifd_ranges(file, off, be, ranges, seen, true)?;
     }
     Some(())
 }
@@ -1038,6 +1045,61 @@ mod tests {
         let mut tmp = Vec::new();
         entry(&mut tmp, tag, kind, n, value, be);
         buf[at..at + 12].copy_from_slice(&tmp);
+    }
+
+    fn cyclic_tiff(exif_at: u32, nested_back: Option<u32>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II*\0");
+        put_u32(&mut buf, 8, false);
+        put_u16(&mut buf, 1, false);
+        entry(&mut buf, EXIF_IFD, 4, 1, exif_at, false);
+        put_u32(&mut buf, 0, false);
+        if let Some(back) = nested_back {
+            put_u16(&mut buf, 1, false);
+            entry(&mut buf, GPS_IFD, 4, 1, back, false);
+            put_u32(&mut buf, 0, false);
+        }
+        buf
+    }
+
+    fn photo_info_reply(path: &std::path::Path) -> Option<PhotoInfo> {
+        let job = begin(path.to_path_buf());
+        job.rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("photo-info reply")
+    }
+
+    #[test]
+    fn a_cyclic_tiff_does_not_overflow_the_photo_info_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let self_exif = dir.path().join("self-exif.tif");
+        let self_gps = dir.path().join("self-gps.tif");
+        let mutual = dir.path().join("mutual.tif");
+        std::fs::write(&self_exif, cyclic_tiff(8, None)).unwrap();
+        let mut gps = cyclic_tiff(8, None);
+        gps[10..12].copy_from_slice(&GPS_IFD.to_le_bytes());
+        std::fs::write(&self_gps, gps).unwrap();
+        // IFD0 at 8 points at the Exif IFD at 26, which points back at IFD0.
+        std::fs::write(&mutual, cyclic_tiff(26, Some(8))).unwrap();
+
+        for path in [&self_exif, &self_gps, &mutual] {
+            assert!(photo_info_reply(path).is_none(), "{}", path.display());
+            let small = path.clone();
+            let finished = std::thread::Builder::new()
+                .name("photo-info-small".into())
+                .stack_size(512 * 1024)
+                .spawn(move || read_photo(&small))
+                .unwrap()
+                .join()
+                .expect("small stack finished");
+            assert!(finished.is_none(), "{}", path.display());
+        }
+
+        let sample = dir.path().join("sample.tif");
+        std::fs::write(&sample, sample_tiff(false)).unwrap();
+        let info = photo_info_reply(&sample).expect("sample tiff");
+        assert_eq!(info.camera.as_deref(), Some("Canon EOS R"));
+        assert_eq!(info.taken.as_deref(), Some("2024:05:06 07:08:09"));
     }
 
     #[test]
