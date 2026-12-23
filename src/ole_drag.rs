@@ -1117,12 +1117,21 @@ impl Drop for MediumGuard {
 /// A successful `GlobalLock` is always paired with `GlobalUnlock`, including
 /// when the block is empty.
 fn hglobal_bytes(medium: &STGMEDIUM) -> Option<Vec<u8>> {
+    hglobal_bytes_capped(medium, None)
+}
+
+/// Like [`hglobal_bytes`], but a `cap` refuses the block from `GlobalSize`
+/// before `GlobalLock` or the copy. `None` for the cap keeps the old path.
+fn hglobal_bytes_capped(medium: &STGMEDIUM, cap: Option<u64>) -> Option<Vec<u8>> {
     if medium.tymed != TYMED_HGLOBAL.0 as u32 {
         return None;
     }
     unsafe {
         let global = std::ptr::read(&medium.u.hGlobal);
         let size = GlobalSize(global);
+        if cap.is_some_and(|limit| size as u64 > limit) {
+            return None;
+        }
         let ptr = GlobalLock(global);
         if ptr.is_null() {
             return None;
@@ -1332,7 +1341,7 @@ fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u
     let guard = MediumGuard(medium);
     let tymed = guard.0.tymed;
     if tymed == TYMED_HGLOBAL.0 as u32 {
-        let owned = hglobal_bytes(&guard.0)?;
+        let owned = hglobal_bytes_capped(&guard.0, Some(crate::virtual_files::MAX_VIRTUAL_BYTES))?;
         if !crate::virtual_files::within_cap(owned.len() as u64) {
             return None;
         }
@@ -1422,5 +1431,58 @@ mod tests {
             ..Default::default()
         };
         assert!(hglobal_bytes(&medium).is_none());
+    }
+
+    fn hglobal_medium(size: usize) -> STGMEDIUM {
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, size) }.expect("GlobalAlloc");
+        STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: handle },
+            pUnkForRelease: core::mem::ManuallyDrop::new(None),
+        }
+    }
+
+    fn free_hglobal(medium: &STGMEDIUM) {
+        let handle = unsafe { std::ptr::read(&medium.u.hGlobal) };
+        unsafe {
+            let _ = GlobalFree(handle);
+        }
+    }
+
+    fn archive_temps() -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return found;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("aifm-archive-") {
+                found.push(entry.path());
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn an_hglobal_virtual_file_over_the_cap_is_refused_before_copy() {
+        let before = archive_temps();
+        let over = hglobal_medium(crate::virtual_files::MAX_VIRTUAL_BYTES as usize + 1);
+        assert!(
+            hglobal_bytes_capped(&over, Some(crate::virtual_files::MAX_VIRTUAL_BYTES)).is_none(),
+            "an HGLOBAL past the cap was copied"
+        );
+        free_hglobal(&over);
+
+        let exact = hglobal_medium(crate::virtual_files::MAX_VIRTUAL_BYTES as usize);
+        let copied = hglobal_bytes_capped(&exact, Some(crate::virtual_files::MAX_VIRTUAL_BYTES))
+            .expect("32 MiB HGLOBAL should copy");
+        assert_eq!(
+            copied.len(),
+            crate::virtual_files::MAX_VIRTUAL_BYTES as usize
+        );
+        free_hglobal(&exact);
+
+        let after = archive_temps();
+        assert_eq!(before, after, "HGLOBAL cap check wrote a temp folder");
     }
 }
