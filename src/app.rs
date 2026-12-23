@@ -1366,10 +1366,7 @@ fn screen_cursor_outside(ctx: &egui::Context) -> Option<bool> {
     }
 }
 
-#[cfg(all(
-    not(test),
-    any(windows, all(unix, not(target_os = "macos")))
-))]
+#[cfg(all(not(test), any(windows, all(unix, not(target_os = "macos")))))]
 fn px_round(value: f32) -> i32 {
     if !value.is_finite() {
         return 0;
