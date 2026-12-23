@@ -14350,6 +14350,127 @@ mod modal_focus_tests {
         assert!(app.large_ai.plan_selected_row.is_none());
     }
 
+    /// A real pointer press and release on the plan-card row, not a direct call.
+    #[test]
+    fn a_pointer_click_on_a_plan_row_selects_the_file_and_shows_the_preview() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        std::fs::write(root.join("photo.jpg"), "p").unwrap();
+        app.window_mgr
+            .refresh_all_windows(app.config.layout.show_hidden_files);
+        let photo = app.window_mgr.windows[0]
+            .active_pane()
+            .active_tab()
+            .entries
+            .iter()
+            .position(|entry| entry.path.ends_with("photo.jpg"))
+            .expect("photo.jpg");
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .select_only(photo);
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#,
+        );
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        run_at(&mut app, &ctx, &[], 1920.0);
+        run_at(&mut app, &ctx, &[], 1920.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1920.0, 1080.0),
+            )),
+            predicted_dt: 1.0,
+            ..Default::default()
+        };
+        let update = ctx
+            .run(input, |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let row = "• 'a.txt'의 이름을 'b.txt'(으)로 바꿉니다.";
+        let at = update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                if node.name() != Some(row) {
+                    return None;
+                }
+                let bounds = node.bounds()?;
+                Some(egui::pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                ))
+            })
+            .unwrap_or_else(|| {
+                let names: Vec<_> = update
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, node)| node.name().map(str::to_string))
+                    .collect();
+                panic!("plan row missing: {names:?}");
+            });
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // A real click often moves a couple of points between press and release.
+        let dragged = egui::pos2(at.x + 2.0, at.y + 1.0);
+        for (i, event) in [
+            egui::Event::PointerMoved(at),
+            button(true),
+            egui::Event::PointerMoved(dragged),
+            egui::Event::PointerButton {
+                pos: dragged,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920.0, 1080.0),
+                )),
+                time: Some(100.0 + 0.05 * i as f64),
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.frame(ctx));
+        }
+        run_at(&mut app, &ctx, &[], 1920.0);
+        assert_eq!(
+            app.large_ai.plan_selected_row,
+            Some(0),
+            "the clicked plan row stays highlighted"
+        );
+        let tab = app.window_mgr.windows[0].active_pane().active_tab();
+        let selected = tab
+            .entries
+            .get(tab.selected_idx)
+            .map(|entry| entry.path.clone());
+        assert!(
+            selected
+                .as_ref()
+                .is_some_and(|path| path.ends_with("a.txt")),
+            "main list selection {selected:?}"
+        );
+        assert!(
+            preview_line(&app).contains("b.txt"),
+            "preview line {}",
+            preview_line(&app)
+        );
+    }
+
     #[test]
     fn the_clicked_plan_row_is_marked_selected() {
         let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
