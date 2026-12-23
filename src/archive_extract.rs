@@ -406,6 +406,7 @@ fn sevenz_open_error(err: sevenz_rust::Error) -> ExtractError {
 }
 
 fn sevenz_needs_password(bytes: &[u8]) -> Result<bool, ExtractError> {
+    crate::archive_more::admit_7z(bytes)?;
     match sevenz_rust::SevenZReader::new(
         Cursor::new(bytes),
         bytes.len() as u64,
@@ -420,6 +421,7 @@ fn sevenz_needs_password(bytes: &[u8]) -> Result<bool, ExtractError> {
 }
 
 fn read_7z_member(bytes: &[u8], store: &str) -> Result<Vec<u8>, ExtractError> {
+    crate::archive_more::admit_7z(bytes)?;
     let mut reader = sevenz_rust::SevenZReader::new(
         Cursor::new(bytes),
         bytes.len() as u64,
@@ -1041,6 +1043,59 @@ mod tests {
         let err = extract_member(&zip_path, &member, &dest).unwrap_err();
         assert!(matches!(err, ExtractError::Broken(_)), "{err:?}");
         assert!(!dest.join("d0").exists());
+    }
+
+    fn crc32_7z(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn seven_z_with_next_header_size(size: u64) -> Vec<u8> {
+        let mut bytes = vec![b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 2];
+        bytes.extend_from_slice(&[0u8; 4]);
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let sum = crc32_7z(&bytes[12..32]);
+        bytes[8..12].copy_from_slice(&sum.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn extract_refuses_a_7z_with_an_oversized_header_before_opening() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bomb.7z");
+        std::fs::write(&path, seven_z_with_next_header_size(256 * 1024 * 1024)).unwrap();
+        let dest = tmp.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let err = extract_member(&path, "hello.txt", &dest).unwrap_err();
+        assert!(
+            matches!(err, ExtractError::Broken(ref text) if text.contains("limit")),
+            "{err:?}"
+        );
+        assert!(std::fs::read_dir(&dest).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn password_probe_refuses_a_7z_with_an_oversized_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bomb.7z");
+        std::fs::write(&path, seven_z_with_next_header_size(256 * 1024 * 1024)).unwrap();
+        let err = member_encrypted(&path, "hello.txt").unwrap_err();
+        assert!(
+            matches!(err, ExtractError::Broken(ref text) if text.contains("limit")),
+            "{err:?}"
+        );
     }
 
     #[test]
