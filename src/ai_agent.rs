@@ -834,18 +834,21 @@ impl LargeAiAgent {
                 return;
             }
             FeatureRoute::Off => {
-                self.status_message = Some(
-                    I18n::new(lang)
-                        .pick([
-                            "스크립트 생성이 꺼져 있습니다. 모델을 고르거나 연결을 추가하세요.",
-                            "Script generation is off. Choose a model or add a connection.",
-                            "スクリプト生成はオフです。モデルを選ぶか接続を追加してください。",
-                            "脚本生成已关闭。请选择模型或添加连接。",
-                            "La generación de scripts está desactivada. Elige un modelo o añade una conexión.",
-                            "Die Skripterzeugung ist aus. Wählen Sie ein Modell oder fügen Sie eine Verbindung hinzu.",
-                        ])
-                        .to_string(),
-                );
+                let refused = I18n::new(lang)
+                    .pick([
+                        "스크립트 생성이 꺼져 있습니다. 모델을 고르거나 연결을 추가하세요.",
+                        "Script generation is off. Choose a model or add a connection.",
+                        "スクリプト生成はオフです。モデルを選ぶか接続を追加してください。",
+                        "脚本生成已关闭。请选择模型或添加连接。",
+                        "La generación de scripts está desactivada. Elige un modelo o añade una conexión.",
+                        "Die Skripterzeugung ist aus. Wählen Sie ein Modell oder fügen Sie eine Verbindung hinzu.",
+                    ])
+                    .to_string();
+                self.status_message = Some(refused.clone());
+                self.chat.push(ChatLine {
+                    user: false,
+                    text: refused,
+                });
                 return;
             }
         };
@@ -1612,7 +1615,11 @@ impl LargeAiAgent {
         self.pending_review = None;
         self.plan_review = None;
         self.can_retry = true;
-        self.status_message = Some(message);
+        self.status_message = Some(message.clone());
+        self.chat.push(ChatLine {
+            user: false,
+            text: message,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5403,6 +5410,63 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("꺼져"));
+    }
+
+    #[test]
+    fn off_route_refusal_is_written_to_the_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = dunce::canonicalize(tmp.path()).unwrap();
+        let mut cfg = AiConfig::default();
+        cfg.routes.script = FeatureRoute::Off;
+        let mut agent = LargeAiAgent {
+            prompt_input: "백업".into(),
+            ..LargeAiAgent::default()
+        };
+        agent.request_script_generation(&cfg, &work, Some(&work), &[], &[], Language::Korean);
+        let status = agent.status_message.clone().unwrap();
+        let last = agent.chat.last().expect("chat line");
+        assert!(!last.user);
+        assert_eq!(last.text, status);
+        assert_eq!(
+            agent
+                .chat
+                .iter()
+                .filter(|line| !line.user && line.text == status)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn fail_writes_the_reason_to_the_chat_once() {
+        let mut agent = LargeAiAgent::default();
+        agent.fail("연결이 없습니다".into());
+        assert_eq!(agent.status_message.as_deref(), Some("연결이 없습니다"));
+        assert_eq!(agent.chat.len(), 1);
+        assert!(!agent.chat[0].user);
+        assert_eq!(agent.chat[0].text, "연결이 없습니다");
+    }
+
+    #[test]
+    fn a_missing_connection_failure_is_written_to_the_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = dunce::canonicalize(tmp.path()).unwrap();
+        let mut cfg = AiConfig::default();
+        cfg.routes.script = FeatureRoute::External("gone".into());
+        let mut agent = LargeAiAgent {
+            prompt_input: "정리".into(),
+            ..LargeAiAgent::default()
+        };
+        agent.request_script_generation(&cfg, &work, Some(&work), &[], &[], Language::Korean);
+        let status = agent.status_message.clone().expect("status");
+        let last = agent.chat.last().expect("chat");
+        assert!(agent
+            .chat
+            .iter()
+            .any(|line| line.user && line.text == "정리"));
+        assert!(!last.user);
+        assert_eq!(last.text, status);
+        assert!(status.contains("연결"), "{status}");
     }
 
     #[test]
