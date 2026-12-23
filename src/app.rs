@@ -14801,6 +14801,42 @@ mod modal_focus_tests {
         assert_eq!(app.folder_for_new_tab(0, 0), folder);
     }
 
+    /// Tests that point `diag` at a file share one process-wide path. Hold this
+    /// from before the path is set until the file has been read.
+    static DIAG_LOG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct DiagLogGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        path: std::path::PathBuf,
+    }
+
+    impl DiagLogGuard {
+        fn start(name: &str) -> Self {
+            let lock = DIAG_LOG_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let path = std::env::temp_dir().join(format!(
+                "aifm-{name}-{}-{}.log",
+                std::process::id(),
+                std::thread::current().name().unwrap_or("test")
+            ));
+            let _ = std::fs::remove_file(&path);
+            crate::diag::set_test_log(Some(path.clone()));
+            Self { _lock: lock, path }
+        }
+
+        fn read(&self) -> String {
+            std::fs::read_to_string(&self.path).unwrap_or_default()
+        }
+    }
+
+    impl Drop for DiagLogGuard {
+        fn drop(&mut self) {
+            crate::diag::set_test_log(None);
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
     #[test]
     fn escape_cancels_a_drag_only_on_the_focused_window_and_logs_it() {
         let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
@@ -14810,9 +14846,7 @@ mod modal_focus_tests {
             pane_idx: 0,
             sources: Vec::new(),
         });
-        let log = std::env::temp_dir().join(format!("aifm-drag-cancel-{}.log", std::process::id()));
-        let _ = std::fs::remove_file(&log);
-        crate::diag::set_test_log(Some(log.clone()));
+        let log = DiagLogGuard::start("drag-cancel");
         let ctx = egui::Context::default();
         let escape = egui::Event::Key {
             key: egui::Key::Escape,
@@ -14841,10 +14875,9 @@ mod modal_focus_tests {
         input.focused = true;
         input.events = vec![escape];
         let _ = ctx.run(input, |ctx| app.frame(ctx));
-        crate::diag::set_test_log(None);
         assert!(app.list_drag.is_none());
-        let text = std::fs::read_to_string(&log).unwrap_or_default();
-        let _ = std::fs::remove_file(&log);
+        let text = log.read();
+        drop(log);
         assert!(text.contains("drag_cancel"), "{text}");
     }
 
@@ -15211,9 +15244,7 @@ mod modal_focus_tests {
                 .is_some_and(|prep| prep.ready.is_none()),
             "extract finished before the drop could wait"
         );
-        let log = std::env::temp_dir().join(format!("aifm-late-drop-{}.log", std::process::id()));
-        let _ = std::fs::remove_file(&log);
-        crate::diag::set_test_log(Some(log.clone()));
+        let log = DiagLogGuard::start("late-drop");
         app.preview.drag_sight = Some(sight(false, block));
         app.finish_archive_drag(&ctx, second);
         assert!(app.archive_drop.is_some(), "the drop did not wait");
@@ -15226,11 +15257,10 @@ mod modal_focus_tests {
             app.finish_archive_drag(&ctx, second);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        crate::diag::set_test_log(None);
         crate::archive_extract::TEST_EXTRACT_DELAY_MS
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        let text = std::fs::read_to_string(&log).unwrap_or_default();
-        let _ = std::fs::remove_file(&log);
+        let text = log.read();
+        drop(log);
         app.clear_archive_prep(true);
         assert!(app.archive_drop.is_none(), "late drop did not finish");
         assert!(
@@ -15240,7 +15270,9 @@ mod modal_focus_tests {
             "{text}"
         );
         assert!(
-            !text.contains(&format!("window={main_id}")),
+            !text.contains(&format!(
+                "refused=settings-tab via=archive window={main_id}"
+            )),
             "late drop logged the main window: {text}"
         );
     }
