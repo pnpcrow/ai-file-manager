@@ -1260,10 +1260,10 @@ fn tab_drop_rect(
     egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
 }
 
-/// Screen pixels of the cursor, from `GetCursorPos`. `None` when the call
-/// fails or this is not Windows. Cargo does not enable the Win32 cursor
-/// feature, so the symbol is linked directly.
-#[cfg(windows)]
+/// Screen pixels of the cursor. Windows uses `GetCursorPos`. Linux X11 uses
+/// `QueryPointer` on the root window. `None` when the call fails, on Wayland,
+/// or in a test build.
+#[cfg(all(windows, not(test)))]
 fn cursor_screen_px() -> Option<(i32, i32)> {
     #[repr(C)]
     struct Point {
@@ -1279,6 +1279,16 @@ fn cursor_screen_px() -> Option<(i32, i32)> {
         return None;
     }
     Some((point.x, point.y))
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(test)))]
+fn cursor_screen_px() -> Option<(i32, i32)> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+    let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen_num)?.root;
+    let reply = conn.query_pointer(root).ok()?.reply().ok()?;
+    Some((i32::from(reply.root_x), i32::from(reply.root_y)))
 }
 
 /// Archive-drag offer: button down, extraction ready, not yet handed over,
@@ -1308,7 +1318,7 @@ fn left_button_down() -> bool {
 }
 
 /// Whether `cursor` in screen pixels sits outside `rect` given in monitor points.
-#[cfg(all(windows, not(test)))]
+#[cfg(all(not(test), any(windows, all(unix, not(target_os = "macos")))))]
 fn screen_px_outside_rect(cursor: (i32, i32), rect: egui::Rect, scale: f32) -> bool {
     if !scale.is_finite() || scale <= 0.0 {
         return false;
@@ -1356,7 +1366,10 @@ fn screen_cursor_outside(ctx: &egui::Context) -> Option<bool> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(
+    not(test),
+    any(windows, all(unix, not(target_os = "macos")))
+))]
 fn px_round(value: f32) -> i32 {
     if !value.is_finite() {
         return 0;
@@ -4483,7 +4496,7 @@ impl AiCommanderApp {
         ctx: &egui::Context,
         sight: Option<crate::preview::QuickLookDragSight>,
     ) -> bool {
-        #[cfg(all(windows, not(test)))]
+        #[cfg(all(not(test), any(windows, all(unix, not(target_os = "macos")))))]
         {
             if let Some(cursor) = cursor_screen_px() {
                 return self.screen_cursor_outside_app(ctx, cursor, sight);
@@ -4602,7 +4615,7 @@ impl AiCommanderApp {
         true
     }
 
-    #[cfg(all(windows, not(test)))]
+    #[cfg(all(not(test), any(windows, all(unix, not(target_os = "macos")))))]
     fn screen_cursor_outside_app(
         &self,
         ctx: &egui::Context,
