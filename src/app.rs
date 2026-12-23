@@ -1260,10 +1260,11 @@ fn tab_drop_rect(
     egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
 }
 
-/// Screen pixels of the cursor. Windows uses `GetCursorPos`. Linux X11 uses
-/// `QueryPointer` on the root window. `None` when the call fails, on Wayland,
-/// or in a test build.
-#[cfg(all(windows, not(test)))]
+/// Screen pixels of the cursor. Windows uses `GetCursorPos`, including in
+/// test builds, because `screen_cursor_outside` calls this on Windows tests.
+/// Linux X11 uses `QueryPointer` on the root window. `None` when the call
+/// fails, on Wayland, or in a Linux test build.
+#[cfg(windows)]
 fn cursor_screen_px() -> Option<(i32, i32)> {
     #[repr(C)]
     struct Point {
@@ -1366,7 +1367,8 @@ fn screen_cursor_outside(ctx: &egui::Context) -> Option<bool> {
     }
 }
 
-#[cfg(all(not(test), any(windows, all(unix, not(target_os = "macos")))))]
+// Windows test builds still compile `screen_cursor_outside`, which rounds with this.
+#[cfg(any(windows, all(unix, not(target_os = "macos"), not(test))))]
 fn px_round(value: f32) -> i32 {
     if !value.is_finite() {
         return 0;
@@ -14771,6 +14773,16 @@ mod modal_focus_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!("archive prep did not finish");
+    }
+
+    /// Windows lib tests compile `screen_cursor_outside`, which calls these helpers.
+    #[cfg(windows)]
+    #[test]
+    fn windows_test_build_sees_the_screen_cursor_helpers() {
+        let _ = super::cursor_screen_px();
+        assert_eq!(super::px_round(1.6), 2);
+        let ctx = egui::Context::default();
+        let _ = super::screen_cursor_outside(&ctx);
     }
 
     #[test]
