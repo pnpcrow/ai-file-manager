@@ -14376,13 +14376,17 @@ mod modal_focus_tests {
             r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#,
         );
         let ctx = egui::Context::default();
+        // The real window installs Pretendard and draws a 1600×1000 client area.
+        // `frame` applies the theme. The click below is the same `frame` path
+        // the live window uses after `update`.
+        app.apply_fonts(&ctx);
         ctx.enable_accesskit();
-        run_at(&mut app, &ctx, &[], 1920.0);
-        run_at(&mut app, &ctx, &[], 1920.0);
+        run_at(&mut app, &ctx, &[], 1600.0);
+        run_at(&mut app, &ctx, &[], 1600.0);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1920.0, 1080.0),
+                egui::vec2(1600.0, 1000.0),
             )),
             predicted_dt: 1.0,
             ..Default::default()
@@ -14400,6 +14404,11 @@ mod modal_focus_tests {
                 if node.name() != Some(row) {
                     return None;
                 }
+                // A plan row is the selectable label. A plain label would be
+                // Role::Label and would not select the file.
+                if node.role() != egui::accesskit::Role::Button {
+                    return None;
+                }
                 let bounds = node.bounds()?;
                 Some(egui::pos2(
                     ((bounds.x0 + bounds.x1) / 2.0) as f32,
@@ -14410,10 +14419,30 @@ mod modal_focus_tests {
                 let names: Vec<_> = update
                     .nodes
                     .iter()
-                    .filter_map(|(_, node)| node.name().map(str::to_string))
+                    .filter_map(|(_, node)| {
+                        node.name().map(|name| format!("{:?} {name}", node.role()))
+                    })
                     .collect();
-                panic!("plan row missing: {names:?}");
+                panic!("plan row button missing: {names:?}");
             });
+        // A selectable plan row does not ask for the text cursor. A plain
+        // label drawn on top of it would, and that label would take the click.
+        let hover = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                events: vec![egui::Event::PointerMoved(at)],
+                ..Default::default()
+            },
+            |ctx| app.frame(ctx),
+        );
+        assert_ne!(
+            hover.platform_output.cursor_icon,
+            egui::CursorIcon::Text,
+            "the plan row asked for the text cursor"
+        );
         let button = |pressed| egui::Event::PointerButton {
             pos: at,
             button: egui::PointerButton::Primary,
@@ -14439,7 +14468,7 @@ mod modal_focus_tests {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1920.0, 1080.0),
+                    egui::vec2(1600.0, 1000.0),
                 )),
                 time: Some(100.0 + 0.05 * i as f64),
                 events: vec![event],
@@ -14447,7 +14476,7 @@ mod modal_focus_tests {
             };
             let _ = ctx.run(input, |ctx| app.frame(ctx));
         }
-        run_at(&mut app, &ctx, &[], 1920.0);
+        run_at(&mut app, &ctx, &[], 1600.0);
         assert_eq!(
             app.large_ai.plan_selected_row,
             Some(0),
