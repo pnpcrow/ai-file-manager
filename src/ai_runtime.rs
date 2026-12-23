@@ -1643,12 +1643,12 @@ impl ModelInstallerHub {
                 fill(
                     lang,
                     [
-                        "⏸ {} 설치 일시 중지: {} (받은 부분은 남겨 둡니다)",
-                        "⏸ {} install paused: {} (what was downloaded is kept)",
+                        "⏸ {} 설치 일시 정지: {} (받은 부분은 남겨 둡니다)",
+                        "⏸ {} install Pause: {} (what was downloaded is kept)",
                         "⏸ {} のインストールを一時停止: {} (受け取った分は残します)",
-                        "⏸ {} 安装已暂停: {} (已下载的部分会保留)",
-                        "⏸ Instalación de {} en pausa: {} (lo descargado se conserva)",
-                        "⏸ Installation von {} pausiert: {} (Heruntergeladenes bleibt erhalten)",
+                        "⏸ {} 安装暂停: {} (已下载的部分会保留)",
+                        "⏸ Instalación de {} Pausar: {} (lo descargado se conserva)",
+                        "⏸ Installation von {} Pause: {} (Heruntergeladenes bleibt erhalten)",
                     ],
                     [label, &why],
                 )
@@ -3767,16 +3767,30 @@ mod tests {
     fn cancel_removes_the_partial_and_resume_is_not_offered() {
         let tmp = tempfile::tempdir().unwrap();
         let layout = Layout::new(tmp.path().to_path_buf());
-        let sha = "b".repeat(64);
+        let manifest = Manifest::pinned();
+        let sha = manifest.feature(Feature::Script).expect("script").files[0]
+            .sha256
+            .clone();
         write_partial(&layout, Feature::Script, &sha, b"half");
         let mut hub = ModelInstallerHub::new(Some(layout.clone()));
         hub.refresh();
         assert!(hub.offers_resume(Feature::Script));
 
-        crate::llm::fetch::remove_part(&layout, &sha);
-        hub.paused = Some(Feature::Script);
-        hub.refresh();
+        let ctl = fetch::Control::default();
+        ctl.stop
+            .store(fetch::CANCEL, std::sync::atomic::Ordering::Relaxed);
+        let outcome = installer::run_install(
+            &layout,
+            &manifest,
+            Feature::Script,
+            &Fetcher::new(),
+            &|_, _| Ok(String::new()),
+            &ctl,
+        );
+        assert_eq!(outcome, InstallOutcome::Cancelled);
+        assert!(!layout.part(&sha).exists());
         hub.paused = None;
+        hub.refresh();
         assert!(
             !hub.offers_resume(Feature::Script),
             "cancel deletes the partial, so resume must disappear"
@@ -3792,5 +3806,51 @@ mod tests {
             !hub.offers_resume(Feature::Script),
             "cleaning unfinished downloads must hide resume"
         );
+    }
+
+    #[test]
+    fn a_paused_banner_does_not_show_the_english_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(InstallOutcome::Paused("Paused".into())).unwrap();
+        hub.job = Some(InstallJob {
+            feature: Feature::Script,
+            control: std::sync::Arc::new(fetch::Control::default()),
+            done: rx,
+        });
+        hub.poll_job(Language::Korean);
+        let banner = hub.banner.clone().expect("banner");
+        assert!(banner.contains("일시 정지"), "{banner}");
+        assert!(!banner.contains("Paused"), "{banner}");
+        assert!(!banner.contains("일시 중지"), "{banner}");
+        let ctx = egui::Context::default();
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut ai = crate::config::AiConfig::default();
+                let mut search = crate::search::models::SearchConfig::default();
+                hub.render(ui, ctx, &I18n::new(Language::Korean), &mut ai, &mut search);
+            });
+        });
+        assert!(
+            heard.iter().any(|(_, name, _)| name.contains("일시 정지")),
+            "{heard:?}"
+        );
+        assert!(
+            heard.iter().all(|(_, name, _)| !name.contains("Paused")),
+            "{heard:?}"
+        );
+        for lang in [
+            Language::Korean,
+            Language::English,
+            Language::Japanese,
+            Language::ChineseSimplified,
+            Language::Spanish,
+            Language::German,
+        ] {
+            let shown = lock::localize("Paused", lang);
+            assert_ne!(shown, "Paused", "{lang:?}");
+            assert_eq!(shown, lock::paused_message(lang));
+        }
     }
 }

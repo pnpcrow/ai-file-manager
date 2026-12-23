@@ -197,7 +197,8 @@ fn pausing_then_resuming_sends_a_range_request() {
     let srv = serve(move |req, n| {
         if n == 0 {
             let mut r = Reply::new(200, d.clone()).header("ETag", "\"v1\"");
-            r.cut_after = Some(30_000);
+            r.pace_chunk = 4_096;
+            r.pace_ms = 20;
             return r;
         }
         let start = range_start(req).expect("resume after pause must send Range") as usize;
@@ -212,26 +213,35 @@ fn pausing_then_resuming_sends_a_range_request() {
     let tmp = tempdir().unwrap();
     let layout = Layout::new(tmp.path().to_path_buf());
     let a = art(&srv.base, "/m.gguf", &data, false);
-    let ctl = Control::default();
-    let mut first = fetcher();
-    first.max_failures = 1;
-    assert!(matches!(
-        first.fetch(&layout, &a, "script", &ctl),
-        Err(FetchError::Paused(_))
-    ));
-    assert!(layout.part(&a.sha256).exists());
+    let ctl = std::sync::Arc::new(Control::default());
+    let worker_ctl = std::sync::Arc::clone(&ctl);
+    let worker_layout = layout.clone();
+    let worker_art = a.clone();
+    let worker = std::thread::spawn(move || {
+        fetcher().fetch(&worker_layout, &worker_art, "script", &worker_ctl)
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let got = ctl.downloaded.load(Ordering::Relaxed);
+        if got > 0 && got < data.len() as u64 {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("download did not start: {got}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     ctl.stop.store(fetch::PAUSE, Ordering::Relaxed);
-    assert_eq!(
-        fetcher().fetch(&layout, &a, "script", &ctl),
-        Err(FetchError::Stopped)
-    );
+    assert_eq!(worker.join().unwrap(), Err(FetchError::Stopped));
+    let kept = fs::metadata(layout.part(&a.sha256)).unwrap().len();
+    assert!(kept > 0 && kept < data.len() as u64, "kept {kept}");
     ctl.stop.store(fetch::RUN, Ordering::Relaxed);
     let path = fetcher().fetch(&layout, &a, "script", &ctl).unwrap();
     assert_eq!(fs::read(path).unwrap(), data);
     let seen = srv.seen.lock().unwrap();
     assert!(
-        seen.iter().skip(1).any(|r| range_start(r) == Some(30_000)),
-        "resume must ask for the bytes already kept: {seen:?}"
+        seen.iter().skip(1).any(|r| range_start(r) == Some(kept)),
+        "resume must ask for the bytes already kept ({kept}): {seen:?}"
     );
 }
 

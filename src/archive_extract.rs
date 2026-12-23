@@ -66,6 +66,25 @@ pub(crate) fn apply_test_extract_delay(cancel: &AtomicBool) {
 #[cfg(test)]
 pub(crate) static PREP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+// When set, the next 7z target-member chunk asks the extract to stop.
+#[cfg(test)]
+thread_local! {
+    static TEST_CANCEL_AFTER_7Z_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn cancel_7z_read_for_test() {
+    if !TEST_CANCEL_AFTER_7Z_READ.with(|flag| flag.get()) {
+        return;
+    }
+    TEST_CANCEL_AFTER_7Z_READ.with(|flag| flag.set(false));
+    EXTRACT_CANCEL.with(|slot| {
+        if let Some(flag) = slot.borrow().as_ref() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    });
+}
+
 /// Why a member was not written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtractError {
@@ -545,9 +564,25 @@ fn read_7z_member(bytes: &[u8], store: &str) -> Result<Vec<u8>, ExtractError> {
                 return Ok(false);
             }
             let mut payload = Vec::new();
-            data.take(MAX_UNCOMPRESSED as u64 + 1)
-                .read_to_end(&mut payload)
-                .map_err(|err| sevenz_rust::Error::other(err.to_string()))?;
+            let mut limited = data.take(MAX_UNCOMPRESSED as u64 + 1);
+            let mut buf = [0u8; 8192];
+            loop {
+                if extract_cancelled() {
+                    return Err(sevenz_rust::Error::other("archive extract cancelled"));
+                }
+                let read = limited
+                    .read(&mut buf)
+                    .map_err(|err| sevenz_rust::Error::other(err.to_string()))?;
+                if read == 0 {
+                    break;
+                }
+                payload.extend_from_slice(&buf[..read]);
+                #[cfg(test)]
+                cancel_7z_read_for_test();
+            }
+            if extract_cancelled() {
+                return Err(sevenz_rust::Error::other("archive extract cancelled"));
+            }
             found = Some(payload);
             Ok(false)
         })
@@ -1200,6 +1235,34 @@ mod tests {
             matches!(err, ExtractError::Broken(ref text) if text.contains("limit")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_7z_cancel_during_the_member_read_leaves_no_partial_file() {
+        let path = Path::new("tests/fixtures/chunked.7z");
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let whole = tmp.path().join("whole");
+        std::fs::create_dir(&whole).unwrap();
+        extract_member(path, "chunked.bin", &whole).unwrap();
+        assert_eq!(
+            std::fs::metadata(whole.join("chunked.bin")).unwrap().len(),
+            24_576
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        TEST_CANCEL_AFTER_7Z_READ.with(|flag| flag.set(true));
+        let err = extract_member_cancellable(path, "chunked.bin", &dest, cancel).unwrap_err();
+        TEST_CANCEL_AFTER_7Z_READ.with(|flag| flag.set(false));
+        assert!(
+            matches!(err, ExtractError::Broken(ref text) if text.contains("7z")),
+            "{err:?}"
+        );
+        assert!(
+            std::fs::read_dir(&dest).unwrap().next().is_none(),
+            "a cancel during the 7z read left a partial file"
+        );
+        assert!(!dest.join("chunked.bin").exists());
     }
 
     #[test]

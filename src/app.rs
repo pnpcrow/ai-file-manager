@@ -1284,12 +1284,38 @@ fn cursor_screen_px() -> Option<(i32, i32)> {
 
 #[cfg(all(unix, not(target_os = "macos"), not(test)))]
 fn cursor_screen_px() -> Option<(i32, i32)> {
+    use std::cell::RefCell;
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::ConnectionExt;
-    let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(None).ok()?;
-    let root = conn.setup().roots.get(screen_num)?.root;
-    let reply = conn.query_pointer(root).ok()?.reply().ok()?;
-    Some((i32::from(reply.root_x), i32::from(reply.root_y)))
+    use x11rb::rust_connection::RustConnection;
+
+    thread_local! {
+        static X11: RefCell<Option<(RustConnection, usize)>> = const { RefCell::new(None) };
+    }
+
+    fn query(conn: &RustConnection, screen_num: usize) -> Option<(i32, i32)> {
+        let root = conn.setup().roots.get(screen_num)?.root;
+        let reply = conn.query_pointer(root).ok()?.reply().ok()?;
+        Some((i32::from(reply.root_x), i32::from(reply.root_y)))
+    }
+
+    X11.with(|slot| {
+        let mut held = slot.borrow_mut();
+        if held.is_none() {
+            let (conn, screen_num) = RustConnection::connect(None).ok()?;
+            *held = Some((conn, screen_num));
+        }
+        if let Some((conn, screen_num)) = held.as_ref() {
+            if let Some(pos) = query(conn, *screen_num) {
+                return Some(pos);
+            }
+        }
+        *held = None;
+        let (conn, screen_num) = RustConnection::connect(None).ok()?;
+        let pos = query(&conn, screen_num);
+        *held = Some((conn, screen_num));
+        pos
+    })
 }
 
 /// Archive-drag offer: button down, extraction ready, not yet handed over,
@@ -1419,6 +1445,8 @@ struct ArchiveDropWait {
     dest: Option<PathBuf>,
     refused: Option<&'static str>,
     outside: bool,
+    /// Window that received the release. A late finish must keep this id.
+    window_id: usize,
 }
 
 /// How long the UI waits for an archive extract before it gives up.
@@ -4372,6 +4400,7 @@ impl AiCommanderApp {
             dest: None,
             refused: None,
             outside,
+            window_id,
         };
         if !archive_drag_release_copies(outside) {
             wait.outside = true;
@@ -4419,12 +4448,7 @@ impl AiCommanderApp {
         let Some(wait) = self.archive_drop.take() else {
             return;
         };
-        let window_id = self
-            .window_mgr
-            .windows
-            .first()
-            .map(|win| win.window_id)
-            .unwrap_or(0);
+        let window_id = wait.window_id;
         self.complete_archive_drop(wait, window_id);
     }
 
@@ -14287,6 +14311,15 @@ mod modal_focus_tests {
         );
         click_plan_row(&mut app, 0);
         assert!(preview_line(&app).contains("b.txt"));
+        let ctx = egui::Context::default();
+        app.apply_fonts(&ctx);
+        ctx.enable_accesskit();
+        run_at(&mut app, &ctx, &[], 1600.0);
+        let before = plan_preview_names(&mut app, &ctx);
+        assert!(
+            before.iter().any(|name| name.contains("적용하면")),
+            "the preview line was not drawn for the planned file: {before:?}"
+        );
         let tab = app.window_mgr.windows[0].active_pane_mut().active_tab_mut();
         let index = tab
             .entries
@@ -14305,6 +14338,31 @@ mod modal_focus_tests {
             .as_ref()
             .expect("line kept until the plan ends");
         assert!(!super::same_user_path(&shown, &preview.for_path));
+        run_at(&mut app, &ctx, &[], 1600.0);
+        let after = plan_preview_names(&mut app, &ctx);
+        assert!(
+            after.iter().all(|name| !name.contains("적용하면")),
+            "the preview line stayed on screen after another file was selected: {after:?}"
+        );
+    }
+
+    fn plan_preview_names(app: &mut AiCommanderApp, ctx: &egui::Context) -> Vec<String> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            predicted_dt: 1.0,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.name().map(str::to_string))
+            .collect()
     }
 
     #[test]
@@ -15113,6 +15171,78 @@ mod modal_focus_tests {
         crate::archive_extract::TEST_EXTRACT_DELAY_MS
             .store(0, std::sync::atomic::Ordering::Relaxed);
         app.clear_archive_prep(true);
+    }
+
+    #[test]
+    fn a_late_archive_drop_keeps_the_secondary_window_id() {
+        let _prep = lock_archive_prep_tests();
+        crate::archive_extract::TEST_EXTRACT_DELAY_MS
+            .store(800, std::sync::atomic::Ordering::Relaxed);
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let second = app.open_window(0, None);
+        let second_id = app.window_mgr.windows[second].window_id;
+        let main_id = app.window_mgr.windows[0].window_id;
+        assert_ne!(second_id, main_id);
+        app.open_settings_tab(second);
+        let dir = app.active_dir(second);
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        let block = app
+            .settings_drop_blocks
+            .iter()
+            .find(|(id, _)| *id == second_id)
+            .map(|(_, rect)| rect.center())
+            .expect("settings tab on the secondary window");
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        app.preview.drag_sight = Some(sight(true, block));
+        app.finish_archive_drag(&ctx, second);
+        assert!(
+            app.archive_prep
+                .as_ref()
+                .is_some_and(|prep| prep.ready.is_none()),
+            "extract finished before the drop could wait"
+        );
+        let log = std::env::temp_dir().join(format!("aifm-late-drop-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        crate::diag::set_test_log(Some(log.clone()));
+        app.preview.drag_sight = Some(sight(false, block));
+        app.finish_archive_drag(&ctx, second);
+        assert!(app.archive_drop.is_some(), "the drop did not wait");
+        assert_eq!(
+            app.archive_drop.as_ref().map(|wait| wait.window_id),
+            Some(second_id)
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while app.archive_drop.is_some() && std::time::Instant::now() < deadline {
+            app.finish_archive_drag(&ctx, second);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        crate::diag::set_test_log(None);
+        crate::archive_extract::TEST_EXTRACT_DELAY_MS
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        app.clear_archive_prep(true);
+        assert!(app.archive_drop.is_none(), "late drop did not finish");
+        assert!(
+            text.contains(&format!(
+                "refused=settings-tab via=archive window={second_id}"
+            )),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!("window={main_id}")),
+            "late drop logged the main window: {text}"
+        );
     }
 
     #[test]

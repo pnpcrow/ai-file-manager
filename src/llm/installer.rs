@@ -9,7 +9,7 @@ use std::sync::{mpsc, Arc};
 
 use super::disk;
 use super::fetch::{self, Control, FetchError, Fetcher};
-use super::lock::InstallLock;
+use super::lock::{self, InstallLock};
 use super::manifest::{Artifact, Feature, Manifest};
 use super::store::{is_runtime_dir_name, is_sha256_hex, InstalledState, Layout, RuntimeRecord};
 use super::unpack::{self, VersionCheck};
@@ -243,7 +243,7 @@ pub fn run_install(
             }
             InstallOutcome::Cancelled
         } else {
-            InstallOutcome::Paused("Paused".to_string())
+            InstallOutcome::Paused(lock::PAUSED.to_string())
         }
     };
     let mut all: Vec<&Artifact> = spec.files.iter().collect();

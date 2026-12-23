@@ -35,6 +35,10 @@ pub struct Reply {
     pub cut_after: Option<usize>,
     /// Leave out `Content-Length`.
     pub no_length: bool,
+    /// Write the body in pieces of this many bytes. `0` writes it at once.
+    pub pace_chunk: usize,
+    /// Milliseconds to wait between paced pieces.
+    pub pace_ms: u64,
 }
 
 impl Reply {
@@ -119,7 +123,17 @@ where
                 None => &reply.body[..],
             };
             let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(body);
+            if reply.pace_chunk == 0 || reply.pace_ms == 0 {
+                let _ = stream.write_all(body);
+            } else {
+                for piece in body.chunks(reply.pace_chunk) {
+                    if stream.write_all(piece).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    thread::sleep(std::time::Duration::from_millis(reply.pace_ms));
+                }
+            }
             let _ = stream.flush();
         }
     });

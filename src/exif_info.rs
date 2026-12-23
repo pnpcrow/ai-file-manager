@@ -253,7 +253,9 @@ fn heif_exif(file: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
     // meta is a FullBox: version and flags, then child boxes.
     let body_at = meta_at.checked_add(4)?;
     let body_len = meta_len.checked_sub(4)?;
-    let body = read_at(file, body_at, body_len.min(MAX_EXIF_BLOCK) as usize)?;
+    // iinf and iloc can sit past the first mebibyte of a large meta box.
+    // The scan still stops at MAX_SCAN_BYTES.
+    let body = read_at(file, body_at, body_len.min(MAX_SCAN_BYTES) as usize)?;
     let (exif_id, _) = heif_exif_item(&body)?;
     let (offset, length) = heif_iloc_extent(&body, exif_id)?;
     if length == 0 || length > MAX_EXIF_BLOCK || offset > MAX_SCAN_BYTES {
@@ -1099,6 +1101,51 @@ mod tests {
         let bytes = heic_with_exif_at(1_500_000, &tiff);
         std::fs::write(&path, bytes).unwrap();
         let info = read_photo(&path).expect("late heic");
+        assert_eq!(info.camera.as_deref(), Some("Canon EOS R"));
+        assert_eq!(info.taken.as_deref(), Some("2024:05:06 07:08:09"));
+    }
+
+    fn heic_with_iinf_after(pad: usize, tiff: &[u8]) -> Vec<u8> {
+        let mut infe = vec![2, 0, 0, 0];
+        infe.extend_from_slice(&1u16.to_be_bytes());
+        infe.extend_from_slice(&0u16.to_be_bytes());
+        infe.extend_from_slice(b"Exif");
+        infe.push(0);
+        let mut iinf = vec![0, 0, 0, 0];
+        iinf.extend_from_slice(&1u16.to_be_bytes());
+        iinf.extend_from_slice(&box_with(b"infe", &infe));
+        let mut meta_body = vec![0, 0, 0, 0];
+        meta_body.extend_from_slice(&box_with(b"free", &vec![0u8; pad]));
+        meta_body.extend_from_slice(&box_with(b"iinf", &iinf));
+        let ftyp = box_with(b"ftyp", b"heic\0\0\0\0heic");
+        // iloc body is 22 bytes, so the box is 30. The Exif item starts after meta.
+        let iloc_box_len = 30usize;
+        let exif_at = (ftyp.len() + 8 + meta_body.len() + iloc_box_len) as u32;
+        let mut iloc = vec![0, 0, 0, 0, 0x44, 0x00];
+        iloc.extend_from_slice(&1u16.to_be_bytes());
+        iloc.extend_from_slice(&1u16.to_be_bytes());
+        iloc.extend_from_slice(&0u16.to_be_bytes());
+        iloc.extend_from_slice(&1u16.to_be_bytes());
+        iloc.extend_from_slice(&exif_at.to_be_bytes());
+        iloc.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+        let iloc_box = box_with(b"iloc", &iloc);
+        assert_eq!(iloc_box.len(), iloc_box_len);
+        meta_body.extend_from_slice(&iloc_box);
+        let mut file = ftyp;
+        file.extend_from_slice(&box_with(b"meta", &meta_body));
+        assert_eq!(file.len(), exif_at as usize);
+        file.extend_from_slice(tiff);
+        file
+    }
+
+    #[test]
+    fn a_heic_with_iinf_past_one_mib_still_shows_capture_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late-iinf.heic");
+        let tiff = sample_tiff(false);
+        let bytes = heic_with_iinf_after(1_100_000, &tiff);
+        std::fs::write(&path, bytes).unwrap();
+        let info = read_photo(&path).expect("iinf past 1 MiB");
         assert_eq!(info.camera.as_deref(), Some("Canon EOS R"));
         assert_eq!(info.taken.as_deref(), Some("2024:05:06 07:08:09"));
     }
