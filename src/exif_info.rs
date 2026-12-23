@@ -357,15 +357,15 @@ fn heif_iloc_extent(meta_body: &[u8], want: u32) -> Option<(u64, u64)> {
             at += 2;
         }
         at += 2; // data_reference_index
-        let base = read_var(&iloc, &mut at, base_size)?;
+        let base = read_var(iloc, &mut at, base_size)?;
         let extents = u16::from_be_bytes(iloc.get(at..at + 2)?.try_into().ok()?) as usize;
         at += 2;
         for _ in 0..extents.min(8) {
             if index_size > 0 {
                 at += index_size as usize;
             }
-            let offset = read_var(&iloc, &mut at, offset_size)?;
-            let length = read_var(&iloc, &mut at, length_size)?;
+            let offset = read_var(iloc, &mut at, offset_size)?;
+            let length = read_var(iloc, &mut at, length_size)?;
             if id == want {
                 return Some((base.saturating_add(offset), length));
             }
