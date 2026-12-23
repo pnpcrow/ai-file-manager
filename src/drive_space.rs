@@ -11,13 +11,17 @@ use std::time::{Duration, Instant};
 
 const SLOT_CAP: usize = 8;
 const REFRESH: Duration = Duration::from_secs(4);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const EXPIRED_RETRY: Duration = Duration::from_secs(60);
 
 struct Slot {
     path: PathBuf,
-    rx: Option<std::sync::mpsc::Receiver<std::io::Result<Volume>>>,
+    rx: Option<std::sync::mpsc::Receiver<(u64, std::io::Result<Volume>)>>,
     volume: Option<Volume>,
     failed: bool,
+    expired: bool,
     asked: Instant,
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -33,7 +37,12 @@ impl SpaceWatch {
             if self.slots[index].rx.is_some() {
                 return;
             }
-            let due = self.slots[index].asked.elapsed() >= REFRESH;
+            let wait = if self.slots[index].expired {
+                EXPIRED_RETRY
+            } else {
+                REFRESH
+            };
+            let due = self.slots[index].asked.elapsed() >= wait;
             let retry = self.slots[index].failed && due;
             let refresh = self.slots[index].volume.is_some() && due;
             if retry || refresh {
@@ -42,7 +51,12 @@ impl SpaceWatch {
             return;
         }
         if self.slots.len() >= SLOT_CAP {
-            let Some(idle) = self.slots.iter().position(|slot| slot.rx.is_none()) else {
+            let idle = self
+                .slots
+                .iter()
+                .position(|slot| slot.rx.is_none() && !slot.failed)
+                .or_else(|| self.slots.iter().position(|slot| slot.rx.is_none()));
+            let Some(idle) = idle else {
                 return;
             };
             self.slots.remove(idle);
@@ -52,7 +66,9 @@ impl SpaceWatch {
             rx: None,
             volume: None,
             failed: false,
+            expired: false,
             asked: Instant::now(),
+            generation: 0,
         });
         let index = self.slots.len() - 1;
         self.arm(index);
@@ -60,15 +76,18 @@ impl SpaceWatch {
 
     fn arm(&mut self, index: usize) {
         let probe = self.slots[index].path.clone();
+        let generation = self.slots[index].generation.wrapping_add(1);
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("drive-space".into())
             .spawn(move || {
-                let _ = tx.send(disk::volume_space(&probe));
+                let _ = tx.send((generation, disk::volume_space(&probe)));
             });
         let slot = &mut self.slots[index];
         slot.asked = Instant::now();
         slot.failed = spawned.is_err();
+        slot.expired = false;
+        slot.generation = generation;
         slot.rx = spawned.is_ok().then_some(rx);
     }
 
@@ -79,16 +98,26 @@ impl SpaceWatch {
                 continue;
             };
             match rx.try_recv() {
-                Ok(Ok(volume)) => {
+                Ok((generation, Ok(volume))) if generation == slot.generation => {
                     slot.volume = Some(volume);
                     slot.failed = false;
+                    slot.expired = false;
                     slot.rx = None;
                 }
-                Ok(Err(_)) => {
+                Ok((generation, Err(_))) if generation == slot.generation => {
                     slot.failed = true;
                     slot.rx = None;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if slot.asked.elapsed() >= PROBE_TIMEOUT {
+                        slot.failed = true;
+                        slot.expired = true;
+                        slot.generation = slot.generation.wrapping_add(1);
+                        slot.asked = Instant::now();
+                        slot.rx = None;
+                    }
+                }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     slot.failed = true;
                     slot.rx = None;
@@ -100,7 +129,7 @@ impl SpaceWatch {
     pub fn waiting(&self) -> bool {
         self.slots
             .iter()
-            .any(|slot| slot.rx.is_some() && !slot.failed)
+            .any(|slot| slot.rx.is_some() && !slot.failed && !slot.expired)
     }
 
     pub fn volume(&self, path: &Path) -> Option<Volume> {
@@ -113,14 +142,31 @@ impl SpaceWatch {
 
     /// Test hook: a receiver that is not ready yet.
     #[cfg(test)]
-    pub fn hold(&mut self, path: PathBuf, rx: std::sync::mpsc::Receiver<std::io::Result<Volume>>) {
+    pub fn hold(
+        &mut self,
+        path: PathBuf,
+        rx: std::sync::mpsc::Receiver<(u64, std::io::Result<Volume>)>,
+    ) {
         self.slots.push(Slot {
             path,
             rx: Some(rx),
             volume: None,
             failed: false,
+            expired: false,
             asked: Instant::now(),
+            generation: 1,
         });
+    }
+
+    /// Test hook: keep a sender so a late answer can still be delivered.
+    #[cfg(test)]
+    pub fn hold_with_sender(
+        &mut self,
+        path: PathBuf,
+    ) -> std::sync::mpsc::Sender<(u64, std::io::Result<Volume>)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.hold(path, rx);
+        tx
     }
 
     /// Test hook: pretend the last ask was `by` ago.
@@ -142,6 +188,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut watch = SpaceWatch::default();
         watch.hold(PathBuf::from("/slow"), rx);
+        let _ = &tx;
         let started = Instant::now();
         watch.poll();
         assert!(started.elapsed() < Duration::from_millis(200));
@@ -174,7 +221,7 @@ mod tests {
 
     #[test]
     fn a_failed_probe_is_asked_again_only_after_the_wait() {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, std::io::Result<Volume>)>();
         let mut watch = SpaceWatch::default();
         let path = PathBuf::from("/slow");
         watch.hold(path.clone(), rx);
@@ -200,5 +247,63 @@ mod tests {
             watch.request(dir.path());
         }
         assert!(watch.slots.len() <= SLOT_CAP, "{}", watch.slots.len());
+    }
+
+    #[test]
+    fn an_expired_probe_frees_its_slot() {
+        let mut watch = SpaceWatch::default();
+        let mut held = Vec::new();
+        for i in 0..SLOT_CAP {
+            let path = PathBuf::from(format!("/hung-{i}"));
+            held.push(watch.hold_with_sender(path));
+        }
+        for i in 0..SLOT_CAP {
+            watch.age(Path::new(&format!("/hung-{i}")), PROBE_TIMEOUT);
+        }
+        watch.poll();
+        assert!(!watch.waiting());
+        let dir = tempfile::tempdir().unwrap();
+        watch.request(dir.path());
+        assert!(
+            watch.slots.iter().any(|slot| slot.path == dir.path()),
+            "a new path was not probed after the hung slots expired"
+        );
+        let started = Instant::now();
+        while watch.volume(dir.path()).is_none() && started.elapsed() < Duration::from_secs(2) {
+            watch.poll();
+        }
+        assert!(watch.volume(dir.path()).is_some());
+        drop(held);
+    }
+
+    #[test]
+    fn a_late_answer_from_an_expired_probe_is_ignored() {
+        let mut watch = SpaceWatch::default();
+        let path = PathBuf::from("/late");
+        let tx = watch.hold_with_sender(path.clone());
+        watch.age(&path, PROBE_TIMEOUT);
+        watch.poll();
+        assert!(watch.slots[0].failed);
+        let volume = Volume {
+            total: 100,
+            free: 40,
+        };
+        let _ = tx.send((1, Ok(volume)));
+        watch.poll();
+        assert!(watch.volume(&path).is_none());
+    }
+
+    #[test]
+    fn expired_paths_are_retried_only_after_the_retry_wait() {
+        let mut watch = SpaceWatch::default();
+        let path = PathBuf::from("/hung");
+        let _tx = watch.hold_with_sender(path.clone());
+        watch.age(&path, PROBE_TIMEOUT);
+        watch.poll();
+        watch.request(&path);
+        assert!(watch.slots[0].rx.is_none(), "expired path retried too soon");
+        watch.age(&path, EXPIRED_RETRY);
+        watch.request(&path);
+        assert!(watch.slots[0].rx.is_some());
     }
 }
