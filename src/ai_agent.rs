@@ -550,6 +550,34 @@ pub struct ChatLine {
     pub text: String,
 }
 
+/// A plan-card row the user clicked. The app selects `source` in the main window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanFocus {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub kind: crate::script_safety::ChangeKind,
+    pub row: usize,
+}
+
+impl PlanFocus {
+    pub fn from_change(row: usize, change: &crate::script_safety::Change) -> Self {
+        let source = match change.kind {
+            crate::script_safety::ChangeKind::CreateDir => change
+                .to
+                .parent()
+                .unwrap_or(change.to.as_path())
+                .to_path_buf(),
+            _ => change.from.clone().unwrap_or_else(|| change.to.clone()),
+        };
+        Self {
+            source,
+            destination: change.to.clone(),
+            kind: change.kind,
+            row,
+        }
+    }
+}
+
 pub struct LargeAiAgent {
     pub prompt_input: String,
     /// User requests and answers, oldest first.
@@ -559,7 +587,9 @@ pub struct LargeAiAgent {
     /// The empty state asked for the local model hub.
     pub show_model_hub: bool,
     /// Plan row the user clicked. The app selects that file.
-    pub plan_focus: Option<PathBuf>,
+    pub plan_focus: Option<PlanFocus>,
+    /// The plan-card row that is highlighted.
+    pub plan_selected_row: Option<usize>,
     pub pending_review: Option<PendingScriptReview>,
     /// A JSON action plan waiting for the user (the default instead of a script).
     pub plan_review: Option<PendingPlanReview>,
@@ -606,6 +636,7 @@ impl Default for LargeAiAgent {
             show_settings_panel: false,
             show_model_hub: false,
             plan_focus: None,
+            plan_selected_row: None,
             pending_review: None,
             plan_review: None,
             execution_history: Vec::new(),
@@ -1328,6 +1359,8 @@ impl LargeAiAgent {
             text: explanation.clone(),
         });
         self.pending_review = None;
+        self.plan_selected_row = None;
+        self.plan_focus = None;
         self.plan_review = Some(PendingPlanReview {
             prompt,
             provider_used,
@@ -2613,10 +2646,12 @@ impl LargeAiAgent {
                         ui.separator();
                         ui.strong(i18n.pick(["실행하면 바뀌는 것 (이 목록 그대로만 실행):", "What running it changes (exactly this list):", "実行すると変わるもの (この一覧どおりに実行):", "执行后会改变的内容 (严格按此列表执行):", "Qué cambia al ejecutarlo (exactamente esta lista):", "Was das Ausführen ändert (genau diese Liste):"]));
                         let changes = review.checked.changes();
-                        for c in &changes {
+                        for (row, c) in changes.iter().enumerate() {
                             let line = format!("• {}", c.describe(&review.working_dir, lang));
-                            if ui.selectable_label(false, line).clicked() {
-                                self.plan_focus = c.from.clone().or_else(|| Some(c.to.clone()));
+                            let selected = self.plan_selected_row == Some(row);
+                            if ui.selectable_label(selected, line).clicked() {
+                                self.plan_selected_row = Some(row);
+                                self.plan_focus = Some(PlanFocus::from_change(row, c));
                             }
                         }
                         let overwrites = changes.iter().any(|c| c.to.exists() && c.from.as_ref() != Some(&c.to));
@@ -2705,9 +2740,13 @@ impl LargeAiAgent {
             }
             if reject_plan {
                 self.plan_review = None;
+                self.plan_selected_row = None;
+                self.plan_focus = None;
                 self.status_message = Some(i18n.pick(["✖ 작업 계획을 버렸습니다.", "✖ Plan rejected and discarded.", "✖ 作業計画を破棄しました。", "✖ 已放弃该操作计划。", "✖ Plan rechazado y descartado.", "✖ Plan abgelehnt und verworfen."]).to_string());
             }
             if approve_plan {
+                self.plan_selected_row = None;
+                self.plan_focus = None;
                 self.approve_plan(lang);
             }
             if let Some(job) = &self.plan_execution {

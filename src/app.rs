@@ -828,7 +828,9 @@ pub struct AiCommanderApp {
     /// Drop recorded while the archive extract was still running.
     archive_drop: Option<ArchiveDropWait>,
     /// Preview line for the plan row the user clicked.
-    plan_preview: Option<String>,
+    plan_preview: Option<PlanPreview>,
+    /// The plan answer the preview line belongs to.
+    plan_preview_key: Option<String>,
     /// The list whose folder background menu is open. That list keeps painting
     /// it. Cleared when egui closes the menu.
     open_background_menu: Option<KeyboardBackgroundMenu>,
@@ -1394,6 +1396,13 @@ struct ArchivePrep {
 
 /// A drop that landed before the extract finished. The folder is the one
 /// under the pointer at release, not the folder later frames happen to show.
+/// The "적용하면 → …" line, shown only while `for_path` is the previewed item.
+#[derive(Debug, Clone)]
+struct PlanPreview {
+    for_path: PathBuf,
+    text: String,
+}
+
 struct ArchiveDropWait {
     dest: Option<PathBuf>,
     refused: Option<&'static str>,
@@ -1592,6 +1601,7 @@ impl AiCommanderApp {
             archive_hold: None,
             archive_drop: None,
             plan_preview: None,
+            plan_preview_key: None,
             open_background_menu: None,
             list_drag_cancelled: false,
             escape_spent_on_drag: false,
@@ -4159,19 +4169,91 @@ impl AiCommanderApp {
         }
     }
 
-    /// A plan-card row selects the same file. The preview says where it goes.
-    fn select_plan_path(&mut self, path: &Path) {
-        self.select_restored(&[path.to_path_buf()]);
-        let dest = self.large_ai.plan_review.as_ref().and_then(|review| {
-            review
-                .checked
-                .changes()
-                .into_iter()
-                .find(|change| change.from.as_deref() == Some(path) || change.to == path)
-        });
-        if let Some(change) = dest {
-            let i18n = I18n::new(self.config.language);
-            self.plan_preview = Some(format!(
+    /// Clears the plan-row highlight and the preview line.
+    fn clear_plan_preview(&mut self) {
+        self.plan_preview = None;
+        self.large_ai.plan_selected_row = None;
+        self.large_ai.plan_focus = None;
+    }
+
+    /// Drops the plan preview when the plan, the panel, or the folder is gone.
+    fn sync_plan_preview(&mut self) {
+        let key = self
+            .large_ai
+            .plan_review
+            .as_ref()
+            .map(|review| review.answer.clone());
+        if key != self.plan_preview_key {
+            self.plan_preview = None;
+            self.plan_preview_key = key;
+        }
+        if !self.ai_panel_open || self.large_ai.plan_review.is_none() {
+            self.clear_plan_preview();
+            return;
+        }
+        if let Some(review) = &self.large_ai.plan_review {
+            let scope = review.working_dir.clone();
+            let here = self.active_dir(0);
+            if here != scope && !here.starts_with(&scope) {
+                self.clear_plan_preview();
+            }
+        }
+    }
+
+    /// A plan-card row selects the same file in the main window only.
+    /// The preview says where it goes.
+    fn select_plan_focus(&mut self, focus: crate::ai_agent::PlanFocus) {
+        self.large_ai.plan_selected_row = Some(focus.row);
+        let show_hidden = self.config.layout.show_hidden_files;
+        let target = focus.source.clone();
+        let folder = if focus.kind == crate::script_safety::ChangeKind::CreateDir {
+            target.clone()
+        } else {
+            target
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| target.clone())
+        };
+        if folder.is_dir() {
+            let current = self.active_dir(0);
+            if !same_user_path(&current, &folder) {
+                if let Some(win) = self.window_mgr.windows.get_mut(0) {
+                    win.active_pane_mut()
+                        .active_tab_mut()
+                        .navigate_to(folder, show_hidden);
+                }
+            }
+        }
+        if let Some(win) = self.window_mgr.windows.get_mut(0) {
+            let tab = win.active_pane_mut().active_tab_mut();
+            if focus.kind == crate::script_safety::ChangeKind::CreateDir {
+                tab.clear_selection();
+            } else if let Some(index) = tab
+                .entries
+                .iter()
+                .position(|entry| same_user_path(&target, &entry.path))
+            {
+                tab.selected_idx = index;
+                tab.select_only(index);
+            }
+        }
+        let i18n = I18n::new(self.config.language);
+        let dest = if focus.kind == crate::script_safety::ChangeKind::Delete {
+            i18n.pick([
+                "휴지통",
+                "Trash",
+                "ゴミ箱",
+                "回收站",
+                "Papelera",
+                "Papierkorb",
+            ])
+            .to_string()
+        } else {
+            focus.destination.display().to_string()
+        };
+        self.plan_preview = Some(PlanPreview {
+            for_path: target,
+            text: format!(
                 "{} → {}",
                 i18n.pick([
                     "적용하면",
@@ -4181,9 +4263,14 @@ impl AiCommanderApp {
                     "Si se aplica",
                     "Nach dem Anwenden",
                 ]),
-                change.to.display()
-            ));
-        }
+                dest
+            ),
+        });
+        self.plan_preview_key = self
+            .large_ai
+            .plan_review
+            .as_ref()
+            .map(|review| review.answer.clone());
     }
 
     /// A member dragged out of the archive preview is extracted, then copied
@@ -5741,6 +5828,10 @@ impl AiCommanderApp {
         // Taken even when a text field or a dialog has the key, so the press
         // does not open the menu on a later frame.
         let menu_key = self.take_menu_key(win_idx);
+        // Ctrl+J still toggles the AI panel while a text field has the keys.
+        if !self.modal_open() && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::J)) {
+            self.execute_toolbar_action(ToolbarActionKind::AiSidebarToggle, ctx, win_idx);
+        }
         if self.shortcuts_blocked(ctx) {
             return;
         }
@@ -5899,9 +5990,6 @@ impl AiCommanderApp {
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::T) {
                 trigger_new_tab = true;
-            }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::J) {
-                self.execute_toolbar_action(ToolbarActionKind::AiSidebarToggle, ctx, win_idx);
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::N) {
                 trigger_new_win = true;
@@ -6371,6 +6459,9 @@ impl AiCommanderApp {
             ToolbarActionKind::AiSidebarToggle => {
                 if self.config.ai.large_ai_enabled {
                     self.ai_panel_open = !self.ai_panel_open;
+                    if !self.ai_panel_open {
+                        self.clear_plan_preview();
+                    }
                 } else {
                     // Nothing to show yet: the AI settings say how to turn it on.
                     self.ai_settings.section = Some(3);
@@ -7413,6 +7504,7 @@ impl AiCommanderApp {
             });
         if close {
             self.ai_panel_open = false;
+            self.clear_plan_preview();
         }
         if ai_executed {
             self.window_mgr.refresh_all_windows(show_hidden);
@@ -7426,9 +7518,10 @@ impl AiCommanderApp {
             self.ai_settings.section = Some(4);
             self.open_settings_tab(0);
         }
-        if let Some(path) = self.large_ai.plan_focus.take() {
-            self.select_plan_path(&path);
+        if let Some(focus) = self.large_ai.plan_focus.take() {
+            self.select_plan_focus(focus);
         }
+        self.sync_plan_preview();
         if std::mem::take(&mut self.large_ai.save_requested) {
             if let Err(e) = self.config.save() {
                 self.status_text = e;
@@ -7513,6 +7606,7 @@ impl AiCommanderApp {
     fn render_preview_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, win_idx: usize) {
         let i18n = I18n::new(self.config.language);
         let entry = self.selection_preview_entry(win_idx);
+        let preview_dir = self.active_dir(win_idx);
         let kind = entry
             .as_ref()
             .map(|e| i18n.file_kind(e.category))
@@ -7585,8 +7679,16 @@ impl AiCommanderApp {
                 None => lines.class_pending = true,
             }
         }
-        if let Some(line) = &self.plan_preview {
-            ui.label(line);
+        if win_idx == 0 {
+            if let Some(preview) = &self.plan_preview {
+                let shown = entry
+                    .as_ref()
+                    .map(|item| item.path.clone())
+                    .unwrap_or_else(|| preview_dir.clone());
+                if same_user_path(&shown, &preview.for_path) {
+                    ui.label(&preview.text);
+                }
+            }
         }
         let action = egui::ScrollArea::vertical()
             .id_salt(chrome_id("preview_scroll", window_id))
@@ -12066,6 +12168,7 @@ impl AiCommanderApp {
         self.settle_changed_listing();
         self.cancel_list_drag_on_escape(ctx, 0);
         self.handle_keyboard_shortcuts(ctx, 0);
+        self.sync_plan_preview();
         // While a dialog is open, nothing behind it takes clicks, Tab or Enter.
         let inert = self.modal_open();
         let root_id = self.window_mgr.windows[0].window_id;
@@ -14035,30 +14138,221 @@ mod modal_focus_tests {
         assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), before);
     }
 
+    fn show_rename_plan(app: &mut AiCommanderApp, root: &std::path::Path, answer: &str) {
+        let checked = crate::action_plan::check(answer, root);
+        assert!(checked.can_run(), "{:?}", checked.problems);
+        app.large_ai.plan_review = Some(crate::ai_agent::PendingPlanReview {
+            prompt: "p".into(),
+            provider_used: "test".into(),
+            explanation: "plan".into(),
+            answer: answer.into(),
+            working_dir: root.to_path_buf(),
+            checked,
+            user_confirmed_trash: false,
+        });
+    }
+
+    fn click_plan_row(app: &mut AiCommanderApp, row: usize) {
+        let change = app
+            .large_ai
+            .plan_review
+            .as_ref()
+            .expect("plan")
+            .checked
+            .changes()
+            .into_iter()
+            .nth(row)
+            .expect("row");
+        app.large_ai.plan_selected_row = Some(row);
+        app.select_plan_focus(crate::ai_agent::PlanFocus::from_change(row, &change));
+    }
+
+    fn preview_line(app: &AiCommanderApp) -> String {
+        app.plan_preview
+            .as_ref()
+            .map(|preview| preview.text.clone())
+            .unwrap_or_default()
+    }
+
     #[test]
     fn a_plan_row_click_keeps_the_preview_and_names_the_destination() {
         let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
         app.ai_settings.open = false;
         let root = app.active_dir(0);
-        app.select_plan_path(&root.join("a.txt"));
-        app.large_ai.plan_review = Some(crate::ai_agent::PendingPlanReview {
-            prompt: "p".into(),
-            provider_used: "test".into(),
-            explanation: "plan".into(),
-            answer: "{}".into(),
-            working_dir: root.clone(),
-            checked: crate::action_plan::check(
-                r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#,
-                &root,
-            ),
-            user_confirmed_trash: false,
-        });
-        app.select_plan_path(&root.join("a.txt"));
-        let line = app.plan_preview.clone().unwrap_or_default();
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#,
+        );
+        click_plan_row(&mut app, 0);
+        let line = preview_line(&app);
         assert!(line.contains("b.txt"), "{line}");
         let ctx = egui::Context::default();
         run(&mut app, &ctx, &[]);
         assert!(panel_shown(&ctx, "preview_0"));
+        assert!(preview_line(&app).contains("b.txt"));
+    }
+
+    #[test]
+    fn clicking_a_plan_row_selects_the_file_in_the_main_window_only() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        app.open_window(0, Some(root.clone()));
+        let other = app.window_mgr.windows.len() - 1;
+        let before = app.window_mgr.windows[other]
+            .active_pane()
+            .active_tab()
+            .marked_paths
+            .clone();
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#,
+        );
+        click_plan_row(&mut app, 0);
+        let main = app.window_mgr.windows[0]
+            .active_pane()
+            .active_tab()
+            .marked_paths
+            .clone();
+        assert!(main.iter().any(|path| path.ends_with("a.txt")), "{main:?}");
+        let after = app.window_mgr.windows[other]
+            .active_pane()
+            .active_tab()
+            .marked_paths
+            .clone();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_plan_row_for_a_file_in_a_subfolder_opens_that_folder_and_selects_it() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("c.txt"), "y").unwrap();
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .refresh(false);
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"s","actions":[{"op":"rename","path":"sub/c.txt","name":"d.txt"}]}"#,
+        );
+        click_plan_row(&mut app, 0);
+        assert!(
+            app.active_dir(0).ends_with("sub"),
+            "{}",
+            app.active_dir(0).display()
+        );
+        let marked = app.window_mgr.windows[0]
+            .active_pane()
+            .active_tab()
+            .marked_paths
+            .clone();
+        assert!(
+            marked.iter().any(|path| path.ends_with("c.txt")),
+            "{marked:?}"
+        );
+    }
+
+    #[test]
+    fn the_plan_preview_line_hides_when_another_file_is_selected() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        std::fs::write(root.join("z.txt"), "z").unwrap();
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .refresh(false);
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#,
+        );
+        click_plan_row(&mut app, 0);
+        assert!(preview_line(&app).contains("b.txt"));
+        let tab = app.window_mgr.windows[0].active_pane_mut().active_tab_mut();
+        let index = tab
+            .entries
+            .iter()
+            .position(|entry| entry.path.ends_with("z.txt"))
+            .expect("z.txt");
+        tab.selected_idx = index;
+        tab.select_only(index);
+        let shown = app
+            .selection_preview_entry(0)
+            .map(|entry| entry.path)
+            .unwrap_or_default();
+        assert!(shown.ends_with("z.txt"), "{}", shown.display());
+        let preview = app
+            .plan_preview
+            .as_ref()
+            .expect("line kept until the plan ends");
+        assert!(!super::same_user_path(&shown, &preview.for_path));
+    }
+
+    #[test]
+    fn the_plan_preview_line_clears_after_apply_reject_new_plan_and_panel_close() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        let answer = r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#;
+        show_rename_plan(&mut app, &root, answer);
+        click_plan_row(&mut app, 0);
+        assert!(app.plan_preview.is_some());
+
+        app.large_ai.plan_review = None;
+        app.sync_plan_preview();
+        assert!(app.plan_preview.is_none(), "reject clears the line");
+
+        show_rename_plan(&mut app, &root, answer);
+        click_plan_row(&mut app, 0);
+        app.large_ai.runs_dir = Some(root.parent().unwrap().join("script-runs"));
+        let started = app.large_ai.approve_plan(Language::Korean);
+        assert!(started, "{:?}", app.large_ai.status_message);
+        app.sync_plan_preview();
+        assert!(app.plan_preview.is_none(), "apply clears the line");
+
+        show_rename_plan(&mut app, &root, answer);
+        click_plan_row(&mut app, 0);
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"t","actions":[{"op":"rename","path":"a.txt","name":"c.txt"}]}"#,
+        );
+        app.sync_plan_preview();
+        assert!(app.plan_preview.is_none(), "a new plan clears the old line");
+
+        show_rename_plan(&mut app, &root, answer);
+        click_plan_row(&mut app, 0);
+        app.ai_panel_open = false;
+        app.sync_plan_preview();
+        assert!(
+            app.plan_preview.is_none(),
+            "closing the panel clears the line"
+        );
+        assert!(app.large_ai.plan_selected_row.is_none());
+    }
+
+    #[test]
+    fn the_clicked_plan_row_is_marked_selected() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        std::fs::write(root.join("z.txt"), "z").unwrap();
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"},{"op":"rename","path":"z.txt","name":"y.txt"}]}"#,
+        );
+        click_plan_row(&mut app, 0);
+        assert_eq!(app.large_ai.plan_selected_row, Some(0));
+        click_plan_row(&mut app, 1);
+        assert_eq!(app.large_ai.plan_selected_row, Some(1));
     }
 
     #[test]
@@ -14087,11 +14381,76 @@ mod modal_focus_tests {
         assert!(app.ai_panel_open);
         run(&mut app, &ctx, &[]);
         assert!(heard_has(&mut app, &ctx, "AI 작업에는 모델이 필요합니다"));
+        let close = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            focused: true,
+            modifiers: egui::Modifiers::CTRL,
+            events: vec![egui::Event::Key {
+                key: egui::Key::J,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(close, |ctx| app.frame(ctx));
+        assert!(!app.ai_panel_open, "a second Ctrl+J closes the panel");
         app.ai_panel_open = false;
         let closed = egui::Context::default();
         run(&mut app, &closed, &[]);
         assert!(!panel_shown(&closed, "ai_panel_0"));
         assert!(panel_shown(&closed, "preview_0"));
+    }
+
+    #[test]
+    fn ctrl_j_toggles_the_ai_panel() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        app.config.ai.routes.script = crate::config::FeatureRoute::Local;
+        let ctx = egui::Context::default();
+        let press = |ctx: &egui::Context, app: &mut AiCommanderApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                focused: true,
+                modifiers: egui::Modifiers::CTRL,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::J,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.frame(ctx));
+        };
+        press(&ctx, &mut app);
+        assert!(app.ai_panel_open);
+        run(&mut app, &ctx, &[]);
+        if let Some(id) = ctx.memory(|memory| memory.focused()) {
+            let _ = id;
+        }
+        // Focus the prompt if the panel drew a text field, then press Ctrl+J again.
+        let prompt = focusable(&ctx)
+            .into_iter()
+            .find(|widget| widget.label.as_deref().unwrap_or("").is_empty());
+        if let Some(widget) = prompt {
+            ctx.memory_mut(|memory| memory.request_focus(widget.id));
+            run(&mut app, &ctx, &[]);
+        }
+        press(&ctx, &mut app);
+        assert!(!app.ai_panel_open, "Ctrl+J closes the panel while typing");
+        press(&ctx, &mut app);
+        assert!(app.ai_panel_open);
+        run(&mut app, &ctx, &[]);
+        assert!(panel_shown(&ctx, "preview_0"));
     }
 
     /// Default script route is off, so the panel asks for a model and hides Send.
