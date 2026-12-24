@@ -550,6 +550,34 @@ pub struct ChatLine {
     pub text: String,
 }
 
+/// A plan-card row the user clicked. The app selects `source` in the main window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanFocus {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub kind: crate::script_safety::ChangeKind,
+    pub row: usize,
+}
+
+impl PlanFocus {
+    pub fn from_change(row: usize, change: &crate::script_safety::Change) -> Self {
+        let source = match change.kind {
+            crate::script_safety::ChangeKind::CreateDir => change
+                .to
+                .parent()
+                .unwrap_or(change.to.as_path())
+                .to_path_buf(),
+            _ => change.from.clone().unwrap_or_else(|| change.to.clone()),
+        };
+        Self {
+            source,
+            destination: change.to.clone(),
+            kind: change.kind,
+            row,
+        }
+    }
+}
+
 pub struct LargeAiAgent {
     pub prompt_input: String,
     /// User requests and answers, oldest first.
@@ -559,7 +587,9 @@ pub struct LargeAiAgent {
     /// The empty state asked for the local model hub.
     pub show_model_hub: bool,
     /// Plan row the user clicked. The app selects that file.
-    pub plan_focus: Option<PathBuf>,
+    pub plan_focus: Option<PlanFocus>,
+    /// The plan-card row that is highlighted.
+    pub plan_selected_row: Option<usize>,
     pub pending_review: Option<PendingScriptReview>,
     /// A JSON action plan waiting for the user (the default instead of a script).
     pub plan_review: Option<PendingPlanReview>,
@@ -606,6 +636,7 @@ impl Default for LargeAiAgent {
             show_settings_panel: false,
             show_model_hub: false,
             plan_focus: None,
+            plan_selected_row: None,
             pending_review: None,
             plan_review: None,
             execution_history: Vec::new(),
@@ -834,18 +865,21 @@ impl LargeAiAgent {
                 return;
             }
             FeatureRoute::Off => {
-                self.status_message = Some(
-                    I18n::new(lang)
-                        .pick([
-                            "스크립트 생성이 꺼져 있습니다. 모델을 고르거나 연결을 추가하세요.",
-                            "Script generation is off. Choose a model or add a connection.",
-                            "スクリプト生成はオフです。モデルを選ぶか接続を追加してください。",
-                            "脚本生成已关闭。请选择模型或添加连接。",
-                            "La generación de scripts está desactivada. Elige un modelo o añade una conexión.",
-                            "Die Skripterzeugung ist aus. Wählen Sie ein Modell oder fügen Sie eine Verbindung hinzu.",
-                        ])
-                        .to_string(),
-                );
+                let refused = I18n::new(lang)
+                    .pick([
+                        "스크립트 생성이 꺼져 있습니다. 모델을 고르거나 연결을 추가하세요.",
+                        "Script generation is off. Choose a model or add a connection.",
+                        "スクリプト生成はオフです。モデルを選ぶか接続を追加してください。",
+                        "脚本生成已关闭。请选择模型或添加连接。",
+                        "La generación de scripts está desactivada. Elige un modelo o añade una conexión.",
+                        "Die Skripterzeugung ist aus. Wählen Sie ein Modell oder fügen Sie eine Verbindung hinzu.",
+                    ])
+                    .to_string();
+                self.status_message = Some(refused.clone());
+                self.chat.push(ChatLine {
+                    user: false,
+                    text: refused,
+                });
                 return;
             }
         };
@@ -1325,6 +1359,8 @@ impl LargeAiAgent {
             text: explanation.clone(),
         });
         self.pending_review = None;
+        self.plan_selected_row = None;
+        self.plan_focus = None;
         self.plan_review = Some(PendingPlanReview {
             prompt,
             provider_used,
@@ -1612,7 +1648,11 @@ impl LargeAiAgent {
         self.pending_review = None;
         self.plan_review = None;
         self.can_retry = true;
-        self.status_message = Some(message);
+        self.status_message = Some(message.clone());
+        self.chat.push(ChatLine {
+            user: false,
+            text: message,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2606,10 +2646,12 @@ impl LargeAiAgent {
                         ui.separator();
                         ui.strong(i18n.pick(["실행하면 바뀌는 것 (이 목록 그대로만 실행):", "What running it changes (exactly this list):", "実行すると変わるもの (この一覧どおりに実行):", "执行后会改变的内容 (严格按此列表执行):", "Qué cambia al ejecutarlo (exactamente esta lista):", "Was das Ausführen ändert (genau diese Liste):"]));
                         let changes = review.checked.changes();
-                        for c in &changes {
+                        for (row, c) in changes.iter().enumerate() {
                             let line = format!("• {}", c.describe(&review.working_dir, lang));
-                            if ui.selectable_label(false, line).clicked() {
-                                self.plan_focus = c.from.clone().or_else(|| Some(c.to.clone()));
+                            let selected = self.plan_selected_row == Some(row);
+                            if ui.selectable_label(selected, line).clicked() {
+                                self.plan_selected_row = Some(row);
+                                self.plan_focus = Some(PlanFocus::from_change(row, c));
                             }
                         }
                         let overwrites = changes.iter().any(|c| c.to.exists() && c.from.as_ref() != Some(&c.to));
@@ -2698,9 +2740,13 @@ impl LargeAiAgent {
             }
             if reject_plan {
                 self.plan_review = None;
+                self.plan_selected_row = None;
+                self.plan_focus = None;
                 self.status_message = Some(i18n.pick(["✖ 작업 계획을 버렸습니다.", "✖ Plan rejected and discarded.", "✖ 作業計画を破棄しました。", "✖ 已放弃该操作计划。", "✖ Plan rechazado y descartado.", "✖ Plan abgelehnt und verworfen."]).to_string());
             }
             if approve_plan {
+                self.plan_selected_row = None;
+                self.plan_focus = None;
                 self.approve_plan(lang);
             }
             if let Some(job) = &self.plan_execution {
@@ -5403,6 +5449,63 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("꺼져"));
+    }
+
+    #[test]
+    fn off_route_refusal_is_written_to_the_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = dunce::canonicalize(tmp.path()).unwrap();
+        let mut cfg = AiConfig::default();
+        cfg.routes.script = FeatureRoute::Off;
+        let mut agent = LargeAiAgent {
+            prompt_input: "백업".into(),
+            ..LargeAiAgent::default()
+        };
+        agent.request_script_generation(&cfg, &work, Some(&work), &[], &[], Language::Korean);
+        let status = agent.status_message.clone().unwrap();
+        let last = agent.chat.last().expect("chat line");
+        assert!(!last.user);
+        assert_eq!(last.text, status);
+        assert_eq!(
+            agent
+                .chat
+                .iter()
+                .filter(|line| !line.user && line.text == status)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn fail_writes_the_reason_to_the_chat_once() {
+        let mut agent = LargeAiAgent::default();
+        agent.fail("연결이 없습니다".into());
+        assert_eq!(agent.status_message.as_deref(), Some("연결이 없습니다"));
+        assert_eq!(agent.chat.len(), 1);
+        assert!(!agent.chat[0].user);
+        assert_eq!(agent.chat[0].text, "연결이 없습니다");
+    }
+
+    #[test]
+    fn a_missing_connection_failure_is_written_to_the_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = dunce::canonicalize(tmp.path()).unwrap();
+        let mut cfg = AiConfig::default();
+        cfg.routes.script = FeatureRoute::External("gone".into());
+        let mut agent = LargeAiAgent {
+            prompt_input: "정리".into(),
+            ..LargeAiAgent::default()
+        };
+        agent.request_script_generation(&cfg, &work, Some(&work), &[], &[], Language::Korean);
+        let status = agent.status_message.clone().expect("status");
+        let last = agent.chat.last().expect("chat");
+        assert!(agent
+            .chat
+            .iter()
+            .any(|line| line.user && line.text == "정리"));
+        assert!(!last.user);
+        assert_eq!(last.text, status);
+        assert!(status.contains("연결"), "{status}");
     }
 
     #[test]

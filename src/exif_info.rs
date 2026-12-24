@@ -5,10 +5,17 @@
 //! buffer is "no facts" rather than a panic. The file is read with
 //! [`crate::fs_safe::read_capped`] on a worker.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// How many leading bytes one photo read may copy.
 pub const READ_CAP: u64 = 1024 * 1024;
+/// JPEG segments or HEIF boxes one scan may visit.
+const MAX_SCAN_PARTS: usize = 4096;
+/// Largest Exif block copied into memory.
+const MAX_EXIF_BLOCK: u64 = READ_CAP;
+/// How far into the file a scan may look.
+const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_IFDS: usize = 16;
 const MAX_ENTRIES: usize = 256;
 
@@ -48,8 +55,346 @@ impl PhotoInfo {
 
 /// Reads `path` off the caller and returns the facts, or nothing.
 pub fn read_photo(path: &Path) -> Option<PhotoInfo> {
-    let capped = crate::fs_safe::read_capped(path, READ_CAP, true).ok()?;
-    parse_exif(&capped.bytes)
+    let mut file = crate::fs_safe::open_regular(path, true).ok()?;
+    let mut magic = [0u8; 12];
+    let n = file.read(&mut magic).ok()?;
+    file.seek(SeekFrom::Start(0)).ok()?;
+    if n >= 2 && magic[0] == 0xFF && magic[1] == 0xD8 {
+        return jpeg_exif(&mut file).and_then(|bytes| parse_exif(&bytes));
+    }
+    if n >= 4 && is_tiff(&magic[..n.min(4)]) {
+        return tiff_exif(&mut file).and_then(|bytes| parse_exif(&bytes));
+    }
+    if n >= 12 && &magic[4..8] == b"ftyp" {
+        if let Some(bytes) = heif_exif(&mut file) {
+            return parse_exif(&bytes);
+        }
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(READ_CAP).read_to_end(&mut bytes).ok()?;
+    parse_exif(&bytes)
+}
+
+fn read_at(file: &mut (impl Read + Seek), at: u64, len: usize) -> Option<Vec<u8>> {
+    if at > MAX_SCAN_BYTES {
+        return None;
+    }
+    file.seek(SeekFrom::Start(at)).ok()?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn jpeg_exif(file: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(2)).ok()?;
+    let mut scanned = 2u64;
+    for _ in 0..MAX_SCAN_PARTS {
+        if scanned >= MAX_SCAN_BYTES {
+            return None;
+        }
+        let mut marker = [0u8; 1];
+        loop {
+            file.read_exact(&mut marker).ok()?;
+            scanned += 1;
+            if marker[0] != 0xFF {
+                return None;
+            }
+            file.read_exact(&mut marker).ok()?;
+            scanned += 1;
+            if marker[0] != 0xFF {
+                break;
+            }
+        }
+        let code = marker[0];
+        if code == 0xDA || code == 0xD9 {
+            return None;
+        }
+        if code == 0x01 || (0xD0..=0xD8).contains(&code) {
+            continue;
+        }
+        let mut len_bytes = [0u8; 2];
+        file.read_exact(&mut len_bytes).ok()?;
+        scanned += 2;
+        let len = u16::from_be_bytes(len_bytes) as u64;
+        if len < 2 {
+            return None;
+        }
+        let payload = len - 2;
+        if scanned.saturating_add(payload) > MAX_SCAN_BYTES {
+            return None;
+        }
+        if code == 0xE1 && payload >= 6 {
+            let take = payload.min(MAX_EXIF_BLOCK) as usize;
+            let mut body = vec![0u8; take];
+            file.read_exact(&mut body).ok()?;
+            if body.starts_with(b"Exif\0\0") {
+                let mut out = b"Exif\0\0".to_vec();
+                out.extend_from_slice(&body[6..]);
+                return Some(out);
+            }
+            if payload > take as u64 {
+                file.seek(SeekFrom::Current((payload - take as u64) as i64))
+                    .ok()?;
+            }
+        } else {
+            file.seek(SeekFrom::Current(payload as i64)).ok()?;
+        }
+        scanned += payload;
+    }
+    None
+}
+
+fn tiff_exif(file: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
+    let header = read_at(file, 0, 8)?;
+    if !is_tiff(&header) {
+        return None;
+    }
+    let be = header.starts_with(b"MM");
+    let ifd0 = read_u32(&header, 4, be)? as u64;
+    let mut ranges = vec![(0u64, 8u64)];
+    let mut seen = Vec::new();
+    collect_ifd_ranges(file, ifd0, be, &mut ranges, &mut seen, true)?;
+    materialize_ranges(file, &ranges)
+}
+
+fn collect_ifd_ranges(
+    file: &mut (impl Read + Seek),
+    at: u64,
+    be: bool,
+    ranges: &mut Vec<(u64, u64)>,
+    seen: &mut Vec<u64>,
+    main: bool,
+) -> Option<()> {
+    // A pointer back to an IFD already read is a cycle. Stop, as `walk_ifd` does.
+    if seen.contains(&at) {
+        return Some(());
+    }
+    if seen.len() >= MAX_IFDS || ranges.len() > MAX_SCAN_PARTS || at > MAX_SCAN_BYTES {
+        return None;
+    }
+    seen.push(at);
+    let count_bytes = read_at(file, at, 2)?;
+    let count = read_u16(&count_bytes, 0, be)? as usize;
+    if count > MAX_ENTRIES {
+        return None;
+    }
+    let table_len = 2 + count as u64 * 12 + 4;
+    ranges.push((at, table_len));
+    let table = read_at(file, at, table_len as usize)?;
+    let mut nested = Vec::new();
+    for i in 0..count {
+        let entry = 2 + i * 12;
+        let tag = read_u16(&table, entry, be)?;
+        let kind = read_u16(&table, entry + 2, be)?;
+        let n = read_u32(&table, entry + 4, be)?;
+        let raw = read_u32(&table, entry + 8, be)?;
+        if let Some(unit) = unit_size(kind) {
+            let len = n.saturating_mul(unit) as u64;
+            if len > 4 {
+                ranges.push((raw as u64, len.min(MAX_EXIF_BLOCK)));
+            }
+        }
+        if main && (tag == EXIF_IFD || tag == GPS_IFD) && kind == 4 && n == 1 {
+            nested.push(raw as u64);
+        }
+    }
+    for off in nested {
+        collect_ifd_ranges(file, off, be, ranges, seen, true)?;
+    }
+    Some(())
+}
+
+fn materialize_ranges(file: &mut (impl Read + Seek), ranges: &[(u64, u64)]) -> Option<Vec<u8>> {
+    let mut end = 0u64;
+    for (at, len) in ranges {
+        let stop = at.checked_add(*len)?;
+        if stop > MAX_SCAN_BYTES {
+            return None;
+        }
+        end = end.max(stop);
+    }
+    if end == 0 || end > MAX_SCAN_BYTES {
+        return None;
+    }
+    let mut buf = vec![0u8; end as usize];
+    for (at, len) in ranges {
+        let piece = read_at(file, *at, *len as usize)?;
+        let start = *at as usize;
+        buf[start..start + piece.len()].copy_from_slice(&piece);
+    }
+    Some(buf)
+}
+
+fn heif_exif(file: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
+    let mut at = 0u64;
+    let mut meta = None;
+    for _ in 0..MAX_SCAN_PARTS {
+        if at >= MAX_SCAN_BYTES {
+            break;
+        }
+        let head = read_at(file, at, 8)?;
+        let mut size = u32::from_be_bytes(head[0..4].try_into().ok()?) as u64;
+        let kind = &head[4..8];
+        let mut header = 8u64;
+        if size == 1 {
+            let wide = read_at(file, at + 8, 8)?;
+            size = u64::from_be_bytes(wide.try_into().ok()?);
+            header = 16;
+        } else if size == 0 {
+            break;
+        }
+        if size < header {
+            return None;
+        }
+        if kind == b"meta" {
+            meta = Some((at + header, size - header));
+            break;
+        }
+        at = at.checked_add(size)?;
+    }
+    let (meta_at, meta_len) = meta?;
+    if meta_at > MAX_SCAN_BYTES || meta_len > MAX_SCAN_BYTES {
+        return None;
+    }
+    // meta is a FullBox: version and flags, then child boxes.
+    let body_at = meta_at.checked_add(4)?;
+    let body_len = meta_len.checked_sub(4)?;
+    // iinf and iloc can sit past the first mebibyte of a large meta box.
+    // The scan still stops at MAX_SCAN_BYTES.
+    let body = read_at(file, body_at, body_len.min(MAX_SCAN_BYTES) as usize)?;
+    let (exif_id, _) = heif_exif_item(&body)?;
+    let (offset, length) = heif_iloc_extent(&body, exif_id)?;
+    if length == 0 || length > MAX_EXIF_BLOCK || offset > MAX_SCAN_BYTES {
+        return None;
+    }
+    read_at(file, offset, length as usize)
+}
+
+fn heif_boxes(body: &[u8]) -> Vec<(usize, &[u8], &[u8])> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= body.len() && out.len() < MAX_SCAN_PARTS {
+        let size = u32::from_be_bytes(body[at..at + 4].try_into().unwrap()) as usize;
+        if size < 8 || at + size > body.len() {
+            break;
+        }
+        out.push((at, &body[at + 4..at + 8], &body[at + 8..at + size]));
+        at += size;
+    }
+    out
+}
+
+fn heif_exif_item(meta_body: &[u8]) -> Option<(u32, ())> {
+    let iinf = heif_boxes(meta_body)
+        .into_iter()
+        .find(|(_, kind, _)| *kind == b"iinf")?
+        .2;
+    if iinf.len() < 6 {
+        return None;
+    }
+    let version = iinf[0];
+    let mut at = 4usize;
+    let count = if version == 0 {
+        let n = u16::from_be_bytes(iinf.get(at..at + 2)?.try_into().ok()?) as usize;
+        at += 2;
+        n
+    } else {
+        let n = u32::from_be_bytes(iinf.get(at..at + 4)?.try_into().ok()?) as usize;
+        at += 4;
+        n
+    };
+    let rest = iinf.get(at..)?;
+    for (_, kind, payload) in heif_boxes(rest).into_iter().take(count.min(MAX_SCAN_PARTS)) {
+        if kind != b"infe" || payload.len() < 8 {
+            continue;
+        }
+        let ver = payload[0];
+        if ver >= 2 {
+            let id = if ver == 2 {
+                u16::from_be_bytes(payload.get(4..6)?.try_into().ok()?) as u32
+            } else {
+                u32::from_be_bytes(payload.get(4..8)?.try_into().ok()?)
+            };
+            let type_at = if ver == 2 { 8 } else { 10 };
+            if payload.get(type_at..type_at + 4) == Some(b"Exif") {
+                return Some((id, ()));
+            }
+        }
+    }
+    None
+}
+
+fn heif_iloc_extent(meta_body: &[u8], want: u32) -> Option<(u64, u64)> {
+    let iloc = heif_boxes(meta_body)
+        .into_iter()
+        .find(|(_, kind, _)| *kind == b"iloc")?
+        .2;
+    if iloc.len() < 8 {
+        return None;
+    }
+    let version = iloc[0];
+    let offset_size = iloc[4] >> 4;
+    let length_size = iloc[4] & 0x0F;
+    let base_size = iloc[5] >> 4;
+    let index_size = if version == 1 || version == 2 {
+        iloc[5] & 0x0F
+    } else {
+        0
+    };
+    let mut at = 6usize;
+    let count = if version < 2 {
+        let n = u16::from_be_bytes(iloc.get(at..at + 2)?.try_into().ok()?) as usize;
+        at += 2;
+        n
+    } else {
+        let n = u32::from_be_bytes(iloc.get(at..at + 4)?.try_into().ok()?) as usize;
+        at += 4;
+        n
+    };
+    for _ in 0..count.min(MAX_SCAN_PARTS) {
+        let id = if version < 2 {
+            let id = u16::from_be_bytes(iloc.get(at..at + 2)?.try_into().ok()?) as u32;
+            at += 2;
+            id
+        } else {
+            let id = u32::from_be_bytes(iloc.get(at..at + 4)?.try_into().ok()?);
+            at += 4;
+            id
+        };
+        if version == 1 || version == 2 {
+            at += 2;
+        }
+        at += 2; // data_reference_index
+        let base = read_var(iloc, &mut at, base_size)?;
+        let extents = u16::from_be_bytes(iloc.get(at..at + 2)?.try_into().ok()?) as usize;
+        at += 2;
+        for _ in 0..extents.min(8) {
+            if index_size > 0 {
+                at += index_size as usize;
+            }
+            let offset = read_var(iloc, &mut at, offset_size)?;
+            let length = read_var(iloc, &mut at, length_size)?;
+            if id == want {
+                return Some((base.saturating_add(offset), length));
+            }
+        }
+    }
+    None
+}
+
+fn read_var(buf: &[u8], at: &mut usize, size: u8) -> Option<u64> {
+    let size = size as usize;
+    if size == 0 {
+        return Some(0);
+    }
+    let slice = buf.get(*at..*at + size)?;
+    *at += size;
+    let mut value = 0u64;
+    for byte in slice {
+        value = (value << 8) | u64::from(*byte);
+    }
+    Some(value)
 }
 
 pub struct Job {
@@ -647,5 +992,242 @@ mod tests {
             parse_exif(&buf).is_none(),
             "MAX_ENTRIES no longer stops the IFD"
         );
+    }
+
+    fn jpeg_after_padding(exif_jpeg: &[u8], pad: usize) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8];
+        let mut left = pad;
+        while left > 0 {
+            let payload = left.min(65_533);
+            let len = (payload + 2) as u16;
+            out.extend_from_slice(&[0xFF, 0xE2]);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.resize(out.len() + payload, 0);
+            left -= payload;
+        }
+        out.extend_from_slice(&exif_jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn a_jpeg_with_exif_past_one_mib_still_shows_capture_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.jpg");
+        let jpeg = jpeg_after_padding(&jpeg_with(&sample_tiff(false)), 1_500_000);
+        std::fs::write(&path, jpeg).unwrap();
+        let info = read_photo(&path).expect("late jpeg");
+        assert_eq!(info.taken.as_deref(), Some("2024:05:06 07:08:09"));
+        assert_eq!(info.camera.as_deref(), Some("Canon EOS R"));
+        assert_eq!(info.resolution.as_deref(), Some("4000×3000"));
+        assert!(info.location.is_some());
+    }
+
+    fn tiff_with_exif_ifd_at(at: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; at as usize];
+        buf[0..4].copy_from_slice(b"II*\0");
+        buf[4..8].copy_from_slice(&8u32.to_le_bytes());
+        buf[8..10].copy_from_slice(&1u16.to_le_bytes());
+        entry_at(&mut buf, 10, EXIF_IFD, 4, 1, at, false);
+        buf[22..26].copy_from_slice(&0u32.to_le_bytes());
+        let date_at = at + 2 + 3 * 12 + 4;
+        let mut exif = Vec::new();
+        put_u16(&mut exif, 3, false);
+        entry(&mut exif, DATE_ORIGINAL, 2, 20, date_at, false);
+        entry(&mut exif, PIXEL_X, 4, 1, 4000, false);
+        entry(&mut exif, PIXEL_Y, 4, 1, 3000, false);
+        put_u32(&mut exif, 0, false);
+        exif.extend_from_slice(b"2024:05:06 07:08:09\0");
+        buf.extend_from_slice(&exif);
+        buf
+    }
+
+    fn entry_at(buf: &mut [u8], at: usize, tag: u16, kind: u16, n: u32, value: u32, be: bool) {
+        let mut tmp = Vec::new();
+        entry(&mut tmp, tag, kind, n, value, be);
+        buf[at..at + 12].copy_from_slice(&tmp);
+    }
+
+    fn cyclic_tiff(exif_at: u32, nested_back: Option<u32>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II*\0");
+        put_u32(&mut buf, 8, false);
+        put_u16(&mut buf, 1, false);
+        entry(&mut buf, EXIF_IFD, 4, 1, exif_at, false);
+        put_u32(&mut buf, 0, false);
+        if let Some(back) = nested_back {
+            put_u16(&mut buf, 1, false);
+            entry(&mut buf, GPS_IFD, 4, 1, back, false);
+            put_u32(&mut buf, 0, false);
+        }
+        buf
+    }
+
+    fn photo_info_reply(path: &std::path::Path) -> Option<PhotoInfo> {
+        let job = begin(path.to_path_buf());
+        job.rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("photo-info reply")
+    }
+
+    #[test]
+    fn a_cyclic_tiff_does_not_overflow_the_photo_info_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let self_exif = dir.path().join("self-exif.tif");
+        let self_gps = dir.path().join("self-gps.tif");
+        let mutual = dir.path().join("mutual.tif");
+        std::fs::write(&self_exif, cyclic_tiff(8, None)).unwrap();
+        let mut gps = cyclic_tiff(8, None);
+        gps[10..12].copy_from_slice(&GPS_IFD.to_le_bytes());
+        std::fs::write(&self_gps, gps).unwrap();
+        // IFD0 at 8 points at the Exif IFD at 26, which points back at IFD0.
+        std::fs::write(&mutual, cyclic_tiff(26, Some(8))).unwrap();
+
+        for path in [&self_exif, &self_gps, &mutual] {
+            assert!(photo_info_reply(path).is_none(), "{}", path.display());
+            let small = path.clone();
+            let finished = std::thread::Builder::new()
+                .name("photo-info-small".into())
+                .stack_size(512 * 1024)
+                .spawn(move || read_photo(&small))
+                .unwrap()
+                .join()
+                .expect("small stack finished");
+            assert!(finished.is_none(), "{}", path.display());
+        }
+
+        let sample = dir.path().join("sample.tif");
+        std::fs::write(&sample, sample_tiff(false)).unwrap();
+        let info = photo_info_reply(&sample).expect("sample tiff");
+        assert_eq!(info.camera.as_deref(), Some("Canon EOS R"));
+        assert_eq!(info.taken.as_deref(), Some("2024:05:06 07:08:09"));
+    }
+
+    #[test]
+    fn a_tiff_with_the_exif_ifd_past_one_mib_still_shows_capture_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.tif");
+        std::fs::write(&path, tiff_with_exif_ifd_at(1_500_000)).unwrap();
+        let info = read_photo(&path).expect("late tiff");
+        assert_eq!(info.taken.as_deref(), Some("2024:05:06 07:08:09"));
+        assert_eq!(info.resolution.as_deref(), Some("4000×3000"));
+    }
+
+    fn box_with(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn heic_with_exif_at(exif_at: u32, tiff: &[u8]) -> Vec<u8> {
+        let mut infe = vec![2, 0, 0, 0];
+        infe.extend_from_slice(&1u16.to_be_bytes());
+        infe.extend_from_slice(&0u16.to_be_bytes());
+        infe.extend_from_slice(b"Exif");
+        infe.push(0);
+        let mut iinf = vec![0, 0, 0, 0];
+        iinf.extend_from_slice(&1u16.to_be_bytes());
+        iinf.extend_from_slice(&box_with(b"infe", &infe));
+        let mut iloc = vec![0, 0, 0, 0, 0x44, 0x00];
+        iloc.extend_from_slice(&1u16.to_be_bytes());
+        iloc.extend_from_slice(&1u16.to_be_bytes());
+        iloc.extend_from_slice(&0u16.to_be_bytes());
+        iloc.extend_from_slice(&1u16.to_be_bytes());
+        iloc.extend_from_slice(&exif_at.to_be_bytes());
+        iloc.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+        let mut meta_body = vec![0, 0, 0, 0];
+        meta_body.extend_from_slice(&box_with(b"iinf", &iinf));
+        meta_body.extend_from_slice(&box_with(b"iloc", &iloc));
+        let mut file = Vec::new();
+        file.extend_from_slice(&box_with(b"ftyp", b"heic\0\0\0\0heic"));
+        let meta = box_with(b"meta", &meta_body);
+        let pad_to = exif_at as usize;
+        file.extend_from_slice(&meta);
+        if file.len() < pad_to {
+            let pad = pad_to - file.len();
+            file.extend_from_slice(&box_with(b"free", &vec![0u8; pad.saturating_sub(8)]));
+        }
+        if file.len() < pad_to {
+            file.resize(pad_to, 0);
+        }
+        file.extend_from_slice(tiff);
+        file
+    }
+
+    #[test]
+    fn a_heic_with_the_exif_item_past_one_mib_still_shows_capture_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.heic");
+        let tiff = sample_tiff(false);
+        let bytes = heic_with_exif_at(1_500_000, &tiff);
+        std::fs::write(&path, bytes).unwrap();
+        let info = read_photo(&path).expect("late heic");
+        assert_eq!(info.camera.as_deref(), Some("Canon EOS R"));
+        assert_eq!(info.taken.as_deref(), Some("2024:05:06 07:08:09"));
+    }
+
+    fn heic_with_iinf_after(pad: usize, tiff: &[u8]) -> Vec<u8> {
+        let mut infe = vec![2, 0, 0, 0];
+        infe.extend_from_slice(&1u16.to_be_bytes());
+        infe.extend_from_slice(&0u16.to_be_bytes());
+        infe.extend_from_slice(b"Exif");
+        infe.push(0);
+        let mut iinf = vec![0, 0, 0, 0];
+        iinf.extend_from_slice(&1u16.to_be_bytes());
+        iinf.extend_from_slice(&box_with(b"infe", &infe));
+        let mut meta_body = vec![0, 0, 0, 0];
+        meta_body.extend_from_slice(&box_with(b"free", &vec![0u8; pad]));
+        meta_body.extend_from_slice(&box_with(b"iinf", &iinf));
+        let ftyp = box_with(b"ftyp", b"heic\0\0\0\0heic");
+        // iloc body is 22 bytes, so the box is 30. The Exif item starts after meta.
+        let iloc_box_len = 30usize;
+        let exif_at = (ftyp.len() + 8 + meta_body.len() + iloc_box_len) as u32;
+        let mut iloc = vec![0, 0, 0, 0, 0x44, 0x00];
+        iloc.extend_from_slice(&1u16.to_be_bytes());
+        iloc.extend_from_slice(&1u16.to_be_bytes());
+        iloc.extend_from_slice(&0u16.to_be_bytes());
+        iloc.extend_from_slice(&1u16.to_be_bytes());
+        iloc.extend_from_slice(&exif_at.to_be_bytes());
+        iloc.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+        let iloc_box = box_with(b"iloc", &iloc);
+        assert_eq!(iloc_box.len(), iloc_box_len);
+        meta_body.extend_from_slice(&iloc_box);
+        let mut file = ftyp;
+        file.extend_from_slice(&box_with(b"meta", &meta_body));
+        assert_eq!(file.len(), exif_at as usize);
+        file.extend_from_slice(tiff);
+        file
+    }
+
+    #[test]
+    fn a_heic_with_iinf_past_one_mib_still_shows_capture_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late-iinf.heic");
+        let tiff = sample_tiff(false);
+        let bytes = heic_with_iinf_after(1_100_000, &tiff);
+        std::fs::write(&path, bytes).unwrap();
+        let info = read_photo(&path).expect("iinf past 1 MiB");
+        assert_eq!(info.camera.as_deref(), Some("Canon EOS R"));
+        assert_eq!(info.taken.as_deref(), Some("2024:05:06 07:08:09"));
+    }
+
+    #[test]
+    fn a_jpeg_scan_stops_at_sos_and_bounds_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sos.jpg");
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02];
+        bytes.extend_from_slice(&jpeg_with(&sample_tiff(false))[2..]);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(read_photo(&path).is_none());
+
+        let many = dir.path().join("many.jpg");
+        let mut packed = vec![0xFF, 0xD8];
+        for _ in 0..5000 {
+            packed.extend_from_slice(&[0xFF, 0xE2, 0x00, 0x02]);
+        }
+        packed.extend_from_slice(&jpeg_with(&sample_tiff(false))[2..]);
+        std::fs::write(&many, packed).unwrap();
+        assert!(read_photo(&many).is_none());
     }
 }

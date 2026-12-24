@@ -1828,7 +1828,11 @@ mod process_tests {
             Some('Z'),
             "the shell should still be unreaped"
         );
-        assert_eq!(proc_state(sleep_pid), Some('S'));
+        let sleep_state = proc_state(sleep_pid);
+        assert!(
+            matches!(sleep_state, Some('S' | 'R' | 'D')),
+            "background sleep {sleep_pid} should still be alive, state {sleep_state:?}"
+        );
         let before = super::unix_signals_for(shell);
         session.poll_output();
         assert_eq!(

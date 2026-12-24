@@ -7,8 +7,83 @@
 //! before anything is written.
 
 use crate::archive_list::{safe_store_name, ListError, Listed, MAX_MEMBERS, MAX_UNCOMPRESSED};
+use std::cell::RefCell;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+thread_local! {
+    static EXTRACT_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) static TEST_EXTRACT_DELAY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn extract_cancelled() -> bool {
+    EXTRACT_CANCEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    })
+}
+
+fn check_extract_cancel() -> Result<(), ExtractError> {
+    if extract_cancelled() {
+        Err(ExtractError::Broken("archive extract cancelled".into()))
+    } else {
+        Ok(())
+    }
+}
+
+fn with_extract_cancel<T>(cancel: Option<Arc<AtomicBool>>, body: impl FnOnce() -> T) -> T {
+    EXTRACT_CANCEL.with(|slot| {
+        *slot.borrow_mut() = cancel;
+    });
+    let result = body();
+    EXTRACT_CANCEL.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    result
+}
+
+#[cfg(test)]
+pub(crate) fn apply_test_extract_delay(cancel: &AtomicBool) {
+    let delay = TEST_EXTRACT_DELAY_MS.load(Ordering::Relaxed);
+    if delay == 0 {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(delay);
+    while std::time::Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+pub(crate) static PREP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// When set, the next 7z target-member chunk asks the extract to stop.
+#[cfg(test)]
+thread_local! {
+    static TEST_CANCEL_AFTER_7Z_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn cancel_7z_read_for_test() {
+    if !TEST_CANCEL_AFTER_7Z_READ.with(|flag| flag.get()) {
+        return;
+    }
+    TEST_CANCEL_AFTER_7Z_READ.with(|flag| flag.set(false));
+    EXTRACT_CANCEL.with(|slot| {
+        if let Some(flag) = slot.borrow().as_ref() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    });
+}
 
 /// Why a member was not written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +189,22 @@ fn broken_needs_plain_words(err: &str) -> bool {
 /// A folder member's children stay inside that folder.
 pub fn extract_top(archive: &Path, member: &str, dest_dir: &Path) -> Result<PathBuf, ExtractError> {
     extract_member(archive, member, dest_dir)?;
+    extract_top_path(member, dest_dir)
+}
+
+/// Same as [`extract_top`], but stops when `cancel` is set and rolls back
+/// what this call wrote.
+pub fn extract_top_cancellable(
+    archive: &Path,
+    member: &str,
+    dest_dir: &Path,
+    cancel: Arc<AtomicBool>,
+) -> Result<PathBuf, ExtractError> {
+    extract_member_cancellable(archive, member, dest_dir, cancel)?;
+    extract_top_path(member, dest_dir)
+}
+
+fn extract_top_path(member: &str, dest_dir: &Path) -> Result<PathBuf, ExtractError> {
     let store = safe_store_name(member).ok_or(ExtractError::UnsafeName)?;
     let top = store.split('/').next().unwrap_or(store.as_str());
     Ok(dest_dir.join(top))
@@ -155,6 +246,28 @@ pub fn extract_member(
     member: &str,
     dest_dir: &Path,
 ) -> Result<Vec<PathBuf>, ExtractError> {
+    extract_member_inner(archive, member, dest_dir)
+}
+
+/// Same as [`extract_member`], but checks `cancel` before each member and
+/// each written chunk. A set flag rolls back this call and returns an error.
+pub fn extract_member_cancellable(
+    archive: &Path,
+    member: &str,
+    dest_dir: &Path,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<PathBuf>, ExtractError> {
+    with_extract_cancel(Some(cancel), || {
+        extract_member_inner(archive, member, dest_dir)
+    })
+}
+
+fn extract_member_inner(
+    archive: &Path,
+    member: &str,
+    dest_dir: &Path,
+) -> Result<Vec<PathBuf>, ExtractError> {
+    check_extract_cancel()?;
     if !dest_dir.is_absolute() {
         return Err(ExtractError::NotAbsolute);
     }
@@ -177,6 +290,7 @@ pub fn extract_member(
     let mut budget = MAX_UNCOMPRESSED;
     let outcome = (|| {
         for item in wanted {
+            check_extract_cancel()?;
             let rel = item.store_name.as_deref().ok_or(ExtractError::UnsafeName)?;
             if rel_depth(rel) > UNPACK_MAX_DEPTH {
                 return Err(ExtractError::Broken(
@@ -406,6 +520,7 @@ fn sevenz_open_error(err: sevenz_rust::Error) -> ExtractError {
 }
 
 fn sevenz_needs_password(bytes: &[u8]) -> Result<bool, ExtractError> {
+    crate::archive_more::admit_7z(bytes)?;
     match sevenz_rust::SevenZReader::new(
         Cursor::new(bytes),
         bytes.len() as u64,
@@ -420,6 +535,7 @@ fn sevenz_needs_password(bytes: &[u8]) -> Result<bool, ExtractError> {
 }
 
 fn read_7z_member(bytes: &[u8], store: &str) -> Result<Vec<u8>, ExtractError> {
+    crate::archive_more::admit_7z(bytes)?;
     let mut reader = sevenz_rust::SevenZReader::new(
         Cursor::new(bytes),
         bytes.len() as u64,
@@ -448,9 +564,25 @@ fn read_7z_member(bytes: &[u8], store: &str) -> Result<Vec<u8>, ExtractError> {
                 return Ok(false);
             }
             let mut payload = Vec::new();
-            data.take(MAX_UNCOMPRESSED as u64 + 1)
-                .read_to_end(&mut payload)
-                .map_err(|err| sevenz_rust::Error::other(err.to_string()))?;
+            let mut limited = data.take(MAX_UNCOMPRESSED as u64 + 1);
+            let mut buf = [0u8; 8192];
+            loop {
+                if extract_cancelled() {
+                    return Err(sevenz_rust::Error::other("archive extract cancelled"));
+                }
+                let read = limited
+                    .read(&mut buf)
+                    .map_err(|err| sevenz_rust::Error::other(err.to_string()))?;
+                if read == 0 {
+                    break;
+                }
+                payload.extend_from_slice(&buf[..read]);
+                #[cfg(test)]
+                cancel_7z_read_for_test();
+            }
+            if extract_cancelled() {
+                return Err(sevenz_rust::Error::other("archive extract cancelled"));
+            }
             found = Some(payload);
             Ok(false)
         })
@@ -476,6 +608,9 @@ fn read_7z_member(bytes: &[u8], store: &str) -> Result<Vec<u8>, ExtractError> {
 fn drain_7z(data: &mut dyn Read, budget: &mut usize) -> Result<bool, sevenz_rust::Error> {
     let mut buf = [0u8; 8192];
     loop {
+        if extract_cancelled() {
+            return Err(sevenz_rust::Error::other("archive extract cancelled"));
+        }
         let read = data
             .read(&mut buf)
             .map_err(|err| sevenz_rust::Error::other(err.to_string()))?;
@@ -581,6 +716,7 @@ fn read_limited(reader: &mut impl Read, max: usize) -> Result<Vec<u8>, ExtractEr
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
+        check_extract_cancel()?;
         let n = reader
             .read(&mut buf)
             .map_err(|err| ExtractError::Broken(err.to_string()))?;
@@ -597,6 +733,7 @@ fn read_limited(reader: &mut impl Read, max: usize) -> Result<Vec<u8>, ExtractEr
 }
 
 fn ensure_dir(path: &Path, depth: usize, created: &mut Vec<PathBuf>) -> Result<(), ExtractError> {
+    check_extract_cancel()?;
     if depth > UNPACK_MAX_DEPTH {
         return Err(ExtractError::Broken(
             "archive path is nested too deeply".into(),
@@ -653,11 +790,15 @@ fn write_file(
     if let Some(parent) = path.parent() {
         ensure_dir(parent, depth.saturating_sub(1), created)?;
     }
+    check_extract_cancel()?;
     let mut file =
         crate::nofollow::create_new(&path).map_err(|err| ExtractError::Broken(err.to_string()))?;
     created.push(path);
-    file.write_all(bytes)
-        .map_err(|err| ExtractError::Broken(err.to_string()))?;
+    for chunk in bytes.chunks(8192) {
+        check_extract_cancel()?;
+        file.write_all(chunk)
+            .map_err(|err| ExtractError::Broken(err.to_string()))?;
+    }
     file.sync_all()
         .map_err(|err| ExtractError::Broken(err.to_string()))?;
     Ok(())
@@ -1041,6 +1182,87 @@ mod tests {
         let err = extract_member(&zip_path, &member, &dest).unwrap_err();
         assert!(matches!(err, ExtractError::Broken(_)), "{err:?}");
         assert!(!dest.join("d0").exists());
+    }
+
+    fn crc32_7z(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn seven_z_with_next_header_size(size: u64) -> Vec<u8> {
+        let mut bytes = vec![b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 2];
+        bytes.extend_from_slice(&[0u8; 4]);
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let sum = crc32_7z(&bytes[12..32]);
+        bytes[8..12].copy_from_slice(&sum.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn extract_refuses_a_7z_with_an_oversized_header_before_opening() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bomb.7z");
+        std::fs::write(&path, seven_z_with_next_header_size(256 * 1024 * 1024)).unwrap();
+        let dest = tmp.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let err = extract_member(&path, "hello.txt", &dest).unwrap_err();
+        assert!(
+            matches!(err, ExtractError::Broken(ref text) if text.contains("limit")),
+            "{err:?}"
+        );
+        assert!(std::fs::read_dir(&dest).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn password_probe_refuses_a_7z_with_an_oversized_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bomb.7z");
+        std::fs::write(&path, seven_z_with_next_header_size(256 * 1024 * 1024)).unwrap();
+        let err = member_encrypted(&path, "hello.txt").unwrap_err();
+        assert!(
+            matches!(err, ExtractError::Broken(ref text) if text.contains("limit")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_7z_cancel_during_the_member_read_leaves_no_partial_file() {
+        let path = Path::new("tests/fixtures/chunked.7z");
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let whole = tmp.path().join("whole");
+        std::fs::create_dir(&whole).unwrap();
+        extract_member(path, "chunked.bin", &whole).unwrap();
+        assert_eq!(
+            std::fs::metadata(whole.join("chunked.bin")).unwrap().len(),
+            24_576
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        TEST_CANCEL_AFTER_7Z_READ.with(|flag| flag.set(true));
+        let err = extract_member_cancellable(path, "chunked.bin", &dest, cancel).unwrap_err();
+        TEST_CANCEL_AFTER_7Z_READ.with(|flag| flag.set(false));
+        assert!(
+            matches!(err, ExtractError::Broken(ref text) if text.contains("7z")),
+            "{err:?}"
+        );
+        assert!(
+            std::fs::read_dir(&dest).unwrap().next().is_none(),
+            "a cancel during the 7z read left a partial file"
+        );
+        assert!(!dest.join("chunked.bin").exists());
     }
 
     #[test]

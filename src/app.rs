@@ -825,8 +825,12 @@ pub struct AiCommanderApp {
     archive_prep: Option<ArchivePrep>,
     /// Temp folder kept while a name conflict still needs the extracted files.
     archive_hold: Option<PathBuf>,
+    /// Drop recorded while the archive extract was still running.
+    archive_drop: Option<ArchiveDropWait>,
     /// Preview line for the plan row the user clicked.
-    plan_preview: Option<String>,
+    plan_preview: Option<PlanPreview>,
+    /// The plan answer the preview line belongs to.
+    plan_preview_key: Option<String>,
     /// The list whose folder background menu is open. That list keeps painting
     /// it. Cleared when egui closes the menu.
     open_background_menu: Option<KeyboardBackgroundMenu>,
@@ -1256,9 +1260,10 @@ fn tab_drop_rect(
     egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
 }
 
-/// Screen pixels of the cursor, from `GetCursorPos`. `None` when the call
-/// fails or this is not Windows. Cargo does not enable the Win32 cursor
-/// feature, so the symbol is linked directly.
+/// Screen pixels of the cursor. Windows uses `GetCursorPos`, including in
+/// test builds, because `screen_cursor_outside` calls this on Windows tests.
+/// Linux X11 uses `QueryPointer` on the root window. `None` when the call
+/// fails, on Wayland, or in a Linux test build.
 #[cfg(windows)]
 fn cursor_screen_px() -> Option<(i32, i32)> {
     #[repr(C)]
@@ -1275,6 +1280,42 @@ fn cursor_screen_px() -> Option<(i32, i32)> {
         return None;
     }
     Some((point.x, point.y))
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(test)))]
+fn cursor_screen_px() -> Option<(i32, i32)> {
+    use std::cell::RefCell;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+    use x11rb::rust_connection::RustConnection;
+
+    thread_local! {
+        static X11: RefCell<Option<(RustConnection, usize)>> = const { RefCell::new(None) };
+    }
+
+    fn query(conn: &RustConnection, screen_num: usize) -> Option<(i32, i32)> {
+        let root = conn.setup().roots.get(screen_num)?.root;
+        let reply = conn.query_pointer(root).ok()?.reply().ok()?;
+        Some((i32::from(reply.root_x), i32::from(reply.root_y)))
+    }
+
+    X11.with(|slot| {
+        let mut held = slot.borrow_mut();
+        if held.is_none() {
+            let (conn, screen_num) = RustConnection::connect(None).ok()?;
+            *held = Some((conn, screen_num));
+        }
+        if let Some((conn, screen_num)) = held.as_ref() {
+            if let Some(pos) = query(conn, *screen_num) {
+                return Some(pos);
+            }
+        }
+        *held = None;
+        let (conn, screen_num) = RustConnection::connect(None).ok()?;
+        let pos = query(&conn, screen_num);
+        *held = Some((conn, screen_num));
+        pos
+    })
 }
 
 /// Archive-drag offer: button down, extraction ready, not yet handed over,
@@ -1304,7 +1345,7 @@ fn left_button_down() -> bool {
 }
 
 /// Whether `cursor` in screen pixels sits outside `rect` given in monitor points.
-#[cfg(all(windows, not(test)))]
+#[cfg(all(not(test), any(windows, all(unix, not(target_os = "macos")))))]
 fn screen_px_outside_rect(cursor: (i32, i32), rect: egui::Rect, scale: f32) -> bool {
     if !scale.is_finite() || scale <= 0.0 {
         return false;
@@ -1352,7 +1393,8 @@ fn screen_cursor_outside(ctx: &egui::Context) -> Option<bool> {
     }
 }
 
-#[cfg(windows)]
+// Windows test builds still compile `screen_cursor_outside`, which rounds with this.
+#[cfg(any(windows, all(unix, not(target_os = "macos"), not(test))))]
 fn px_round(value: f32) -> i32 {
     if !value.is_finite() {
         return 0;
@@ -1385,10 +1427,108 @@ struct ArchivePrep {
     rx: std::sync::mpsc::Receiver<Result<(PathBuf, PathBuf), String>>,
     ready: Option<Result<(PathBuf, PathBuf), String>>,
     offered: bool,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    started: std::time::Instant,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A drop that landed before the extract finished. The folder is the one
+/// under the pointer at release, not the folder later frames happen to show.
+/// The "적용하면 → …" line, shown only while `for_path` is the previewed item.
+#[derive(Debug, Clone)]
+struct PlanPreview {
+    for_path: PathBuf,
+    text: String,
+}
+
+struct ArchiveDropWait {
+    dest: Option<PathBuf>,
+    refused: Option<&'static str>,
+    outside: bool,
+    /// Window that received the release. A late finish must keep this id.
+    window_id: usize,
 }
 
 /// How long the UI waits for an archive extract before it gives up.
 const ARCHIVE_PREP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(test)]
+static TEST_ARCHIVE_PREP_WAIT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(30_000);
+
+fn archive_prep_wait() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        std::time::Duration::from_millis({
+            let ms = TEST_ARCHIVE_PREP_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if ms == 0 {
+                ARCHIVE_PREP_WAIT.as_millis() as u64
+            } else {
+                ms
+            }
+        })
+    }
+    #[cfg(not(test))]
+    {
+        ARCHIVE_PREP_WAIT
+    }
+}
+
+fn archive_prep_extracting_text(lang: Language) -> String {
+    I18n::new(lang)
+        .pick([
+            "압축 항목을 꺼내는 중…",
+            "Extracting the archive item…",
+            "書庫の項目を取り出しています…",
+            "正在取出压缩项…",
+            "Extrayendo el elemento del archivo…",
+            "Archiveintrag wird entpackt…",
+        ])
+        .to_string()
+}
+
+fn archive_prep_timeout_text(lang: Language) -> String {
+    I18n::new(lang)
+        .pick([
+            "압축 항목을 꺼내는 데 시간이 너무 걸려 멈췄습니다",
+            "Extracting the archive item took too long and was stopped",
+            "書庫の項目の取り出しに時間がかかりすぎたため停止しました",
+            "取出压缩项耗时过长，已停止",
+            "La extracción del elemento tardó demasiado y se detuvo",
+            "Das Entpacken des Archiveintrags hat zu lange gedauert und wurde gestoppt",
+        ])
+        .to_string()
+}
+
+fn archive_prep_stopped_text(lang: Language) -> String {
+    I18n::new(lang)
+        .pick([
+            "압축 항목 꺼내기가 중단되었습니다",
+            "Archive extract stopped",
+            "書庫の項目の取り出しが中断されました",
+            "压缩项取出已中断",
+            "La extracción del archivo se detuvo",
+            "Das Entpacken des Archivs wurde abgebrochen",
+        ])
+        .to_string()
+}
+
+/// `true` when `point` sits outside every known app viewport.
+/// Missing rects or a missing point keep `old_outside`.
+fn archive_point_outside_app(
+    point: Option<egui::Pos2>,
+    rects: &[egui::Rect],
+    rects_known: bool,
+    old_outside: bool,
+) -> bool {
+    if !rects_known || rects.is_empty() {
+        return old_outside;
+    }
+    let Some(point) = point else {
+        return old_outside;
+    };
+    rects.iter().all(|rect| !rect.contains(point))
+}
 
 /// The pointer left the window: hover is gone after a point was seen, or
 /// the platform sent `PointerGone`.
@@ -1499,7 +1639,9 @@ impl AiCommanderApp {
             gnome_menu_open: false,
             archive_prep: None,
             archive_hold: None,
+            archive_drop: None,
             plan_preview: None,
+            plan_preview_key: None,
             open_background_menu: None,
             list_drag_cancelled: false,
             escape_spent_on_drag: false,
@@ -2918,6 +3060,18 @@ impl AiCommanderApp {
         self.take_winit_file_drop(ctx, win_idx, window_id);
     }
 
+    fn discard_refused_ole_drop(&mut self, paths: &[PathBuf]) {
+        #[cfg(windows)]
+        {
+            crate::ole_drag::release_virtual_dirs_for(paths);
+            let _ = crate::ole_drag::take_virtual_failures();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = paths;
+        }
+    }
+
     fn note_refused_drop(&mut self, why: &str, via: &str, window_id: usize) {
         let settings = why == "settings-tab";
         self.note_refused_dest(settings);
@@ -2941,6 +3095,7 @@ impl AiCommanderApp {
                 .is_some_and(|pos| self.on_settings_drop_block(window_id, pos))
             {
                 self.note_refused_drop("settings-tab", "ole", window_id);
+                self.discard_refused_ole_drop(&queued.paths);
                 return true;
             }
         }
@@ -2969,6 +3124,7 @@ impl AiCommanderApp {
                 "ole",
                 window_id,
             );
+            self.discard_refused_ole_drop(&queued.paths);
             return true;
         };
         if !dest.is_absolute() {
@@ -2982,6 +3138,7 @@ impl AiCommanderApp {
                 "ole",
                 window_id,
             );
+            self.discard_refused_ole_drop(&queued.paths);
             return true;
         }
         if crate::diag::enabled() {
@@ -4052,19 +4209,91 @@ impl AiCommanderApp {
         }
     }
 
-    /// A plan-card row selects the same file. The preview says where it goes.
-    fn select_plan_path(&mut self, path: &Path) {
-        self.select_restored(&[path.to_path_buf()]);
-        let dest = self.large_ai.plan_review.as_ref().and_then(|review| {
-            review
-                .checked
-                .changes()
-                .into_iter()
-                .find(|change| change.from.as_deref() == Some(path) || change.to == path)
-        });
-        if let Some(change) = dest {
-            let i18n = I18n::new(self.config.language);
-            self.plan_preview = Some(format!(
+    /// Clears the plan-row highlight and the preview line.
+    fn clear_plan_preview(&mut self) {
+        self.plan_preview = None;
+        self.large_ai.plan_selected_row = None;
+        self.large_ai.plan_focus = None;
+    }
+
+    /// Drops the plan preview when the plan, the panel, or the folder is gone.
+    fn sync_plan_preview(&mut self) {
+        let key = self
+            .large_ai
+            .plan_review
+            .as_ref()
+            .map(|review| review.answer.clone());
+        if key != self.plan_preview_key {
+            self.plan_preview = None;
+            self.plan_preview_key = key;
+        }
+        if !self.ai_panel_open || self.large_ai.plan_review.is_none() {
+            self.clear_plan_preview();
+            return;
+        }
+        if let Some(review) = &self.large_ai.plan_review {
+            let scope = review.working_dir.clone();
+            let here = self.active_dir(0);
+            if here != scope && !here.starts_with(&scope) {
+                self.clear_plan_preview();
+            }
+        }
+    }
+
+    /// A plan-card row selects the same file in the main window only.
+    /// The preview says where it goes.
+    fn select_plan_focus(&mut self, focus: crate::ai_agent::PlanFocus) {
+        self.large_ai.plan_selected_row = Some(focus.row);
+        let show_hidden = self.config.layout.show_hidden_files;
+        let target = focus.source.clone();
+        let folder = if focus.kind == crate::script_safety::ChangeKind::CreateDir {
+            target.clone()
+        } else {
+            target
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| target.clone())
+        };
+        if folder.is_dir() {
+            let current = self.active_dir(0);
+            if !same_user_path(&current, &folder) {
+                if let Some(win) = self.window_mgr.windows.get_mut(0) {
+                    win.active_pane_mut()
+                        .active_tab_mut()
+                        .navigate_to(folder, show_hidden);
+                }
+            }
+        }
+        if let Some(win) = self.window_mgr.windows.get_mut(0) {
+            let tab = win.active_pane_mut().active_tab_mut();
+            if focus.kind == crate::script_safety::ChangeKind::CreateDir {
+                tab.clear_selection();
+            } else if let Some(index) = tab
+                .entries
+                .iter()
+                .position(|entry| same_user_path(&target, &entry.path))
+            {
+                tab.selected_idx = index;
+                tab.select_only(index);
+            }
+        }
+        let i18n = I18n::new(self.config.language);
+        let dest = if focus.kind == crate::script_safety::ChangeKind::Delete {
+            i18n.pick([
+                "휴지통",
+                "Trash",
+                "ゴミ箱",
+                "回收站",
+                "Papelera",
+                "Papierkorb",
+            ])
+            .to_string()
+        } else {
+            focus.destination.display().to_string()
+        };
+        self.plan_preview = Some(PlanPreview {
+            for_path: target,
+            text: format!(
                 "{} → {}",
                 i18n.pick([
                     "적용하면",
@@ -4074,9 +4303,14 @@ impl AiCommanderApp {
                     "Si se aplica",
                     "Nach dem Anwenden",
                 ]),
-                change.to.display()
-            ));
-        }
+                dest
+            ),
+        });
+        self.plan_preview_key = self
+            .large_ai
+            .plan_review
+            .as_ref()
+            .map(|review| review.answer.clone());
     }
 
     /// A member dragged out of the archive preview is extracted, then copied
@@ -4102,8 +4336,12 @@ impl AiCommanderApp {
                 self.start_archive_prep(member);
             }
         }
+        if self.archive_drop.is_some() {
+            self.finish_waiting_archive_drop(ctx);
+            return;
+        }
         if let Some(prep) = self.archive_prep.as_mut() {
-            Self::poll_archive_prep(prep);
+            Self::poll_archive_prep(prep, self.config.language);
             if prep.ready.is_none() {
                 ctx.request_repaint();
             }
@@ -4146,24 +4384,6 @@ impl AiCommanderApp {
             return;
         };
         ctx.data_mut(|data| data.remove::<String>(egui::Id::new("archive_drag_member")));
-        let ready = self.take_archive_ready();
-        let Some(ready) = ready else {
-            return;
-        };
-        let (temp, top) = match ready {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.status_text = err;
-                return;
-            }
-        };
-        // Released outside the app: Explorer either took the file or the drag
-        // was cancelled. Do not copy into the current folder.
-        if !archive_drag_release_copies(outside) {
-            let _ = std::fs::remove_dir_all(&temp);
-            return;
-        }
-        let _ = member;
         let window_id = self
             .window_mgr
             .windows
@@ -4176,20 +4396,92 @@ impl AiCommanderApp {
                 .interact_pos()
                 .or_else(|| input.pointer.latest_pos())
         });
-        if pointer.is_some_and(|pos| self.on_settings_drop_block(window_id, pos)) {
-            self.note_refused_drop("settings-tab", "archive", window_id);
+        let mut wait = ArchiveDropWait {
+            dest: None,
+            refused: None,
+            outside,
+            window_id,
+        };
+        if !archive_drag_release_copies(outside) {
+            wait.outside = true;
+        } else if pointer.is_some_and(|pos| self.on_settings_drop_block(window_id, pos)) {
+            wait.refused = Some("settings-tab");
+        } else {
+            let dest = self
+                .drop_target(ctx, window_id)
+                .map(|spot| spot.dest.clone())
+                .unwrap_or_else(|| self.active_dir(win_idx));
+            if !dest.is_absolute() {
+                wait.refused = Some(if dest.as_os_str().is_empty() {
+                    "settings-tab"
+                } else {
+                    "not-absolute"
+                });
+            } else {
+                wait.dest = Some(dest);
+            }
+        }
+        let _ = member;
+        if self
+            .archive_prep
+            .as_ref()
+            .is_some_and(|prep| prep.ready.is_none())
+        {
+            self.status_text = archive_prep_extracting_text(self.config.language);
+            self.archive_drop = Some(wait);
+            ctx.request_repaint();
+            return;
+        }
+        self.complete_archive_drop(wait, window_id);
+    }
+
+    fn finish_waiting_archive_drop(&mut self, ctx: &egui::Context) {
+        let lang = self.config.language;
+        if let Some(prep) = self.archive_prep.as_mut() {
+            Self::poll_archive_prep(prep, lang);
+            if prep.ready.is_none() {
+                self.status_text = archive_prep_extracting_text(lang);
+                ctx.request_repaint();
+                return;
+            }
+        }
+        let Some(wait) = self.archive_drop.take() else {
+            return;
+        };
+        let window_id = wait.window_id;
+        self.complete_archive_drop(wait, window_id);
+    }
+
+    fn complete_archive_drop(&mut self, wait: ArchiveDropWait, window_id: usize) {
+        let ready = self.take_archive_ready();
+        let Some(ready) = ready else {
+            self.archive_drop = Some(wait);
+            return;
+        };
+        let (temp, top) = match ready {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.status_text = err;
+                return;
+            }
+        };
+        if wait.outside || !archive_drag_release_copies(wait.outside) {
             let _ = std::fs::remove_dir_all(&temp);
             return;
         }
-        let dest = self
-            .drop_target(ctx, window_id)
-            .map(|spot| spot.dest.clone())
-            .unwrap_or_else(|| self.active_dir(win_idx));
-        if !dest.is_absolute() {
-            self.note_refused_dest(dest.as_os_str().is_empty());
+        if let Some(why) = wait.refused {
+            if why == "settings-tab" {
+                self.note_refused_drop("settings-tab", "archive", window_id);
+            } else {
+                self.note_refused_dest(false);
+            }
             let _ = std::fs::remove_dir_all(&temp);
             return;
         }
+        let Some(dest) = wait.dest else {
+            let _ = std::fs::remove_dir_all(&temp);
+            return;
+        };
         if !top.exists() {
             let _ = std::fs::remove_dir_all(&temp);
             return;
@@ -4227,12 +4519,24 @@ impl AiCommanderApp {
         ctx: &egui::Context,
         sight: Option<crate::preview::QuickLookDragSight>,
     ) -> bool {
-        #[cfg(all(windows, not(test)))]
+        #[cfg(all(not(test), any(windows, all(unix, not(target_os = "macos")))))]
         {
             if let Some(cursor) = cursor_screen_px() {
                 return self.screen_cursor_outside_app(ctx, cursor, sight);
             }
         }
+        let old_outside = self.archive_cursor_outside_app_legacy(ctx, sight);
+        if let Some(outside) = self.archive_screen_point_outside_app(ctx, sight, old_outside) {
+            return outside;
+        }
+        old_outside
+    }
+
+    fn archive_cursor_outside_app_legacy(
+        &self,
+        ctx: &egui::Context,
+        sight: Option<crate::preview::QuickLookDragSight>,
+    ) -> bool {
         if let Some(sight) = sight {
             if archive_pointer_left_window(sight.hover, sight.pos, false) {
                 return true;
@@ -4262,6 +4566,61 @@ impl AiCommanderApp {
         self.archive_pos_outside_app(ctx, pos, sight)
     }
 
+    /// Screen-space check across the root, sibling windows, and Quick Look.
+    /// `None` means the platform did not report window positions, so the
+    /// caller keeps the old rule. Wayland often has no global origin.
+    fn archive_screen_point_outside_app(
+        &self,
+        ctx: &egui::Context,
+        sight: Option<crate::preview::QuickLookDragSight>,
+        old_outside: bool,
+    ) -> Option<bool> {
+        let mut rects = Vec::new();
+        let mut points = Vec::new();
+        let root_inner = ctx.input(|input| input.viewport().inner_rect);
+        if let Some(rect) = root_inner {
+            rects.push(rect);
+            if let Some(pos) = ctx.input(|input| input.pointer.hover_pos()) {
+                points.push(rect.min + pos.to_vec2());
+            }
+        }
+        for win in &self.window_mgr.windows {
+            if win.window_id
+                == self
+                    .window_mgr
+                    .windows
+                    .first()
+                    .map(|w| w.window_id)
+                    .unwrap_or(0)
+            {
+                continue;
+            }
+            let id = Self::secondary_viewport(win.window_id);
+            if let Some(rect) = ctx.input_for(id, |input| input.viewport().inner_rect) {
+                rects.push(rect);
+                if let Some(pos) = ctx.input_for(id, |input| input.pointer.hover_pos()) {
+                    points.push(rect.min + pos.to_vec2());
+                }
+            }
+        }
+        if let Some(rect) = sight.and_then(|sight| sight.inner) {
+            rects.push(rect);
+            if let Some(pos) = sight.and_then(|sight| sight.hover) {
+                points.push(rect.min + pos.to_vec2());
+            }
+        }
+        if root_inner.is_none() && rects.is_empty() {
+            return None;
+        }
+        if rects.is_empty() {
+            return None;
+        }
+        let point = points
+            .into_iter()
+            .find(|pos| rects.iter().any(|rect| rect.contains(*pos)));
+        Some(archive_point_outside_app(point, &rects, true, old_outside))
+    }
+
     fn archive_pos_outside_app(
         &self,
         ctx: &egui::Context,
@@ -4279,7 +4638,7 @@ impl AiCommanderApp {
         true
     }
 
-    #[cfg(all(windows, not(test)))]
+    #[cfg(all(not(test), any(windows, all(unix, not(target_os = "macos")))))]
     fn screen_cursor_outside_app(
         &self,
         ctx: &egui::Context,
@@ -4343,19 +4702,35 @@ impl AiCommanderApp {
         let member_for_thread = member.clone();
         let temp_for_thread = temp.clone();
         let lang = self.config.language;
-        std::thread::spawn(move || {
-            let result = match crate::archive_extract::extract_top(
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_for_thread = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            #[cfg(test)]
+            crate::archive_extract::apply_test_extract_delay(&cancel_for_thread);
+            let result = match crate::archive_extract::extract_top_cancellable(
                 &archive,
                 &member_for_thread,
                 &temp_for_thread,
+                cancel_for_thread.clone(),
             ) {
-                Ok(top) => Ok((temp_for_thread, top)),
+                Ok(top) if !cancel_for_thread.load(std::sync::atomic::Ordering::Relaxed) => {
+                    Ok((temp_for_thread.clone(), top))
+                }
+                Ok(_) => {
+                    let _ = std::fs::remove_dir_all(&temp_for_thread);
+                    Err(archive_prep_stopped_text(lang))
+                }
                 Err(err) => {
                     let _ = std::fs::remove_dir_all(&temp_for_thread);
                     Err(crate::archive_extract::refuse_text(&err, lang))
                 }
             };
-            let _ = tx.send(result);
+            if cancel_for_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::remove_dir_all(&temp_for_thread);
+            }
+            if tx.send(result).is_err() {
+                let _ = std::fs::remove_dir_all(&temp_for_thread);
+            }
         });
         self.archive_prep = Some(ArchivePrep {
             member,
@@ -4363,61 +4738,60 @@ impl AiCommanderApp {
             rx,
             ready: None,
             offered: false,
+            cancel,
+            started: std::time::Instant::now(),
+            worker: Some(worker),
         });
+        self.archive_drop = None;
     }
 
-    fn poll_archive_prep(prep: &mut ArchivePrep) {
+    fn poll_archive_prep(prep: &mut ArchivePrep, lang: Language) {
         if prep.ready.is_some() {
             return;
         }
         match prep.rx.try_recv() {
             Ok(done) => prep.ready = Some(done),
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if prep.started.elapsed() >= archive_prep_wait() {
+                    prep.cancel
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    prep.ready = Some(Err(archive_prep_timeout_text(lang)));
+                }
+            }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                let _ = std::fs::remove_dir_all(&prep.temp);
-                prep.ready = Some(Err("archive extract stopped".into()));
+                prep.cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                prep.ready = Some(Err(archive_prep_stopped_text(lang)));
             }
-        }
-    }
-
-    fn wait_archive_prep(prep: &mut ArchivePrep) {
-        let deadline = std::time::Instant::now() + ARCHIVE_PREP_WAIT;
-        while prep.ready.is_none() {
-            Self::poll_archive_prep(prep);
-            if prep.ready.is_some() {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = std::fs::remove_dir_all(&prep.temp);
-                prep.ready = Some(Err("archive extract timed out".into()));
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
     fn take_archive_ready(&mut self) -> Option<Result<(PathBuf, PathBuf), String>> {
+        let lang = self.config.language;
         let prep = self.archive_prep.as_mut()?;
-        Self::wait_archive_prep(prep);
-        let ready = prep.ready.clone();
-        if matches!(ready, Some(Err(_))) {
-            let _ = std::fs::remove_dir_all(&prep.temp);
+        Self::poll_archive_prep(prep, lang);
+        if prep.ready.is_none() {
+            self.status_text = archive_prep_extracting_text(lang);
+            return None;
         }
+        let ready = prep.ready.clone();
         self.archive_prep = None;
         ready
     }
 
     fn clear_archive_prep(&mut self, delete: bool) {
-        let Some(mut prep) = self.archive_prep.take() else {
+        self.archive_drop = None;
+        let Some(prep) = self.archive_prep.take() else {
             return;
         };
-        Self::wait_archive_prep(&mut prep);
-        if delete {
-            let temp = match &prep.ready {
-                Some(Ok((temp, _))) => temp.clone(),
-                _ => prep.temp.clone(),
-            };
-            let _ = std::fs::remove_dir_all(temp);
+        prep.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(prep.rx);
+        // The worker deletes the folder once it sees the cancel or a closed
+        // channel. Joining here would stall the UI thread.
+        drop(prep.worker);
+        if !delete {
+            let _ = prep.temp;
         }
     }
 
@@ -5490,6 +5864,10 @@ impl AiCommanderApp {
         // Taken even when a text field or a dialog has the key, so the press
         // does not open the menu on a later frame.
         let menu_key = self.take_menu_key(win_idx);
+        // Ctrl+J still toggles the AI panel while a text field has the keys.
+        if !self.modal_open() && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::J)) {
+            self.execute_toolbar_action(ToolbarActionKind::AiSidebarToggle, ctx, win_idx);
+        }
         if self.shortcuts_blocked(ctx) {
             return;
         }
@@ -5648,9 +6026,6 @@ impl AiCommanderApp {
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::T) {
                 trigger_new_tab = true;
-            }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::J) {
-                self.execute_toolbar_action(ToolbarActionKind::AiSidebarToggle, ctx, win_idx);
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::N) {
                 trigger_new_win = true;
@@ -6120,6 +6495,9 @@ impl AiCommanderApp {
             ToolbarActionKind::AiSidebarToggle => {
                 if self.config.ai.large_ai_enabled {
                     self.ai_panel_open = !self.ai_panel_open;
+                    if !self.ai_panel_open {
+                        self.clear_plan_preview();
+                    }
                 } else {
                     // Nothing to show yet: the AI settings say how to turn it on.
                     self.ai_settings.section = Some(3);
@@ -7162,6 +7540,7 @@ impl AiCommanderApp {
             });
         if close {
             self.ai_panel_open = false;
+            self.clear_plan_preview();
         }
         if ai_executed {
             self.window_mgr.refresh_all_windows(show_hidden);
@@ -7175,9 +7554,10 @@ impl AiCommanderApp {
             self.ai_settings.section = Some(4);
             self.open_settings_tab(0);
         }
-        if let Some(path) = self.large_ai.plan_focus.take() {
-            self.select_plan_path(&path);
+        if let Some(focus) = self.large_ai.plan_focus.take() {
+            self.select_plan_focus(focus);
         }
+        self.sync_plan_preview();
         if std::mem::take(&mut self.large_ai.save_requested) {
             if let Err(e) = self.config.save() {
                 self.status_text = e;
@@ -7262,6 +7642,7 @@ impl AiCommanderApp {
     fn render_preview_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, win_idx: usize) {
         let i18n = I18n::new(self.config.language);
         let entry = self.selection_preview_entry(win_idx);
+        let preview_dir = self.active_dir(win_idx);
         let kind = entry
             .as_ref()
             .map(|e| i18n.file_kind(e.category))
@@ -7334,8 +7715,16 @@ impl AiCommanderApp {
                 None => lines.class_pending = true,
             }
         }
-        if let Some(line) = &self.plan_preview {
-            ui.label(line);
+        if win_idx == 0 {
+            if let Some(preview) = &self.plan_preview {
+                let shown = entry
+                    .as_ref()
+                    .map(|item| item.path.clone())
+                    .unwrap_or_else(|| preview_dir.clone());
+                if same_user_path(&shown, &preview.for_path) {
+                    ui.label(&preview.text);
+                }
+            }
         }
         let action = egui::ScrollArea::vertical()
             .id_salt(chrome_id("preview_scroll", window_id))
@@ -11815,6 +12204,7 @@ impl AiCommanderApp {
         self.settle_changed_listing();
         self.cancel_list_drag_on_escape(ctx, 0);
         self.handle_keyboard_shortcuts(ctx, 0);
+        self.sync_plan_preview();
         // While a dialog is open, nothing behind it takes clicks, Tab or Enter.
         let inert = self.modal_open();
         let root_id = self.window_mgr.windows[0].window_id;
@@ -13784,30 +14174,405 @@ mod modal_focus_tests {
         assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), before);
     }
 
+    fn show_rename_plan(app: &mut AiCommanderApp, root: &std::path::Path, answer: &str) {
+        let checked = crate::action_plan::check(answer, root);
+        assert!(checked.can_run(), "{:?}", checked.problems);
+        app.large_ai.plan_review = Some(crate::ai_agent::PendingPlanReview {
+            prompt: "p".into(),
+            provider_used: "test".into(),
+            explanation: "plan".into(),
+            answer: answer.into(),
+            working_dir: root.to_path_buf(),
+            checked,
+            user_confirmed_trash: false,
+        });
+    }
+
+    fn click_plan_row(app: &mut AiCommanderApp, row: usize) {
+        let change = app
+            .large_ai
+            .plan_review
+            .as_ref()
+            .expect("plan")
+            .checked
+            .changes()
+            .into_iter()
+            .nth(row)
+            .expect("row");
+        app.large_ai.plan_selected_row = Some(row);
+        app.select_plan_focus(crate::ai_agent::PlanFocus::from_change(row, &change));
+    }
+
+    fn preview_line(app: &AiCommanderApp) -> String {
+        app.plan_preview
+            .as_ref()
+            .map(|preview| preview.text.clone())
+            .unwrap_or_default()
+    }
+
     #[test]
     fn a_plan_row_click_keeps_the_preview_and_names_the_destination() {
         let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
         app.ai_settings.open = false;
         let root = app.active_dir(0);
-        app.select_plan_path(&root.join("a.txt"));
-        app.large_ai.plan_review = Some(crate::ai_agent::PendingPlanReview {
-            prompt: "p".into(),
-            provider_used: "test".into(),
-            explanation: "plan".into(),
-            answer: "{}".into(),
-            working_dir: root.clone(),
-            checked: crate::action_plan::check(
-                r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#,
-                &root,
-            ),
-            user_confirmed_trash: false,
-        });
-        app.select_plan_path(&root.join("a.txt"));
-        let line = app.plan_preview.clone().unwrap_or_default();
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#,
+        );
+        click_plan_row(&mut app, 0);
+        let line = preview_line(&app);
         assert!(line.contains("b.txt"), "{line}");
         let ctx = egui::Context::default();
         run(&mut app, &ctx, &[]);
         assert!(panel_shown(&ctx, "preview_0"));
+        assert!(preview_line(&app).contains("b.txt"));
+    }
+
+    #[test]
+    fn clicking_a_plan_row_selects_the_file_in_the_main_window_only() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        app.open_window(0, Some(root.clone()));
+        let other = app.window_mgr.windows.len() - 1;
+        let before = app.window_mgr.windows[other]
+            .active_pane()
+            .active_tab()
+            .marked_paths
+            .clone();
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#,
+        );
+        click_plan_row(&mut app, 0);
+        let main = app.window_mgr.windows[0]
+            .active_pane()
+            .active_tab()
+            .marked_paths
+            .clone();
+        assert!(main.iter().any(|path| path.ends_with("a.txt")), "{main:?}");
+        let after = app.window_mgr.windows[other]
+            .active_pane()
+            .active_tab()
+            .marked_paths
+            .clone();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_plan_row_for_a_file_in_a_subfolder_opens_that_folder_and_selects_it() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("c.txt"), "y").unwrap();
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .refresh(false);
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"s","actions":[{"op":"rename","path":"sub/c.txt","name":"d.txt"}]}"#,
+        );
+        click_plan_row(&mut app, 0);
+        assert!(
+            app.active_dir(0).ends_with("sub"),
+            "{}",
+            app.active_dir(0).display()
+        );
+        let marked = app.window_mgr.windows[0]
+            .active_pane()
+            .active_tab()
+            .marked_paths
+            .clone();
+        assert!(
+            marked.iter().any(|path| path.ends_with("c.txt")),
+            "{marked:?}"
+        );
+    }
+
+    #[test]
+    fn the_plan_preview_line_hides_when_another_file_is_selected() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        std::fs::write(root.join("z.txt"), "z").unwrap();
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .refresh(false);
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#,
+        );
+        click_plan_row(&mut app, 0);
+        assert!(preview_line(&app).contains("b.txt"));
+        let ctx = egui::Context::default();
+        app.apply_fonts(&ctx);
+        ctx.enable_accesskit();
+        run_at(&mut app, &ctx, &[], 1600.0);
+        let before = plan_preview_names(&mut app, &ctx);
+        assert!(
+            before.iter().any(|name| name.contains("적용하면")),
+            "the preview line was not drawn for the planned file: {before:?}"
+        );
+        let tab = app.window_mgr.windows[0].active_pane_mut().active_tab_mut();
+        let index = tab
+            .entries
+            .iter()
+            .position(|entry| entry.path.ends_with("z.txt"))
+            .expect("z.txt");
+        tab.selected_idx = index;
+        tab.select_only(index);
+        let shown = app
+            .selection_preview_entry(0)
+            .map(|entry| entry.path)
+            .unwrap_or_default();
+        assert!(shown.ends_with("z.txt"), "{}", shown.display());
+        let preview = app
+            .plan_preview
+            .as_ref()
+            .expect("line kept until the plan ends");
+        assert!(!super::same_user_path(&shown, &preview.for_path));
+        run_at(&mut app, &ctx, &[], 1600.0);
+        let after = plan_preview_names(&mut app, &ctx);
+        assert!(
+            after.iter().all(|name| !name.contains("적용하면")),
+            "the preview line stayed on screen after another file was selected: {after:?}"
+        );
+    }
+
+    fn plan_preview_names(app: &mut AiCommanderApp, ctx: &egui::Context) -> Vec<String> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            predicted_dt: 1.0,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.name().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn the_plan_preview_line_clears_after_apply_reject_new_plan_and_panel_close() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        let answer = r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#;
+        show_rename_plan(&mut app, &root, answer);
+        click_plan_row(&mut app, 0);
+        assert!(app.plan_preview.is_some());
+
+        app.large_ai.plan_review = None;
+        app.sync_plan_preview();
+        assert!(app.plan_preview.is_none(), "reject clears the line");
+
+        show_rename_plan(&mut app, &root, answer);
+        click_plan_row(&mut app, 0);
+        app.large_ai.runs_dir = Some(root.parent().unwrap().join("script-runs"));
+        let started = app.large_ai.approve_plan(Language::Korean);
+        assert!(started, "{:?}", app.large_ai.status_message);
+        app.sync_plan_preview();
+        assert!(app.plan_preview.is_none(), "apply clears the line");
+
+        show_rename_plan(&mut app, &root, answer);
+        click_plan_row(&mut app, 0);
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"t","actions":[{"op":"rename","path":"a.txt","name":"c.txt"}]}"#,
+        );
+        app.sync_plan_preview();
+        assert!(app.plan_preview.is_none(), "a new plan clears the old line");
+
+        show_rename_plan(&mut app, &root, answer);
+        click_plan_row(&mut app, 0);
+        app.ai_panel_open = false;
+        app.sync_plan_preview();
+        assert!(
+            app.plan_preview.is_none(),
+            "closing the panel clears the line"
+        );
+        assert!(app.large_ai.plan_selected_row.is_none());
+    }
+
+    /// A real pointer press and release on the plan-card row, not a direct call.
+    #[test]
+    fn a_pointer_click_on_a_plan_row_selects_the_file_and_shows_the_preview() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        std::fs::write(root.join("photo.jpg"), "p").unwrap();
+        app.window_mgr
+            .refresh_all_windows(app.config.layout.show_hidden_files);
+        let photo = app.window_mgr.windows[0]
+            .active_pane()
+            .active_tab()
+            .entries
+            .iter()
+            .position(|entry| entry.path.ends_with("photo.jpg"))
+            .expect("photo.jpg");
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .select_only(photo);
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#,
+        );
+        let ctx = egui::Context::default();
+        // The real window installs Pretendard and draws a 1600×1000 client area.
+        // `frame` applies the theme. The click below is the same `frame` path
+        // the live window uses after `update`.
+        app.apply_fonts(&ctx);
+        ctx.enable_accesskit();
+        run_at(&mut app, &ctx, &[], 1600.0);
+        run_at(&mut app, &ctx, &[], 1600.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            predicted_dt: 1.0,
+            ..Default::default()
+        };
+        let update = ctx
+            .run(input, |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let row = "• 'a.txt'의 이름을 'b.txt'(으)로 바꿉니다.";
+        let at = update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                if node.name() != Some(row) {
+                    return None;
+                }
+                // A plan row is the selectable label. A plain label would be
+                // Role::Label and would not select the file.
+                if node.role() != egui::accesskit::Role::Button {
+                    return None;
+                }
+                let bounds = node.bounds()?;
+                Some(egui::pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                ))
+            })
+            .unwrap_or_else(|| {
+                let names: Vec<_> = update
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, node)| {
+                        node.name().map(|name| format!("{:?} {name}", node.role()))
+                    })
+                    .collect();
+                panic!("plan row button missing: {names:?}");
+            });
+        // A selectable plan row does not ask for the text cursor. A plain
+        // label drawn on top of it would, and that label would take the click.
+        let hover = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                events: vec![egui::Event::PointerMoved(at)],
+                ..Default::default()
+            },
+            |ctx| app.frame(ctx),
+        );
+        assert_ne!(
+            hover.platform_output.cursor_icon,
+            egui::CursorIcon::Text,
+            "the plan row asked for the text cursor"
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // A real click often moves a couple of points between press and release.
+        let dragged = egui::pos2(at.x + 2.0, at.y + 1.0);
+        for (i, event) in [
+            egui::Event::PointerMoved(at),
+            button(true),
+            egui::Event::PointerMoved(dragged),
+            egui::Event::PointerButton {
+                pos: dragged,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                time: Some(100.0 + 0.05 * i as f64),
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.frame(ctx));
+        }
+        run_at(&mut app, &ctx, &[], 1600.0);
+        assert_eq!(
+            app.large_ai.plan_selected_row,
+            Some(0),
+            "the clicked plan row stays highlighted"
+        );
+        let tab = app.window_mgr.windows[0].active_pane().active_tab();
+        let selected = tab
+            .entries
+            .get(tab.selected_idx)
+            .map(|entry| entry.path.clone());
+        assert!(
+            selected
+                .as_ref()
+                .is_some_and(|path| path.ends_with("a.txt")),
+            "main list selection {selected:?}"
+        );
+        assert!(
+            preview_line(&app).contains("b.txt"),
+            "preview line {}",
+            preview_line(&app)
+        );
+    }
+
+    #[test]
+    fn the_clicked_plan_row_is_marked_selected() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        std::fs::write(root.join("z.txt"), "z").unwrap();
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"},{"op":"rename","path":"z.txt","name":"y.txt"}]}"#,
+        );
+        click_plan_row(&mut app, 0);
+        assert_eq!(app.large_ai.plan_selected_row, Some(0));
+        click_plan_row(&mut app, 1);
+        assert_eq!(app.large_ai.plan_selected_row, Some(1));
     }
 
     #[test]
@@ -13836,11 +14601,76 @@ mod modal_focus_tests {
         assert!(app.ai_panel_open);
         run(&mut app, &ctx, &[]);
         assert!(heard_has(&mut app, &ctx, "AI 작업에는 모델이 필요합니다"));
+        let close = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            focused: true,
+            modifiers: egui::Modifiers::CTRL,
+            events: vec![egui::Event::Key {
+                key: egui::Key::J,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(close, |ctx| app.frame(ctx));
+        assert!(!app.ai_panel_open, "a second Ctrl+J closes the panel");
         app.ai_panel_open = false;
         let closed = egui::Context::default();
         run(&mut app, &closed, &[]);
         assert!(!panel_shown(&closed, "ai_panel_0"));
         assert!(panel_shown(&closed, "preview_0"));
+    }
+
+    #[test]
+    fn ctrl_j_toggles_the_ai_panel() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        app.config.ai.routes.script = crate::config::FeatureRoute::Local;
+        let ctx = egui::Context::default();
+        let press = |ctx: &egui::Context, app: &mut AiCommanderApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                focused: true,
+                modifiers: egui::Modifiers::CTRL,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::J,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.frame(ctx));
+        };
+        press(&ctx, &mut app);
+        assert!(app.ai_panel_open);
+        run(&mut app, &ctx, &[]);
+        if let Some(id) = ctx.memory(|memory| memory.focused()) {
+            let _ = id;
+        }
+        // Focus the prompt if the panel drew a text field, then press Ctrl+J again.
+        let prompt = focusable(&ctx)
+            .into_iter()
+            .find(|widget| widget.label.as_deref().unwrap_or("").is_empty());
+        if let Some(widget) = prompt {
+            ctx.memory_mut(|memory| memory.request_focus(widget.id));
+            run(&mut app, &ctx, &[]);
+        }
+        press(&ctx, &mut app);
+        assert!(!app.ai_panel_open, "Ctrl+J closes the panel while typing");
+        press(&ctx, &mut app);
+        assert!(app.ai_panel_open);
+        run(&mut app, &ctx, &[]);
+        assert!(panel_shown(&ctx, "preview_0"));
     }
 
     /// Default script route is off, so the panel asks for a model and hides Send.
@@ -13971,6 +14801,41 @@ mod modal_focus_tests {
         assert_eq!(app.folder_for_new_tab(0, 0), folder);
     }
 
+    /// Tests that point `diag` at a file share one process-wide path. Hold this
+    /// from before the path is set until the file has been read.
+    static DIAG_LOG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static DIAG_LOG_TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    struct DiagLogGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        path: std::path::PathBuf,
+    }
+
+    impl DiagLogGuard {
+        fn start(name: &str) -> Self {
+            let lock = DIAG_LOG_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let seq = DIAG_LOG_TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("aifm-{name}-{}-{seq}.log", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            crate::diag::set_test_log(Some(path.clone()));
+            Self { _lock: lock, path }
+        }
+
+        fn read(&self) -> String {
+            std::fs::read_to_string(&self.path).unwrap_or_default()
+        }
+    }
+
+    impl Drop for DiagLogGuard {
+        fn drop(&mut self) {
+            crate::diag::set_test_log(None);
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
     #[test]
     fn escape_cancels_a_drag_only_on_the_focused_window_and_logs_it() {
         let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
@@ -13980,9 +14845,7 @@ mod modal_focus_tests {
             pane_idx: 0,
             sources: Vec::new(),
         });
-        let log = std::env::temp_dir().join(format!("aifm-drag-cancel-{}.log", std::process::id()));
-        let _ = std::fs::remove_file(&log);
-        crate::diag::set_test_log(Some(log.clone()));
+        let log = DiagLogGuard::start("drag-cancel");
         let ctx = egui::Context::default();
         let escape = egui::Event::Key {
             key: egui::Key::Escape,
@@ -14011,10 +14874,9 @@ mod modal_focus_tests {
         input.focused = true;
         input.events = vec![escape];
         let _ = ctx.run(input, |ctx| app.frame(ctx));
-        crate::diag::set_test_log(None);
         assert!(app.list_drag.is_none());
-        let text = std::fs::read_to_string(&log).unwrap_or_default();
-        let _ = std::fs::remove_file(&log);
+        let text = log.read();
+        drop(log);
         assert!(text.contains("drag_cancel"), "{text}");
     }
 
@@ -14072,6 +14934,7 @@ mod modal_focus_tests {
 
     #[test]
     fn an_archive_drop_inside_the_app_leaves_the_archive_unchanged() {
+        let _prep = lock_archive_prep_tests();
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let dir = tmp.path().join("files");
@@ -14130,6 +14993,12 @@ mod modal_focus_tests {
         }
     }
 
+    fn lock_archive_prep_tests() -> std::sync::MutexGuard<'static, ()> {
+        crate::archive_extract::PREP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
     fn wait_archive_ready(app: &mut AiCommanderApp, ctx: &egui::Context) {
         for _ in 0..40 {
             app.preview.drag_sight = Some(sight(true, egui::pos2(40.0, 40.0)));
@@ -14144,6 +15013,16 @@ mod modal_focus_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!("archive prep did not finish");
+    }
+
+    /// Windows lib tests compile `screen_cursor_outside`, which calls these helpers.
+    #[cfg(windows)]
+    #[test]
+    fn windows_test_build_sees_the_screen_cursor_helpers() {
+        let _ = super::cursor_screen_px();
+        assert_eq!(super::px_round(1.6), 2);
+        let ctx = egui::Context::default();
+        let _ = super::screen_cursor_outside(&ctx);
     }
 
     #[test]
@@ -14161,6 +15040,7 @@ mod modal_focus_tests {
     /// The cursor outside the app still hands the file to the OS drag.
     #[test]
     fn a_quick_look_archive_drag_outside_the_app_calls_offer() {
+        let _prep = lock_archive_prep_tests();
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let dir = tmp.path().join("files");
@@ -14189,6 +15069,7 @@ mod modal_focus_tests {
 
     #[test]
     fn releasing_an_archive_drag_outside_the_app_copies_nothing() {
+        let _prep = lock_archive_prep_tests();
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let dir = tmp.path().join("files");
@@ -14214,6 +15095,7 @@ mod modal_focus_tests {
 
     #[test]
     fn releasing_an_archive_drag_inside_the_app_copies_the_member() {
+        let _prep = lock_archive_prep_tests();
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let dir = tmp.path().join("files");
@@ -14231,6 +15113,202 @@ mod modal_focus_tests {
         app.preview.drag_sight = Some(sight(false, egui::pos2(40.0, 40.0)));
         app.finish_archive_drag(&ctx, 0);
         assert_eq!(std::fs::read(dir.join("hello.txt")).unwrap(), b"hello");
+    }
+
+    fn archive_temp_named(temp: &std::path::Path) -> bool {
+        temp.exists()
+    }
+
+    #[test]
+    fn archive_prep_timeout_cancels_the_worker_and_leaves_no_temp() {
+        let _prep = lock_archive_prep_tests();
+        crate::archive_extract::TEST_EXTRACT_DELAY_MS
+            .store(2_000, std::sync::atomic::Ordering::Relaxed);
+        super::TEST_ARCHIVE_PREP_WAIT_MS.store(80, std::sync::atomic::Ordering::Relaxed);
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        app.config.language = Language::Korean;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        app.preview.drag_sight = Some(sight(true, egui::pos2(40.0, 40.0)));
+        app.finish_archive_drag(&ctx, 0);
+        let temp = app
+            .archive_prep
+            .as_ref()
+            .map(|prep| prep.temp.clone())
+            .expect("prep started");
+        let cancel = app.archive_prep.as_ref().unwrap().cancel.clone();
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(3) {
+            app.finish_archive_drag(&ctx, 0);
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            cancel.load(std::sync::atomic::Ordering::Relaxed),
+            "timeout did not cancel the worker"
+        );
+        let gone_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while archive_temp_named(&temp) && std::time::Instant::now() < gone_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!temp.exists(), "temp folder remained after cancel");
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        assert!(!temp.exists(), "temp folder came back after cancel");
+        crate::archive_extract::TEST_EXTRACT_DELAY_MS
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        super::TEST_ARCHIVE_PREP_WAIT_MS.store(30_000, std::sync::atomic::Ordering::Relaxed);
+        app.clear_archive_prep(true);
+    }
+
+    #[test]
+    fn archive_prep_does_not_block_the_ui_thread() {
+        let _prep = lock_archive_prep_tests();
+        crate::archive_extract::TEST_EXTRACT_DELAY_MS
+            .store(400, std::sync::atomic::Ordering::Relaxed);
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        app.preview.drag_sight = Some(sight(true, egui::pos2(40.0, 40.0)));
+        app.finish_archive_drag(&ctx, 0);
+        let started = std::time::Instant::now();
+        let ready = app.take_archive_ready();
+        let elapsed = started.elapsed();
+        assert!(ready.is_none(), "extract finished before the delay");
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "take_archive_ready blocked for {elapsed:?}"
+        );
+        crate::archive_extract::TEST_EXTRACT_DELAY_MS
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        app.clear_archive_prep(true);
+    }
+
+    #[test]
+    fn a_late_archive_drop_keeps_the_secondary_window_id() {
+        let _prep = lock_archive_prep_tests();
+        crate::archive_extract::TEST_EXTRACT_DELAY_MS
+            .store(800, std::sync::atomic::Ordering::Relaxed);
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let second = app.open_window(0, None);
+        let second_id = app.window_mgr.windows[second].window_id;
+        let main_id = app.window_mgr.windows[0].window_id;
+        assert_ne!(second_id, main_id);
+        app.open_settings_tab(second);
+        let dir = app.active_dir(second);
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        let block = app
+            .settings_drop_blocks
+            .iter()
+            .find(|(id, _)| *id == second_id)
+            .map(|(_, rect)| rect.center())
+            .expect("settings tab on the secondary window");
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        app.preview.drag_sight = Some(sight(true, block));
+        app.finish_archive_drag(&ctx, second);
+        assert!(
+            app.archive_prep
+                .as_ref()
+                .is_some_and(|prep| prep.ready.is_none()),
+            "extract finished before the drop could wait"
+        );
+        let log = DiagLogGuard::start("late-drop");
+        app.preview.drag_sight = Some(sight(false, block));
+        app.finish_archive_drag(&ctx, second);
+        assert!(app.archive_drop.is_some(), "the drop did not wait");
+        assert_eq!(
+            app.archive_drop.as_ref().map(|wait| wait.window_id),
+            Some(second_id)
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while app.archive_drop.is_some() && std::time::Instant::now() < deadline {
+            app.finish_archive_drag(&ctx, second);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        crate::archive_extract::TEST_EXTRACT_DELAY_MS
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let text = log.read();
+        drop(log);
+        app.clear_archive_prep(true);
+        assert!(app.archive_drop.is_none(), "late drop did not finish");
+        assert!(
+            text.contains(&format!(
+                "refused=settings-tab via=archive window={second_id}"
+            )),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!(
+                "refused=settings-tab via=archive window={main_id}"
+            )),
+            "late drop logged the main window: {text}"
+        );
+    }
+
+    #[test]
+    fn archive_prep_messages_follow_the_language() {
+        let langs = [
+            Language::Korean,
+            Language::English,
+            Language::Japanese,
+            Language::ChineseSimplified,
+            Language::Spanish,
+            Language::German,
+        ];
+        let extracting: Vec<_> = langs
+            .iter()
+            .map(|lang| super::archive_prep_extracting_text(*lang))
+            .collect();
+        let timeout: Vec<_> = langs
+            .iter()
+            .map(|lang| super::archive_prep_timeout_text(*lang))
+            .collect();
+        let stopped: Vec<_> = langs
+            .iter()
+            .map(|lang| super::archive_prep_stopped_text(*lang))
+            .collect();
+        assert_eq!(extracting[0], "압축 항목을 꺼내는 중…");
+        assert_eq!(
+            timeout[0],
+            "압축 항목을 꺼내는 데 시간이 너무 걸려 멈췄습니다"
+        );
+        assert!(stopped[0].contains("중단"));
+        for group in [&extracting, &timeout, &stopped] {
+            let unique: std::collections::BTreeSet<_> = group.iter().collect();
+            assert_eq!(unique.len(), 6, "{group:?}");
+            assert!(group.iter().all(|text| !text.is_empty()));
+        }
     }
 
     #[test]
@@ -14254,7 +15332,49 @@ mod modal_focus_tests {
     }
 
     #[test]
+    fn a_point_over_a_sibling_viewport_is_inside_the_app() {
+        let root = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let sibling = egui::Rect::from_min_size(egui::pos2(500.0, 40.0), egui::vec2(320.0, 240.0));
+        let point = egui::pos2(560.0, 80.0);
+        assert!(!super::archive_point_outside_app(
+            Some(point),
+            &[root, sibling],
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn a_point_outside_every_viewport_is_outside() {
+        let root = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let sibling = egui::Rect::from_min_size(egui::pos2(500.0, 40.0), egui::vec2(320.0, 240.0));
+        assert!(super::archive_point_outside_app(
+            Some(egui::pos2(900.0, 900.0)),
+            &[root, sibling],
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn missing_rects_fall_back_to_the_old_rule() {
+        assert!(super::archive_point_outside_app(
+            Some(egui::pos2(10.0, 10.0)),
+            &[],
+            false,
+            true
+        ));
+        assert!(!super::archive_point_outside_app(
+            Some(egui::pos2(10.0, 10.0)),
+            &[],
+            false,
+            false
+        ));
+    }
+
+    #[test]
     fn a_quick_look_drag_with_no_hover_offers_outside() {
+        let _prep = lock_archive_prep_tests();
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let dir = tmp.path().join("files");
@@ -37488,6 +38608,92 @@ mod settings_destination_tests {
         );
         assert!(!home.join("note.txt").exists());
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+
+    #[cfg(windows)]
+    fn remembered_virtual_drop(
+        name: &str,
+        body: &[u8],
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = crate::archive_extract::fresh_temp_dir().unwrap();
+        let file = dir.join(name);
+        std::fs::write(&file, body).unwrap();
+        crate::ole_drag::remember_virtual_dir_for_tests(dir.clone());
+        (dir, file)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_settings_tab_ole_drop_releases_virtual_dirs() {
+        let _lease = crate::file_drag::lease_drop_queue();
+        crate::ole_drag::release_virtual_dirs();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home-tab");
+        std::fs::create_dir(&home).unwrap();
+        let (held_dir, held_file) = remembered_virtual_drop("held.txt", b"held");
+        let (drop_dir, drop_file) = remembered_virtual_drop("note.txt", b"drop");
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::SinglePane;
+        config.layout.show_nav_sidebar = false;
+        let mut app = AiCommanderApp::with_config(home, config);
+        app.open_settings_tab(0);
+        app.needle3.pending_conflicts = vec![crate::ai_needle3::Needle3Engine::analyze_conflict(
+            &held_file,
+            &held_dir.join("held-dest.txt"),
+            true,
+            crate::config::Language::Korean,
+        )];
+        let ctx = egui::Context::default();
+        let _ = drop_frame(&mut app, &ctx);
+        let update = drop_frame(&mut app, &ctx);
+        let settings_at = tab_named_center(&update, "설정");
+        queue_drop_at(&drop_file, settings_at);
+        let _ = drop_frame(&mut app, &ctx);
+        assert!(
+            !drop_dir.exists(),
+            "refused settings drop left {}",
+            drop_dir.display()
+        );
+        assert!(
+            held_dir.exists() && held_file.exists(),
+            "a folder still needed by a conflict wait was removed"
+        );
+        assert!(
+            crate::ole_drag::virtual_dirs_for_tests()
+                .iter()
+                .any(|dir| dir == &held_dir),
+            "held virtual dir was forgotten"
+        );
+        let _ = std::fs::remove_dir_all(&held_dir);
+        crate::ole_drag::release_virtual_dirs();
+        let _ = held_file;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_drop_does_not_leak_failure_names() {
+        let _lease = crate::file_drag::lease_drop_queue();
+        crate::ole_drag::release_virtual_dirs();
+        let _ = crate::ole_drag::take_virtual_failures();
+        crate::ole_drag::note_virtual_failures_for_tests(vec!["too-big.bin".into()]);
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home-tab");
+        std::fs::create_dir(&home).unwrap();
+        let (drop_dir, drop_file) = remembered_virtual_drop("note.txt", b"drop");
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::SinglePane;
+        config.layout.show_nav_sidebar = false;
+        let mut app = AiCommanderApp::with_config(home, config);
+        app.open_settings_tab(0);
+        let ctx = egui::Context::default();
+        let _ = drop_frame(&mut app, &ctx);
+        let update = drop_frame(&mut app, &ctx);
+        let settings_at = tab_named_center(&update, "설정");
+        queue_drop_at(&drop_file, settings_at);
+        let _ = drop_frame(&mut app, &ctx);
+        assert!(crate::ole_drag::take_virtual_failures().is_empty());
+        assert!(!drop_dir.exists());
+        crate::ole_drag::release_virtual_dirs();
     }
 
     fn settings_frame(

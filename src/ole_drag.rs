@@ -1117,12 +1117,21 @@ impl Drop for MediumGuard {
 /// A successful `GlobalLock` is always paired with `GlobalUnlock`, including
 /// when the block is empty.
 fn hglobal_bytes(medium: &STGMEDIUM) -> Option<Vec<u8>> {
+    hglobal_bytes_capped(medium, None)
+}
+
+/// Like [`hglobal_bytes`], but a `cap` refuses the block from `GlobalSize`
+/// before `GlobalLock` or the copy. `None` for the cap keeps the old path.
+fn hglobal_bytes_capped(medium: &STGMEDIUM, cap: Option<u64>) -> Option<Vec<u8>> {
     if medium.tymed != TYMED_HGLOBAL.0 as u32 {
         return None;
     }
     unsafe {
         let global = std::ptr::read(&medium.u.hGlobal);
         let size = GlobalSize(global);
+        if cap.is_some_and(|limit| size as u64 > limit) {
+            return None;
+        }
         let ptr = GlobalLock(global);
         if ptr.is_null() {
             return None;
@@ -1297,6 +1306,42 @@ pub fn release_virtual_dirs() {
     }
 }
 
+/// Delete only the remembered virtual folders that hold `paths`. A folder
+/// still named by an earlier drop, such as one waiting on a conflict dialog,
+/// stays.
+pub fn release_virtual_dirs_for(paths: &[PathBuf]) {
+    let mut dirs = virtual_dirs().lock().unwrap_or_else(|err| err.into_inner());
+    dirs.retain(|dir| {
+        let owned = paths
+            .iter()
+            .any(|path| path.parent() == Some(dir.as_path()) || path.starts_with(dir));
+        if owned {
+            let _ = std::fs::remove_dir_all(dir);
+            false
+        } else {
+            true
+        }
+    });
+}
+
+#[cfg(test)]
+pub fn remember_virtual_dir_for_tests(dir: PathBuf) {
+    remember_virtual_dir(dir);
+}
+
+#[cfg(test)]
+pub fn note_virtual_failures_for_tests(names: Vec<String>) {
+    note_virtual_failures(names);
+}
+
+#[cfg(test)]
+pub fn virtual_dirs_for_tests() -> Vec<PathBuf> {
+    virtual_dirs()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+}
+
 fn virtual_failures() -> &'static Mutex<Vec<String>> {
     static FAILED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     FAILED.get_or_init(|| Mutex::new(Vec::new()))
@@ -1332,7 +1377,7 @@ fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u
     let guard = MediumGuard(medium);
     let tymed = guard.0.tymed;
     if tymed == TYMED_HGLOBAL.0 as u32 {
-        let owned = hglobal_bytes(&guard.0)?;
+        let owned = hglobal_bytes_capped(&guard.0, Some(crate::virtual_files::MAX_VIRTUAL_BYTES))?;
         if !crate::virtual_files::within_cap(owned.len() as u64) {
             return None;
         }
@@ -1371,20 +1416,22 @@ fn virtual_bytes(data: &IDataObject, format_id: u16, index: i32) -> Option<Vec<u
     if tymed == TYMED_FILE.0 as u32 {
         let wide = unsafe { std::ptr::read(&guard.0.u.lpszFileName) };
         let path = unsafe { wide.to_string().ok()? };
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            return None;
-        }
-        if !crate::virtual_files::within_cap(meta.len()) {
-            return None;
-        }
-        let bytes = std::fs::read(&path).ok()?;
-        if !crate::virtual_files::within_cap(bytes.len() as u64) {
-            return None;
-        }
-        return Some(bytes);
+        return tymed_file_bytes(Path::new(&path));
     }
     None
+}
+
+/// Read a `TYMED_FILE` path from one no-follow handle. A link, a special
+/// file, or more than [`crate::virtual_files::MAX_VIRTUAL_BYTES`] is refused.
+/// One extra byte is requested so a file that grew after the open is still
+/// caught.
+fn tymed_file_bytes(path: &Path) -> Option<Vec<u8>> {
+    let limit = crate::virtual_files::MAX_VIRTUAL_BYTES.saturating_add(1);
+    let capped = crate::fs_safe::read_capped(path, limit, false).ok()?;
+    if capped.truncated || !crate::virtual_files::within_cap(capped.bytes.len() as u64) {
+        return None;
+    }
+    Some(capped.bytes)
 }
 
 #[cfg(test)]
@@ -1422,5 +1469,121 @@ mod tests {
             ..Default::default()
         };
         assert!(hglobal_bytes(&medium).is_none());
+    }
+
+    fn hglobal_medium(size: usize) -> STGMEDIUM {
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, size) }.expect("GlobalAlloc");
+        STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: handle },
+            pUnkForRelease: core::mem::ManuallyDrop::new(None),
+        }
+    }
+
+    fn free_hglobal(medium: &STGMEDIUM) {
+        let handle = unsafe { std::ptr::read(&medium.u.hGlobal) };
+        unsafe {
+            let _ = GlobalFree(handle);
+        }
+    }
+
+    fn archive_temps() -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return found;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("aifm-archive-") {
+                found.push(entry.path());
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn an_hglobal_virtual_file_over_the_cap_is_refused_before_copy() {
+        let before = archive_temps();
+        let over = hglobal_medium(crate::virtual_files::MAX_VIRTUAL_BYTES as usize + 1);
+        assert!(
+            hglobal_bytes_capped(&over, Some(crate::virtual_files::MAX_VIRTUAL_BYTES)).is_none(),
+            "an HGLOBAL past the cap was copied"
+        );
+        free_hglobal(&over);
+
+        let exact = hglobal_medium(crate::virtual_files::MAX_VIRTUAL_BYTES as usize);
+        let copied = hglobal_bytes_capped(&exact, Some(crate::virtual_files::MAX_VIRTUAL_BYTES))
+            .expect("32 MiB HGLOBAL should copy");
+        assert_eq!(
+            copied.len(),
+            crate::virtual_files::MAX_VIRTUAL_BYTES as usize
+        );
+        free_hglobal(&exact);
+
+        let after = archive_temps();
+        assert_eq!(before, after, "HGLOBAL cap check wrote a temp folder");
+    }
+
+    fn write_temp_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[cfg(windows)]
+    fn try_file_symlink(target: &Path, link: &Path) -> bool {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+            && std::fs::symlink_metadata(link)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false)
+    }
+
+    #[cfg(windows)]
+    fn try_dir_junction(target: &Path, link: &Path) -> bool {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status();
+        status.is_ok_and(|code| code.success())
+            && std::fs::symlink_metadata(link)
+                .map(|meta| meta.file_type().is_symlink() || !meta.is_file())
+                .unwrap_or(false)
+    }
+
+    #[test]
+    fn a_tymed_file_symlink_is_refused_without_following() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = write_temp_file(tmp.path(), "secret.txt", b"do-not-copy");
+        let link = tmp.path().join("alias.txt");
+        let made = try_file_symlink(&real, &link) || {
+            let folder = tmp.path().join("secret-dir");
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("secret.txt"), b"do-not-copy").unwrap();
+            try_dir_junction(&folder, &link)
+        };
+        assert!(
+            made,
+            "could not create a file symlink or a directory junction for the TYMED_FILE test"
+        );
+        assert!(
+            tymed_file_bytes(&link).is_none(),
+            "a TYMED_FILE link was followed"
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), b"do-not-copy");
+    }
+
+    #[test]
+    fn a_tymed_file_over_the_cap_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("big.bin");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(crate::virtual_files::MAX_VIRTUAL_BYTES + 1)
+            .unwrap();
+        drop(file);
+        assert!(tymed_file_bytes(&path).is_none());
+
+        let ok = write_temp_file(tmp.path(), "ok.bin", b"hello");
+        assert_eq!(tymed_file_bytes(&ok).as_deref(), Some(&b"hello"[..]));
     }
 }

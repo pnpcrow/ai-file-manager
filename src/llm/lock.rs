@@ -29,10 +29,21 @@ use super::store::Layout;
 /// [`localize`].
 pub const BUSY: &str = "Another window of the app is installing or cleaning up";
 
-/// [`BUSY`] and [`RUNTIME_BUSY`] for the UI; other texts are returned unchanged.
+/// The pause reason stored by the installer. Shown with the same word as the
+/// pause button.
+pub const PAUSED: &str = "Paused";
+
+/// [`PAUSED`] for the UI.
+pub fn paused_message(lang: crate::config::Language) -> &'static str {
+    lang.pick(["일시 정지", "Pause", "一時停止", "暂停", "Pausar", "Pause"])
+}
+
+/// [`BUSY`], [`PAUSED`] and [`RUNTIME_BUSY`] for the UI; other texts are returned unchanged.
 pub fn localize(error: &str, lang: crate::config::Language) -> String {
     if error == BUSY {
         busy_message(lang).to_string()
+    } else if error == PAUSED {
+        paused_message(lang).to_string()
     } else if let Some(rest) = error.strip_prefix(RUNTIME_BUSY) {
         let pid = rest
             .strip_prefix(" (pid ")

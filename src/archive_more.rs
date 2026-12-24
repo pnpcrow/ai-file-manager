@@ -42,7 +42,7 @@ pub(crate) fn list_7z(bytes: &[u8]) -> Result<Vec<Listed>, ListError> {
 /// rejected when those cannot be proved. The crate is not called on a header
 /// this function cannot bound. Chosen instead of a child process: the bound
 /// is in this process, and a header we cannot prove stays an error.
-fn admit_7z(bytes: &[u8]) -> Result<(), ListError> {
+pub(crate) fn admit_7z(bytes: &[u8]) -> Result<(), ListError> {
     if bytes.len() < 32 || bytes[0..6] != [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C] || bytes[6] != 0 {
         return Err(ListError::Broken("7z: broken header".into()));
     }
