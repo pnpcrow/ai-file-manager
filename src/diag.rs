@@ -22,6 +22,16 @@ use std::time::Duration;
 #[cfg(test)]
 static TEST_LOG: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// Tests that read or replace the process diagnostic log share this lock.
+#[cfg(test)]
+pub(crate) static LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Hold [`LOG_TEST_LOCK`] for one diagnostic-log test.
+#[cfg(test)]
+pub(crate) fn lock_log_tests() -> std::sync::MutexGuard<'static, ()> {
+    LOG_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 /// Point the diagnostic log at `path` for one test. `None` restores the env.
 #[cfg(test)]
 pub fn set_test_log(path: Option<PathBuf>) {
@@ -682,6 +692,7 @@ mod tests {
 
     #[test]
     fn an_unset_log_does_not_create_a_file() {
+        let _lock = lock_log_tests();
         assert!(!enabled() || std::env::var_os("AIFM_DIAG_LOG").is_some());
     }
 
@@ -704,6 +715,7 @@ mod tests {
 
     #[test]
     fn a_change_line_is_not_built_when_the_log_is_off() {
+        let _lock = lock_log_tests();
         if enabled() {
             return;
         }

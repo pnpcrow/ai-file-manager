@@ -47,16 +47,16 @@ pub(crate) fn admit_7z(bytes: &[u8]) -> Result<(), ListError> {
         return Err(ListError::Broken("7z: broken header".into()));
     }
     let stated = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if stated != crc32(&bytes[12..32]) {
-        if bytes.len() as u64 > MAX_7Z_HEADER {
-            return Err(ListError::Broken(
-                "7z header is over the preview limit".into(),
-            ));
-        }
-        return Ok(());
+    let crc_ok = stated == crc32(&bytes[12..32]);
+    if !crc_ok && bytes.len() as u64 > MAX_7Z_HEADER {
+        return Err(ListError::Broken(
+            "7z header is over the preview limit".into(),
+        ));
     }
     let offset = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
     let size = u64::from_le_bytes(bytes[20..28].try_into().unwrap());
+    // A bad start-header CRC, including an all-zero header, still has to bound
+    // `next_header_size` before `sevenz-rust` can allocate it.
     if size > MAX_7Z_HEADER || size > bytes.len() as u64 {
         return Err(ListError::Broken(
             "7z header is over the preview limit".into(),
@@ -72,6 +72,9 @@ pub(crate) fn admit_7z(bytes: &[u8]) -> Result<(), ListError> {
         return Err(ListError::Broken(
             "7z header is over the preview limit".into(),
         ));
+    }
+    if !crc_ok {
+        return Ok(());
     }
     let body = &bytes[start as usize..end as usize];
     let plain = match body.first().copied() {
@@ -930,6 +933,25 @@ mod tests {
         let many = seven_z_with_file_count(100_000);
         let err = list_named("many.7z", &many).unwrap_err();
         assert!(err.to_string().contains("too many"), "{err}");
+
+        let mut bad_crc = seven_z_with_next_header_size(256 * 1024 * 1024);
+        bad_crc[8] ^= 0xff;
+        assert!(bad_crc.len() as u64 <= MAX_7Z_HEADER);
+        let err = admit_7z(&bad_crc).unwrap_err();
+        assert!(err.to_string().contains("limit"), "{err}");
+
+        let mut zeros = vec![b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 0];
+        zeros.extend_from_slice(&[0u8; 24]);
+        zeros.extend_from_slice(&[0u8; 64]);
+        admit_7z(&zeros).expect("all-zero start header stays inside the size bound");
+
+        let mut huge_zero_crc = vec![b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 0];
+        huge_zero_crc.extend_from_slice(&[0u8; 4]);
+        huge_zero_crc.extend_from_slice(&0u64.to_le_bytes());
+        huge_zero_crc.extend_from_slice(&(256 * 1024 * 1024u64).to_le_bytes());
+        huge_zero_crc.extend_from_slice(&0u32.to_le_bytes());
+        let err = admit_7z(&huge_zero_crc).unwrap_err();
+        assert!(err.to_string().contains("limit"), "{err}");
         let three = include_bytes!("../tests/fixtures/three.7z");
         match list_named("three.7z", three) {
             Ok(rows) => assert_eq!(rows.len(), 3, "{rows:?}"),

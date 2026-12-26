@@ -902,6 +902,54 @@ fn cancel_deletes_partial_files_and_pause_keeps_them() {
 }
 
 #[test]
+fn cancel_during_a_download_in_progress_stops_the_install() {
+    let w = world(41);
+    let model = w.manifest.features[0].files[0].clone();
+    let data = body(model.size as usize, 41);
+    assert_eq!(data.len() as u64, model.size);
+    let srv = serve(move |_, _| {
+        let mut reply = Reply::new(200, data.clone());
+        reply.pace_chunk = 256;
+        reply.pace_ms = 15;
+        reply
+    });
+    let mut manifest = w.manifest.clone();
+    manifest.features[0].files[0].url = format!("{}/a.gguf", srv.base);
+    let ctl = std::sync::Arc::new(Control::default());
+    let layout = w.layout.clone();
+    let worker_ctl = std::sync::Arc::clone(&ctl);
+    let worker = std::thread::spawn(move || {
+        installer::run_install(
+            &layout,
+            &manifest,
+            Feature::Classify,
+            &fetcher(),
+            &ok_check,
+            &worker_ctl,
+        )
+    });
+    let part = w.layout.part(&model.sha256);
+    let started = std::time::Instant::now();
+    loop {
+        let got = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        if got > 0 && got < model.size {
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(5) {
+            panic!("download did not start");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    ctl.stop.store(fetch::CANCEL, Ordering::Relaxed);
+    let out = worker.join().expect("install thread");
+    assert_eq!(out, InstallOutcome::Cancelled);
+    assert!(
+        !part.exists(),
+        "cancel during the download deletes this install's partial"
+    );
+}
+
+#[test]
 fn clean_partial_downloads_only_removes_downloads() {
     let tmp = tempdir().unwrap();
     let layout = Layout::new(tmp.path().to_path_buf());
