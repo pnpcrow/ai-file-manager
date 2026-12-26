@@ -28,22 +28,30 @@ pub struct Layout {
 /// `<local data dir>/ai-file-manager`, or `<home>/.ai-file-manager`. Never a path
 /// relative to the working directory: `None` when neither folder is known.
 ///
-/// On Windows the documented folder is `%LOCALAPPDATA%\ai-file-manager`. The
-/// `dirs` crate reads that known folder through the shell, which ignores a
-/// process `LOCALAPPDATA` override, so an absolute `LOCALAPPDATA` is used when
-/// it is set. A normal session sets the same path the shell returns.
+/// On Windows the documented folder is `%LOCALAPPDATA%\ai-file-manager`.
+/// Production follows the shell known folder from `dirs`. Tests that must not
+/// touch that folder set [`set_default_root_for_test`].
 pub fn default_root() -> Option<PathBuf> {
-    #[cfg(windows)]
-    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-        let dir = PathBuf::from(dir);
-        if dir.is_absolute() {
-            return Some(dir.join("ai-file-manager"));
-        }
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(root) = TEST_DEFAULT_ROOT.with(|slot| slot.borrow().clone()) {
+        return Some(root);
     }
     if let Some(dir) = dirs::data_local_dir() {
         return Some(dir.join("ai-file-manager"));
     }
     dirs::home_dir().map(|h| h.join(".ai-file-manager"))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_DEFAULT_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Point [`default_root`] at `root` on this thread. `None` restores production.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_default_root_for_test(root: Option<PathBuf>) {
+    TEST_DEFAULT_ROOT.with(|slot| *slot.borrow_mut() = root);
 }
 
 impl Layout {

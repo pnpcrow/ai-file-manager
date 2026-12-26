@@ -51,12 +51,13 @@ impl SpaceWatch {
             return;
         }
         if self.slots.len() >= SLOT_CAP {
+            // An in-flight receiver stays. Dropping it would let the same path
+            // start a second blocked thread while the first is still running.
             let idle = self
                 .slots
                 .iter()
                 .position(|slot| slot.rx.is_none() && !slot.failed)
-                .or_else(|| self.slots.iter().position(|slot| slot.rx.is_none()))
-                .or_else(|| self.slots.iter().position(|slot| slot.expired));
+                .or_else(|| self.slots.iter().position(|slot| slot.rx.is_none()));
             let Some(idle) = idle else {
                 return;
             };
@@ -138,9 +139,8 @@ impl SpaceWatch {
             if slot.path != path {
                 return None;
             }
-            // A timed-out probe keeps the last answer. A hard failure with no
-            // previous answer stays empty.
-            if slot.failed && slot.volume.is_none() {
+            // A timed-out probe keeps the last answer. A hard failure clears it.
+            if slot.failed && !slot.expired {
                 return None;
             }
             slot.volume
@@ -276,15 +276,86 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         watch.request(dir.path());
         assert!(
+            watch.slots.iter().all(|slot| slot.path != dir.path()),
+            "a new path took a slot whose probe was still running"
+        );
+        assert_eq!(watch.slots.len(), SLOT_CAP);
+        drop(held);
+        watch.poll();
+        watch.request(dir.path());
+        assert!(
             watch.slots.iter().any(|slot| slot.path == dir.path()),
-            "a new path was not probed after the hung slots expired"
+            "a new path was not probed after the hung slots finished"
         );
         let started = Instant::now();
         while watch.volume(dir.path()).is_none() && started.elapsed() < Duration::from_secs(2) {
             watch.poll();
         }
         assert!(watch.volume(dir.path()).is_some());
+    }
+
+    #[test]
+    fn a_full_watch_does_not_start_a_second_probe_for_a_hung_path() {
+        let mut watch = SpaceWatch::default();
+        let mut held = Vec::new();
+        for i in 0..SLOT_CAP {
+            let path = PathBuf::from(format!("/hung-cap-{i}"));
+            held.push(watch.hold_with_sender(path));
+        }
+        for i in 0..SLOT_CAP {
+            watch.age(Path::new(&format!("/hung-cap-{i}")), PROBE_TIMEOUT);
+        }
+        watch.poll();
+        let generations: Vec<u64> = watch.slots.iter().map(|slot| slot.generation).collect();
+        watch.request(Path::new("/hung-cap-0"));
+        watch.request(Path::new("/other-while-full"));
+        assert_eq!(watch.slots.len(), SLOT_CAP);
+        assert_eq!(
+            watch
+                .slots
+                .iter()
+                .map(|slot| slot.generation)
+                .collect::<Vec<_>>(),
+            generations
+        );
+        assert!(watch.slots.iter().all(|slot| slot.rx.is_some()));
+        assert!(watch
+            .slots
+            .iter()
+            .all(|slot| slot.path != Path::new("/other-while-full")));
         drop(held);
+    }
+
+    #[test]
+    fn a_hard_failure_clears_the_previous_free_space() {
+        let mut watch = SpaceWatch::default();
+        let path = PathBuf::from("/failed");
+        let tx = watch.hold_with_sender(path.clone());
+        let volume = Volume {
+            total: 200,
+            free: 80,
+        };
+        tx.send((1, Ok(volume))).unwrap();
+        watch.poll();
+        assert_eq!(watch.volume(&path), Some(volume));
+        let (held, rx) = std::sync::mpsc::channel();
+        let slot = watch
+            .slots
+            .iter_mut()
+            .find(|slot| slot.path == path)
+            .unwrap();
+        slot.rx = Some(rx);
+        slot.generation = 2;
+        slot.failed = false;
+        slot.expired = false;
+        held.send((2, Err(std::io::Error::other("gone")))).unwrap();
+        watch.poll();
+        assert!(watch.slots[0].failed);
+        assert_eq!(
+            watch.volume(&path),
+            None,
+            "a hard failure kept the previous free space"
+        );
     }
 
     #[test]

@@ -120,6 +120,9 @@ fn jpeg_exif(file: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
         if code == 0x01 || (0xD0..=0xD8).contains(&code) {
             continue;
         }
+        if scanned.saturating_add(2) > MAX_SCAN_BYTES {
+            return None;
+        }
         let mut len_bytes = [0u8; 2];
         file.read_exact(&mut len_bytes).ok()?;
         scanned += 2;
@@ -249,7 +252,8 @@ fn heif_exif(file: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
             size = u64::from_be_bytes(wide.try_into().ok()?);
             header = 16;
         } else if size == 0 {
-            break;
+            // ISO BMFF: size 0 means the box runs to the end of the file.
+            size = file.seek(SeekFrom::End(0)).ok()?.checked_sub(at)?;
         }
         if size < header {
             return None;
@@ -335,10 +339,13 @@ fn heif_boxes(body: &[u8]) -> Vec<(usize, &[u8], &[u8])> {
         let mut size = u32::from_be_bytes(body[at..at + 4].try_into().unwrap()) as usize;
         let mut header = 8usize;
         if size == 1 {
-            if at + 16 > body.len() {
+            let Some(wide_end) = at.checked_add(16) else {
+                break;
+            };
+            if wide_end > body.len() {
                 break;
             }
-            let wide = u64::from_be_bytes(body[at + 8..at + 16].try_into().unwrap());
+            let wide = u64::from_be_bytes(body[at + 8..wide_end].try_into().unwrap());
             if wide > usize::MAX as u64 {
                 break;
             }
@@ -347,11 +354,14 @@ fn heif_boxes(body: &[u8]) -> Vec<(usize, &[u8], &[u8])> {
         } else if size == 0 {
             size = body.len() - at;
         }
-        if size < header || at + size > body.len() {
+        let Some(end) = at.checked_add(size) else {
+            break;
+        };
+        if size < header || end > body.len() {
             break;
         }
-        out.push((at, &body[at + 4..at + 8], &body[at + header..at + size]));
-        at += size;
+        out.push((at, &body[at + 4..at + 8], &body[at + header..end]));
+        at = end;
     }
     out
 }
@@ -1388,6 +1398,95 @@ mod tests {
             self.pos = next as u64;
             Ok(self.pos)
         }
+    }
+
+    #[test]
+    fn a_wide_heif_box_after_another_box_does_not_overflow() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&8u32.to_be_bytes());
+        body.extend_from_slice(b"free");
+        body.extend_from_slice(&1u32.to_be_bytes());
+        body.extend_from_slice(b"free");
+        body.extend_from_slice(&u64::MAX.to_be_bytes());
+        let boxes = heif_boxes(&body);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].1, b"free");
+    }
+
+    #[test]
+    fn a_heic_meta_box_with_size_zero_still_shows_capture_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zero-meta.heic");
+        let tiff = sample_tiff(false);
+        let mut bytes = heic_with_iinf_after(0, &tiff);
+        let ftyp_len = u32::from_be_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[ftyp_len + 4..ftyp_len + 8], b"meta");
+        bytes[ftyp_len..ftyp_len + 4].copy_from_slice(&0u32.to_be_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let info = read_photo(&path).expect("size-zero meta");
+        assert_eq!(info.camera.as_deref(), Some("Canon EOS R"));
+        assert_eq!(info.taken.as_deref(), Some("2024:05:06 07:08:09"));
+    }
+
+    struct CapJpeg {
+        pos: u64,
+        max_read: u64,
+    }
+
+    impl Read for CapJpeg {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let n = buf.len();
+            for (i, slot) in buf.iter_mut().enumerate() {
+                let at = self.pos + i as u64;
+                *slot = if at == 0 {
+                    0xFF
+                } else if at == 1 {
+                    0xD8
+                } else if at + 2 == MAX_SCAN_BYTES {
+                    0xE1
+                } else {
+                    0xFF
+                };
+            }
+            self.pos += n as u64;
+            self.max_read = self.max_read.max(self.pos);
+            Ok(n)
+        }
+    }
+
+    impl Seek for CapJpeg {
+        fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+            let next = match from {
+                SeekFrom::Start(at) => at as i64,
+                SeekFrom::Current(delta) => self.pos as i64 + delta,
+                SeekFrom::End(delta) => MAX_SCAN_BYTES as i64 + 64 + delta,
+            };
+            if next < 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "seek before start",
+                ));
+            }
+            self.pos = next as u64;
+            Ok(self.pos)
+        }
+    }
+
+    #[test]
+    fn a_jpeg_length_read_stops_at_the_scan_cap() {
+        let mut file = CapJpeg {
+            pos: 0,
+            max_read: 0,
+        };
+        assert!(jpeg_exif(&mut file).is_none());
+        assert!(
+            file.max_read <= MAX_SCAN_BYTES,
+            "length read passed the scan cap: {}",
+            file.max_read
+        );
     }
 
     #[test]

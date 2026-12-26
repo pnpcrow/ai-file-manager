@@ -109,7 +109,7 @@
 | 크롬 없는 창 | 캡션 버튼 영역(오른쪽 138×32)은 끌기 영역에서 빼고, 제목줄 빈 곳은 끌기 |
 
 ## 7. 아이콘과 글꼴 라이선스
-- UI 아이콘: Lucide SVG 81개를 `src/lucide.rs`의 `ICONS`가 16px로 그린다. 사본: `resources/licenses/lucide-LICENSE.txt`.
+- UI 아이콘: Lucide SVG 81개를 `src/lucide.rs`의 `ICONS`가 16px로 그린다. 사본: `assets/icons/lucide/LICENSE`.
 - 파일 종류 아이콘 8개(folder, pdf, image, archive, code, doc, sheet, other): Lucide 모양 + 종류 색. 같은 라이선스.
 - 앱 아이콘: 새로 그림(인디고 그라데이션 타일 + 열린 폴더 + 떠오르는 흰 미리보기 카드 + 흰 반짝이). 외부 자료 없음. v1.1에서 16·20·24px 전용 단순화판을 추가했다(`app-icon-16/20/24.*`): 칸에 맞춘 좌표, 카드 줄 하나, 별빛은 큰 점 하나. 32px 이상은 v1 그림 그대로.
 - 글꼴: Pretendard(OFL 1.1). 사본: `resources/licenses/Pretendard-OFL.txt`.

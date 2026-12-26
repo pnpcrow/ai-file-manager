@@ -1459,6 +1459,9 @@ struct ArchivePrep {
     rx: std::sync::mpsc::Receiver<Result<(PathBuf, PathBuf), String>>,
     ready: Option<Result<(PathBuf, PathBuf), String>>,
     offered: bool,
+    /// X11 returns before the drop finishes. Refresh the listing when the
+    /// button comes up, not when the drag thread starts.
+    refresh_on_release: bool,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     started: std::time::Instant,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -4418,16 +4421,31 @@ impl AiCommanderApp {
                 if offered != crate::os_drag::Offered::Skipped {
                     if let Some(prep) = self.archive_prep.as_mut() {
                         prep.offered = true;
+                        prep.refresh_on_release = offered == crate::os_drag::Offered::Running;
                     }
-                    // The drop may have landed in a folder this window is showing.
-                    self.window_mgr
-                        .refresh_all_windows(self.config.layout.show_hidden_files);
+                    // Windows `DoDragDrop` has already returned. An X11 drag is
+                    // still running, so the listing waits for the button.
+                    if offered == crate::os_drag::Offered::Finished {
+                        self.window_mgr
+                            .refresh_all_windows(self.config.layout.show_hidden_files);
+                    }
                 }
             }
             return;
         }
         if down {
             return;
+        }
+        if self
+            .archive_prep
+            .as_ref()
+            .is_some_and(|prep| prep.refresh_on_release)
+        {
+            if let Some(prep) = self.archive_prep.as_mut() {
+                prep.refresh_on_release = false;
+            }
+            self.window_mgr
+                .refresh_all_windows(self.config.layout.show_hidden_files);
         }
         let Some(member) = member else {
             if self.archive_prep.as_ref().is_some_and(|prep| prep.offered) {
@@ -4790,6 +4808,7 @@ impl AiCommanderApp {
             rx,
             ready: None,
             offered: false,
+            refresh_on_release: false,
             cancel,
             started: std::time::Instant::now(),
             worker: Some(worker),
@@ -5760,6 +5779,14 @@ impl AiCommanderApp {
     /// drawn inert meanwhile.
     fn modal_open(&self) -> bool {
         !matches!(self.modal, ModalDialog::None) || self.needle3.runtime.dialog_open()
+    }
+
+    /// A copy or move name clash is waiting on the main window.
+    fn copy_move_conflict_waiting(&self) -> bool {
+        self.needle3
+            .pending_conflicts
+            .iter()
+            .any(|item| item.tag.is_copy_move())
     }
 
     /// Drop scroll requests and measurements for windows, panes, or tabs that
@@ -10790,7 +10817,7 @@ impl AiCommanderApp {
                 if !dialog_was_open && self.modal_open() {
                     self.hand_dialog_to_main(window_id);
                 }
-                if inert && self.modal_open() {
+                if (inert && self.modal_open()) || self.copy_move_conflict_waiting() {
                     egui::Area::new(egui::Id::new(("dialog_handoff_notice", window_id)))
                         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                         .order(egui::Order::Foreground)
@@ -15163,6 +15190,54 @@ mod modal_focus_tests {
         crate::os_drag::force_next_offer(None);
     }
 
+    /// An X11 drag is still running when `offer` returns. The listing waits
+    /// until the button comes up.
+    #[test]
+    fn an_x11_archive_drag_refreshes_the_listing_when_the_button_comes_up() {
+        let _prep = lock_archive_prep_tests();
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Running));
+        wait_archive_ready(&mut app, &ctx);
+        std::fs::write(dir.join("from-explorer.txt"), b"dropped").unwrap();
+        app.preview.drag_sight = Some(sight(true, egui::pos2(4000.0, 4000.0)));
+        app.finish_archive_drag(&ctx, 0);
+        assert_eq!(crate::os_drag::offer_calls(), 1);
+        assert!(
+            !app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .entries
+                .iter()
+                .any(|entry| entry.name == "from-explorer.txt"),
+            "listing refreshed while the X11 drag was still running"
+        );
+        app.preview.drag_sight = Some(sight(false, egui::pos2(4000.0, 4000.0)));
+        app.finish_archive_drag(&ctx, 0);
+        assert!(
+            app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .entries
+                .iter()
+                .any(|entry| entry.name == "from-explorer.txt"),
+            "listing was not refreshed when the drag button came up"
+        );
+        crate::os_drag::force_next_offer(None);
+    }
+
     #[test]
     fn releasing_an_archive_drag_outside_the_app_copies_nothing() {
         let _prep = lock_archive_prep_tests();
@@ -15812,6 +15887,42 @@ mod dialog_handoff_tests {
             super::handoff_notice(Language::English),
             "the handoff notice was left in English"
         );
+    }
+
+    /// A copy clash queued from the second window stays on the main window,
+    /// and the second window shows where to confirm it.
+    #[test]
+    fn the_second_window_says_to_confirm_a_copy_conflict_in_the_main_window() {
+        let (tmp, _file, mut app) = app_with_a_second_window();
+        let ctx = egui::Context::default();
+        let notice = egui::Id::new(("dialog_handoff_notice", second_id(&app)));
+        frame(&mut app, &ctx, &[], false);
+        assert!(ctx.memory(|m| m.area_rect(notice)).is_none());
+        let files = tmp.path().join("files");
+        let src = files.join("a.txt");
+        let dest_dir = tmp.path().join("empty");
+        std::fs::write(dest_dir.join("a.txt"), b"old").unwrap();
+        let opener = second_id(&app);
+        let counts = app.transfer_into(false, vec![src], dest_dir.clone(), Some(opener), true);
+        assert_eq!(counts.completed, 0);
+        assert!(app.needle3.open_modal);
+        assert!(app
+            .needle3
+            .pending_conflicts
+            .iter()
+            .any(|item| item.tag.is_copy_move()));
+        assert!(
+            !app.modal_open(),
+            "the conflict window must not take the delete-dialog modal path"
+        );
+        frame(&mut app, &ctx, &[], false);
+        frame(&mut app, &ctx, &[], false);
+        assert!(
+            ctx.memory(|m| m.area_rect(notice)).is_some(),
+            "the second window did not show the handoff notice"
+        );
+        assert_eq!(std::fs::read(dest_dir.join("a.txt")).unwrap(), b"old");
+        assert!(app.dialog_handoff.is_none());
     }
 
     /// Once the dialog closes, the second window that opened it gets the focus back.
@@ -17129,7 +17240,24 @@ mod quick_look_cursor_tests {
             }
             previous = Some(found);
         }
-        let id = id.expect("close button id stayed the same across frames");
+        let _ = id.expect("close button id stayed the same across frames");
+        app.preview.finish_read(&ctx);
+        let confirm = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.frame(ctx),
+        );
+        let id = close_id(&confirm).expect("close button on the frame before the click");
+        assert_eq!(
+            previous,
+            Some(id),
+            "close button id changed before the click"
+        );
         app.preview.pending_cursor_delta = 1;
         let _ = ctx.run(
             egui::RawInput {
