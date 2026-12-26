@@ -72,6 +72,26 @@ thread_local! {
     static TEST_CANCEL_AFTER_7Z_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// When set, the next archive-file chunk asks the extract to stop.
+#[cfg(test)]
+thread_local! {
+    static TEST_CANCEL_DURING_ARCHIVE_READ: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn cancel_archive_read_for_test() {
+    if !TEST_CANCEL_DURING_ARCHIVE_READ.with(|flag| flag.get()) {
+        return;
+    }
+    TEST_CANCEL_DURING_ARCHIVE_READ.with(|flag| flag.set(false));
+    EXTRACT_CANCEL.with(|slot| {
+        if let Some(flag) = slot.borrow().as_ref() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    });
+}
+
 #[cfg(test)]
 fn cancel_7z_read_for_test() {
     if !TEST_CANCEL_AFTER_7Z_READ.with(|flag| flag.get()) {
@@ -338,14 +358,39 @@ fn rollback(created: &[PathBuf]) {
 }
 
 fn read_archive(path: &Path) -> Result<Vec<u8>, ExtractError> {
-    match crate::fs_safe::read_capped(path, crate::fs_safe::PREVIEW_BINARY_LIMIT, false) {
-        Ok(capped) if capped.truncated => Err(ExtractError::Broken(
-            "archive is larger than the preview limit".into(),
-        )),
-        Ok(capped) => Ok(capped.bytes),
-        Err(crate::fs_safe::ReadError::Link { .. }) => Err(ExtractError::Link),
-        Err(err) => Err(ExtractError::Broken(err.to_string())),
+    check_extract_cancel()?;
+    if crate::nofollow::is_pipe_path(path) {
+        return Err(ExtractError::Broken(format!(
+            "refused a special file: {}",
+            path.display()
+        )));
     }
+    let mut file = match crate::fs_safe::open_regular(path, false) {
+        Ok(file) => file,
+        Err(err) if err.starts_with("refused a link:") => return Err(ExtractError::Link),
+        Err(err) => return Err(ExtractError::Broken(err)),
+    };
+    let limit = crate::fs_safe::PREVIEW_BINARY_LIMIT;
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        check_extract_cancel()?;
+        let read = file
+            .read(&mut buf)
+            .map_err(|err| ExtractError::Broken(err.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        #[cfg(test)]
+        cancel_archive_read_for_test();
+        if bytes.len() as u64 + read as u64 > limit {
+            return Err(ExtractError::Broken(
+                "archive is larger than the preview limit".into(),
+            ));
+        }
+        bytes.extend_from_slice(&buf[..read]);
+    }
+    Ok(bytes)
 }
 
 fn select<'a>(listed: &'a [Listed], store: &str) -> Result<Vec<&'a Listed>, ExtractError> {
@@ -586,7 +631,13 @@ fn read_7z_member(bytes: &[u8], store: &str) -> Result<Vec<u8>, ExtractError> {
             found = Some(payload);
             Ok(false)
         })
-        .map_err(|_| ExtractError::Broken("7z member could not be read".into()))?;
+        .map_err(|err| {
+            if extract_cancelled() || err.to_string().contains("archive extract cancelled") {
+                ExtractError::Broken("archive extract cancelled".into())
+            } else {
+                ExtractError::Broken("7z member could not be read".into())
+            }
+        })?;
     if over_limit {
         return Err(ExtractError::Broken(
             "uncompressed archive is over the preview limit".into(),
@@ -1255,7 +1306,7 @@ mod tests {
         let err = extract_member_cancellable(path, "chunked.bin", &dest, cancel).unwrap_err();
         TEST_CANCEL_AFTER_7Z_READ.with(|flag| flag.set(false));
         assert!(
-            matches!(err, ExtractError::Broken(ref text) if text.contains("7z")),
+            matches!(err, ExtractError::Broken(ref text) if text.contains("cancelled")),
             "{err:?}"
         );
         assert!(
@@ -1263,6 +1314,24 @@ mod tests {
             "a cancel during the 7z read left a partial file"
         );
         assert!(!dest.join("chunked.bin").exists());
+    }
+
+    #[test]
+    fn a_cancel_during_the_archive_read_is_a_cancel_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("pack.zip");
+        std::fs::write(&path, sample_zip("hello.txt", b"hello")).unwrap();
+        let dest = tmp.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        TEST_CANCEL_DURING_ARCHIVE_READ.with(|flag| flag.set(true));
+        let err = extract_member_cancellable(&path, "hello.txt", &dest, cancel).unwrap_err();
+        TEST_CANCEL_DURING_ARCHIVE_READ.with(|flag| flag.set(false));
+        assert!(
+            matches!(err, ExtractError::Broken(ref text) if text.contains("cancelled")),
+            "{err:?}"
+        );
+        assert!(std::fs::read_dir(&dest).unwrap().next().is_none());
     }
 
     #[test]

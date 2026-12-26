@@ -1302,6 +1302,116 @@ pub enum HubDialog {
     },
 }
 
+/// A hub banner kept as the outcome, not as a finished sentence, so a language
+/// change redraws it in the new language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HubBanner {
+    Installed(Feature),
+    Paused {
+        feature: Feature,
+        why: String,
+    },
+    Cancelled(Feature),
+    Failed {
+        feature: Feature,
+        why: String,
+    },
+    ThreadEnded(Feature),
+    Change {
+        feature: Feature,
+        result: Result<FileChangeDone, String>,
+    },
+    StartFailed(String),
+    ClearFailed(String),
+}
+
+impl HubBanner {
+    pub fn text(&self, lang: Language) -> String {
+        match self {
+            Self::Installed(feature) => fill(
+                lang,
+                [
+                    "✅ {} 설치 완료 (모든 파일의 크기·SHA-256 확인)",
+                    "✅ {} installed (size and SHA-256 of every file checked)",
+                    "✅ {} のインストール完了 (すべてのファイルのサイズと SHA-256 を確認)",
+                    "✅ {} 安装完成 (已核对每个文件的大小和 SHA-256)",
+                    "✅ {} instalado (se comprobó el tamaño y el SHA-256 de cada archivo)",
+                    "✅ {} installiert (Größe und SHA-256 jeder Datei geprüft)",
+                ],
+                [feature.label(lang)],
+            ),
+            Self::Paused { feature, why } => {
+                let why = lock::localize(why, lang);
+                fill(
+                    lang,
+                    [
+                        "⏸ {} 설치 일시 정지: {} (받은 부분은 남겨 둡니다)",
+                        "⏸ {} install paused: {} (what was downloaded is kept)",
+                        "⏸ {} のインストールを一時停止: {} (受け取った分は残します)",
+                        "⏸ {} 安装暂停: {} (已下载的部分会保留)",
+                        "⏸ Instalación de {} en pausa: {} (se conserva lo descargado)",
+                        "⏸ Installation von {} angehalten: {} (bereits Heruntergeladenes bleibt erhalten)",
+                    ],
+                    [feature.label(lang), &why],
+                )
+            }
+            Self::Cancelled(feature) => fill(
+                lang,
+                [
+                    "✖ {} 설치를 취소했습니다.",
+                    "✖ {} install cancelled.",
+                    "✖ {} のインストールをキャンセルしました。",
+                    "✖ 已取消 {} 的安装。",
+                    "✖ Instalación de {} cancelada.",
+                    "✖ Installation von {} abgebrochen.",
+                ],
+                [feature.label(lang)],
+            ),
+            Self::Failed { feature, why } => {
+                let why = lock::localize(why, lang);
+                fill(
+                    lang,
+                    [
+                        "❌ {} 설치 실패: {}",
+                        "❌ {} install failed: {}",
+                        "❌ {} のインストールに失敗: {}",
+                        "❌ {} 安装失败: {}",
+                        "❌ Falló la instalación de {}: {}",
+                        "❌ Installation von {} fehlgeschlagen: {}",
+                    ],
+                    [feature.label(lang), &why],
+                )
+            }
+            Self::ThreadEnded(feature) => fill(
+                lang,
+                [
+                    "❌ {} 설치 실패: {}",
+                    "❌ {} install failed: {}",
+                    "❌ {} のインストールに失敗: {}",
+                    "❌ {} 安装失败: {}",
+                    "❌ Falló la instalación de {}: {}",
+                    "❌ Installation von {} fehlgeschlagen: {}",
+                ],
+                [
+                    feature.label(lang),
+                    I18n::new(lang).pick([
+                        "설치 스레드가 결과 없이 끝났습니다",
+                        "The install thread ended without a result",
+                        "インストールスレッドが結果なしで終了しました",
+                        "安装线程未返回结果就结束了",
+                        "El hilo de instalación terminó sin un resultado",
+                        "Der Installations-Thread endete ohne Ergebnis",
+                    ]),
+                ],
+            ),
+            Self::Change { feature, result } => change_banner(*feature, result, lang),
+            Self::StartFailed(why) | Self::ClearFailed(why) => {
+                format!("❌ {}", lock::localize(why, lang))
+            }
+        }
+    }
+}
+
 /// The local AI tab: one card per feature, installed on demand, and the local server's
 /// status. Nothing is downloaded until the user agrees on the consent screen.
 pub struct ModelInstallerHub {
@@ -1310,7 +1420,7 @@ pub struct ModelInstallerHub {
     pub manifest: Manifest,
     pub job: Option<InstallJob>,
     pub dialog: Option<HubDialog>,
-    pub banner: Option<String>,
+    pub banner: Option<HubBanner>,
     /// A paused install, resumed only when the user clicks.
     pub paused: Option<Feature>,
     /// Features that still have a `.part` on disk. Reloaded on [`Self::refresh`].
@@ -1389,7 +1499,7 @@ impl ModelInstallerHub {
     }
 
     /// Collects a finished file change.
-    fn poll_change(&mut self, lang: Language) {
+    fn poll_change(&mut self) {
         let Some(p) = &self.change else {
             return;
         };
@@ -1401,7 +1511,10 @@ impl ModelInstallerHub {
         } else {
             self.armed_clears.clear();
         }
-        self.banner = Some(change_banner(p.feature, &done, lang));
+        self.banner = Some(HubBanner::Change {
+            feature: p.feature,
+            result: done,
+        });
         self.change = None;
         self.refresh();
     }
@@ -1502,7 +1615,7 @@ impl ModelInstallerHub {
                     self.start_tried = Some(Instant::now());
                     return true;
                 }
-                Err(e) => self.banner = Some(format!("❌ {e}")),
+                Err(e) => self.banner = Some(HubBanner::StartFailed(e)),
                 Ok(()) => {}
             }
         }
@@ -1589,31 +1702,20 @@ impl ModelInstallerHub {
     }
 
     /// Collects a finished install.
-    pub fn poll_job(&mut self, lang: Language) {
+    pub fn poll_job(&mut self) {
         let Some(job) = &self.job else {
             return;
         };
         let outcome = match job.done.try_recv() {
-            Ok(o) => o,
+            Ok(o) => Some(o),
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => InstallOutcome::Failed(
-                I18n::new(lang)
-                    .pick([
-                        "설치 스레드가 결과 없이 끝났습니다",
-                        "The install thread ended without a result",
-                        "インストールスレッドが結果なしで終了しました",
-                        "安装线程未返回结果就结束了",
-                        "El hilo de instalación terminó sin un resultado",
-                        "Der Installations-Thread endete ohne Ergebnis",
-                    ])
-                    .to_string(),
-            ),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
         let feature = job.feature;
         self.job = None;
         self.clear_speed();
         self.refresh();
-        if matches!(outcome, InstallOutcome::Installed) {
+        if matches!(outcome, Some(InstallOutcome::Installed)) {
             // The next use starts the new files.
             if let Some(s) = self
                 .layout
@@ -1623,60 +1725,15 @@ impl ModelInstallerHub {
                 s.reload_on_next_use();
             }
         }
-        let label = feature.label(lang);
         self.banner = Some(match outcome {
-            InstallOutcome::Installed => fill(
-                lang,
-                [
-                    "✅ {} 설치 완료 (모든 파일의 크기·SHA-256 확인)",
-                    "✅ {} installed (size and SHA-256 of every file checked)",
-                    "✅ {} のインストール完了 (すべてのファイルのサイズと SHA-256 を確認)",
-                    "✅ {} 安装完成 (已核对每个文件的大小和 SHA-256)",
-                    "✅ {} instalado (se comprobó el tamaño y el SHA-256 de cada archivo)",
-                    "✅ {} installiert (Größe und SHA-256 jeder Datei geprüft)",
-                ],
-                [label],
-            ),
-            InstallOutcome::Paused(why) => {
+            Some(InstallOutcome::Installed) => HubBanner::Installed(feature),
+            Some(InstallOutcome::Paused(why)) => {
                 self.paused = Some(feature);
-                let why = lock::localize(&why, lang);
-                fill(
-                    lang,
-                    [
-                        "⏸ {} 설치 일시 정지: {} (받은 부분은 남겨 둡니다)",
-                        "⏸ {} install Pause: {} (what was downloaded is kept)",
-                        "⏸ {} のインストールを一時停止: {} (受け取った分は残します)",
-                        "⏸ {} 安装暂停: {} (已下载的部分会保留)",
-                        "⏸ Instalación de {} Pausar: {} (lo descargado se conserva)",
-                        "⏸ Installation von {} Pause: {} (Heruntergeladenes bleibt erhalten)",
-                    ],
-                    [label, &why],
-                )
+                HubBanner::Paused { feature, why }
             }
-            InstallOutcome::Cancelled => fill(
-                lang,
-                [
-                    "✖ {} 설치를 취소했습니다.",
-                    "✖ {} install cancelled.",
-                    "✖ {} のインストールをキャンセルしました。",
-                    "✖ 已取消 {} 的安装。",
-                    "✖ Instalación de {} cancelada.",
-                    "✖ Installation von {} abgebrochen.",
-                ],
-                [label],
-            ),
-            InstallOutcome::Failed(why) => fill(
-                lang,
-                [
-                    "❌ {} 설치 실패: {}",
-                    "❌ {} install failed: {}",
-                    "❌ {} のインストールに失敗: {}",
-                    "❌ {} 安装失败: {}",
-                    "❌ Falló la instalación de {}: {}",
-                    "❌ Installation von {} fehlgeschlagen: {}",
-                ],
-                [label, &why],
-            ),
+            Some(InstallOutcome::Cancelled) => HubBanner::Cancelled(feature),
+            Some(InstallOutcome::Failed(why)) => HubBanner::Failed { feature, why },
+            None => HubBanner::ThreadEnded(feature),
         });
     }
 
@@ -1693,8 +1750,8 @@ impl ModelInstallerHub {
         if self.start_once() {
             ctx.request_repaint_after(STATUS_TTL);
         }
-        self.poll_job(lang);
-        self.poll_change(lang);
+        self.poll_job();
+        self.poll_change();
 
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.small(i18n.pick(["기능을 켤 때 그 기능에 필요한 파일(llama.cpp 서버와 LFM 모델)만 받습니다. 받기 전에 크기와 라이선스를 보여 주고 동의를 묻습니다. 설치한 모델은 쓸 때 이 컴퓨터 안에서만(127.0.0.1) 실행되고, 한 번에 하나만 올려 두며 15분 동안 쓰지 않으면 내립니다. 기능별 연결은 다음 버전에서 이루어지며, 지금 파일 분류는 규칙으로 동작합니다.", "Each feature downloads only the files it needs (the llama.cpp server and an LFM model), after showing sizes and the license and asking you. Installed models run only on this computer (127.0.0.1) when used, one at a time, and are unloaded after 15 minutes unused. Features are connected to them in the next version; file classification uses rules for now.", "機能をオンにすると、その機能に必要なファイル (llama.cpp サーバーと LFM モデル) だけを受け取ります。受け取る前にサイズとライセンスを示し、同意を求めます。インストールしたモデルは使うときにこのコンピューター内 (127.0.0.1) でのみ動き、一度に 1 つだけ読み込み、15 分使わないと解放します。機能との接続は次のバージョンで行い、今のファイル分類はルールで動きます。", "开启功能时，只下载该功能所需的文件 (llama.cpp 服务器和 LFM 模型)。下载前会显示大小和许可证并征求同意。已安装的模型仅在使用时于本机 (127.0.0.1) 运行，一次只加载一个，15 分钟未使用即卸载。与各功能的连接将在下一版本实现，目前文件分类按规则进行。", "Cada función descarga solo los archivos que necesita (el servidor llama.cpp y un modelo LFM), tras mostrar tamaños y licencia y pedirte permiso. Los modelos instalados se ejecutan solo en este equipo (127.0.0.1) al usarlos, de uno en uno, y se descargan de la memoria tras 15 minutos sin uso. Las funciones se conectarán a ellos en la próxima versión; por ahora la clasificación usa reglas.", "Jede Funktion lädt nur die Dateien, die sie braucht (den llama.cpp-Server und ein LFM-Modell), nachdem Größe und Lizenz angezeigt und du gefragt wurdest. Installierte Modelle laufen nur auf diesem Computer (127.0.0.1), wenn sie gebraucht werden, eines zur Zeit, und werden nach 15 Minuten ohne Nutzung entladen. Die Funktionen werden in der nächsten Version angebunden; die Dateiklassifizierung nutzt bis dahin Regeln."]));
@@ -1706,7 +1763,10 @@ impl ModelInstallerHub {
             }
         }
         if let Some(banner) = &self.banner {
-            ui.colored_label(crate::ui_kit::Palette::of(ui).accent_text, banner);
+            ui.colored_label(
+                crate::ui_kit::Palette::of(ui).accent_text,
+                banner.text(lang),
+            );
         }
         if self.change.is_some() {
             ui.horizontal(|ui| {
@@ -1801,7 +1861,7 @@ impl ModelInstallerHub {
                                 self.paused = None;
                                 self.disk_partials.clear();
                             }
-                            Err(e) => self.banner = Some(lock::localize(&e, lang).to_string()),
+                            Err(e) => self.banner = Some(HubBanner::ClearFailed(e)),
                         }
                         self.refresh();
                     }
@@ -1820,8 +1880,8 @@ impl ModelInstallerHub {
         ai: &mut crate::config::AiConfig,
         search: &mut crate::search::models::SearchConfig,
     ) {
-        self.poll_job(i18n.lang);
-        self.poll_change(i18n.lang);
+        self.poll_job();
+        self.poll_change();
         self.apply_pending_clears(ai, search);
         let Some(dialog) = self.dialog.clone() else {
             return;
@@ -3819,8 +3879,8 @@ mod tests {
             control: std::sync::Arc::new(fetch::Control::default()),
             done: rx,
         });
-        hub.poll_job(Language::Korean);
-        let banner = hub.banner.clone().expect("banner");
+        hub.poll_job();
+        let banner = hub.banner.as_ref().expect("banner").text(Language::Korean);
         assert!(banner.contains("일시 정지"), "{banner}");
         assert!(!banner.contains("Paused"), "{banner}");
         assert!(!banner.contains("일시 중지"), "{banner}");
@@ -3852,5 +3912,12 @@ mod tests {
             assert_ne!(shown, "Paused", "{lang:?}");
             assert_eq!(shown, lock::paused_message(lang));
         }
+        let english = hub.banner.as_ref().expect("banner").text(Language::English);
+        assert!(english.contains("install paused"), "{english}");
+        assert!(!english.contains("일시 정지"), "{english}");
+        let spanish = hub.banner.as_ref().expect("banner").text(Language::Spanish);
+        assert!(spanish.contains("en pausa"), "{spanish}");
+        let german = hub.banner.as_ref().expect("banner").text(Language::German);
+        assert!(german.contains("angehalten"), "{german}");
     }
 }

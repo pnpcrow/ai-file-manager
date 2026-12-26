@@ -24,6 +24,36 @@ use eframe::egui;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// A finished copy or move, stored so the status line can follow a language change.
+#[derive(Clone)]
+struct TransferStatus {
+    is_move: bool,
+    count: usize,
+    dest: PathBuf,
+    skipped_same: usize,
+    shown: String,
+}
+
+impl TransferStatus {
+    fn text(&self, lang: Language) -> String {
+        let i18n = I18n::new(lang);
+        let dest = self.dest.display().to_string();
+        let mut text = if self.is_move {
+            i18n.status_moved_to(self.count, &dest)
+        } else {
+            i18n.status_copied_to(self.count, &dest)
+        };
+        if self.skipped_same > 0 {
+            text = format!(
+                "{} · {}",
+                text,
+                i18n.status_same_folder_skipped(self.skipped_same)
+            );
+        }
+        text
+    }
+}
+
 /// The kept-copy sentence. `reports` is what a refresh just reclaimed, so the
 /// path is where the copy is now. An empty slice keeps the staged path.
 fn link_copy_kept_text_at(i18n: &I18n, err: &str, reports: &[LinkCopyReclaim]) -> Option<String> {
@@ -731,6 +761,8 @@ pub struct AiCommanderApp {
     pub modal: ModalDialog,
     pub available_drives: Vec<PathBuf>,
     pub status_text: String,
+    /// Last copy or move completion, kept so a language change can redraw it.
+    transfer_status: Option<TransferStatus>,
     pub fonts_initialized: bool,
     /// The AI panel is open. It opens only when an AI task is used and is not
     /// remembered: every launch starts as a plain file explorer.
@@ -1427,6 +1459,9 @@ struct ArchivePrep {
     rx: std::sync::mpsc::Receiver<Result<(PathBuf, PathBuf), String>>,
     ready: Option<Result<(PathBuf, PathBuf), String>>,
     offered: bool,
+    /// X11 returns before the drop finishes. Refresh the listing when the
+    /// button comes up, not when the drag thread starts.
+    refresh_on_release: bool,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     started: std::time::Instant,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -1604,6 +1639,7 @@ impl AiCommanderApp {
             modal: ModalDialog::None,
             available_drives,
             status_text,
+            transfer_status: None,
             fonts_initialized: false,
             ai_panel_open: false,
             thumbnails: Default::default(),
@@ -1669,6 +1705,24 @@ impl AiCommanderApp {
             hold_delete_prompt: false,
             #[cfg(test)]
             delete_desktop_override: None,
+        }
+    }
+
+    /// Rewrites the last copy or move status when the app language changed and
+    /// that status is still the one on screen.
+    fn sync_transfer_status_language(&mut self) {
+        let Some(status) = self.transfer_status.as_mut() else {
+            return;
+        };
+        if !self.status_text.starts_with(&status.shown) {
+            self.transfer_status = None;
+            return;
+        }
+        let next = status.text(self.config.language);
+        if next != status.shown {
+            let rest = self.status_text[status.shown.len()..].to_string();
+            self.status_text = format!("{next}{rest}");
+            status.shown = next;
         }
     }
 
@@ -3482,18 +3536,16 @@ impl AiCommanderApp {
         }
 
         if completed > 0 {
-            self.status_text = if is_move {
-                format!("Moved {} item(s) to {}", completed, dst_dir.display())
-            } else {
-                format!("Copied {} item(s) to {}", completed, dst_dir.display())
+            let mut status = TransferStatus {
+                is_move,
+                count: completed,
+                dest: dst_dir.clone(),
+                skipped_same,
+                shown: String::new(),
             };
-            if skipped_same > 0 {
-                self.status_text = format!(
-                    "{} · {}",
-                    self.status_text,
-                    i18n.status_same_folder_skipped(skipped_same)
-                );
-            }
+            status.shown = status.text(self.config.language);
+            self.status_text = status.shown.clone();
+            self.transfer_status = Some(status);
             self.window_mgr
                 .refresh_all_windows(self.config.layout.show_hidden_files);
         }
@@ -4369,6 +4421,13 @@ impl AiCommanderApp {
                 if offered != crate::os_drag::Offered::Skipped {
                     if let Some(prep) = self.archive_prep.as_mut() {
                         prep.offered = true;
+                        prep.refresh_on_release = offered == crate::os_drag::Offered::Running;
+                    }
+                    // Windows `DoDragDrop` has already returned. An X11 drag is
+                    // still running, so the listing waits for the button.
+                    if offered == crate::os_drag::Offered::Finished {
+                        self.window_mgr
+                            .refresh_all_windows(self.config.layout.show_hidden_files);
                     }
                 }
             }
@@ -4376,6 +4435,17 @@ impl AiCommanderApp {
         }
         if down {
             return;
+        }
+        if self
+            .archive_prep
+            .as_ref()
+            .is_some_and(|prep| prep.refresh_on_release)
+        {
+            if let Some(prep) = self.archive_prep.as_mut() {
+                prep.refresh_on_release = false;
+            }
+            self.window_mgr
+                .refresh_all_windows(self.config.layout.show_hidden_files);
         }
         let Some(member) = member else {
             if self.archive_prep.as_ref().is_some_and(|prep| prep.offered) {
@@ -4738,6 +4808,7 @@ impl AiCommanderApp {
             rx,
             ready: None,
             offered: false,
+            refresh_on_release: false,
             cancel,
             started: std::time::Instant::now(),
             worker: Some(worker),
@@ -5708,6 +5779,14 @@ impl AiCommanderApp {
     /// drawn inert meanwhile.
     fn modal_open(&self) -> bool {
         !matches!(self.modal, ModalDialog::None) || self.needle3.runtime.dialog_open()
+    }
+
+    /// A copy or move name clash is waiting on the main window.
+    fn copy_move_conflict_waiting(&self) -> bool {
+        self.needle3
+            .pending_conflicts
+            .iter()
+            .any(|item| item.tag.is_copy_move())
     }
 
     /// Drop scroll requests and measurements for windows, panes, or tabs that
@@ -10738,7 +10817,7 @@ impl AiCommanderApp {
                 if !dialog_was_open && self.modal_open() {
                     self.hand_dialog_to_main(window_id);
                 }
-                if inert && self.modal_open() {
+                if (inert && self.modal_open()) || self.copy_move_conflict_waiting() {
                     egui::Area::new(egui::Id::new(("dialog_handoff_notice", window_id)))
                         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                         .order(egui::Order::Foreground)
@@ -12148,6 +12227,7 @@ impl AiCommanderApp {
 
     fn frame(&mut self, ctx: &egui::Context) {
         crate::file_drag::remember_repaint_context(ctx);
+        self.sync_transfer_status_language();
         self.escape_spent_on_drag = false;
         self.ai_settings.begin_frame();
         self.preview.lang = self.config.language;
@@ -14803,7 +14883,6 @@ mod modal_focus_tests {
 
     /// Tests that point `diag` at a file share one process-wide path. Hold this
     /// from before the path is set until the file has been read.
-    static DIAG_LOG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static DIAG_LOG_TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     struct DiagLogGuard {
@@ -14813,9 +14892,7 @@ mod modal_focus_tests {
 
     impl DiagLogGuard {
         fn start(name: &str) -> Self {
-            let lock = DIAG_LOG_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
+            let lock = crate::diag::lock_log_tests();
             let seq = DIAG_LOG_TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path =
                 std::env::temp_dir().join(format!("aifm-{name}-{}-{seq}.log", std::process::id()));
@@ -15067,6 +15144,100 @@ mod modal_focus_tests {
         crate::os_drag::force_next_offer(None);
     }
 
+    /// After a zip or 7z member is dragged out, the current folder listing is
+    /// read again so a file the drop wrote there shows up.
+    #[test]
+    fn dragging_an_archive_member_out_refreshes_the_current_listing() {
+        let _prep = lock_archive_prep_tests();
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Finished));
+        wait_archive_ready(&mut app, &ctx);
+        std::fs::write(dir.join("from-explorer.txt"), b"dropped").unwrap();
+        assert!(
+            !app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .entries
+                .iter()
+                .any(|entry| entry.name == "from-explorer.txt"),
+            "listing already had the dropped file"
+        );
+        app.preview.drag_sight = Some(sight(true, egui::pos2(4000.0, 4000.0)));
+        app.finish_archive_drag(&ctx, 0);
+        assert_eq!(crate::os_drag::offer_calls(), 1);
+        assert!(
+            app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .entries
+                .iter()
+                .any(|entry| entry.name == "from-explorer.txt"),
+            "listing was not refreshed after the drag out"
+        );
+        crate::os_drag::force_next_offer(None);
+    }
+
+    /// An X11 drag is still running when `offer` returns. The listing waits
+    /// until the button comes up.
+    #[test]
+    fn an_x11_archive_drag_refreshes_the_listing_when_the_button_comes_up() {
+        let _prep = lock_archive_prep_tests();
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let dir = tmp.path().join("files");
+        let zip_path = write_drag_zip(&dir);
+        app.preview.current_path = Some(zip_path);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("archive_drag_member"),
+                "hello.txt".to_string(),
+            );
+        });
+        crate::os_drag::reset_offer_calls();
+        crate::os_drag::force_next_offer(Some(crate::os_drag::Offered::Running));
+        wait_archive_ready(&mut app, &ctx);
+        std::fs::write(dir.join("from-explorer.txt"), b"dropped").unwrap();
+        app.preview.drag_sight = Some(sight(true, egui::pos2(4000.0, 4000.0)));
+        app.finish_archive_drag(&ctx, 0);
+        assert_eq!(crate::os_drag::offer_calls(), 1);
+        assert!(
+            !app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .entries
+                .iter()
+                .any(|entry| entry.name == "from-explorer.txt"),
+            "listing refreshed while the X11 drag was still running"
+        );
+        app.preview.drag_sight = Some(sight(false, egui::pos2(4000.0, 4000.0)));
+        app.finish_archive_drag(&ctx, 0);
+        assert!(
+            app.window_mgr.windows[0]
+                .active_pane()
+                .active_tab()
+                .entries
+                .iter()
+                .any(|entry| entry.name == "from-explorer.txt"),
+            "listing was not refreshed when the drag button came up"
+        );
+        crate::os_drag::force_next_offer(None);
+    }
+
     #[test]
     fn releasing_an_archive_drag_outside_the_app_copies_nothing() {
         let _prep = lock_archive_prep_tests();
@@ -15164,7 +15335,24 @@ mod modal_focus_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(!temp.exists(), "temp folder remained after cancel");
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        let worker_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < worker_deadline {
+            let finished = app
+                .archive_prep
+                .as_ref()
+                .and_then(|prep| prep.worker.as_ref())
+                .is_none_or(|worker| worker.is_finished());
+            if finished {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let finished = app
+            .archive_prep
+            .as_ref()
+            .and_then(|prep| prep.worker.as_ref())
+            .is_none_or(|worker| worker.is_finished());
+        assert!(finished, "extract worker still running after cancel");
         assert!(!temp.exists(), "temp folder came back after cancel");
         crate::archive_extract::TEST_EXTRACT_DELAY_MS
             .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -15210,14 +15398,17 @@ mod modal_focus_tests {
         let _prep = lock_archive_prep_tests();
         crate::archive_extract::TEST_EXTRACT_DELAY_MS
             .store(800, std::sync::atomic::Ordering::Relaxed);
-        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let second = app.open_window(0, None);
         let second_id = app.window_mgr.windows[second].window_id;
         let main_id = app.window_mgr.windows[0].window_id;
         assert_ne!(second_id, main_id);
         app.open_settings_tab(second);
-        let dir = app.active_dir(second);
+        // A settings tab has an empty path. Write the archive in the temp
+        // folder, not in the process working directory.
+        let dir = tmp.path().join("late-drop");
+        std::fs::create_dir(&dir).unwrap();
         let zip_path = write_drag_zip(&dir);
         app.preview.current_path = Some(zip_path);
         let ctx = egui::Context::default();
@@ -15696,6 +15887,42 @@ mod dialog_handoff_tests {
             super::handoff_notice(Language::English),
             "the handoff notice was left in English"
         );
+    }
+
+    /// A copy clash queued from the second window stays on the main window,
+    /// and the second window shows where to confirm it.
+    #[test]
+    fn the_second_window_says_to_confirm_a_copy_conflict_in_the_main_window() {
+        let (tmp, _file, mut app) = app_with_a_second_window();
+        let ctx = egui::Context::default();
+        let notice = egui::Id::new(("dialog_handoff_notice", second_id(&app)));
+        frame(&mut app, &ctx, &[], false);
+        assert!(ctx.memory(|m| m.area_rect(notice)).is_none());
+        let files = tmp.path().join("files");
+        let src = files.join("a.txt");
+        let dest_dir = tmp.path().join("empty");
+        std::fs::write(dest_dir.join("a.txt"), b"old").unwrap();
+        let opener = second_id(&app);
+        let counts = app.transfer_into(false, vec![src], dest_dir.clone(), Some(opener), true);
+        assert_eq!(counts.completed, 0);
+        assert!(app.needle3.open_modal);
+        assert!(app
+            .needle3
+            .pending_conflicts
+            .iter()
+            .any(|item| item.tag.is_copy_move()));
+        assert!(
+            !app.modal_open(),
+            "the conflict window must not take the delete-dialog modal path"
+        );
+        frame(&mut app, &ctx, &[], false);
+        frame(&mut app, &ctx, &[], false);
+        assert!(
+            ctx.memory(|m| m.area_rect(notice)).is_some(),
+            "the second window did not show the handoff notice"
+        );
+        assert_eq!(std::fs::read(dest_dir.join("a.txt")).unwrap(), b"old");
+        assert!(app.dialog_handoff.is_none());
     }
 
     /// Once the dialog closes, the second window that opened it gets the focus back.
@@ -16976,7 +17203,46 @@ mod quick_look_cursor_tests {
         ctx.enable_accesskit();
         open_from(&mut app, &ctx, 1);
         let shown = app.preview.current_path.clone();
-        let out = ctx.run(
+        let name = "닫기 (Space / Esc)";
+        let close_id = |out: &egui::FullOutput| {
+            out.platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("AccessKit is on")
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Button
+                        && node.name().map(|s| s.to_string()).as_deref() == Some(name)
+                })
+                .map(|(id, _)| *id)
+        };
+        // Async preview loading can rebuild the AccessKit tree and change the
+        // close button id. Wait until the same id is seen on two frames.
+        let mut id = None;
+        let mut previous = None;
+        for _ in 0..40 {
+            app.preview.finish_read(&ctx);
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, 1000.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.frame(ctx),
+            );
+            let found = close_id(&out).unwrap_or_else(|| panic!("no close button"));
+            if previous == Some(found) {
+                id = Some(found);
+                break;
+            }
+            previous = Some(found);
+        }
+        let _ = id.expect("close button id stayed the same across frames");
+        app.preview.finish_read(&ctx);
+        let confirm = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -16986,19 +17252,12 @@ mod quick_look_cursor_tests {
             },
             |ctx| app.frame(ctx),
         );
-        let name = "닫기 (Space / Esc)";
-        let id = out
-            .platform_output
-            .accesskit_update
-            .expect("AccessKit is on")
-            .nodes
-            .into_iter()
-            .find(|(_, node)| {
-                node.role() == egui::accesskit::Role::Button
-                    && node.name().map(|s| s.to_string()).as_deref() == Some(name)
-            })
-            .map(|(id, _)| id)
-            .unwrap_or_else(|| panic!("no close button"));
+        let id = close_id(&confirm).expect("close button on the frame before the click");
+        assert_eq!(
+            previous,
+            Some(id),
+            "close button id changed before the click"
+        );
         app.preview.pending_cursor_delta = 1;
         let _ = ctx.run(
             egui::RawInput {
@@ -27726,6 +27985,39 @@ mod drag_selection_tests {
         }
     }
 
+    #[test]
+    fn a_copy_status_follows_the_app_language() {
+        let (tmp, mut app) = sample(crate::config::PaneOrientation::HorizontalDual, 4);
+        let dest = tmp.path().join("other");
+        std::fs::create_dir(&dest).unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(dest.clone(), show_hidden);
+        let row = entry_index(&app, 0, "0000.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(row, false, false);
+        app.perform_copy_or_move(0, false);
+        assert!(dest.join("0000.txt").is_file());
+        let korean = crate::i18n::I18n::new(crate::config::Language::Korean)
+            .status_copied_to(1, &dest.display().to_string());
+        assert_eq!(app.status_text, korean);
+        app.config.language = crate::config::Language::English;
+        app.sync_transfer_status_language();
+        assert_eq!(
+            app.status_text,
+            format!("Copied 1 item(s) to {}", dest.display())
+        );
+        app.config.language = crate::config::Language::Spanish;
+        app.sync_transfer_status_language();
+        assert!(
+            app.status_text.starts_with("Se copiaron 1 elementos"),
+            "{}",
+            app.status_text
+        );
+    }
+
     fn deliver(app: &mut AiCommanderApp, ctx: &egui::Context, events: Vec<egui::Event>, time: f64) {
         let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
             app.frame(ctx)
@@ -27807,6 +28099,13 @@ mod drag_selection_tests {
         assert!(!dest.join("0013.txt").exists());
         assert!(dest.join("0009.txt").is_file());
         assert!(!src.join("0009.txt").exists());
+        assert_eq!(
+            app.status_text,
+            crate::i18n::I18n::new(app.config.language)
+                .status_moved_to(1, &dest.display().to_string())
+        );
+        app.config.language = crate::config::Language::English;
+        app.sync_transfer_status_language();
         assert_eq!(
             app.status_text,
             format!("Moved 1 item(s) to {}", dest.display())
