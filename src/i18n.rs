@@ -948,6 +948,28 @@ impl I18n {
         }
     }
 
+    pub fn status_moved_to(&self, count: usize, dest: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("{count}개 항목을 {dest}(으)로 옮겼습니다"),
+            Language::English => format!("Moved {count} item(s) to {dest}"),
+            Language::Japanese => format!("{count} 件を {dest} へ移動しました"),
+            Language::ChineseSimplified => format!("已将 {count} 个项目移动到 {dest}"),
+            Language::Spanish => format!("Se movieron {count} elementos a {dest}"),
+            Language::German => format!("{count} Element(e) nach {dest} verschoben"),
+        }
+    }
+
+    pub fn status_copied_to(&self, count: usize, dest: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("{count}개 항목을 {dest}(으)로 복사했습니다"),
+            Language::English => format!("Copied {count} item(s) to {dest}"),
+            Language::Japanese => format!("{count} 件を {dest} へコピーしました"),
+            Language::ChineseSimplified => format!("已将 {count} 个项目复制到 {dest}"),
+            Language::Spanish => format!("Se copiaron {count} elementos a {dest}"),
+            Language::German => format!("{count} Element(e) nach {dest} kopiert"),
+        }
+    }
+
     pub fn status_same_folder_skipped(&self, skipped: usize) -> String {
         let n = skipped.to_string();
         match self.lang {

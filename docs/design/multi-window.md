@@ -826,6 +826,13 @@ child, so it is in the child tree, not the root tree. The dialog itself
 stays on the root. Keyboard focus moving to the root, which already happens,
 is what puts the reader on the dialog.
 
+This includes the copy and move name-conflict dialog. A clash found in a
+secondary window is queued on the main window, and the secondary window only
+shows `handoff_notice`. The conflict dialog is not drawn in the secondary
+window. That split is the intended behavior: the dialog stays in the root
+tree a screen reader can reach, and the secondary window tells the user to
+confirm in the main window.
+
 Child windows and Quick Look get their own adapters. That is a decision,
 not a limit we keep. The app cannot call `init_accesskit` itself: the
 `egui_winit::State` lives inside eframe. The vendored patch

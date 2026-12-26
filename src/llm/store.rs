@@ -27,7 +27,19 @@ pub struct Layout {
 
 /// `<local data dir>/ai-file-manager`, or `<home>/.ai-file-manager`. Never a path
 /// relative to the working directory: `None` when neither folder is known.
+///
+/// On Windows the documented folder is `%LOCALAPPDATA%\ai-file-manager`. The
+/// `dirs` crate reads that known folder through the shell, which ignores a
+/// process `LOCALAPPDATA` override, so an absolute `LOCALAPPDATA` is used when
+/// it is set. A normal session sets the same path the shell returns.
 pub fn default_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        let dir = PathBuf::from(dir);
+        if dir.is_absolute() {
+            return Some(dir.join("ai-file-manager"));
+        }
+    }
     if let Some(dir) = dirs::data_local_dir() {
         return Some(dir.join("ai-file-manager"));
     }
