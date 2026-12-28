@@ -177,7 +177,8 @@ pub fn skip_unix_offer(
 }
 
 /// Start one drag for `paths`. A second call while that drag is running
-/// does nothing. [`finish`] lets the next gesture start.
+/// does nothing. The next drag can start after the session ends and the
+/// running offer is released.
 ///
 /// Windows returns [`Offered::Finished`] when `DoDragDrop` returns. The call
 /// is synchronous, and Explorer keeps its own copy/move rule: the `effect`
@@ -277,8 +278,9 @@ fn session(paths: &[PathBuf], effect: Effect) -> Result<(), String> {
 }
 
 /// The Xdnd session. `pointer` is the live `query_pointer` in production.
-/// Tests pass the same loop a button bit, because this client cannot press
-/// the real button.
+/// Tests pass the same loop a point inside the target and a button bit,
+/// because this client cannot press the real button or rely on the
+/// desktop pointer.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn session_loop(
     paths: &[PathBuf],
@@ -1442,11 +1444,13 @@ mod tests {
         conn.intern_atom(false, name).unwrap().reply().unwrap().atom
     }
 
-    /// A mapped `XdndAware` window, with the pointer warped onto it.
+    /// A mapped `XdndAware` window the window manager leaves alone.
     #[cfg(all(unix, not(target_os = "macos")))]
     struct DropTarget {
         conn: x11rb::rust_connection::RustConnection,
         window: u32,
+        root_x: i16,
+        root_y: i16,
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1454,7 +1458,8 @@ mod tests {
         fn open() -> Self {
             use x11rb::connection::Connection;
             use x11rb::protocol::xproto::{
-                AtomEnum, ConnectionExt, CreateWindowAux, EventMask, PropMode, WindowClass,
+                AtomEnum, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask, PropMode,
+                StackMode, WindowClass,
             };
             use x11rb::protocol::Event;
             use x11rb::wrapper::ConnectionExt as _;
@@ -1473,12 +1478,21 @@ mod tests {
                 0,
                 WindowClass::INPUT_OUTPUT,
                 x11rb::COPY_FROM_PARENT,
-                &CreateWindowAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+                &CreateWindowAux::new()
+                    .override_redirect(1u32)
+                    .event_mask(EventMask::STRUCTURE_NOTIFY),
             )
             .unwrap()
             .check()
             .unwrap();
             conn.map_window(window).unwrap().check().unwrap();
+            conn.configure_window(
+                window,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
             let aware = intern_test(&conn, b"XdndAware");
             conn.change_property32(PropMode::REPLACE, window, aware, AtomEnum::ATOM, &[5])
                 .unwrap()
@@ -1495,21 +1509,26 @@ mod tests {
                     None => std::thread::sleep(std::time::Duration::from_millis(5)),
                 }
             }
-            conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, 120, 100)
+            let geometry = conn.get_geometry(window).unwrap().reply().unwrap();
+            let origin = conn
+                .translate_coordinates(window, root, 0, 0)
                 .unwrap()
-                .check()
+                .reply()
                 .unwrap();
-            let pointer = conn.query_pointer(root).unwrap().reply().unwrap();
+            let root_x = origin.dst_x + i16::try_from(geometry.width / 2).unwrap();
+            let root_y = origin.dst_y + i16::try_from(geometry.height / 2).unwrap();
+            let hit = window_at(&conn, root, root_x, root_y, aware).unwrap();
             assert_eq!(
-                (pointer.root_x, pointer.root_y),
-                (120, 100),
-                "the pointer was not warped onto the drop target"
+                hit,
+                Some(window),
+                "window_at did not return the drop target at ({root_x}, {root_y})"
             );
-            assert_eq!(
-                pointer.child, window,
-                "the drop target was not the window under the pointer"
-            );
-            Self { conn, window }
+            Self {
+                conn,
+                window,
+                root_x,
+                root_y,
+            }
         }
 
         fn client_messages(&self) -> Vec<(u32, [u32; 5])> {
@@ -1559,9 +1578,9 @@ mod tests {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     impl SessionRun {
-        fn start(path: PathBuf) -> Self {
+        fn start(path: PathBuf, root_x: i16, root_y: i16) -> Self {
             let button = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-            let thread = drag_onto_target(button.clone(), path);
+            let thread = drag_onto_target(button.clone(), path, root_x, root_y);
             Self {
                 button,
                 thread: Some(thread),
@@ -1598,12 +1617,16 @@ mod tests {
     fn drag_onto_target(
         button: std::sync::Arc<std::sync::atomic::AtomicBool>,
         path: PathBuf,
+        root_x: i16,
+        root_y: i16,
     ) -> std::thread::JoinHandle<Result<(), String>> {
         std::thread::spawn(move || {
-            session_loop(&[path], Effect::Copy, move |conn, root| {
-                let mut sample = read_pointer(conn, root)?;
-                sample.button_down = button.load(std::sync::atomic::Ordering::SeqCst);
-                Ok(sample)
+            session_loop(&[path], Effect::Copy, move |_conn, _root| {
+                Ok(PointerSample {
+                    root_x,
+                    root_y,
+                    button_down: button.load(std::sync::atomic::Ordering::SeqCst),
+                })
             })
         })
     }
@@ -1643,7 +1666,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dropped.txt");
         std::fs::write(&path, b"drop").unwrap();
-        let session = SessionRun::start(path.clone());
+        let session = SessionRun::start(path.clone(), target.root_x, target.root_y);
         let mut seen = Vec::new();
         target.wait_for(enter, &mut seen);
         target.wait_for(position, &mut seen);
@@ -1678,7 +1701,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("late.txt");
         std::fs::write(&path, b"late").unwrap();
-        let session = SessionRun::start(path.clone());
+        let session = SessionRun::start(path.clone(), target.root_x, target.root_y);
         let mut seen = Vec::new();
         target.wait_for(enter, &mut seen);
         target.wait_for(position, &mut seen);
