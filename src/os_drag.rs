@@ -74,16 +74,15 @@ fn drag_tail(dropped: bool, incr_busy: bool) -> DragTail {
     }
 }
 
-/// Whether the post-gesture wait can end. `stop` ends it at once.
+/// Whether the post-gesture wait can end. Only the time limits end it.
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
 fn drag_tail_finished(
     tail: DragTail,
     incr_busy: bool,
     elapsed: std::time::Duration,
     since_answer: Option<std::time::Duration>,
-    stop: bool,
 ) -> bool {
-    if stop || matches!(tail, DragTail::Done) {
+    if matches!(tail, DragTail::Done) {
         return true;
     }
     if incr_busy {
@@ -158,8 +157,6 @@ fn log_offer(phase: &str, paths: &[PathBuf], effect: Effect, bump: bool) {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 static OFFERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(all(unix, not(target_os = "macos")))]
-static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The first XdndAware window from the leaf toward the root.
 pub fn pick_xdnd_target(leaf_to_root: &[(u32, bool)]) -> Option<u32> {
@@ -216,13 +213,11 @@ pub fn offer(paths: Vec<PathBuf>, effect: Effect) -> Offered {
             return Offered::Skipped;
         }
         log_offer("begin", &paths, effect, true);
-        STOP.store(false, std::sync::atomic::Ordering::SeqCst);
         std::thread::spawn(move || {
             if let Err(err) = session(&paths, effect) {
                 eprintln!("ai-file-manager: x11 drag: {err}");
             }
             OFFERED.store(false, std::sync::atomic::Ordering::SeqCst);
-            STOP.store(false, std::sync::atomic::Ordering::SeqCst);
         });
         Offered::Running
     }
@@ -249,13 +244,50 @@ pub fn offer(paths: Vec<PathBuf>, effect: Effect) -> Offered {
     }
 }
 
-pub fn finish() {
-    #[cfg(all(unix, not(target_os = "macos")))]
-    STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+#[cfg(all(unix, not(target_os = "macos")))]
+struct PointerSample {
+    root_x: i16,
+    root_y: i16,
+    button_down: bool,
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_pointer(
+    conn: &x11rb::rust_connection::RustConnection,
+    root: u32,
+) -> Result<PointerSample, String> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    let pointer = conn
+        .query_pointer(root)
+        .map_err(|err| err.to_string())?
+        .reply()
+        .map_err(|err| err.to_string())?;
+    Ok(PointerSample {
+        root_x: pointer.root_x,
+        root_y: pointer.root_y,
+        button_down: pointer
+            .mask
+            .contains(x11rb::protocol::xproto::KeyButMask::BUTTON1),
+    })
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn session(paths: &[PathBuf], effect: Effect) -> Result<(), String> {
+    session_loop(paths, effect, read_pointer)
+}
+
+/// The Xdnd session. `pointer` is the live `query_pointer` in production.
+/// Tests pass the same loop a button bit, because this client cannot press
+/// the real button.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn session_loop(
+    paths: &[PathBuf],
+    effect: Effect,
+    mut pointer: impl FnMut(
+        &x11rb::rust_connection::RustConnection,
+        u32,
+    ) -> Result<PointerSample, String>,
+) -> Result<(), String> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass};
     let (conn, screen) =
@@ -317,28 +349,18 @@ fn session(paths: &[PathBuf], effect: Effect) -> Result<(), String> {
     let mut current: Option<u32> = None;
     let mut dropped = false;
     for _ in 0..200 {
-        let pointer = conn
-            .query_pointer(root)
-            .map_err(|err| err.to_string())?
-            .reply()
-            .map_err(|err| err.to_string())?;
-        let button_down = pointer
-            .mask
-            .contains(x11rb::protocol::xproto::KeyButMask::BUTTON1);
-        if STOP.load(std::sync::atomic::Ordering::SeqCst) {
-            if let Some(target) = current.take() {
-                send_client(&conn, target, leave, [source, 0, 0, 0, 0])?;
-            }
-            break;
-        }
-        if !button_down {
+        // The X server's button bit is the release. Another window can
+        // report the egui button as up while this drag is still held, so
+        // that report must not drop or leave.
+        let sample = pointer(&conn, root)?;
+        if !sample.button_down {
             if let Some(target) = current.take() {
                 send_client(&conn, target, drop, drop_data(source, 0))?;
                 dropped = true;
             }
             break;
         }
-        let target = window_at(&conn, root, pointer.root_x, pointer.root_y, aware)?;
+        let target = window_at(&conn, root, sample.root_x, sample.root_y, aware)?;
         if target != current {
             if let Some(old) = current.take() {
                 send_client(&conn, old, leave, [source, 0, 0, 0, 0])?;
@@ -355,15 +377,16 @@ fn session(paths: &[PathBuf], effect: Effect) -> Result<(), String> {
                 &conn,
                 target,
                 position,
-                position_data(source, pointer.root_x, pointer.root_y, 0, action),
+                position_data(source, sample.root_x, sample.root_y, 0, action),
             )?;
         }
         let _ = answer_selection(&conn, &files, targets, gnome, uri, &mut incr)?;
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
-    // Wait for the selection only after `XdndDrop` was sent. A cancelled
-    // drag, or one with no target, finishes any INCR already started and
-    // returns, so the next drag is not left `Skipped`.
+    // Wait for the selection only after `XdndDrop` was sent. A release
+    // with no target finishes any INCR already started and returns, so
+    // the next drag is not left `Skipped`. The wait ends on its time
+    // limit, not on a later frame that thinks the button is up.
     let tail = drag_tail(dropped, incr.busy());
     if !matches!(tail, DragTail::Done) {
         let began = std::time::Instant::now();
@@ -373,13 +396,7 @@ fn session(paths: &[PathBuf], effect: Effect) -> Result<(), String> {
                 last_answer = Some(std::time::Instant::now());
             }
             let since_answer = last_answer.map(|at| at.elapsed());
-            if drag_tail_finished(
-                tail,
-                incr.busy(),
-                began.elapsed(),
-                since_answer,
-                STOP.load(std::sync::atomic::Ordering::SeqCst),
-            ) {
+            if drag_tail_finished(tail, incr.busy(), began.elapsed(), since_answer) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -810,56 +827,49 @@ mod tests {
             DragTail::Done,
             false,
             std::time::Duration::from_secs(0),
-            None,
-            false
+            None
         ));
         assert_eq!(drag_tail(false, true), DragTail::FinishIncr);
         assert!(!drag_tail_finished(
             DragTail::FinishIncr,
             true,
             std::time::Duration::from_secs(1),
-            None,
-            false
+            None
         ));
         assert!(drag_tail_finished(
             DragTail::FinishIncr,
             false,
             std::time::Duration::from_secs(1),
-            None,
-            false
+            None
         ));
     }
 
     #[test]
-    fn a_drop_waits_for_the_selection_and_stop_ends_the_wait() {
+    fn a_drop_waits_for_the_selection_until_the_time_limit() {
         assert_eq!(drag_tail(true, false), DragTail::WaitForDrop);
         assert!(!drag_tail_finished(
             DragTail::WaitForDrop,
             false,
             std::time::Duration::from_secs(4),
-            None,
-            false
+            None
         ));
         assert!(drag_tail_finished(
             DragTail::WaitForDrop,
             false,
             std::time::Duration::from_secs(6),
-            None,
-            false
+            None
         ));
-        assert!(drag_tail_finished(
+        assert!(!drag_tail_finished(
             DragTail::WaitForDrop,
             false,
             std::time::Duration::from_millis(10),
-            None,
-            true
+            None
         ));
         assert!(drag_tail_finished(
             DragTail::WaitForDrop,
             false,
             std::time::Duration::from_secs(1),
-            Some(std::time::Duration::from_millis(300)),
-            false
+            Some(std::time::Duration::from_millis(300))
         ));
     }
 
@@ -1430,5 +1440,253 @@ mod tests {
     fn intern_test(conn: &x11rb::rust_connection::RustConnection, name: &[u8]) -> u32 {
         use x11rb::protocol::xproto::ConnectionExt;
         conn.intern_atom(false, name).unwrap().reply().unwrap().atom
+    }
+
+    /// A mapped `XdndAware` window, with the pointer warped onto it.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    struct DropTarget {
+        conn: x11rb::rust_connection::RustConnection,
+        window: u32,
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    impl DropTarget {
+        fn open() -> Self {
+            use x11rb::connection::Connection;
+            use x11rb::protocol::xproto::{
+                AtomEnum, ConnectionExt, CreateWindowAux, EventMask, PropMode, WindowClass,
+            };
+            use x11rb::protocol::Event;
+            use x11rb::wrapper::ConnectionExt as _;
+            let (conn, screen) = x11rb::rust_connection::RustConnection::connect(None)
+                .expect("DISPLAY is set, so the X connection must open");
+            let window = conn.generate_id().unwrap();
+            let root = conn.setup().roots[screen].root;
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                root,
+                40,
+                40,
+                240,
+                180,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            conn.map_window(window).unwrap().check().unwrap();
+            let aware = intern_test(&conn, b"XdndAware");
+            conn.change_property32(PropMode::REPLACE, window, aware, AtomEnum::ATOM, &[5])
+                .unwrap()
+                .check()
+                .unwrap();
+            let ready = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if std::time::Instant::now() >= ready {
+                    panic!("the drop target was not mapped");
+                }
+                match conn.poll_for_event().unwrap() {
+                    Some(Event::MapNotify(ev)) if ev.window == window => break,
+                    Some(_) => continue,
+                    None => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+            conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, 120, 100)
+                .unwrap()
+                .check()
+                .unwrap();
+            let pointer = conn.query_pointer(root).unwrap().reply().unwrap();
+            assert_eq!(
+                (pointer.root_x, pointer.root_y),
+                (120, 100),
+                "the pointer was not warped onto the drop target"
+            );
+            assert_eq!(
+                pointer.child, window,
+                "the drop target was not the window under the pointer"
+            );
+            Self { conn, window }
+        }
+
+        fn client_messages(&self) -> Vec<(u32, [u32; 5])> {
+            use x11rb::connection::Connection;
+            use x11rb::protocol::Event;
+            let mut got = Vec::new();
+            while let Some(event) = self.conn.poll_for_event().unwrap() {
+                if let Event::ClientMessage(message) = event {
+                    if message.window == self.window && message.format == 32 {
+                        got.push((message.type_, message.data.as_data32()));
+                    }
+                }
+            }
+            got
+        }
+
+        fn wait_for(&self, kind: u32, seen: &mut Vec<(u32, [u32; 5])>) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                seen.extend(self.client_messages());
+                if seen.iter().any(|(atom, _)| *atom == kind) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("client message {kind} did not arrive: {seen:?}");
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    impl Drop for DropTarget {
+        fn drop(&mut self) {
+            use x11rb::connection::Connection;
+            use x11rb::protocol::xproto::ConnectionExt;
+            let _ = self.conn.destroy_window(self.window);
+            let _ = self.conn.flush();
+        }
+    }
+
+    /// Releases the test button and joins the session thread, including
+    /// when the test panics.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    struct SessionRun {
+        button: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<Result<(), String>>>,
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    impl SessionRun {
+        fn start(path: PathBuf) -> Self {
+            let button = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let thread = drag_onto_target(button.clone(), path);
+            Self {
+                button,
+                thread: Some(thread),
+            }
+        }
+
+        fn release(&self) {
+            self.button
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn join(mut self) {
+            self.release();
+            self.thread
+                .take()
+                .expect("session thread")
+                .join()
+                .expect("session thread panicked")
+                .expect("session failed");
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    impl Drop for SessionRun {
+        fn drop(&mut self) {
+            self.release();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn drag_onto_target(
+        button: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        path: PathBuf,
+    ) -> std::thread::JoinHandle<Result<(), String>> {
+        std::thread::spawn(move || {
+            session_loop(&[path], Effect::Copy, move |conn, root| {
+                let mut sample = read_pointer(conn, root)?;
+                sample.button_down = button.load(std::sync::atomic::Ordering::SeqCst);
+                Ok(sample)
+            })
+        })
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn selection_paths(target: &DropTarget) -> Vec<PathBuf> {
+        let selection = intern_test(&target.conn, b"XdndSelection");
+        let uri = intern_test(&target.conn, b"text/uri-list");
+        let property = intern_test(&target.conn, b"AIFM_DROP_READ");
+        let bytes =
+            read_selection_bytes(&target.conn, target.window, selection, uri, property).unwrap();
+        let (paths, rejected) = crate::os_clipboard::decode_uri_list(&bytes)
+            .unwrap_or_else(|| panic!("the drop selection was empty: {bytes:?}"));
+        assert_eq!(rejected, 0, "{paths:?}");
+        paths
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn skip_without_display() -> bool {
+        std::env::var_os("DISPLAY").is_none()
+    }
+
+    /// Releasing the button after `XdndPosition` drops onto the target
+    /// and hands over the file list.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_release_after_xdnd_position_drops_and_delivers_the_file_list() {
+        if skip_without_display() {
+            return;
+        }
+        let _lock = xdnd_test_lock();
+        let target = DropTarget::open();
+        let enter = intern_test(&target.conn, b"XdndEnter");
+        let position = intern_test(&target.conn, b"XdndPosition");
+        let drop = intern_test(&target.conn, b"XdndDrop");
+        let leave = intern_test(&target.conn, b"XdndLeave");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dropped.txt");
+        std::fs::write(&path, b"drop").unwrap();
+        let session = SessionRun::start(path.clone());
+        let mut seen = Vec::new();
+        target.wait_for(enter, &mut seen);
+        target.wait_for(position, &mut seen);
+        assert!(
+            !seen.iter().any(|(atom, _)| *atom == drop || *atom == leave),
+            "the drag ended while the button was still down: {seen:?}"
+        );
+        session.release();
+        target.wait_for(drop, &mut seen);
+        assert!(
+            !seen.iter().any(|(atom, _)| *atom == leave),
+            "the release sent XdndLeave instead of staying on the drop: {seen:?}"
+        );
+        let paths = selection_paths(&target);
+        assert_eq!(paths, vec![path]);
+        session.join();
+    }
+
+    /// After `XdndDrop`, the target can ask for the list a moment later
+    /// and still receive it.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_selection_request_after_xdnd_drop_still_receives_the_file_list() {
+        if skip_without_display() {
+            return;
+        }
+        let _lock = xdnd_test_lock();
+        let target = DropTarget::open();
+        let enter = intern_test(&target.conn, b"XdndEnter");
+        let position = intern_test(&target.conn, b"XdndPosition");
+        let drop = intern_test(&target.conn, b"XdndDrop");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.txt");
+        std::fs::write(&path, b"late").unwrap();
+        let session = SessionRun::start(path.clone());
+        let mut seen = Vec::new();
+        target.wait_for(enter, &mut seen);
+        target.wait_for(position, &mut seen);
+        session.release();
+        target.wait_for(drop, &mut seen);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let paths = selection_paths(&target);
+        assert_eq!(paths, vec![path]);
+        session.join();
     }
 }

@@ -2935,7 +2935,6 @@ impl AiCommanderApp {
             }
             if mine || !self.gesture_held_by_open_window() {
                 self.clear_list_gesture();
-                crate::os_drag::finish();
             }
         }
         self.finish_archive_drag(ctx, win_idx);
