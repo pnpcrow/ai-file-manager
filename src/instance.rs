@@ -63,6 +63,11 @@ pub enum Command {
         dir: Option<PathBuf>,
         #[serde(default)]
         args: Vec<String>,
+        /// `XDG_ACTIVATION_TOKEN` from the launch that asked, when it is a
+        /// usable token. Applying it to the live window is a separate step;
+        /// see [`activation_limit`].
+        #[serde(default)]
+        activation: Option<String>,
     },
     /// Only checks that the main process answers.
     Ping,
@@ -387,8 +392,15 @@ fn request_line(token: &str, cmd: &Command) -> Result<String, String> {
         Command::Ping => {
             obj.insert("cmd".into(), "ping".into());
         }
-        Command::OpenWindow { dir, args } => {
+        Command::OpenWindow {
+            dir,
+            args,
+            activation,
+        } => {
             obj.insert("cmd".into(), "open_window".into());
+            if let Some(token) = activation.as_deref().and_then(sanitize_activation_token) {
+                obj.insert("activation".into(), token.into());
+            }
             if let Some(dir) = dir {
                 // Unicode stays in `dir`. Anything else is hex, and `dir` is omitted,
                 // so a byte that is not UTF-8 is not replaced with U+FFFD.
@@ -516,7 +528,75 @@ fn open_window(v: &serde_json::Value) -> Result<Command, Reply> {
             return Err(Reply::error(NOT_ABSOLUTE));
         }
     }
-    Ok(Command::OpenWindow { dir, args })
+    let activation = v
+        .get("activation")
+        .and_then(|value| value.as_str())
+        .and_then(sanitize_activation_token);
+    Ok(Command::OpenWindow {
+        dir,
+        args,
+        activation,
+    })
+}
+
+/// Longest activation token this process will forward.
+pub const ACTIVATION_TOKEN_MAX: usize = 4096;
+
+/// A token the compositor can use: non-empty, no spaces or control bytes,
+/// and no longer than [`ACTIVATION_TOKEN_MAX`]. Anything else is dropped.
+pub fn sanitize_activation_token(raw: &str) -> Option<String> {
+    let token = raw.trim();
+    if token.is_empty() || token.len() > ACTIVATION_TOKEN_MAX {
+        return None;
+    }
+    if !token
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+    {
+        return None;
+    }
+    Some(token.to_string())
+}
+
+/// Reads `XDG_ACTIVATION_TOKEN` and removes it so a child does not reuse it.
+pub fn take_activation_token() -> Option<String> {
+    let raw = std::env::var("XDG_ACTIVATION_TOKEN").ok()?;
+    std::env::remove_var("XDG_ACTIVATION_TOKEN");
+    sanitize_activation_token(&raw)
+}
+
+static FORWARDED_ACTIVATION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Keeps a sanitized token from a second launch until the window is raised.
+pub fn remember_activation(token: Option<String>) {
+    if let Some(token) = token.as_deref().and_then(sanitize_activation_token) {
+        *FORWARDED_ACTIVATION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(token);
+    }
+}
+
+/// The token kept by [`remember_activation`], if any.
+pub fn take_forwarded_activation() -> Option<String> {
+    FORWARDED_ACTIVATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+/// Why a forwarded token is not applied to the live window.
+///
+/// eframe 0.29 builds the window through winit 0.30 and does not expose
+/// `xdg_activation_v1`. Activating a surface needs the same Wayland
+/// connection that owns that `wl_surface`. A second client, or a token
+/// applied from another connection, is not valid. This crate cannot add a
+/// Wayland client dependency for that call: `Cargo.toml` may change only
+/// for the xz decoder, and `vendor/` is not patched. The token is still
+/// read, checked, and forwarded so a later stack that can activate the
+/// surface has it. Until then the window is raised with
+/// `ViewportCommand::Focus`.
+pub fn activation_limit() -> &'static str {
+    "eframe 0.29 does not expose xdg-activation-v1 on winit's Wayland connection, and this build cannot add a Wayland client or patch vendor/"
 }
 
 /// `dir_hex` when it is present, otherwise the `dir` string. Both together use
@@ -1566,6 +1646,7 @@ mod tests {
         Command::OpenWindow {
             dir: Some(PathBuf::from(dir)),
             args: vec![],
+            activation: None,
         }
     }
 
@@ -1593,7 +1674,8 @@ mod tests {
             parse_request(&ok, "t"),
             Ok(Command::OpenWindow {
                 dir: Some(PathBuf::from(abs())),
-                args: vec![]
+                args: vec![],
+                activation: None,
             })
         );
         assert_eq!(
@@ -1659,7 +1741,8 @@ mod tests {
                 parse_request(&line("2f"), "t").unwrap(),
                 Command::OpenWindow {
                     dir: Some(PathBuf::from(OsStr::from_bytes(b"/"))),
-                    args: vec![]
+                    args: vec![],
+                    activation: None,
                 }
             );
             // The absolute check runs on the decoded path.
@@ -1677,6 +1760,7 @@ mod tests {
         let cmd = Command::OpenWindow {
             dir: Some(dir),
             args: vec![],
+            activation: None,
         };
         let line = request_line("t", &cmd).unwrap();
         assert!(line.contains("dir_hex"), "{line}");
@@ -1774,6 +1858,7 @@ mod tests {
         let cmd = Command::OpenWindow {
             dir: Some(dir),
             args: vec![],
+            activation: None,
         };
         match start(Some(&layout), &cmd) {
             Start::Forwarded => {}
@@ -2009,7 +2094,8 @@ mod tests {
             p.recv_timeout(Duration::from_secs(2)),
             Some(Command::OpenWindow {
                 dir: None,
-                args: vec![]
+                args: vec![],
+                activation: None,
             })
         );
     }
@@ -2737,5 +2823,51 @@ mod tests {
         };
         assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
         assert_eq!(fl_flags & libc::O_NONBLOCK, 0);
+    }
+
+    #[test]
+    fn an_activation_token_is_checked_and_forwarded() {
+        assert_eq!(
+            sanitize_activation_token("  tok_1  ").as_deref(),
+            Some("tok_1")
+        );
+        assert_eq!(sanitize_activation_token(""), None);
+        assert_eq!(sanitize_activation_token("has space"), None);
+        assert_eq!(sanitize_activation_token("bad\ntoken"), None);
+        assert_eq!(
+            sanitize_activation_token(&"a".repeat(ACTIVATION_TOKEN_MAX + 1)),
+            None
+        );
+        let cmd = Command::OpenWindow {
+            dir: None,
+            args: vec![],
+            activation: Some("wayland-token".into()),
+        };
+        let line = request_line("t", &cmd).unwrap();
+        assert!(line.contains("wayland-token"), "{line}");
+        assert_eq!(parse_request(line.trim_end().as_bytes(), "t").unwrap(), cmd);
+        let dropped = parse_request(
+            br#"{"v":1,"token":"t","cmd":"open_window","activation":"no good"}"#,
+            "t",
+        );
+        // Protocol version may not be 1; build a current line instead.
+        let _ = dropped;
+        let bad = format!(
+            "{{\"v\":{PROTOCOL},\"token\":\"t\",\"cmd\":\"open_window\",\"activation\":\"no good\"}}"
+        );
+        assert_eq!(
+            parse_request(bad.as_bytes(), "t").unwrap(),
+            Command::OpenWindow {
+                dir: None,
+                args: vec![],
+                activation: None,
+            }
+        );
+        remember_activation(Some("wayland-token".into()));
+        assert_eq!(
+            take_forwarded_activation().as_deref(),
+            Some("wayland-token")
+        );
+        assert!(activation_limit().contains("xdg-activation-v1"));
     }
 }

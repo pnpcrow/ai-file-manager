@@ -51,7 +51,7 @@
 
 ### 4. macOS Finder 스타일 빠른 미리보기 (`Space`) & 이미지 간편 편집기
 - 탐색기에서 `Space` 키를 누르면 크롬리스(Chromeless) 미리보기 창([`src/preview.rs`](src/preview.rs))이 열리며, 방향키(`↑`/`↓`)나 마우스 클릭으로 다른 파일/폴더를 선택하면 미리보기 내용이 실시간으로 동기화됩니다.
-- **지원 포맷**: 이미지(줌/팬, 해상도), 동영상/오디오(파형 시각화, 재생 컨트롤, OS 플레이어 연동), PDF(페이지 텍스트 추출 및 리더 뷰), 텍스트/코드(줄 번호 및 인라인 편집), ZIP·tar·gzip·xz(`.xz`, `.tar.xz`, `.txz`) 압축 파일, 폴더 요약, 헥스(Hex) 뷰
+- **지원 포맷**: 이미지(줌/팬, 해상도), 동영상/오디오(파형 시각화, 재생 컨트롤, OS 플레이어 연동), PDF(페이지 텍스트 추출 및 리더 뷰), 텍스트/코드(줄 번호 및 인라인 편집), ZIP·tar·gzip·xz(`.xz`, `.tar.xz`, `.txz`, Linux와 Windows) 압축 파일, 폴더 요약, 헥스(Hex) 뷰
 - **이미지 빠른 편집 오버레이 & 우클릭 컨텍스트 메뉴 ([`src/image_editor.rs`](src/image_editor.rs))**: 90° 회전, 상하/좌우 반전, 비율/해상도 리사이즈, 그레이스케일, 밝기 조절, 포맷 변환(`PNG`/`JPG`/`WEBP`/`BMP`)을 미리보기 오버레이 바 및 파일 우클릭 메뉴에서 모두 지원합니다.
 
 ### 5. 내장 터미널 (Built-in TTY) ([`src/tty.rs`](src/tty.rs))
@@ -87,13 +87,21 @@ The keyboard Menu (Apps) key does the same thing as Shift+F10: the highlighted r
 
 A very large file list dropped onto the app window over X11 (Xdnd) can arrive incomplete. The window belongs to winit, and the piece-by-piece INCR receiver is not attached to that window. This version does not patch winit. INCR into a window this program opens itself is covered by tests.
 
-의미 검색은 로컬 서버를 하나만 씁니다. 임베딩, 질문 읽기, 이미지, 스크립트처럼 역할이 다르면 서로의 요청이 끝날 때까지 기다리지 않습니다. 다른 역할이 서버를 쓰면 돌고 있던 요청은 짧은 대기 뒤에 끊길 수 있습니다.
+의미 검색은 로컬 서버를 하나만 씁니다. 다른 역할이 서버를 필요로 하면, 돌고 있는 요청이 끝날 때까지 최대 `swap_wait`(기본 120초, 요청 제한과 같음) 동안 기다린 뒤에 바꿉니다. 연결이 잠깐 끊기면 같은 요청을 몇 번 다시 보냅니다. 그 대기보다 오래 붙잡힌 요청은 여전히 끊길 수 있습니다.
 
-Meaning search uses one local server. Different roles (embedding, question reading, images, scripts) do not wait for each other's requests to finish. A request that is running can be cut after a short wait when another role needs the server.
+Meaning search uses one local server. When another role needs the server, a request already running is given up to `swap_wait` (120 seconds by default, the same as the request timeout) to finish, and a short connection failure is retried. A request held longer than that wait can still be cut.
 
-`.xz`와 `.tar.xz` 미리보기는 Linux에서 시스템의 `liblzma.so.5`를 실행 중에 불러 옵니다. Windows에는 그 라이브러리를 불러 오는 경로가 없어, 미리보기는 디코더 없음으로 남습니다.
+`.xz`와 `.tar.xz` 미리보기는 Linux와 Windows에서 pure-Rust 디코더(`lzma-rust2`)로 엽니다. 압축을 푼 크기, 시간, 취소 상한과 사전 크기 상한(64 MiB)은 그대로입니다.
 
-`.xz` and `.tar.xz` previews load the system `liblzma.so.5` at runtime on Linux. Windows has no such load path, so those previews stay on the no-decoder notice.
+`.xz` and `.tar.xz` previews use the pure-Rust `lzma-rust2` decoder on Linux and Windows. The uncompressed-size, time, and cancel caps, and the 64 MiB dictionary cap, stay the same.
+
+X11에서 이 앱이 파일 목록을 보낼 때는, 한 요청에 들어가지 않는 목록을 INCR로 나눠 보냅니다. 16 MiB를 넘는 목록은 일부를 빼지 않고 보내지 않으며, 상태 줄에 그 이유를 적습니다. 앱 창으로 받는 쪽은 위의 한계가 남습니다.
+
+When this app sends a file list over X11, a list that does not fit in one request is sent with INCR. A list over 16 MiB is refused rather than shortened, and the status line says why. Receiving onto the app window still has the limit above.
+
+Wayland에서 두 번째 실행은 `XDG_ACTIVATION_TOKEN`을 검사해 넘깁니다. 창을 앞으로 올리는 `xdg-activation-v1` 호출은 eframe 0.29가 winit의 Wayland 연결을 열어 주지 않아 하지 못합니다. 이 판은 Wayland 클라이언트를 더하지 않고 `vendor/`도 고치지 않습니다. 창은 열리고, 앞으로 올리기는 `ViewportCommand::Focus`입니다.
+
+On Wayland a second launch checks and forwards `XDG_ACTIVATION_TOKEN`. The `xdg-activation-v1` call that raises the window is not available: eframe 0.29 does not expose winit's Wayland connection. This release does not add a Wayland client or patch `vendor/`. The window still opens, and raising it uses `ViewportCommand::Focus`.
 
 ## 빌드 및 실행 방법 (Build & Run)
 

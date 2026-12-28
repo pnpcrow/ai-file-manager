@@ -34,6 +34,7 @@ pub mod folder_scan;
 pub mod fonts;
 pub mod fs_engine;
 pub mod fs_safe;
+pub mod gguf;
 pub mod i18n;
 pub mod icon;
 pub mod image_editor;
@@ -79,4 +80,6 @@ pub mod virtual_files;
 pub mod vision;
 pub mod wav_play;
 mod win_drag_cursor;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub mod x11_incr;
 mod xz_decode;

@@ -2,8 +2,8 @@
 //!
 //! The TIFF IFD parser is local: no extra crate is linked. Offsets stay inside
 //! the bytes that were read, IFD chains are bounded, and a cycle or a short
-//! buffer is "no facts" rather than a panic. The file is read with
-//! [`crate::fs_safe::read_capped`] on a worker.
+//! buffer is "no facts" rather than a panic. The file is opened with
+//! [`crate::fs_safe::open_regular`] on a worker.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;

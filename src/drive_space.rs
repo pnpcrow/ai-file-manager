@@ -108,6 +108,8 @@ impl SpaceWatch {
                 }
                 Ok((generation, Err(_))) if generation == slot.generation => {
                     slot.failed = true;
+                    // A late error after a timeout must not keep the stale volume.
+                    slot.expired = false;
                     slot.rx = None;
                 }
                 Ok(_) => {}
@@ -122,6 +124,8 @@ impl SpaceWatch {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     slot.failed = true;
+                    // Same as a late error: the timeout hold ends with the channel.
+                    slot.expired = false;
                     slot.rx = None;
                 }
             }
@@ -425,6 +429,79 @@ mod tests {
             "timeout cleared the previous free space"
         );
         let _ = held;
+    }
+
+    #[test]
+    fn a_late_failure_after_timeout_clears_the_stale_volume() {
+        let mut watch = SpaceWatch::default();
+        let path = PathBuf::from("/late-fail");
+        let tx = watch.hold_with_sender(path.clone());
+        let volume = Volume {
+            total: 200,
+            free: 80,
+        };
+        tx.send((1, Ok(volume))).unwrap();
+        watch.poll();
+        assert_eq!(watch.volume(&path), Some(volume));
+        let (held, rx) = std::sync::mpsc::channel();
+        let slot = watch
+            .slots
+            .iter_mut()
+            .find(|slot| slot.path == path)
+            .unwrap();
+        slot.rx = Some(rx);
+        slot.generation = 2;
+        slot.failed = false;
+        slot.expired = false;
+        watch.age(&path, PROBE_TIMEOUT);
+        watch.poll();
+        assert!(watch.slots[0].expired);
+        assert_eq!(watch.volume(&path), Some(volume));
+        held.send((2, Err(std::io::Error::other("gone")))).unwrap();
+        watch.poll();
+        assert!(watch.slots[0].failed);
+        assert!(!watch.slots[0].expired);
+        assert_eq!(
+            watch.volume(&path),
+            None,
+            "a late failure after timeout kept the stale free space"
+        );
+    }
+
+    #[test]
+    fn a_late_disconnect_after_timeout_clears_the_stale_volume() {
+        let mut watch = SpaceWatch::default();
+        let path = PathBuf::from("/late-drop");
+        let tx = watch.hold_with_sender(path.clone());
+        let volume = Volume {
+            total: 200,
+            free: 80,
+        };
+        tx.send((1, Ok(volume))).unwrap();
+        watch.poll();
+        assert_eq!(watch.volume(&path), Some(volume));
+        let (held, rx) = std::sync::mpsc::channel();
+        let slot = watch
+            .slots
+            .iter_mut()
+            .find(|slot| slot.path == path)
+            .unwrap();
+        slot.rx = Some(rx);
+        slot.generation = 2;
+        slot.failed = false;
+        slot.expired = false;
+        watch.age(&path, PROBE_TIMEOUT);
+        watch.poll();
+        assert!(watch.slots[0].expired);
+        drop(held);
+        watch.poll();
+        assert!(watch.slots[0].failed);
+        assert!(!watch.slots[0].expired);
+        assert_eq!(
+            watch.volume(&path),
+            None,
+            "a late disconnect after timeout kept the stale free space"
+        );
     }
 
     #[test]

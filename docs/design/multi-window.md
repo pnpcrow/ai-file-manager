@@ -502,7 +502,7 @@ waiting on one that is already running). Inside one worker, a question
 vector and a file vector are not embedded while that worker's own read is
 in flight. The worker does not know about another worker's read. Engine B's
 embed asks the supervisor for the embed role. The supervisor lets engine A's
-in-flight requests finish for at most `swap_wait` (10 seconds) and then
+in-flight requests finish for at most `swap_wait` (120 seconds) and then
 stops the server. A's question read is allowed `READER_ANSWER` (15 seconds),
 so B's embed can cut it off. This is a known limitation. Taking turns
 belongs in the supervisor, which is the one place that sees every request,
@@ -517,7 +517,7 @@ window shares it.
 The supervisor thread runs one `llama-server`. A request asks
 `endpoint` / `endpoint_within` for a role. That queues `Cmd::Ensure`. If the
 running server is another role, `wait_for_requests` lets `in_flight` reach
-zero, at most `swap_wait` (10 seconds), then `child::stop` and a new start.
+zero, at most `swap_wait` (120 seconds), then `child::stop` and a new start.
 `closing` or "unload now" ends that wait immediately.
 
 Windows do not get a private queue and do not get a private server. Two
@@ -758,9 +758,11 @@ parent's frame (section 5).
 
 On Wayland, `OuterPosition` is often ignored by winit 0.30. The handover
 still swaps the contents. The root window may stay where it was. A second
-launch's `ViewportCommand::Focus` can also fail, because this design does
-not pass an xdg-activation token and does not add a Wayland crate. Both
-are accepted limitations. The window still opens.
+launch's `ViewportCommand::Focus` can also fail. This design forwards an
+`XDG_ACTIVATION_TOKEN` after checking it, but eframe 0.29 does not expose
+`xdg-activation-v1` on winit's Wayland connection, and this build does not
+add a Wayland crate or patch `vendor/`. The window still opens, and
+`ViewportCommand::Focus` is the raise this stack can do.
 
 ### The last window
 
@@ -1168,8 +1170,9 @@ patched eframe is no longer the registry crate.
 
 Not scheduled:
 
-- A Wayland activation token or a Wayland crate. Focus and position limits
-  in section 3 stay.
+- Applying a Wayland activation token to the live surface. The token is
+  checked and forwarded; eframe 0.29 cannot pass it to winit. Focus and
+  position limits in section 3 stay.
 - Refusing `config.save` in emergency mode. Saves stay allowed. Section 1.5.
 
 ## 9. Decisions

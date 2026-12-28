@@ -404,7 +404,7 @@ fn the_meaning_search_model_is_the_one_picked_with_its_settings() {
     // A model file of the user's, with pooling; the context is kept in range and an
     // unknown pooling left out.
     let own = w._tmp.path().join("my-embed.GGUF");
-    fs::write(&own, b"gguf").unwrap();
+    fs::write(&own, ai_file_manager::gguf::minimal_header(3)).unwrap();
     let mut choice = EmbedChoice {
         source: EmbedSource::File(own.clone()),
         context: 999_999,
@@ -757,6 +757,28 @@ fn a_request_right_after_a_reload_gets_the_new_server() {
         assert_eq!(seen.count(), round + 2);
     }
     assert!(gone(first));
+    sup.shutdown();
+}
+
+#[test]
+fn concurrent_requests_of_one_role_both_finish() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    let first = sup.clone();
+    let second = sup.clone();
+    let a = std::thread::spawn(move || {
+        let ep = first.endpoint(Role::Script).unwrap();
+        ask(&ep).unwrap()
+    });
+    let b = std::thread::spawn(move || {
+        let ep = second.endpoint(Role::Script).unwrap();
+        ask(&ep).unwrap()
+    });
+    assert!(a.join().unwrap().starts_with("OK from script"));
+    assert!(b.join().unwrap().starts_with("OK from script"));
+    assert_eq!(seen.count(), 1, "one server answered both requests");
     sup.shutdown();
 }
 
@@ -2093,8 +2115,8 @@ fn meaning_search_asks_only_the_server_running_its_own_file() {
     let seen = Arc::new(Launches::default());
     let sup = supervisor::register(config(&w.layout, &["ok"], &seen));
     let (a, b) = (w._tmp.path().join("a.gguf"), w._tmp.path().join("b.gguf"));
-    fs::write(&a, b"model a").unwrap();
-    fs::write(&b, b"model b").unwrap();
+    fs::write(&a, ai_file_manager::gguf::with_payload(b"model a")).unwrap();
+    fs::write(&b, ai_file_manager::gguf::with_payload(b"model b")).unwrap();
     let own = |p: &Path| EmbedModel {
         id: "own".into(),
         file: Some(p.to_path_buf()),
@@ -2112,7 +2134,7 @@ fn meaning_search_asks_only_the_server_running_its_own_file() {
     assert_eq!(seen.count(), 1);
     // Nor of a.gguf replaced under the same name: the server is started again on
     // the new file, and the next request is answered (히나타, PR #35).
-    fs::write(&a, b"model a, again").unwrap();
+    fs::write(&a, ai_file_manager::gguf::with_payload(b"model a, again")).unwrap();
     let err = models.embed(&own(&a), &texts, false).unwrap_err();
     assert!(err.contains("still being changed"), "{err}");
     assert_eq!(models.embed(&own(&a), &texts, false).unwrap().len(), 1);
@@ -2133,7 +2155,7 @@ fn an_embed_model_picked_again_after_failing_is_tried_again() {
     let seen = Arc::new(Launches::default());
     let sup = RuntimeSupervisor::new(config(&w.layout, &["exit", "exit", "exit", "ok"], &seen));
     let a = w._tmp.path().join("a.gguf");
-    fs::write(&a, b"model a").unwrap();
+    fs::write(&a, ai_file_manager::gguf::with_payload(b"model a")).unwrap();
     let own = EmbedModel {
         id: "own".into(),
         file: Some(a.clone()),

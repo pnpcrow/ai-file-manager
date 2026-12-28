@@ -610,7 +610,7 @@ struct Worker {
     /// Embedded together after that read, before the next one starts,
     /// including a tab that is not the one read next. Embedding during the read
     /// would swap the one server off the reader after
-    /// [`crate::llm::supervisor::SupervisorConfig::swap_wait`] (10s) while the
+    /// [`crate::llm::supervisor::SupervisorConfig::swap_wait`] while the
     /// read may still be inside [`READER_ANSWER`] (15s).
     ///
     /// A cache hit or a failure answers without a new vector. That tab's
@@ -1720,7 +1720,7 @@ impl Worker {
                     (None, Meaning::Failed(MODEL_CHANGING.into()))
                 } else if self.reading_question.is_some() {
                     // One server. Embedding now would swap Extract for Embed and
-                    // the in-flight read would be given only `swap_wait` (10s),
+                    // the in-flight read would be given only `swap_wait`,
                     // short of `READER_ANSWER` (15s). Words for now. The vector
                     // follows in [`Self::embed_deferred_questions`]. Stored even
                     // when this id is no longer latest: the other tab's search
@@ -4457,7 +4457,7 @@ mod tests {
     /// A different question is not embedded while a read is in flight. The same
     /// question would hit [`Worker::question_vector`] and never call the model,
     /// which hides the swap. Embedding here asks for the embed server. The
-    /// supervisor gives the in-flight read only `swap_wait` (10s); the read's
+    /// supervisor gives the in-flight read only `swap_wait`; the read's
     /// own limit is [`READER_ANSWER`] (15s). The vector runs in the gap after
     /// the read, before the next read starts.
     #[test]

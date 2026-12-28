@@ -932,6 +932,7 @@ struct X11Session {
     files: Option<ClipboardFiles>,
     paste_prop: u32,
     closed: bool,
+    incr: crate::x11_incr::IncrOut,
 }
 
 impl X11Session {
@@ -978,6 +979,7 @@ impl X11Session {
             window,
             files: None,
             closed: false,
+            incr: crate::x11_incr::IncrOut::default(),
         })
     }
 
@@ -1068,8 +1070,18 @@ impl X11Session {
                 Event::SelectionRequest(request) => {
                     self.answer(request).map_err(clip_err)?;
                 }
+                Event::PropertyNotify(_) => {
+                    self.incr.on_event(&self.conn, &event).map_err(clip_err)?;
+                }
                 Event::SelectionNotify(notify) if notify.property == 0 => return Ok(None),
-                Event::SelectionNotify(_) => {
+                Event::SelectionNotify(notify) => {
+                    let incr = self
+                        .conn
+                        .intern_atom(false, b"INCR")
+                        .map_err(|err| clip_err(err.to_string()))?
+                        .reply()
+                        .map_err(|err| clip_err(err.to_string()))?
+                        .atom;
                     let reply = self
                         .conn
                         .get_property(
@@ -1083,7 +1095,61 @@ impl X11Session {
                         .map_err(|err| clip_err(err.to_string()))?
                         .reply()
                         .map_err(|err| clip_err(err.to_string()))?;
-                    return Ok(Some(reply.value));
+                    if reply.type_ != incr {
+                        return Ok(Some(reply.value));
+                    }
+                    let _ = notify;
+                    let mut out = Vec::new();
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < until {
+                        let Some(event) = self
+                            .conn
+                            .poll_for_event()
+                            .map_err(|err| clip_err(err.to_string()))?
+                        else {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        };
+                        match event {
+                            Event::SelectionRequest(request) => {
+                                self.answer(request).map_err(clip_err)?;
+                            }
+                            Event::PropertyNotify(note)
+                                if note.window == self.window
+                                    && note.atom == self.paste_prop
+                                    && note.state
+                                        == x11rb::protocol::xproto::Property::NEW_VALUE =>
+                            {
+                                let chunk = self
+                                    .conn
+                                    .get_property(
+                                        true,
+                                        self.window,
+                                        self.paste_prop,
+                                        x11rb::protocol::xproto::AtomEnum::ANY,
+                                        0,
+                                        1_000_000,
+                                    )
+                                    .map_err(|err| clip_err(err.to_string()))?
+                                    .reply()
+                                    .map_err(|err| clip_err(err.to_string()))?;
+                                if chunk.value.is_empty() {
+                                    return Ok(Some(out));
+                                }
+                                if out.len().saturating_add(chunk.value.len())
+                                    > crate::x11_incr::SELECTION_CAP
+                                {
+                                    return Err(clip_err("clipboard list is larger than 16 MiB"));
+                                }
+                                out.extend_from_slice(&chunk.value);
+                            }
+                            Event::PropertyNotify(_) => {
+                                self.incr.on_event(&self.conn, &event).map_err(clip_err)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Err(clip_err("INCR clipboard transfer did not end"));
                 }
                 _ => {}
             }
@@ -1095,8 +1161,10 @@ impl X11Session {
         use x11rb::connection::Connection;
         use x11rb::protocol::Event;
         while let Some(event) = self.conn.poll_for_event().map_err(|err| err.to_string())? {
-            if let Event::SelectionRequest(request) = event {
-                self.answer(request)?;
+            match event {
+                Event::SelectionRequest(request) => self.answer(request)?,
+                Event::PropertyNotify(_) => self.incr.on_event(&self.conn, &event)?,
+                _ => {}
             }
         }
         Ok(())
@@ -1108,7 +1176,6 @@ impl X11Session {
     ) -> Result<(), String> {
         use x11rb::connection::Connection;
         use x11rb::protocol::xproto::{ConnectionExt, PropMode, SelectionNotifyEvent};
-        use x11rb::wrapper::ConnectionExt as _;
         let property = if request.property == 0 {
             request.target
         } else {
@@ -1138,16 +1205,13 @@ impl X11Session {
                 offered = true;
             } else if let Some(name) = self.target_name(request.target) {
                 if let Some(bytes) = answer_target(name, &files) {
-                    self.conn
-                        .change_property8(
-                            PropMode::REPLACE,
-                            request.requestor,
-                            property,
-                            request.target,
-                            &bytes,
-                        )
-                        .map_err(|err| err.to_string())?;
-                    offered = true;
+                    offered = self.incr.put(
+                        &self.conn,
+                        request.requestor,
+                        property,
+                        request.target,
+                        &bytes,
+                    )?;
                 }
             }
         }
@@ -1200,7 +1264,6 @@ fn bytemuck_atoms(atoms: &[u32; 5]) -> Vec<u8> {
 pub fn x11_read_target(target_name: &str) -> Result<Vec<u8>, String> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt, EventMask, WindowClass};
-    use x11rb::protocol::Event;
     let (conn, screen) =
         x11rb::rust_connection::RustConnection::connect(None).map_err(|err| err.to_string())?;
     let window = conn.generate_id().map_err(|err| err.to_string())?;
@@ -1232,31 +1295,7 @@ pub fn x11_read_target(target_name: &str) -> Result<Vec<u8>, String> {
     let clipboard = atom(b"CLIPBOARD")?;
     let target = atom(target_name.as_bytes())?;
     let property = atom(b"AIFM_READ")?;
-    conn.convert_selection(window, clipboard, target, property, x11rb::CURRENT_TIME)
-        .map_err(|err| err.to_string())?;
-    conn.flush().map_err(|err| err.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if let Some(Event::SelectionNotify(_)) =
-            conn.poll_for_event().map_err(|err| err.to_string())?
-        {
-            let reply = conn
-                .get_property(
-                    false,
-                    window,
-                    property,
-                    x11rb::protocol::xproto::AtomEnum::ANY,
-                    0,
-                    1_000_000,
-                )
-                .map_err(|err| err.to_string())?
-                .reply()
-                .map_err(|err| err.to_string())?;
-            return Ok(reply.value);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Err("x11 selection was not delivered".into())
+    crate::os_drag::read_selection_bytes(&conn, window, clipboard, target, property)
 }
 
 #[cfg(test)]

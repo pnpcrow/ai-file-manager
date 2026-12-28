@@ -1863,10 +1863,16 @@ impl AiCommanderApp {
 
     /// Brings the window `ctx` draws to the front (restoring it first after a Dock
     /// click) and clears the request.
+    ///
+    /// A forwarded `xdg-activation` token is kept for the raise, but eframe
+    /// 0.29 cannot pass it to winit's Wayland surface. See
+    /// [`crate::instance::activation_limit`]. Focus is the raise this stack
+    /// can do.
     fn bring_forward(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.restore_window) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         }
+        let _token = crate::instance::take_forwarded_activation();
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         self.focus_window = None;
     }
@@ -1933,7 +1939,11 @@ impl AiCommanderApp {
 
     fn open_asked(&mut self, asked: Vec<crate::instance::Command>) {
         for cmd in asked {
-            if let crate::instance::Command::OpenWindow { dir, .. } = cmd {
+            if let crate::instance::Command::OpenWindow {
+                dir, activation, ..
+            } = cmd
+            {
+                crate::instance::remember_activation(activation);
                 let from = self.last_active.min(self.window_mgr.windows.len() - 1);
                 // A folder that does not exist opens the usual folders instead.
                 self.open_window(from, dir.filter(|d| d.is_dir()));
@@ -2769,6 +2779,21 @@ impl AiCommanderApp {
             .is_some_and(|path| crate::file_drag::same_volume(path, &origin));
         let effect = crate::file_drag::effect(self.drag_mods(ctx), same);
         let offered = crate::os_drag::offer(sources, effect);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if crate::x11_incr::take_notice().is_some() {
+            self.status_text = self
+                .config
+                .language
+                .pick([
+                    "파일 목록이 16 MiB보다 커서 끌어 놓기를 보내지 않았습니다.",
+                    "The file list is larger than 16 MiB, so the drag was not sent.",
+                    "ファイル一覧が 16 MiB を超えたため、ドラッグを送りませんでした。",
+                    "文件列表超过 16 MiB，因此没有发送拖放。",
+                    "La lista de archivos supera 16 MiB, así que no se envió el arrastre.",
+                    "Die Dateiliste ist größer als 16 MiB, daher wurde das Ziehen nicht gesendet.",
+                ])
+                .to_string();
+        }
         if offered == crate::os_drag::Offered::Finished && crate::diag::enabled() {
             crate::diag::record(move || format!("drag_end window={window_id} offered=finished"));
         }
@@ -5782,6 +5807,7 @@ impl AiCommanderApp {
     }
 
     /// A copy or move name clash is waiting on the main window.
+    /// The notice is drawn from this waiting row, not from `open_modal`.
     fn copy_move_conflict_waiting(&self) -> bool {
         self.needle3
             .pending_conflicts
@@ -12542,6 +12568,7 @@ mod instance_tests {
         let cmd = Command::OpenWindow {
             dir: Some(asked.to_path_buf()),
             args: vec![],
+            activation: None,
         };
         assert!(matches!(
             instance::start(Some(&layout), &cmd),
@@ -12572,6 +12599,7 @@ mod instance_tests {
         let cmd = Command::OpenWindow {
             dir: None,
             args: vec![],
+            activation: None,
         };
         assert!(matches!(
             instance::start(Some(&layout), &cmd),
@@ -14534,7 +14562,7 @@ mod modal_focus_tests {
             .platform_output
             .accesskit_update
             .expect("AccessKit is on");
-        let row = "• 'a.txt'의 이름을 'b.txt'(으)로 바꿉니다.";
+        let row = "a.txt  이름 바꾸기 → b.txt";
         let at = update
             .nodes
             .iter()
@@ -28012,7 +28040,7 @@ mod drag_selection_tests {
         app.config.language = crate::config::Language::Spanish;
         app.sync_transfer_status_language();
         assert!(
-            app.status_text.starts_with("Se copiaron 1 elementos"),
+            app.status_text.starts_with("Se copió 1 elemento"),
             "{}",
             app.status_text
         );

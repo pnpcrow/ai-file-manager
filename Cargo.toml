@@ -24,10 +24,15 @@ rodio = { version = "0.22.2", default-features = false, features = ["playback"] 
 # Spawns the FFmpeg binary placed next to this executable. The download
 # feature is off, so this does not link xz2 or fetch a binary.
 ffmpeg-sidecar = { version = "=2.5.2", default-features = false }
-# Archive listing. xz and rar are not linked.
+# Archive listing. rar is not linked. xz uses the pure-Rust lzma-rust2
+# decoder so `.xz` and `.tar.xz` preview on Windows as well as Linux.
 # `compress` stays off so the release binary does not link the 7z encoder.
 # Tests read 7z bytes stored under tests/fixtures/.
 sevenz-rust = { version = "0.6.1", default-features = false, features = ["bzip2"] }
+# Pure-Rust xz. Default features pull the encoder, lzip, and the
+# `optimization` flag; this build only decodes xz. `xz` enables the container
+# reader. MSRV of 0.27 is 1.85, below this crate's 1.88.
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz"] }
 bzip2 = "0.5.2"
 ruzstd = "0.8.1"
 cab = "0.6.0"

@@ -58,6 +58,7 @@ fn main() -> eframe::Result<()> {
     let cmd = instance::Command::OpenWindow {
         dir: folder.clone(),
         args: vec![],
+        activation: instance::take_activation_token(),
     };
     let (primary, emergency) = match instance::start(layout.as_ref(), &cmd) {
         Start::Forwarded => return Ok(()),

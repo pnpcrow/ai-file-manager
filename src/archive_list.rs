@@ -2,8 +2,7 @@
 //!
 //! Zip was already listed. tar, tar.gz, tgz, gzip, xz, tar.xz, txz, 7z,
 //! bzip2, zstd, cabinet, and ISO 9660 are listed. rar stays unsupported.
-//! xz is the system `liblzma.so.5` opened at runtime ([`crate::xz_decode`]),
-//! not an xz crate.
+//! xz is the pure-Rust decoder in [`crate::xz_decode`], on Linux and Windows.
 
 use std::io::Read;
 use std::path::Path;
@@ -34,7 +33,7 @@ pub struct Listed {
 pub enum ListError {
     /// The bytes are not an archive this preview can read.
     Unsupported(&'static str),
-    /// xz needs `liblzma`, and it could not be opened (or this platform does not).
+    /// The xz decoder was not available.
     NoDecoder,
     /// A symlink, junction, or other name surrogate. The bytes were not read.
     Link,
@@ -202,7 +201,6 @@ fn decode_xz(bytes: &[u8]) -> Result<Vec<u8>, ListError> {
     let mut decoder = crate::xz_decode::XzDecoder::open(std::io::Cursor::new(bytes)).map_err(
         |err| match err {
             crate::xz_decode::XzError::NoDecoder => ListError::NoDecoder,
-            crate::xz_decode::XzError::Broken(msg) => ListError::Broken(msg),
         },
     )?;
     read_limited(&mut decoder, MAX_UNCOMPRESSED)
@@ -451,6 +449,22 @@ mod tests {
                 assert_ne!(text, other, "{texts:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_fixture_xz_and_tar_xz_list_on_every_platform() {
+        let single = include_bytes!("../tests/fixtures/hi.xz");
+        let listed = list_named("notes.txt.xz", single).unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].name, "notes.txt");
+        assert_eq!(listed[0].size, 2);
+
+        let packed = include_bytes!("../tests/fixtures/hello.tar.xz");
+        let listed = list_named("notes.tar.xz", packed).unwrap();
+        assert_eq!(listed[0].name, "hello.txt");
+        assert_eq!(listed[0].size, 5);
+        let listed = list_named("notes.txz", packed).unwrap();
+        assert_eq!(listed[0].name, "hello.txt");
     }
 
     #[test]

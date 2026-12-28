@@ -163,13 +163,9 @@ impl EmbedModel {
                 Some(f) if crate::llm::launch::Role::Embed.features().contains(&f) => None,
                 _ => Some(format!("{f} is not an embedding model")),
             },
-            (None, Some(p)) => {
-                let gguf = p
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-                (!p.is_absolute() || !gguf)
-                    .then(|| "the model must be a full path to a .gguf file".into())
-            }
+            (None, Some(p)) => crate::gguf::check_user_file(p)
+                .err()
+                .map(|err| err.message()),
             _ => Some("give either a pinned model or a file".into()),
         }
     }
@@ -669,9 +665,12 @@ mod tests {
 
     #[test]
     fn a_saved_list_gets_missing_built_ins_back_and_keeps_own_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let own_path = dir.path().join("m.gguf");
+        std::fs::write(&own_path, crate::gguf::minimal_header(3)).unwrap();
         let own = EmbedModel {
             id: "my-model".into(),
-            file: Some(std::env::temp_dir().join("m.gguf")),
+            file: Some(own_path),
             ..EmbedModel::default()
         };
         let mut c: SearchConfig = serde_json::from_str(&format!(
@@ -700,9 +699,12 @@ mod tests {
 
     #[test]
     fn bad_entries_are_reported_and_not_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let good_path = dir.path().join("x.gguf");
+        std::fs::write(&good_path, crate::gguf::minimal_header(3)).unwrap();
         let good = EmbedModel {
             id: "x".into(),
-            file: Some(std::env::temp_dir().join("x.gguf")),
+            file: Some(good_path),
             ..EmbedModel::default()
         };
         assert_eq!(good.problem(), None);
@@ -736,7 +738,7 @@ mod tests {
                 ..good.clone()
             },
             EmbedModel {
-                file: Some(std::env::temp_dir().join("x.bin")),
+                file: Some(dir.path().join("x.bin")),
                 ..good.clone()
             },
             EmbedModel {

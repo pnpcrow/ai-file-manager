@@ -379,6 +379,93 @@ impl Plan {
 }
 
 impl Change {
+    /// Lucide icon for a plan-card row.
+    pub fn plan_icon(&self) -> &'static str {
+        match self.kind {
+            ChangeKind::CreateDir => "folder-plus",
+            ChangeKind::Write => "file-text",
+            ChangeKind::Copy => "copy",
+            ChangeKind::Move if self.from.as_deref().and_then(Path::parent) == self.to.parent() => {
+                "pencil"
+            }
+            ChangeKind::Move => "folder-input",
+            ChangeKind::Delete => "trash-2",
+        }
+    }
+
+    /// The source name shown on a plan-card row.
+    pub fn plan_source(&self, root: &Path) -> String {
+        match self.kind {
+            ChangeKind::CreateDir | ChangeKind::Write | ChangeKind::Delete => shown(&self.to, root),
+            ChangeKind::Copy | ChangeKind::Move => self
+                .from
+                .as_deref()
+                .map(|p| shown(p, root))
+                .unwrap_or_else(|| shown(&self.to, root)),
+        }
+    }
+
+    /// `"동작 → 대상"` for a plan-card row.
+    pub fn plan_action_target(&self, root: &Path, lang: Language) -> String {
+        let to = shown(&self.to, root);
+        let name = self
+            .to
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| to.clone());
+        let renamed = self.from.as_deref().and_then(Path::parent) == self.to.parent();
+        let (action, target) = match self.kind {
+            ChangeKind::CreateDir => (
+                lang.pick(["만들기", "Create", "作成", "创建", "Crear", "Erstellen"]),
+                to,
+            ),
+            ChangeKind::Write => (
+                lang.pick(["쓰기", "Write", "書き込み", "写入", "Escribir", "Schreiben"]),
+                to,
+            ),
+            ChangeKind::Copy => (
+                lang.pick(["복사", "Copy", "コピー", "复制", "Copiar", "Kopieren"]),
+                to,
+            ),
+            ChangeKind::Move if renamed => (
+                lang.pick([
+                    "이름 바꾸기",
+                    "Rename",
+                    "名前変更",
+                    "重命名",
+                    "Renombrar",
+                    "Umbenennen",
+                ]),
+                name,
+            ),
+            ChangeKind::Move => (
+                lang.pick(["이동", "Move", "移動", "移动", "Mover", "Verschieben"]),
+                to,
+            ),
+            ChangeKind::Delete => (
+                lang.pick([
+                    "휴지통",
+                    "Trash",
+                    "ゴミ箱",
+                    "回收站",
+                    "Papelera",
+                    "Papierkorb",
+                ]),
+                to,
+            ),
+        };
+        format!("{action} → {target}")
+    }
+
+    /// Accessible name of a plan-card row: source, then action and target.
+    pub fn plan_row_label(&self, root: &Path, lang: Language) -> String {
+        format!(
+            "{}  {}",
+            self.plan_source(root),
+            self.plan_action_target(root, lang)
+        )
+    }
+
     /// The change in plain words, paths shown relative to `root`.
     pub fn describe(&self, root: &Path, lang: Language) -> String {
         let to = shown(&self.to, root);
@@ -5566,6 +5653,18 @@ mod tests {
         assert_eq!(
             c(ChangeKind::Move, Some("a.txt"), "b.txt").describe(root, Language::Korean),
             "'a.txt'의 이름을 'b.txt'(으)로 바꿉니다."
+        );
+        assert_eq!(
+            c(ChangeKind::Move, Some("a.txt"), "b.txt").plan_row_label(root, Language::Korean),
+            "a.txt  이름 바꾸기 → b.txt"
+        );
+        assert_eq!(
+            c(ChangeKind::Move, Some("a.txt"), "b.txt").plan_icon(),
+            "pencil"
+        );
+        assert_eq!(
+            c(ChangeKind::Copy, Some("a.txt"), "docs/a.txt").plan_row_label(root, Language::Korean),
+            "a.txt  복사 → docs/a.txt"
         );
         assert_eq!(
             c(ChangeKind::Move, Some("a.txt"), "docs/a.txt").describe(root, Language::Korean),

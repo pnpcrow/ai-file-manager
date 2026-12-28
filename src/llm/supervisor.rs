@@ -129,7 +129,9 @@ impl SupervisorConfig {
             load_timeout: Duration::from_secs(10 * 60),
             sleep_idle_secs: 300,
             stop_idle: Duration::from_secs(15 * 60),
-            swap_wait: Duration::from_secs(10),
+            // Wait out a normal request (`request_timeout`) before another role
+            // replaces the server. A shorter wait cut in-flight work.
+            swap_wait: Duration::from_secs(120),
             poll: Duration::from_millis(200),
             health_every: Duration::from_secs(5),
             restart_backoff: vec![
@@ -1143,7 +1145,7 @@ impl LocalRuntimeEndpoint {
     /// so the server drops the request instead of answering for the rest of the
     /// timeout.
     pub fn chat_stopping(&self, req: &ChatRequest, stop: &AtomicBool) -> Result<String, AiError> {
-        self.watch(self.client.chat_stopping(req, stop))
+        self.retry_connect(|| self.client.chat_stopping(req, stop))
     }
 
     fn watch<T>(&self, r: Result<T, AiError>) -> Result<T, AiError> {
@@ -1164,17 +1166,38 @@ impl Drop for LocalRuntimeEndpoint {
     }
 }
 
+impl LocalRuntimeEndpoint {
+    /// A connect failure can be the server changing role under the request.
+    /// Retry a few times while this endpoint is still the one in flight.
+    fn retry_connect<T>(&self, mut op: impl FnMut() -> Result<T, AiError>) -> Result<T, AiError> {
+        let mut last = None;
+        for attempt in 0..3 {
+            match op() {
+                Ok(value) => return Ok(value),
+                Err(AiError::Connect(why)) if attempt < 2 => {
+                    last = Some(AiError::Connect(why));
+                    std::thread::sleep(Duration::from_millis(40 * (attempt as u64 + 1)));
+                }
+                Err(err) => return self.watch(Err(err)),
+            }
+        }
+        self.watch(Err(last.unwrap_or_else(|| {
+            AiError::Connect("the local server did not answer".into())
+        })))
+    }
+}
+
 impl AiEndpoint for LocalRuntimeEndpoint {
     fn chat(&self, req: &ChatRequest) -> Result<String, AiError> {
-        self.watch(self.client.chat(req))
+        self.retry_connect(|| self.client.chat(req))
     }
 
     fn embeddings(&self, input: &[String]) -> Result<Vec<Vec<f32>>, AiError> {
-        self.watch(self.client.embeddings(input))
+        self.retry_connect(|| self.client.embeddings(input))
     }
 
     fn decide(&self, req: &serde_json::Value) -> Result<serde_json::Value, AiError> {
-        self.watch(self.client.decide(req))
+        self.retry_connect(|| self.client.decide(req))
     }
 
     fn caps(&self) -> &Capabilities {
@@ -2912,7 +2935,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let layout = crate::llm::store::Layout::new(tmp.path().join("data"));
         let model_path = tmp.path().join("m.gguf");
-        std::fs::write(&model_path, b"model one").unwrap();
+        std::fs::write(&model_path, crate::gguf::with_payload(b"model one")).unwrap();
         let real = ModelFile::of(&model_path).expect("model file");
         assert!(real.node_known, "the file id was read");
         assert_ne!(real.node[3], 0, "the change time was read");
@@ -2976,7 +2999,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let layout = crate::llm::store::Layout::new(tmp.path().join("data"));
         let model_path = tmp.path().join("m.gguf");
-        std::fs::write(&model_path, b"model one").unwrap();
+        std::fs::write(&model_path, crate::gguf::with_payload(b"model one")).unwrap();
         let real = ModelFile::of(&model_path).expect("model file");
         let started = real.meta().into_stamp();
         assert!(started.open_failed());
@@ -3066,7 +3089,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let layout = crate::llm::store::Layout::new(tmp.path().join("data"));
         let model_path = tmp.path().join("m.gguf");
-        std::fs::write(&model_path, b"model one").unwrap();
+        std::fs::write(&model_path, crate::gguf::with_payload(b"model one")).unwrap();
         let mut cfg = SupervisorConfig::new(layout.clone());
         cfg.request_timeout = Duration::from_millis(200);
         let sup = register(cfg);
@@ -3117,7 +3140,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let layout = crate::llm::store::Layout::new(tmp.path().join("data"));
         let model_path = tmp.path().join("m.gguf");
-        std::fs::write(&model_path, b"model one").unwrap();
+        std::fs::write(&model_path, crate::gguf::with_payload(b"model one")).unwrap();
         let mut cfg = SupervisorConfig::new(layout.clone());
         cfg.request_timeout = Duration::from_millis(200);
         let sup = register(cfg);
@@ -3152,7 +3175,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let layout = crate::llm::store::Layout::new(tmp.path().join("data"));
         let model_path = tmp.path().join("m.gguf");
-        std::fs::write(&model_path, b"model one").unwrap();
+        std::fs::write(&model_path, crate::gguf::with_payload(b"model one")).unwrap();
         let real = ModelFile::of(&model_path).expect("model file");
         let started = real.meta().into_stamp();
         let sup = register(SupervisorConfig::new(layout));
@@ -3233,7 +3256,9 @@ mod tests {
         fn diverge(path: &std::path::Path, remembered: &ModelFile) {
             std::fs::write(
                 path,
-                b"model one rewritten so a live read is a different file",
+                crate::gguf::with_payload(
+                    b"model one rewritten so a live read is a different file",
+                ),
             )
             .unwrap();
             let live = ModelFile::of(path).expect("the rewritten file");
@@ -3313,7 +3338,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let layout = crate::llm::store::Layout::new(tmp.path().join("data"));
         let model = tmp.path().join("m.gguf");
-        std::fs::write(&model, b"model one").unwrap();
+        std::fs::write(&model, crate::gguf::with_payload(b"model one")).unwrap();
         let real = ModelFile::of(&model).expect("the model file");
         let other_path = tmp.path().join("other.gguf");
         std::fs::write(&other_path, b"model two").unwrap();
@@ -3387,7 +3412,7 @@ mod tests {
         };
         let start_missing = || -> Option<ModelFile> {
             if !model.is_file() {
-                std::fs::write(&model, b"model one").unwrap();
+                std::fs::write(&model, crate::gguf::with_payload(b"model one")).unwrap();
             }
             hide.store(true, Ordering::SeqCst);
             // A fork in another test holds a copy of this lock until it execs.
@@ -3453,7 +3478,7 @@ mod tests {
         // (it was rewritten, then hidden) and stores this reading, not the
         // bytes now on disk and not nothing.
         settle();
-        std::fs::write(&model, b"model one").unwrap();
+        std::fs::write(&model, crate::gguf::with_payload(b"model one")).unwrap();
         let real = ModelFile::of(&model).expect("the file is back");
         {
             let mut g = sup.shared.lock();
@@ -3688,7 +3713,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let layout = Layout::new(tmp.path().join("data"));
         let model = tmp.path().join("m.gguf");
-        fs::write(&model, b"model one").unwrap();
+        fs::write(&model, crate::gguf::with_payload(b"model one")).unwrap();
         let exe = layout
             .runtime_root()
             .join("llama-b0-test")
