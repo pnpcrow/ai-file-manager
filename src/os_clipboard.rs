@@ -910,6 +910,7 @@ fn x11_loop(rx: Receiver<(XCmd, ClipReply)>) {
             let result = session.command(cmd);
             let _ = reply.send(result);
         }
+        session.incr.expire();
         if let Err(err) = session.poll() {
             eprintln!("ai-file-manager: x11 clipboard: {err}");
         }
@@ -1082,21 +1083,16 @@ impl X11Session {
                         .reply()
                         .map_err(|err| clip_err(err.to_string()))?
                         .atom;
-                    let reply = self
-                        .conn
-                        .get_property(
-                            true,
-                            self.window,
-                            self.paste_prop,
-                            x11rb::protocol::xproto::AtomEnum::ANY,
-                            0,
-                            1_000_000,
-                        )
-                        .map_err(|err| clip_err(err.to_string()))?
-                        .reply()
-                        .map_err(|err| clip_err(err.to_string()))?;
-                    if reply.type_ != incr {
-                        return Ok(Some(reply.value));
+                    let (kind, value) = crate::os_drag::read_property(
+                        &self.conn,
+                        self.window,
+                        self.paste_prop,
+                        1_000_000,
+                        crate::x11_incr::SELECTION_CAP,
+                    )
+                    .map_err(clip_err)?;
+                    if kind != incr {
+                        return Ok(Some(value));
                     }
                     let _ = notify;
                     let mut out = Vec::new();
@@ -1120,28 +1116,23 @@ impl X11Session {
                                     && note.state
                                         == x11rb::protocol::xproto::Property::NEW_VALUE =>
                             {
-                                let chunk = self
-                                    .conn
-                                    .get_property(
-                                        true,
-                                        self.window,
-                                        self.paste_prop,
-                                        x11rb::protocol::xproto::AtomEnum::ANY,
-                                        0,
-                                        1_000_000,
-                                    )
-                                    .map_err(|err| clip_err(err.to_string()))?
-                                    .reply()
-                                    .map_err(|err| clip_err(err.to_string()))?;
-                                if chunk.value.is_empty() {
+                                let (_kind, chunk) = crate::os_drag::read_property(
+                                    &self.conn,
+                                    self.window,
+                                    self.paste_prop,
+                                    1_000_000,
+                                    crate::x11_incr::SELECTION_CAP,
+                                )
+                                .map_err(clip_err)?;
+                                if chunk.is_empty() {
                                     return Ok(Some(out));
                                 }
-                                if out.len().saturating_add(chunk.value.len())
+                                if out.len().saturating_add(chunk.len())
                                     > crate::x11_incr::SELECTION_CAP
                                 {
                                     return Err(clip_err("clipboard list is larger than 16 MiB"));
                                 }
-                                out.extend_from_slice(&chunk.value);
+                                out.extend_from_slice(&chunk);
                             }
                             Event::PropertyNotify(_) => {
                                 self.incr.on_event(&self.conn, &event).map_err(clip_err)?;
@@ -1160,6 +1151,7 @@ impl X11Session {
     fn poll(&mut self) -> Result<(), String> {
         use x11rb::connection::Connection;
         use x11rb::protocol::Event;
+        self.incr.expire();
         while let Some(event) = self.conn.poll_for_event().map_err(|err| err.to_string())? {
             match event {
                 Event::SelectionRequest(request) => self.answer(request)?,
@@ -1211,6 +1203,7 @@ impl X11Session {
                         property,
                         request.target,
                         &bytes,
+                        false,
                     )?;
                 }
             }

@@ -2649,11 +2649,12 @@ impl LargeAiAgent {
                         for (row, c) in changes.iter().enumerate() {
                             let line = c.plan_row_label(&review.working_dir, lang);
                             let selected = self.plan_selected_row == Some(row);
+                            let hint = c.describe(&review.working_dir, lang);
                             let clicked = ui
                                 .horizontal(|ui| {
-                                    let (rect, _) = ui.allocate_exact_size(
+                                    let (rect, icon) = ui.allocate_exact_size(
                                         egui::vec2(16.0, 16.0),
-                                        egui::Sense::hover(),
+                                        egui::Sense::click(),
                                     );
                                     let color = if selected {
                                         ui.visuals().selection.stroke.color
@@ -2667,7 +2668,9 @@ impl LargeAiAgent {
                                         c.plan_icon(),
                                         color,
                                     );
-                                    ui.selectable_label(selected, line).clicked()
+                                    let label = ui.selectable_label(selected, line);
+                                    icon.on_hover_text(hint.clone()).clicked()
+                                        || label.on_hover_text(hint).clicked()
                                 })
                                 .inner;
                             if clicked {

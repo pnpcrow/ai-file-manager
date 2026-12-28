@@ -68,6 +68,16 @@ impl std::fmt::Display for XzError {
     }
 }
 
+/// `lzma-rust2` reports a dictionary or decoder past the cap as
+/// [`std::io::ErrorKind::OutOfMemory`], and the xz reader also uses the
+/// exact text `needed memory too big for mem_limit_kb`.
+fn memory_cap_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::OutOfMemory
+        || err
+            .to_string()
+            .contains("needed memory too big for mem_limit_kb")
+}
+
 /// An xz stream.
 pub struct XzDecoder<R: Read> {
     inner: lzma_rust2::XzReader<R>,
@@ -89,13 +99,10 @@ impl<R: Read> XzDecoder<R> {
 impl<R: Read> Read for XzDecoder<R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         self.inner.read(out).map_err(|err| {
-            let text = err.to_string();
-            if text.to_ascii_lowercase().contains("memory")
-                || text.to_ascii_lowercase().contains("mem")
-            {
+            if memory_cap_error(&err) {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("xz memory limit: {text}"),
+                    format!("xz memory limit: {err}"),
                 )
             } else {
                 err
@@ -125,6 +132,22 @@ mod tests {
         let err = dec.read_to_end(&mut out).unwrap_err();
         let text = err.to_string().to_ascii_lowercase();
         assert!(text.contains("memory") || text.contains("mem"), "{err}");
+    }
+
+    #[test]
+    fn only_an_out_of_memory_or_the_cap_message_is_a_memory_limit() {
+        let cap = std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            "dictionary allocation too large",
+        );
+        assert!(memory_cap_error(&cap));
+        let exact = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "needed memory too big for mem_limit_kb",
+        );
+        assert!(memory_cap_error(&exact));
+        let other = std::io::Error::new(std::io::ErrorKind::InvalidData, "remember the member");
+        assert!(!memory_cap_error(&other));
     }
 
     #[test]

@@ -87,9 +87,9 @@ The keyboard Menu (Apps) key does the same thing as Shift+F10: the highlighted r
 
 A very large file list dropped onto the app window over X11 (Xdnd) can arrive incomplete. The window belongs to winit, and the piece-by-piece INCR receiver is not attached to that window. This version does not patch winit. INCR into a window this program opens itself is covered by tests.
 
-의미 검색은 로컬 서버를 하나만 씁니다. 다른 역할이 서버를 필요로 하면, 돌고 있는 요청이 끝날 때까지 최대 `swap_wait`(기본 120초, 요청 제한과 같음) 동안 기다린 뒤에 바꿉니다. 연결이 잠깐 끊기면 같은 요청을 몇 번 다시 보냅니다. 그 대기보다 오래 붙잡힌 요청은 여전히 끊길 수 있습니다.
+의미 검색은 로컬 서버를 하나만 씁니다. 다른 역할이 서버를 필요로 하면, 돌고 있는 요청이 끝날 때까지 최대 `swap_wait`(기본 120초, 요청 제한과 같음) 동안 기다린 뒤에 바꿉니다. 연결 단계에서 잠깐 실패하면 같은 요청을 몇 번 다시 보냅니다. 요청을 보낸 뒤의 전송 오류는 다시 보내지 않습니다. 그 대기보다 오래 붙잡힌 요청은 여전히 끊길 수 있습니다.
 
-Meaning search uses one local server. When another role needs the server, a request already running is given up to `swap_wait` (120 seconds by default, the same as the request timeout) to finish, and a short connection failure is retried. A request held longer than that wait can still be cut.
+Meaning search uses one local server. When another role needs the server, a request already running is given up to `swap_wait` (120 seconds by default, the same as the request timeout) to finish, and a short connection-phase failure is retried. A transport error after the request was sent is not retried. A request held longer than that wait can still be cut.
 
 `.xz`와 `.tar.xz` 미리보기는 Linux와 Windows에서 pure-Rust 디코더(`lzma-rust2`)로 엽니다. 압축을 푼 크기, 시간, 취소 상한과 사전 크기 상한(64 MiB)은 그대로입니다.
 

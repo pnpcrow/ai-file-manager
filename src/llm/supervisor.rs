@@ -29,7 +29,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::ai_connection::{
-    endpoint_does_not_fit, AiEndpoint, AiError, Capabilities, ChatRequest, ConnectionTarget,
+    endpoint_does_not_fit, AiEndpoint, AiError, Capabilities, ChatRequest, ConnectionTarget, Halt,
     OpenAiCompatClient, ThinkingOff,
 };
 use crate::i18n::I18n;
@@ -652,7 +652,8 @@ impl RuntimeSupervisor {
                     }
                     let feature = r.feature;
                     let file = r.file.clone();
-                    let target = target(role, feature, r.port, r.key.clone(), r.caps.clone(), cfg);
+                    let port = r.port;
+                    let target = target(role, feature, port, r.key.clone(), r.caps.clone(), cfg);
                     g.in_flight += 1;
                     g.last_used = Instant::now();
                     return Ok(LocalRuntimeEndpoint {
@@ -660,6 +661,7 @@ impl RuntimeSupervisor {
                         role,
                         feature,
                         file,
+                        port,
                         shared: sh.clone(),
                     });
                 }
@@ -1103,6 +1105,7 @@ pub struct LocalRuntimeEndpoint {
     role: Role,
     feature: Option<Feature>,
     file: Option<ModelFile>,
+    port: u16,
     shared: Arc<Shared>,
 }
 
@@ -1145,14 +1148,27 @@ impl LocalRuntimeEndpoint {
     /// so the server drops the request instead of answering for the rest of the
     /// timeout.
     pub fn chat_stopping(&self, req: &ChatRequest, stop: &AtomicBool) -> Result<String, AiError> {
-        self.retry_connect(|| self.client.chat_stopping(req, stop))
+        self.retry_connect(Some(stop), || self.client.chat_stopping(req, stop))
     }
 
     fn watch<T>(&self, r: Result<T, AiError>) -> Result<T, AiError> {
-        if matches!(r, Err(AiError::Connect(_))) {
+        if matches!(r, Err(AiError::Connect(_) | AiError::Transport(_))) {
             self.shared.lock().suspect = true;
         }
         r
+    }
+
+    /// This endpoint still names the ready server, and no stop is waiting.
+    fn endpoint_still_current(&self) -> bool {
+        let g = self.shared.lock();
+        if g.closing || g.shut_down || g.stop_waiting() {
+            return false;
+        }
+        g.ready.as_ref().is_some_and(|ready| {
+            ready.role == self.role
+                && ready.port == self.port
+                && ready.key.expose() == self.client.target().key.expose()
+        })
     }
 }
 
@@ -1167,18 +1183,34 @@ impl Drop for LocalRuntimeEndpoint {
 }
 
 impl LocalRuntimeEndpoint {
-    /// A connect failure can be the server changing role under the request.
-    /// Retry a few times while this endpoint is still the one in flight.
-    fn retry_connect<T>(&self, mut op: impl FnMut() -> Result<T, AiError>) -> Result<T, AiError> {
+    /// A connection-phase failure can be the server changing role under the
+    /// request. Retry a few times only while this endpoint is still current
+    /// and `stop` is clear. A transport error after the request was sent is
+    /// not retried.
+    fn retry_connect<T>(
+        &self,
+        stop: Option<&AtomicBool>,
+        mut op: impl FnMut() -> Result<T, AiError>,
+    ) -> Result<T, AiError> {
         let mut last = None;
         for attempt in 0..3 {
+            if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(AiError::Stopped(Halt::Cancelled));
+            }
             match op() {
                 Ok(value) => return Ok(value),
-                Err(AiError::Connect(why)) if attempt < 2 => {
-                    last = Some(AiError::Connect(why));
-                    std::thread::sleep(Duration::from_millis(40 * (attempt as u64 + 1)));
+                Err(err) => {
+                    if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                        return Err(AiError::Stopped(Halt::Cancelled));
+                    }
+                    match err {
+                        AiError::Connect(why) if attempt < 2 && self.endpoint_still_current() => {
+                            last = Some(AiError::Connect(why));
+                            std::thread::sleep(Duration::from_millis(40 * (attempt as u64 + 1)));
+                        }
+                        err => return self.watch(Err(err)),
+                    }
                 }
-                Err(err) => return self.watch(Err(err)),
             }
         }
         self.watch(Err(last.unwrap_or_else(|| {
@@ -1189,15 +1221,15 @@ impl LocalRuntimeEndpoint {
 
 impl AiEndpoint for LocalRuntimeEndpoint {
     fn chat(&self, req: &ChatRequest) -> Result<String, AiError> {
-        self.retry_connect(|| self.client.chat(req))
+        self.retry_connect(None, || self.client.chat(req))
     }
 
     fn embeddings(&self, input: &[String]) -> Result<Vec<Vec<f32>>, AiError> {
-        self.retry_connect(|| self.client.embeddings(input))
+        self.retry_connect(None, || self.client.embeddings(input))
     }
 
     fn decide(&self, req: &serde_json::Value) -> Result<serde_json::Value, AiError> {
-        self.retry_connect(|| self.client.decide(req))
+        self.retry_connect(None, || self.client.decide(req))
     }
 
     fn caps(&self) -> &Capabilities {
@@ -3858,5 +3890,81 @@ mod tests {
         );
         assert_eq!(result.unwrap_err(), MODEL_CHANGING);
         assert!(!sup.replace_pending());
+    }
+
+    fn ready_embed() -> (
+        tempfile::TempDir,
+        Arc<RuntimeSupervisor>,
+        LocalRuntimeEndpoint,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::llm::store::Layout::new(tmp.path().join("data"));
+        let sup = RuntimeSupervisor::new(SupervisorConfig::new(layout));
+        sup.ready_for_test(None, None);
+        let endpoint = sup.endpoint(Role::Embed).expect("ready endpoint");
+        (tmp, sup, endpoint)
+    }
+
+    #[test]
+    fn a_connection_failure_is_retried_while_the_endpoint_is_current() {
+        let (_tmp, _sup, endpoint) = ready_embed();
+        let mut calls = 0;
+        let result = endpoint.retry_connect(None, || {
+            calls += 1;
+            if calls < 3 {
+                Err(AiError::Connect("refused".into()))
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn a_transport_failure_after_send_is_not_retried() {
+        let (_tmp, _sup, endpoint) = ready_embed();
+        let mut calls = 0;
+        let err = endpoint
+            .retry_connect(None, || {
+                calls += 1;
+                Err::<(), _>(AiError::Transport("closed after send".into()))
+            })
+            .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(matches!(err, AiError::Transport(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_replaced_server_is_not_retried() {
+        let (_tmp, sup, endpoint) = ready_embed();
+        let mut calls = 0;
+        let err = endpoint
+            .retry_connect(None, || {
+                calls += 1;
+                if let Some(ready) = sup.shared.lock().ready.as_mut() {
+                    ready.port = 2;
+                }
+                Err::<(), _>(AiError::Connect("refused".into()))
+            })
+            .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(matches!(err, AiError::Connect(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_stop_ends_the_connect_retry() {
+        let (_tmp, _sup, endpoint) = ready_embed();
+        let stop = AtomicBool::new(false);
+        let mut calls = 0;
+        let err = endpoint
+            .retry_connect(Some(&stop), || {
+                calls += 1;
+                stop.store(true, Ordering::SeqCst);
+                Err::<(), _>(AiError::Connect("refused".into()))
+            })
+            .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(err, AiError::Stopped(Halt::Cancelled));
     }
 }

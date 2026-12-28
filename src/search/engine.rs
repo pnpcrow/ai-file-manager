@@ -609,9 +609,9 @@ struct Worker {
     /// id for the folder is how that tab's model read used to be skipped.
     /// Embedded together after that read, before the next one starts,
     /// including a tab that is not the one read next. Embedding during the read
-    /// would swap the one server off the reader after
-    /// [`crate::llm::supervisor::SupervisorConfig::swap_wait`] while the
-    /// read may still be inside [`READER_ANSWER`] (15s).
+    /// would swap the one server off the reader. The swap waits
+    /// [`crate::llm::supervisor::SupervisorConfig::swap_wait`] (120s by
+    /// default), and the read is allowed [`READER_ANSWER`] (15s).
     ///
     /// A cache hit or a failure answers without a new vector. That tab's
     /// older entry is removed then: leaving it embeds a result the tab has
@@ -936,7 +936,8 @@ impl Worker {
         }
         if self.reading_question.is_some() {
             // One local server. Embedding would unload the question reader after
-            // swap_wait and cut the read short. Text above still runs. A file is
+            // swap_wait (120s). A read held longer than that can still be cut.
+            // Text above still runs. A file is
             // embedded between reads, every [`QUESTION_READS_PER_EMBED`] finished
             // question reads, so a stream of questions cannot hold the queue.
             return false;
@@ -1719,9 +1720,10 @@ impl Worker {
                     self.drop_deferred_tab(tab);
                     (None, Meaning::Failed(MODEL_CHANGING.into()))
                 } else if self.reading_question.is_some() {
-                    // One server. Embedding now would swap Extract for Embed and
-                    // the in-flight read would be given only `swap_wait`,
-                    // short of `READER_ANSWER` (15s). Words for now. The vector
+                    // One server. Embedding now would swap Extract for Embed.
+                    // The in-flight read is given `swap_wait` (120s by default),
+                    // and the read itself is allowed `READER_ANSWER` (15s).
+                    // Words for now. The vector
                     // follows in [`Self::embed_deferred_questions`]. Stored even
                     // when this id is no longer latest: the other tab's search
                     // is already in the list, and this one must not drop it.
@@ -4457,8 +4459,8 @@ mod tests {
     /// A different question is not embedded while a read is in flight. The same
     /// question would hit [`Worker::question_vector`] and never call the model,
     /// which hides the swap. Embedding here asks for the embed server. The
-    /// supervisor gives the in-flight read only `swap_wait`; the read's
-    /// own limit is [`READER_ANSWER`] (15s). The vector runs in the gap after
+    /// supervisor gives the in-flight read `swap_wait` (120s by default);
+    /// the read's own limit is [`READER_ANSWER`] (15s). The vector runs in the gap after
     /// the read, before the next read starts.
     #[test]
     fn a_distinct_question_is_not_embedded_during_a_read() {

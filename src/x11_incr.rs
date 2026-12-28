@@ -8,6 +8,7 @@
 //! [`SELECTION_CAP`] instead of cutting the list.
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xproto::{
@@ -26,19 +27,51 @@ pub const SELECTION_CAP: usize = 16 * 1024 * 1024;
 /// Bytes left for the `ChangeProperty` header inside one request.
 const REQUEST_SLACK: usize = 64;
 
+#[cfg(not(test))]
 static NOTICE: Mutex<Option<&'static str>> = Mutex::new(None);
+
+// Tests run in parallel, and every app frame reads the notice. A process-wide
+// slot would let one test take another test's refusal.
+#[cfg(test)]
+thread_local! {
+    static NOTICE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
 
 #[cfg(test)]
 static FORCE_INCR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static FORCE_INCR_LOCK: Mutex<()> = Mutex::new(());
+
+/// A clipboard or drag INCR send that the peer never finishes is dropped
+/// after this, so copies do not sit for the rest of the session.
+pub const INCR_SEND_LIMIT: Duration = Duration::from_secs(30);
 
 /// The last refusal, if a send was past [`SELECTION_CAP`].
 pub fn take_notice() -> Option<&'static str> {
-    NOTICE.lock().unwrap_or_else(|e| e.into_inner()).take()
+    #[cfg(test)]
+    {
+        NOTICE.with(|slot| slot.take())
+    }
+    #[cfg(not(test))]
+    {
+        NOTICE.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
 }
 
 fn note_refusal() {
-    *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some("the file list is larger than 16 MiB, so the drag was not sent");
+    #[cfg(test)]
+    {
+        NOTICE.with(|slot| {
+            slot.set(Some(
+                "the file list is larger than 16 MiB, so the drag was not sent",
+            ));
+        });
+    }
+    #[cfg(not(test))]
+    {
+        *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some("the file list is larger than 16 MiB, so the drag was not sent");
+    }
 }
 
 /// Records the cap notice before a drag starts, so the list is not sent short.
@@ -81,6 +114,31 @@ pub fn force_incr(on: bool) {
     FORCE_INCR.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Holds [`force_incr`] on for one test and clears it on drop, including
+/// when the test panics. The lock keeps parallel tests from seeing the flag.
+#[cfg(test)]
+pub struct ForceIncr {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl ForceIncr {
+    pub fn arm() -> Self {
+        let lock = FORCE_INCR_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        force_incr(true);
+        Self { _lock: lock }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceIncr {
+    fn drop(&mut self) {
+        force_incr(false);
+    }
+}
+
 struct Pending {
     requestor: Window,
     property: Atom,
@@ -89,6 +147,7 @@ struct Pending {
     offset: usize,
     chunk: usize,
     started: bool,
+    started_at: Instant,
 }
 
 /// INCR transfers this selection owner still owes.
@@ -102,8 +161,17 @@ impl IncrOut {
         !self.pending.is_empty()
     }
 
+    /// Drops transfers the peer has not finished within [`INCR_SEND_LIMIT`].
+    pub fn expire(&mut self) {
+        let now = Instant::now();
+        self.pending
+            .retain(|item| now.saturating_duration_since(item.started_at) < INCR_SEND_LIMIT);
+    }
+
     /// Writes `data` for one selection request. `Ok(false)` means the
     /// requestor should see a failed conversion: the payload was refused.
+    /// `notice_on_refuse` records the drag status-line notice. Clipboard
+    /// sends pass false so a clipboard refusal does not look like a drag.
     pub fn put(
         &mut self,
         conn: &RustConnection,
@@ -111,10 +179,14 @@ impl IncrOut {
         property: Atom,
         kind: Atom,
         data: &[u8],
+        notice_on_refuse: bool,
     ) -> Result<bool, String> {
+        self.expire();
         match send_plan(data.len(), conn.maximum_request_bytes()) {
             SendPlan::Refuse => {
-                note_refusal();
+                if notice_on_refuse {
+                    note_refusal();
+                }
                 Ok(false)
             }
             SendPlan::Direct => {
@@ -141,6 +213,8 @@ impl IncrOut {
                 let size = u32::try_from(data.len()).unwrap_or(u32::MAX);
                 conn.change_property32(PropMode::REPLACE, requestor, property, incr, &[size])
                     .map_err(|err| err.to_string())?;
+                self.pending
+                    .retain(|item| item.requestor != requestor || item.property != property);
                 self.pending.push(Pending {
                     requestor,
                     property,
@@ -149,6 +223,7 @@ impl IncrOut {
                     offset: 0,
                     chunk: chunk_len(conn.maximum_request_bytes()),
                     started: false,
+                    started_at: Instant::now(),
                 });
                 Ok(true)
             }
@@ -225,6 +300,7 @@ pub fn take_property_events(
     conn: &RustConnection,
     incr: &mut IncrOut,
 ) -> Result<Vec<Event>, String> {
+    incr.expire();
     let mut rest = Vec::new();
     while let Some(event) = conn.poll_for_event().map_err(|err| err.to_string())? {
         if matches!(event, Event::PropertyNotify(_)) {
@@ -256,5 +332,56 @@ mod tests {
         let note = take_notice().expect("notice");
         assert!(note.contains("16 MiB"), "{note}");
         assert!(take_notice().is_none());
+    }
+
+    fn pending(requestor: Window, property: Atom, age: Duration) -> Pending {
+        Pending {
+            requestor,
+            property,
+            kind: 1,
+            data: vec![1, 2, 3],
+            offset: 0,
+            chunk: 1,
+            started: false,
+            started_at: Instant::now() - age,
+        }
+    }
+
+    #[test]
+    fn a_pending_incr_send_expires_after_the_time_limit() {
+        let mut incr = IncrOut::default();
+        incr.pending
+            .push(pending(7, 9, INCR_SEND_LIMIT + Duration::from_secs(1)));
+        incr.pending.push(pending(8, 9, Duration::from_secs(1)));
+        incr.expire();
+        assert_eq!(incr.pending.len(), 1);
+        assert_eq!(incr.pending[0].requestor, 8);
+    }
+
+    #[test]
+    fn a_new_incr_send_replaces_the_same_requestor_and_property() {
+        let mut incr = IncrOut::default();
+        incr.pending.push(pending(7, 9, Duration::from_secs(0)));
+        incr.pending.push(pending(7, 10, Duration::from_secs(0)));
+        incr.pending
+            .retain(|item| item.requestor != 7 || item.property != 9);
+        incr.pending.push(pending(7, 9, Duration::from_secs(0)));
+        assert_eq!(incr.pending.len(), 2);
+        assert_eq!(
+            incr.pending
+                .iter()
+                .filter(|item| item.requestor == 7 && item.property == 9)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn force_incr_clears_when_the_guard_drops() {
+        {
+            let _guard = ForceIncr::arm();
+            assert!(FORCE_INCR.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        assert!(!FORCE_INCR.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

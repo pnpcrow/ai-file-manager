@@ -35,6 +35,50 @@ pub fn drop_data(source: u32, time: u32) -> [u32; 5] {
     [source, 0, time, 0, 0]
 }
 
+/// What the drag thread does after the button comes up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragTail {
+    /// `XdndDrop` was sent. Keep answering until the target has the list.
+    WaitForDrop,
+    /// No drop. Finish an INCR transfer that already started, then return.
+    FinishIncr,
+    /// Nothing to wait for.
+    Done,
+}
+
+fn drag_tail(dropped: bool, incr_busy: bool) -> DragTail {
+    if dropped {
+        DragTail::WaitForDrop
+    } else if incr_busy {
+        DragTail::FinishIncr
+    } else {
+        DragTail::Done
+    }
+}
+
+/// Whether the post-gesture wait can end. `stop` ends it at once.
+fn drag_tail_finished(
+    tail: DragTail,
+    incr_busy: bool,
+    elapsed: std::time::Duration,
+    since_answer: Option<std::time::Duration>,
+    stop: bool,
+) -> bool {
+    if stop || matches!(tail, DragTail::Done) {
+        return true;
+    }
+    if incr_busy {
+        return elapsed > std::time::Duration::from_secs(30);
+    }
+    match tail {
+        DragTail::WaitForDrop => {
+            since_answer.is_some_and(|age| age > std::time::Duration::from_millis(250))
+                || (since_answer.is_none() && elapsed > std::time::Duration::from_secs(5))
+        }
+        DragTail::FinishIncr | DragTail::Done => true,
+    }
+}
+
 /// What [`offer`] did with the gesture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Offered {
@@ -141,6 +185,13 @@ pub fn offer(paths: Vec<PathBuf>, effect: Effect) -> Offered {
             log_offer("skip", &paths, effect, false);
             return Offered::Skipped;
         }
+        // Check the encoded length before the worker starts, so the status
+        // line can read the notice on this frame. The worker must not take it.
+        if crate::os_clipboard::encode_uri_list(&paths).len() > crate::x11_incr::SELECTION_CAP {
+            crate::x11_incr::refuse_over_cap();
+            log_offer("skip", &paths, effect, false);
+            return Offered::Skipped;
+        }
         if OFFERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             log_offer("skip", &paths, effect, false);
             return Offered::Skipped;
@@ -150,9 +201,6 @@ pub fn offer(paths: Vec<PathBuf>, effect: Effect) -> Offered {
         std::thread::spawn(move || {
             if let Err(err) = session(&paths, effect) {
                 eprintln!("ai-file-manager: x11 drag: {err}");
-            }
-            if let Some(note) = crate::x11_incr::take_notice() {
-                eprintln!("ai-file-manager: x11 drag: {note}");
             }
             OFFERED.store(false, std::sync::atomic::Ordering::SeqCst);
             STOP.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -248,6 +296,7 @@ fn session(paths: &[PathBuf], effect: Effect) -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     let mut incr = crate::x11_incr::IncrOut::default();
     let mut current: Option<u32> = None;
+    let mut dropped = false;
     for _ in 0..200 {
         let pointer = conn
             .query_pointer(root)
@@ -266,6 +315,7 @@ fn session(paths: &[PathBuf], effect: Effect) -> Result<(), String> {
         if !button_down {
             if let Some(target) = current.take() {
                 send_client(&conn, target, drop, drop_data(source, 0))?;
+                dropped = true;
             }
             break;
         }
@@ -292,26 +342,29 @@ fn session(paths: &[PathBuf], effect: Effect) -> Result<(), String> {
         let _ = answer_selection(&conn, &files, targets, gnome, uri, &mut incr)?;
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
-    // The drop can ask for the list after the button is up. Wait for that
-    // request, keep a short grace for a second target, and stay until INCR
-    // finishes. A transfer that never ends is cut off rather than hung.
-    let began = std::time::Instant::now();
-    let mut last_answer: Option<std::time::Instant> = None;
-    loop {
-        if answer_selection(&conn, &files, targets, gnome, uri, &mut incr)? {
-            last_answer = Some(std::time::Instant::now());
-        }
-        let elapsed = began.elapsed();
-        if incr.busy() {
-            if elapsed > std::time::Duration::from_secs(30) {
+    // Wait for the selection only after `XdndDrop` was sent. A cancelled
+    // drag, or one with no target, finishes any INCR already started and
+    // returns, so the next drag is not left `Skipped`.
+    let tail = drag_tail(dropped, incr.busy());
+    if !matches!(tail, DragTail::Done) {
+        let began = std::time::Instant::now();
+        let mut last_answer: Option<std::time::Instant> = None;
+        loop {
+            if answer_selection(&conn, &files, targets, gnome, uri, &mut incr)? {
+                last_answer = Some(std::time::Instant::now());
+            }
+            let since_answer = last_answer.map(|at| at.elapsed());
+            if drag_tail_finished(
+                tail,
+                incr.busy(),
+                began.elapsed(),
+                since_answer,
+                STOP.load(std::sync::atomic::Ordering::SeqCst),
+            ) {
                 break;
             }
-        } else if last_answer.is_some_and(|at| at.elapsed() > std::time::Duration::from_millis(250))
-            || (last_answer.is_none() && elapsed > std::time::Duration::from_secs(5))
-        {
-            break;
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let _ = conn;
     Ok(())
@@ -433,7 +486,14 @@ fn answer_selection(
             offered = true;
         } else if let Some(name) = selection_name(request.target, gnome, uri) {
             if let Some(payload) = crate::os_clipboard::answer_target(name, files) {
-                offered = incr.put(conn, request.requestor, property, request.target, &payload)?;
+                offered = incr.put(
+                    conn,
+                    request.requestor,
+                    property,
+                    request.target,
+                    &payload,
+                    true,
+                )?;
             }
         }
         let notify = SelectionNotifyEvent {
@@ -670,7 +730,7 @@ fn extend_capped(out: &mut Vec<u8>, chunk: &[u8], cap: usize) -> Result<(), Stri
 /// left unread, so this reads with `delete` false until `bytes_after` is 0
 /// and only then deletes. Crossing `cap` is an error, not a short `Ok`.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn read_property(
+pub(crate) fn read_property(
     conn: &x11rb::rust_connection::RustConnection,
     window: u32,
     property: u32,
@@ -723,6 +783,91 @@ fn read_property(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_or_targetless_drag_does_not_wait_for_a_drop() {
+        assert_eq!(drag_tail(false, false), DragTail::Done);
+        assert!(drag_tail_finished(
+            DragTail::Done,
+            false,
+            std::time::Duration::from_secs(0),
+            None,
+            false
+        ));
+        assert_eq!(drag_tail(false, true), DragTail::FinishIncr);
+        assert!(!drag_tail_finished(
+            DragTail::FinishIncr,
+            true,
+            std::time::Duration::from_secs(1),
+            None,
+            false
+        ));
+        assert!(drag_tail_finished(
+            DragTail::FinishIncr,
+            false,
+            std::time::Duration::from_secs(1),
+            None,
+            false
+        ));
+    }
+
+    #[test]
+    fn a_drop_waits_for_the_selection_and_stop_ends_the_wait() {
+        assert_eq!(drag_tail(true, false), DragTail::WaitForDrop);
+        assert!(!drag_tail_finished(
+            DragTail::WaitForDrop,
+            false,
+            std::time::Duration::from_secs(4),
+            None,
+            false
+        ));
+        assert!(drag_tail_finished(
+            DragTail::WaitForDrop,
+            false,
+            std::time::Duration::from_secs(6),
+            None,
+            false
+        ));
+        assert!(drag_tail_finished(
+            DragTail::WaitForDrop,
+            false,
+            std::time::Duration::from_millis(10),
+            None,
+            true
+        ));
+        assert!(drag_tail_finished(
+            DragTail::WaitForDrop,
+            false,
+            std::time::Duration::from_secs(1),
+            Some(std::time::Duration::from_millis(300)),
+            false
+        ));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn an_over_cap_offer_sets_the_notice_before_it_returns() {
+        if skip_unix_offer(
+            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+            std::env::var_os("DISPLAY").as_deref(),
+            false,
+        ) {
+            return;
+        }
+        let _ = crate::x11_incr::take_notice();
+        let path = PathBuf::from(format!(
+            "/tmp/{}",
+            "a".repeat(crate::x11_incr::SELECTION_CAP)
+        ));
+        let offered = offer(vec![path], Effect::Copy);
+        assert_eq!(offered, Offered::Skipped);
+        let note = crate::x11_incr::take_notice().expect("notice");
+        assert!(note.contains("16 MiB"), "{note}");
+        assert!(
+            !OFFERED.load(std::sync::atomic::Ordering::SeqCst),
+            "an over-cap list must not hold the drag slot"
+        );
+    }
 
     #[test]
     fn wayland_or_a_missing_display_skips_the_xdnd_offer() {
@@ -1135,7 +1280,7 @@ mod tests {
         };
         use x11rb::protocol::Event;
         let _lock = xdnd_test_lock();
-        crate::x11_incr::force_incr(true);
+        let _incr = crate::x11_incr::ForceIncr::arm();
         let paths = vec![
             PathBuf::from("/tmp/incr-one"),
             PathBuf::from("/tmp/incr-two"),
@@ -1191,7 +1336,14 @@ mod tests {
                         request.property
                     };
                     let offered = incr
-                        .put(&conn, request.requestor, property, request.target, &payload)
+                        .put(
+                            &conn,
+                            request.requestor,
+                            property,
+                            request.target,
+                            &payload,
+                            true,
+                        )
                         .unwrap();
                     let notify = SelectionNotifyEvent {
                         response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
@@ -1242,7 +1394,6 @@ mod tests {
         let uri = intern_test(&conn, b"text/uri-list");
         let property = intern_test(&conn, b"AIFM_INCR_READ");
         let bytes = read_selection_bytes(&conn, window, selection, uri, property).unwrap();
-        crate::x11_incr::force_incr(false);
         let (got, rejected) = crate::os_clipboard::decode_uri_list(&bytes).unwrap();
         assert_eq!(rejected, 0);
         assert_eq!(got, paths);

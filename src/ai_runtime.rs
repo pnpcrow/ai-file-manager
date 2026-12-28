@@ -2767,6 +2767,11 @@ impl ModelInstallerHub {
                 .small()
                 .color(crate::ui_kit::Palette::of(ui).text_3),
         );
+        let downloading = self
+            .job
+            .as_ref()
+            .is_some_and(|job| job.feature == Feature::ClassifyImages);
+        let resume = self.offers_resume(Feature::ClassifyImages);
         if installed {
             if on {
                 ui.small(i18n.see_images_ready());
@@ -2782,26 +2787,43 @@ impl ModelInstallerHub {
                 search,
             );
             self.render_row_progress(ui, Feature::ClassifyImages, i18n);
-        } else if on {
-            let p = crate::ui_kit::Palette::of(ui);
-            ui.colored_label(p.warning, i18n.see_images_missing());
-            let idle = !self.busy() && state.is_ok();
-            if ui
-                .add_enabled(
-                    idle,
-                    egui::Button::new(i18n.pick([
-                        "설치…",
-                        "Install…",
-                        "インストール…",
-                        "安装…",
-                        "Instalar…",
-                        "Installieren…",
-                    ]))
-                    .small(),
-                )
-                .clicked()
-            {
-                self.ask_install(Feature::ClassifyImages);
+        } else {
+            if on {
+                let p = crate::ui_kit::Palette::of(ui);
+                ui.colored_label(p.warning, i18n.see_images_missing());
+                let idle = !self.busy() && state.is_ok();
+                if ui
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(i18n.pick([
+                            "설치…",
+                            "Install…",
+                            "インストール…",
+                            "安装…",
+                            "Instalar…",
+                            "Installieren…",
+                        ]))
+                        .small(),
+                    )
+                    .clicked()
+                {
+                    self.ask_install(Feature::ClassifyImages);
+                }
+            }
+            // A first install, including one started from "그것도 설치…",
+            // still has to show progress and resume when the toggle is off.
+            if downloading || resume {
+                self.render_feature_actions(
+                    ui,
+                    ctx,
+                    layout,
+                    state,
+                    Feature::ClassifyImages,
+                    i18n,
+                    ai,
+                    search,
+                );
+                self.render_row_progress(ui, Feature::ClassifyImages, i18n);
             }
         }
     }
@@ -2894,11 +2916,15 @@ impl ModelInstallerHub {
             .on_hover_text(format!("{lic_name}\n{summary}"));
             let (color, text) = status_colors(&shown, &p, i18n);
             ui.colored_label(color, text);
-            if !weights_via_bundle {
+            let live = self.job.as_ref().is_some_and(|job| job.feature == feature)
+                || self.offers_resume(feature);
+            if !weights_via_bundle || live {
                 self.render_feature_actions(ui, ctx, layout, state, feature, i18n, ai, search);
             }
         });
-        if !weights_via_bundle {
+        let live = self.job.as_ref().is_some_and(|job| job.feature == feature)
+            || self.offers_resume(feature);
+        if !weights_via_bundle || live {
             self.render_row_progress(ui, feature, i18n);
         }
     }
@@ -4018,6 +4044,85 @@ mod tests {
                 );
             });
         });
+        assert!(
+            heard
+                .iter()
+                .any(|(_, name, _)| name.contains("일시 정지됨")),
+            "{heard:?}"
+        );
+        assert!(
+            heard.iter().any(|(_, name, _)| name.contains("이어 받기")),
+            "{heard:?}"
+        );
+    }
+
+    fn hear_image_toggle(
+        hub: &mut ModelInstallerHub,
+        ai: &mut crate::config::AiConfig,
+    ) -> Vec<(
+        egui::accesskit::Role,
+        String,
+        Option<egui::accesskit::Toggled>,
+    )> {
+        let ctx = egui::Context::default();
+        crate::ui_kit::heard(&ctx, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut search = crate::search::models::SearchConfig::default();
+                let layout = hub.layout.clone().expect("layout");
+                let state = hub.state();
+                hub.render_image_toggle(
+                    ui,
+                    ctx,
+                    &layout,
+                    &state,
+                    &I18n::new(Language::Korean),
+                    ai,
+                    &mut search,
+                );
+            });
+        })
+    }
+
+    #[test]
+    fn a_first_classify_images_download_shows_progress_when_not_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        let control = std::sync::Arc::new(fetch::Control::default());
+        control.total.store(10_000_000, Ordering::Relaxed);
+        control.downloaded.store(6_200_000, Ordering::Relaxed);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        hub.job = Some(InstallJob {
+            feature: Feature::ClassifyImages,
+            control,
+            done: rx,
+        });
+        let mut ai = crate::config::AiConfig {
+            classify_see_images: Some(false),
+            ..crate::config::AiConfig::default()
+        };
+        let heard = hear_image_toggle(&mut hub, &mut ai);
+        assert!(
+            heard.iter().any(|(_, name, _)| name.contains("받는 중")),
+            "{heard:?}"
+        );
+        assert!(
+            heard
+                .iter()
+                .any(|(_, name, _)| name.contains("일시 정지") || name.contains("취소")),
+            "{heard:?}"
+        );
+    }
+
+    #[test]
+    fn a_paused_classify_images_download_shows_resume_when_the_toggle_is_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        hub.paused = Some(Feature::ClassifyImages);
+        let mut ai = crate::config::AiConfig {
+            classify_see_images: Some(false),
+            ..crate::config::AiConfig::default()
+        };
+        let heard = hear_image_toggle(&mut hub, &mut ai);
         assert!(
             heard
                 .iter()

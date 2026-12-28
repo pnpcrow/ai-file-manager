@@ -504,9 +504,9 @@ in flight. The worker does not know about another worker's read. Engine B's
 embed asks the supervisor for the embed role. The supervisor lets engine A's
 in-flight requests finish for at most `swap_wait` (120 seconds) and then
 stops the server. A's question read is allowed `READER_ANSWER` (15 seconds),
-so B's embed can cut it off. This is a known limitation. Taking turns
-belongs in the supervisor, which is the one place that sees every request,
-not in one `Worker`.
+which fits inside that wait. A read held longer than `swap_wait` can still
+be cut. Taking turns belongs in the supervisor, which is the one place that
+sees every request, not in one `Worker`.
 
 ### AI requests
 
@@ -521,8 +521,8 @@ zero, at most `swap_wait` (120 seconds), then `child::stop` and a new start.
 `closing` or "unload now" ends that wait immediately.
 
 Windows do not get a private queue and do not get a private server. Two
-windows that need two roles take turns on the one server. The 10 second cap
-is the bound.
+windows that need two roles take turns on the one server. The 120 second
+`swap_wait` is the bound.
 
 Nothing in the supervisor records which window asked. Closing a window does
 not call `stop_all` and does not kill the server. A result that arrives
@@ -1082,11 +1082,12 @@ Other limits that bind this app:
 - **Shared settings UI.** It opens on the root without raising it. PR 4.
 - **AI result after close.** The server keeps the request. The UI must drop
   a late result. PR 5. Killing the server would cancel every window.
-- **Role swap.** Two windows that need two roles wait up to 10 seconds and
+- **Role swap.** Two windows that need two roles wait up to 120 seconds and
   then reload the model. That is the cost of one server.
 - **Engines do not block each other.** One folder's embed can swap the server
-  out from under another folder's question read. The swap waits 10 seconds
-  and the read is allowed 15. Known limitation. Search index.
+  out from under another folder's question read. The swap waits 120 seconds
+  and the read is allowed 15. A read held longer than that wait can still
+  be cut. Search index.
 - **Quit blocks the UI thread.** `on_exit` joins the supervisor and waits out
   `grace` (3 seconds) if the server ignores `SIGTERM`. The instance lock is
   held until that ends.
