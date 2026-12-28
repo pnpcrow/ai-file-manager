@@ -9,6 +9,22 @@
 use crate::file_drag::Effect;
 use std::path::PathBuf;
 
+/// Serializes the Xdnd tests. The exclusive lock is the same `flock` the
+/// earlier tests already used; holding the file keeps it until the test ends.
+#[cfg(all(test, unix, not(target_os = "macos")))]
+pub(crate) fn xdnd_test_lock() -> std::fs::File {
+    use std::os::unix::io::AsRawFd;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open("/tmp/aifm-xdnd-test.lock")
+        .unwrap();
+    let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+    assert_eq!(rc, 0, "the xdnd test lock failed");
+    lock
+}
+
 /// The Xdnd action atom for `effect`.
 pub fn action_name(effect: Effect) -> &'static str {
     match effect {
@@ -854,6 +870,7 @@ mod tests {
         ) {
             return;
         }
+        let _lock = xdnd_test_lock();
         let _ = crate::x11_incr::take_notice();
         let path = PathBuf::from(format!(
             "/tmp/{}",
@@ -1280,7 +1297,6 @@ mod tests {
         };
         use x11rb::protocol::Event;
         let _lock = xdnd_test_lock();
-        let _incr = crate::x11_incr::ForceIncr::arm();
         let paths = vec![
             PathBuf::from("/tmp/incr-one"),
             PathBuf::from("/tmp/incr-two"),
@@ -1293,6 +1309,7 @@ mod tests {
         };
         let payload = crate::os_clipboard::encode_uri_list(&files.paths);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (incr_tx, incr_rx) = std::sync::mpsc::channel();
         let owner = std::thread::spawn(move || {
             let Ok((conn, screen)) = x11rb::rust_connection::RustConnection::connect(None) else {
                 let _ = ready_tx.send(false);
@@ -1323,6 +1340,7 @@ mod tests {
             conn.flush().unwrap();
             let _ = ready_tx.send(true);
             let mut incr = crate::x11_incr::IncrOut::default();
+            incr.force_incr();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
             while std::time::Instant::now() < deadline {
                 let events = crate::x11_incr::take_property_events(&conn, &mut incr).unwrap();
@@ -1345,6 +1363,7 @@ mod tests {
                             true,
                         )
                         .unwrap();
+                    let _ = incr_tx.send(incr.busy());
                     let notify = SelectionNotifyEvent {
                         response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
                         sequence: 0,
@@ -1397,6 +1416,10 @@ mod tests {
         let (got, rejected) = crate::os_clipboard::decode_uri_list(&bytes).unwrap();
         assert_eq!(rejected, 0);
         assert_eq!(got, paths);
+        assert!(
+            incr_rx.recv().unwrap(),
+            "the send stayed a direct transfer instead of starting INCR"
+        );
         let _ = owner.join();
     }
 
@@ -1404,21 +1427,5 @@ mod tests {
     fn intern_test(conn: &x11rb::rust_connection::RustConnection, name: &[u8]) -> u32 {
         use x11rb::protocol::xproto::ConnectionExt;
         conn.intern_atom(false, name).unwrap().reply().unwrap().atom
-    }
-
-    /// Serializes the Xdnd tests. The exclusive lock is the same `flock` the
-    /// earlier tests already used; holding the file keeps it until the test ends.
-    #[cfg(all(unix, not(target_os = "macos")))]
-    fn xdnd_test_lock() -> std::fs::File {
-        use std::os::unix::io::AsRawFd;
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open("/tmp/aifm-xdnd-test.lock")
-            .unwrap();
-        let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
-        assert_eq!(rc, 0, "the xdnd test lock failed");
-        lock
     }
 }

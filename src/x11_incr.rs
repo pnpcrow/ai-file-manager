@@ -7,6 +7,7 @@
 //! sends the whole payload in INCR chunks, and refuses a payload past
 //! [`SELECTION_CAP`] instead of cutting the list.
 
+#[cfg(not(test))]
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -36,11 +37,6 @@ static NOTICE: Mutex<Option<&'static str>> = Mutex::new(None);
 thread_local! {
     static NOTICE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
-
-#[cfg(test)]
-static FORCE_INCR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(test)]
-static FORCE_INCR_LOCK: Mutex<()> = Mutex::new(());
 
 /// A clipboard or drag INCR send that the peer never finishes is dropped
 /// after this, so copies do not sit for the rest of the session.
@@ -91,10 +87,6 @@ pub fn send_plan(len: usize, max_request: usize) -> SendPlan {
     if len > SELECTION_CAP {
         return SendPlan::Refuse;
     }
-    #[cfg(test)]
-    if FORCE_INCR.load(std::sync::atomic::Ordering::SeqCst) && len > 0 {
-        return SendPlan::Incr;
-    }
     if len + REQUEST_SLACK >= max_request.max(REQUEST_SLACK + 1) {
         SendPlan::Incr
     } else {
@@ -106,37 +98,6 @@ pub fn chunk_len(max_request: usize) -> usize {
     max_request
         .saturating_sub(REQUEST_SLACK)
         .clamp(1, 64 * 1024)
-}
-
-/// Tests force every non-empty payload through INCR.
-#[cfg(test)]
-pub fn force_incr(on: bool) {
-    FORCE_INCR.store(on, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Holds [`force_incr`] on for one test and clears it on drop, including
-/// when the test panics. The lock keeps parallel tests from seeing the flag.
-#[cfg(test)]
-pub struct ForceIncr {
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl ForceIncr {
-    pub fn arm() -> Self {
-        let lock = FORCE_INCR_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        force_incr(true);
-        Self { _lock: lock }
-    }
-}
-
-#[cfg(test)]
-impl Drop for ForceIncr {
-    fn drop(&mut self) {
-        force_incr(false);
-    }
 }
 
 struct Pending {
@@ -154,11 +115,37 @@ struct Pending {
 #[derive(Default)]
 pub struct IncrOut {
     pending: Vec<Pending>,
+    /// Tests only: this sender uses INCR for every non-empty payload.
+    /// Other senders and [`send_plan`] stay unchanged.
+    #[cfg(test)]
+    force_incr: bool,
 }
 
 impl IncrOut {
     pub fn busy(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// Sends every later non-empty payload from this instance through INCR.
+    #[cfg(test)]
+    pub fn force_incr(&mut self) {
+        self.force_incr = true;
+    }
+
+    fn plan_for(&self, len: usize, max_request: usize) -> SendPlan {
+        let plan = send_plan(len, max_request);
+        #[cfg(test)]
+        if self.force_incr && len > 0 && plan != SendPlan::Refuse {
+            return SendPlan::Incr;
+        }
+        plan
+    }
+
+    /// Drops an earlier transfer for the same requestor and property.
+    /// [`Self::put`] calls this before it records the new transfer.
+    pub fn replace_same(&mut self, requestor: Window, property: Atom) {
+        self.pending
+            .retain(|item| item.requestor != requestor || item.property != property);
     }
 
     /// Drops transfers the peer has not finished within [`INCR_SEND_LIMIT`].
@@ -182,7 +169,7 @@ impl IncrOut {
         notice_on_refuse: bool,
     ) -> Result<bool, String> {
         self.expire();
-        match send_plan(data.len(), conn.maximum_request_bytes()) {
+        match self.plan_for(data.len(), conn.maximum_request_bytes()) {
             SendPlan::Refuse => {
                 if notice_on_refuse {
                     note_refusal();
@@ -213,8 +200,7 @@ impl IncrOut {
                 let size = u32::try_from(data.len()).unwrap_or(u32::MAX);
                 conn.change_property32(PropMode::REPLACE, requestor, property, incr, &[size])
                     .map_err(|err| err.to_string())?;
-                self.pending
-                    .retain(|item| item.requestor != requestor || item.property != property);
+                self.replace_same(requestor, property);
                 self.pending.push(Pending {
                     requestor,
                     property,
@@ -363,8 +349,7 @@ mod tests {
         let mut incr = IncrOut::default();
         incr.pending.push(pending(7, 9, Duration::from_secs(0)));
         incr.pending.push(pending(7, 10, Duration::from_secs(0)));
-        incr.pending
-            .retain(|item| item.requestor != 7 || item.property != 9);
+        incr.replace_same(7, 9);
         incr.pending.push(pending(7, 9, Duration::from_secs(0)));
         assert_eq!(incr.pending.len(), 2);
         assert_eq!(
@@ -377,11 +362,16 @@ mod tests {
     }
 
     #[test]
-    fn force_incr_clears_when_the_guard_drops() {
-        {
-            let _guard = ForceIncr::arm();
-            assert!(FORCE_INCR.load(std::sync::atomic::Ordering::SeqCst));
-        }
-        assert!(!FORCE_INCR.load(std::sync::atomic::Ordering::SeqCst));
+    fn forcing_incr_on_one_sender_does_not_change_send_plan() {
+        let mut forced = IncrOut::default();
+        forced.force_incr();
+        assert_eq!(send_plan(100, 256 * 1024), SendPlan::Direct);
+        assert_eq!(forced.plan_for(100, 256 * 1024), SendPlan::Incr);
+        assert_eq!(
+            forced.plan_for(SELECTION_CAP + 1, 256 * 1024),
+            SendPlan::Refuse
+        );
+        let other = IncrOut::default();
+        assert_eq!(other.plan_for(100, 256 * 1024), SendPlan::Direct);
     }
 }

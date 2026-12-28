@@ -2678,7 +2678,7 @@ impl LargeAiAgent {
                                 self.plan_focus = Some(PlanFocus::from_change(row, c));
                             }
                         }
-                        let overwrites = changes.iter().any(|c| c.to.exists() && c.from.as_ref() != Some(&c.to));
+                        let overwrites = changes.iter().any(|c| c.replaces);
                         ui.label(if overwrites {
                             i18n.pick([
                                 "덮어쓰는 파일이 있습니다 · 실행 취소 가능",
@@ -4697,6 +4697,7 @@ mod tests {
                 kind: script_safety::ChangeKind::Copy,
                 from: Some(work.join(from)),
                 to: work.join("docs/l"),
+                replaces: false,
             };
             assert_eq!(
                 exec_risk(&copy, &[], "", &work),
@@ -4724,6 +4725,7 @@ mod tests {
             kind: script_safety::ChangeKind::Copy,
             from: Some(root.join("a.txt")),
             to: root.join("docs/x"),
+            replaces: false,
         };
         for script in [
             "cp a.txt docs/x\n./docs/x",

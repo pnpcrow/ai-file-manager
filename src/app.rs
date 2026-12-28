@@ -14779,6 +14779,7 @@ mod modal_focus_tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn an_over_cap_drag_notice_reaches_the_status_line() {
+        let _lock = crate::os_drag::xdnd_test_lock();
         let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
         app.ai_settings.open = false;
         let _ = crate::x11_incr::take_notice();

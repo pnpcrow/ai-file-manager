@@ -451,6 +451,8 @@ pub struct Step {
     /// It makes, moves, copies or trashes a folder (not a file). Part of what the user
     /// approves: if a file became a folder since, the list differs and is asked again.
     pub dir: bool,
+    /// The destination already existed when the plan was checked. Display only.
+    pub replaces: bool,
 }
 
 /// What [`check`] found.
@@ -516,6 +518,7 @@ impl Checked {
                 kind: s.kind,
                 from: s.from.as_ref().map(|f| join(&self.root, f)),
                 to: join(&self.root, &s.to),
+                replaces: s.replaces,
             })
             .collect()
     }
@@ -1012,6 +1015,19 @@ pub fn check_with(text: &str, root: &Path, limits: Limits) -> Checked {
     out.copy_bytes = bytes;
     out.exec_dropped = sim.exec;
     out.plan = Some(plan);
+    for step in &mut out.steps {
+        let to = join(&out.root, &step.to);
+        let from = step.from.as_ref().map(|f| join(&out.root, f));
+        let mut change = Change {
+            line: step.action + 1,
+            kind: step.kind,
+            from,
+            to,
+            replaces: false,
+        };
+        change.note_destination();
+        step.replaces = change.replaces;
+    }
     out
 }
 
@@ -1032,6 +1048,7 @@ fn step(
             from,
             to: to.clone(),
             dir: k == Kind::Dir,
+            replaces: false,
         }]
     };
     match a {
@@ -1053,6 +1070,7 @@ fn step(
                     from: None,
                     to: p.to_vec(),
                     dir: true,
+                    replaces: false,
                 });
             }
             Ok(steps)
@@ -3020,6 +3038,7 @@ mod tests {
     #[test]
     fn a_good_plan_lists_its_steps_in_order() {
         let f = folder();
+        crate::script_safety::reset_destination_checks();
         let c = check(
             &plan(
                 r#"{"op":"mkdir","path":"keep/old"},{"op":"move","from":"a.txt","to":"keep/old/a.txt"},{"op":"rename","path":"docs/b.txt","name":"c.txt"},{"op":"copy","from":"docs","to":"keep/docs"},{"op":"trash","path":"keep/old/a.txt"}"#,
@@ -3027,6 +3046,11 @@ mod tests {
             &f.root,
         );
         assert!(c.can_run(), "{:?}", c.problems);
+        assert_eq!(
+            crate::script_safety::destination_checks(),
+            c.steps.len(),
+            "checking the plan records each destination once"
+        );
         let steps: Vec<(ChangeKind, Option<String>, String)> = c
             .steps
             .iter()
@@ -3054,6 +3078,17 @@ mod tests {
         assert_eq!(
             changes[3].describe(&c.root, Language::Korean),
             "'docs/b.txt'의 이름을 'c.txt'(으)로 바꿉니다."
+        );
+        assert!(c.steps.iter().all(|step| !step.replaces));
+        assert!(changes.iter().all(|change| !change.replaces));
+        crate::script_safety::reset_destination_checks();
+        let again = c.changes();
+        let _ = again[3].plan_row_label(&c.root, Language::Korean);
+        let _ = again[3].describe(&c.root, Language::Korean);
+        assert_eq!(
+            crate::script_safety::destination_checks(),
+            0,
+            "drawing a checked plan read the destination again"
         );
     }
 
