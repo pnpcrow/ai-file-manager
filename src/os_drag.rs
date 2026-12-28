@@ -52,6 +52,7 @@ pub fn drop_data(source: u32, time: u32) -> [u32; 5] {
 }
 
 /// What the drag thread does after the button comes up.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragTail {
     /// `XdndDrop` was sent. Keep answering until the target has the list.
@@ -62,6 +63,7 @@ enum DragTail {
     Done,
 }
 
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
 fn drag_tail(dropped: bool, incr_busy: bool) -> DragTail {
     if dropped {
         DragTail::WaitForDrop
@@ -73,6 +75,7 @@ fn drag_tail(dropped: bool, incr_busy: bool) -> DragTail {
 }
 
 /// Whether the post-gesture wait can end. `stop` ends it at once.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
 fn drag_tail_finished(
     tail: DragTail,
     incr_busy: bool,

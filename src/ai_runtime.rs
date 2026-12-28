@@ -2788,7 +2788,10 @@ impl ModelInstallerHub {
             );
             self.render_row_progress(ui, Feature::ClassifyImages, i18n);
         } else {
-            if on {
+            // While the first install is running or paused, the row shows
+            // progress, pause, cancel, and resume. The idle "설치…" stays off
+            // so it is not drawn twice beside those controls.
+            if on && !downloading && !resume {
                 let p = crate::ui_kit::Palette::of(ui);
                 ui.colored_label(p.warning, i18n.see_images_missing());
                 let idle = !self.busy() && state.is_ok();
@@ -2976,8 +2979,12 @@ impl ModelInstallerHub {
             {
                 self.start_install(feature, ctx);
             }
+            let downloading = self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.feature == feature);
             let install_label = match &status {
-                FeatureStatus::NotInstalled if resume => None,
+                FeatureStatus::NotInstalled if resume || downloading => None,
                 FeatureStatus::NotInstalled => Some(i18n.pick([
                     "설치…",
                     "Install…",
@@ -4133,6 +4140,76 @@ mod tests {
             heard.iter().any(|(_, name, _)| name.contains("이어 받기")),
             "{heard:?}"
         );
+    }
+
+    fn install_buttons(
+        heard: &[(
+            egui::accesskit::Role,
+            String,
+            Option<egui::accesskit::Toggled>,
+        )],
+    ) -> usize {
+        heard.iter().filter(|(_, name, _)| name == "설치…").count()
+    }
+
+    #[test]
+    fn a_first_classify_images_download_hides_install_when_the_toggle_is_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        let control = std::sync::Arc::new(fetch::Control::default());
+        control.total.store(10_000_000, Ordering::Relaxed);
+        control.downloaded.store(6_200_000, Ordering::Relaxed);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        hub.job = Some(InstallJob {
+            feature: Feature::ClassifyImages,
+            control,
+            done: rx,
+        });
+        let mut ai = crate::config::AiConfig {
+            classify_see_images: Some(true),
+            ..crate::config::AiConfig::default()
+        };
+        let heard = hear_image_toggle(&mut hub, &mut ai);
+        assert_eq!(install_buttons(&heard), 0, "{heard:?}");
+        assert!(
+            heard.iter().any(|(_, name, _)| name.contains("받는 중")),
+            "{heard:?}"
+        );
+        assert!(
+            heard
+                .iter()
+                .any(|(_, name, _)| name.contains("일시 정지") || name.contains("취소")),
+            "{heard:?}"
+        );
+    }
+
+    #[test]
+    fn a_paused_classify_images_download_hides_install_when_the_toggle_is_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        hub.paused = Some(Feature::ClassifyImages);
+        let mut ai = crate::config::AiConfig {
+            classify_see_images: Some(true),
+            ..crate::config::AiConfig::default()
+        };
+        let heard = hear_image_toggle(&mut hub, &mut ai);
+        assert_eq!(install_buttons(&heard), 0, "{heard:?}");
+        assert!(
+            heard.iter().any(|(_, name, _)| name.contains("이어 받기")),
+            "{heard:?}"
+        );
+    }
+
+    #[test]
+    fn an_idle_classify_images_row_keeps_one_install_button_when_the_toggle_is_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        let mut ai = crate::config::AiConfig {
+            classify_see_images: Some(true),
+            ..crate::config::AiConfig::default()
+        };
+        let heard = hear_image_toggle(&mut hub, &mut ai);
+        assert_eq!(install_buttons(&heard), 1, "{heard:?}");
     }
 
     #[test]

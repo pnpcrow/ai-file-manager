@@ -2779,6 +2779,7 @@ impl AiCommanderApp {
             .is_some_and(|path| crate::file_drag::same_volume(path, &origin));
         let effect = crate::file_drag::effect(self.drag_mods(ctx), same);
         let offered = crate::os_drag::offer(sources, effect);
+        #[cfg(all(unix, not(target_os = "macos")))]
         self.apply_drag_cap_notice();
         if offered == crate::os_drag::Offered::Finished && crate::diag::enabled() {
             crate::diag::record(move || format!("drag_end window={window_id} offered=finished"));
@@ -4429,6 +4430,7 @@ impl AiCommanderApp {
                 });
             if let Some(top) = top {
                 let offered = crate::os_drag::offer(vec![top], crate::file_drag::Effect::Copy);
+                #[cfg(all(unix, not(target_os = "macos")))]
                 self.apply_drag_cap_notice();
                 if offered != crate::os_drag::Offered::Skipped {
                     if let Some(prep) = self.archive_prep.as_mut() {
@@ -12238,8 +12240,8 @@ impl AiCommanderApp {
         }
     }
 
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn apply_drag_cap_notice(&mut self) {
-        #[cfg(all(unix, not(target_os = "macos")))]
         if crate::x11_incr::take_notice().is_some() {
             self.status_text = self
                 .config
@@ -12258,6 +12260,7 @@ impl AiCommanderApp {
 
     fn frame(&mut self, ctx: &egui::Context) {
         crate::file_drag::remember_repaint_context(ctx);
+        #[cfg(all(unix, not(target_os = "macos")))]
         self.apply_drag_cap_notice();
         self.sync_transfer_status_language();
         self.escape_spent_on_drag = false;
