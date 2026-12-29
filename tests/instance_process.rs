@@ -45,6 +45,7 @@ fn role() {
     let cmd = Command::OpenWindow {
         dir: std::env::var(DIR).ok().map(PathBuf::from),
         args: vec![],
+        activation: None,
     };
     let began = Instant::now();
     let mark = |what: &str| {

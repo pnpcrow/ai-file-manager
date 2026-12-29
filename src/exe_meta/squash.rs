@@ -2,8 +2,8 @@
 //!
 //! Only the root `.desktop`, `usr/share/metainfo/*.xml`, and the superblock
 //! are visited. Metadata blocks stay at the format's 8 KiB uncompressed
-//! size. gzip and zstd use the crates already linked; xz uses the process's
-//! `liblzma`. lzma, lzo, and lz4 are reported as unsupported. The image is
+//! size. gzip and zstd use the crates already linked; xz uses the
+//! pure-Rust xz decoder. lzma, lzo, and lz4 are reported as unsupported. The image is
 //! not mounted and no helper program is started.
 
 use super::read::{ru16, ru32, ru64, MetaError, Reader, TEXT_CAP};

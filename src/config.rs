@@ -1736,12 +1736,14 @@ pub struct AiConfig {
     pub large_ai_enabled: bool,
     /// The script connection (`routes.script`) seen as the old single-provider fields, so
     /// the existing call code and settings UI work unchanged. Read from version 0 files;
-    /// in later files they are ignored on load (the connections are the source) but
-    /// still written for one version, so going back to the previous release keeps the
-    /// provider settings. They are filled from the script connection when saving
-    /// ([`Self::sync_legacy_view`]). TODO(next release): stop writing them.
+    /// in later files they are ignored on load (the connections are the source). They
+    /// stay in memory after [`Self::sync_legacy_view`], and they are not written back:
+    /// a save keeps `connections` and `routes` as the source of truth.
+    #[serde(skip_serializing)]
     pub large_ai_provider: LargeAiProviderType,
+    #[serde(skip_serializing)]
     pub endpoint_url: String,
+    #[serde(skip_serializing)]
     pub model_name: String,
     pub require_script_review: bool,
     pub block_outside_workspace: bool,
@@ -3330,6 +3332,8 @@ impl AppConfig {
         let mut out = self.clone();
         out.ai.config_version = out.ai.config_version.max(AI_CONFIG_VERSION);
         out.ai.sync_legacy_view();
+        // The in-memory view is filled above; skip_serializing keeps those old
+        // fields off disk so a save does not write the same provider twice.
         let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
         // A plaintext key still waiting for the user's decision keeps the file owner-only.
         let mode = if out.ai.legacy_key_in_file.is_some() {

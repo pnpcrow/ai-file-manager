@@ -149,18 +149,16 @@ fn legacy_provider_configs_migrate_per_table() {
         assert_eq!(ai.model_name, "m-1");
         assert_eq!(cfg.language, ai_file_manager::config::Language::English);
 
-        // Written back in the new format, plus the old provider fields (never the key)
-        // for one version, so the previous release still finds its settings.
+        // Written back in the new format. The old provider fields stay readable
+        // from a version 0 file, and a save does not write them again.
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("\"api_key\""), "{}", text);
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         let old_ai = &json["ai"];
-        assert_eq!(
-            old_ai["large_ai_provider"],
-            serde_json::to_value(&ai.large_ai_provider).unwrap()
-        );
-        assert_eq!(old_ai["endpoint_url"], ai.endpoint_url.as_str());
-        assert_eq!(old_ai["model_name"], "m-1");
+        assert!(old_ai.get("large_ai_provider").is_none(), "{text}");
+        assert!(old_ai.get("endpoint_url").is_none(), "{text}");
+        assert!(old_ai.get("model_name").is_none(), "{text}");
+        assert!(old_ai.get("connections").is_some(), "{text}");
     }
 
     // The rule template needs no connection; the script feature is off.
@@ -888,15 +886,16 @@ fn previous_release_still_finds_its_provider_settings() {
         let mut cfg = load(&path, &store);
         cfg.save_with_key_store(&path).unwrap();
 
-        // What the previous release reads back.
+        // Saved again: connections stay, and the old provider fields are not rewritten.
         let json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let ai = &json["ai"];
-        assert_eq!(ai["large_ai_provider"], provider);
-        assert_eq!(ai["endpoint_url"], written, "{provider}");
-        assert_eq!(ai["model_name"], "m-1");
+        assert!(ai.get("large_ai_provider").is_none(), "{provider}");
+        assert!(ai.get("endpoint_url").is_none(), "{provider} {written}");
+        assert!(ai.get("model_name").is_none(), "{provider}");
         assert_eq!(ai["local_ai_enabled"], true);
         assert!(ai.get("api_key").is_none(), "plaintext key written back");
+        assert!(ai.get("connections").is_some(), "{provider}");
 
         // And this release reads it again without change.
         let again = load(&path, &store);

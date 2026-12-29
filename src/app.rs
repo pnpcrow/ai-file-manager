@@ -1863,10 +1863,16 @@ impl AiCommanderApp {
 
     /// Brings the window `ctx` draws to the front (restoring it first after a Dock
     /// click) and clears the request.
+    ///
+    /// A forwarded `xdg-activation` token is kept for the raise, but eframe
+    /// 0.29 cannot pass it to winit's Wayland surface. See
+    /// [`crate::instance::activation_limit`]. Focus is the raise this stack
+    /// can do.
     fn bring_forward(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.restore_window) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         }
+        let _token = crate::instance::take_forwarded_activation();
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         self.focus_window = None;
     }
@@ -1933,7 +1939,11 @@ impl AiCommanderApp {
 
     fn open_asked(&mut self, asked: Vec<crate::instance::Command>) {
         for cmd in asked {
-            if let crate::instance::Command::OpenWindow { dir, .. } = cmd {
+            if let crate::instance::Command::OpenWindow {
+                dir, activation, ..
+            } = cmd
+            {
+                crate::instance::remember_activation(activation);
                 let from = self.last_active.min(self.window_mgr.windows.len() - 1);
                 // A folder that does not exist opens the usual folders instead.
                 self.open_window(from, dir.filter(|d| d.is_dir()));
@@ -2769,6 +2779,8 @@ impl AiCommanderApp {
             .is_some_and(|path| crate::file_drag::same_volume(path, &origin));
         let effect = crate::file_drag::effect(self.drag_mods(ctx), same);
         let offered = crate::os_drag::offer(sources, effect);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.apply_drag_cap_notice();
         if offered == crate::os_drag::Offered::Finished && crate::diag::enabled() {
             crate::diag::record(move || format!("drag_end window={window_id} offered=finished"));
         }
@@ -2923,7 +2935,6 @@ impl AiCommanderApp {
             }
             if mine || !self.gesture_held_by_open_window() {
                 self.clear_list_gesture();
-                crate::os_drag::finish();
             }
         }
         self.finish_archive_drag(ctx, win_idx);
@@ -4418,6 +4429,8 @@ impl AiCommanderApp {
                 });
             if let Some(top) = top {
                 let offered = crate::os_drag::offer(vec![top], crate::file_drag::Effect::Copy);
+                #[cfg(all(unix, not(target_os = "macos")))]
+                self.apply_drag_cap_notice();
                 if offered != crate::os_drag::Offered::Skipped {
                     if let Some(prep) = self.archive_prep.as_mut() {
                         prep.offered = true;
@@ -5782,6 +5795,7 @@ impl AiCommanderApp {
     }
 
     /// A copy or move name clash is waiting on the main window.
+    /// The notice is drawn from this waiting row, not from `open_modal`.
     fn copy_move_conflict_waiting(&self) -> bool {
         self.needle3
             .pending_conflicts
@@ -12225,8 +12239,28 @@ impl AiCommanderApp {
         }
     }
 
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn apply_drag_cap_notice(&mut self) {
+        if crate::x11_incr::take_notice().is_some() {
+            self.status_text = self
+                .config
+                .language
+                .pick([
+                    "파일 목록이 16 MiB보다 커서 끌어 놓기를 보내지 않았습니다.",
+                    "The file list is larger than 16 MiB, so the drag was not sent.",
+                    "ファイル一覧が 16 MiB を超えたため、ドラッグを送りませんでした。",
+                    "文件列表超过 16 MiB，因此没有发送拖放。",
+                    "La lista de archivos supera 16 MiB, así que no se envió el arrastre.",
+                    "Die Dateiliste ist größer als 16 MiB, daher wurde das Ziehen nicht gesendet.",
+                ])
+                .to_string();
+        }
+    }
+
     fn frame(&mut self, ctx: &egui::Context) {
         crate::file_drag::remember_repaint_context(ctx);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.apply_drag_cap_notice();
         self.sync_transfer_status_language();
         self.escape_spent_on_drag = false;
         self.ai_settings.begin_frame();
@@ -12542,6 +12576,7 @@ mod instance_tests {
         let cmd = Command::OpenWindow {
             dir: Some(asked.to_path_buf()),
             args: vec![],
+            activation: None,
         };
         assert!(matches!(
             instance::start(Some(&layout), &cmd),
@@ -12572,6 +12607,7 @@ mod instance_tests {
         let cmd = Command::OpenWindow {
             dir: None,
             args: vec![],
+            activation: None,
         };
         assert!(matches!(
             instance::start(Some(&layout), &cmd),
@@ -14534,7 +14570,7 @@ mod modal_focus_tests {
             .platform_output
             .accesskit_update
             .expect("AccessKit is on");
-        let row = "• 'a.txt'의 이름을 'b.txt'(으)로 바꿉니다.";
+        let row = "a.txt  이름 바꾸기 → b.txt";
         let at = update
             .nodes
             .iter()
@@ -14636,6 +14672,145 @@ mod modal_focus_tests {
             "preview line {}",
             preview_line(&app)
         );
+    }
+
+    /// Clicking the plan-row icon, not only the label, selects the file.
+    #[test]
+    fn a_pointer_click_on_a_plan_row_icon_selects_the_file_and_shows_the_preview() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let root = app.active_dir(0);
+        std::fs::write(root.join("photo.jpg"), "p").unwrap();
+        app.window_mgr
+            .refresh_all_windows(app.config.layout.show_hidden_files);
+        let photo = app.window_mgr.windows[0]
+            .active_pane()
+            .active_tab()
+            .entries
+            .iter()
+            .position(|entry| entry.path.ends_with("photo.jpg"))
+            .expect("photo.jpg");
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .select_only(photo);
+        show_rename_plan(
+            &mut app,
+            &root,
+            r#"{"summary":"s","actions":[{"op":"rename","path":"a.txt","name":"b.txt"}]}"#,
+        );
+        let ctx = egui::Context::default();
+        app.apply_fonts(&ctx);
+        ctx.enable_accesskit();
+        run_at(&mut app, &ctx, &[], 1600.0);
+        run_at(&mut app, &ctx, &[], 1600.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            predicted_dt: 1.0,
+            ..Default::default()
+        };
+        let update = ctx
+            .run(input, |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let row = "a.txt  이름 바꾸기 → b.txt";
+        let label = update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                if node.name() != Some(row) || node.role() != egui::accesskit::Role::Button {
+                    return None;
+                }
+                node.bounds()
+            })
+            .expect("plan row button");
+        // The icon is 16 points wide, with the usual gap before the label.
+        let at = egui::pos2(
+            (label.x0 as f32) - 16.0,
+            ((label.y0 + label.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (i, event) in [egui::Event::PointerMoved(at), button(true), button(false)]
+            .into_iter()
+            .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                time: Some(100.0 + 0.05 * i as f64),
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.frame(ctx));
+        }
+        run_at(&mut app, &ctx, &[], 1600.0);
+        assert_eq!(
+            app.large_ai.plan_selected_row,
+            Some(0),
+            "clicking the plan-row icon selects the row"
+        );
+        let tab = app.window_mgr.windows[0].active_pane().active_tab();
+        let selected = tab
+            .entries
+            .get(tab.selected_idx)
+            .map(|entry| entry.path.clone());
+        assert!(
+            selected
+                .as_ref()
+                .is_some_and(|path| path.ends_with("a.txt")),
+            "main list selection {selected:?}"
+        );
+        assert!(
+            preview_line(&app).contains("b.txt"),
+            "preview line {}",
+            preview_line(&app)
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn an_over_cap_drag_notice_reaches_the_status_line() {
+        let _lock = crate::os_drag::xdnd_test_lock();
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+        app.ai_settings.open = false;
+        let _ = crate::x11_incr::take_notice();
+        crate::x11_incr::refuse_over_cap();
+        let ctx = egui::Context::default();
+        run_at(&mut app, &ctx, &[], 1600.0);
+        assert!(
+            app.status_text.contains("16 MiB"),
+            "status line {}",
+            app.status_text
+        );
+        if !crate::os_drag::skip_unix_offer(
+            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+            std::env::var_os("DISPLAY").as_deref(),
+            false,
+        ) {
+            let path = std::path::PathBuf::from(format!(
+                "/tmp/{}",
+                "b".repeat(crate::x11_incr::SELECTION_CAP)
+            ));
+            let offered = crate::os_drag::offer(vec![path], crate::file_drag::Effect::Copy);
+            assert_eq!(offered, crate::os_drag::Offered::Skipped);
+            run_at(&mut app, &ctx, &[], 1600.0);
+            assert!(
+                app.status_text.contains("16 MiB"),
+                "status line after offer {}",
+                app.status_text
+            );
+        }
     }
 
     #[test]
@@ -28012,7 +28187,7 @@ mod drag_selection_tests {
         app.config.language = crate::config::Language::Spanish;
         app.sync_transfer_status_language();
         assert!(
-            app.status_text.starts_with("Se copiaron 1 elementos"),
+            app.status_text.starts_with("Se copió 1 elemento"),
             "{}",
             app.status_text
         );

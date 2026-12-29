@@ -746,7 +746,6 @@ fn unxz(bytes: &[u8]) -> Result<Vec<u8>, ExtractError> {
     let mut decoder = crate::xz_decode::XzDecoder::open(Cursor::new(bytes)).map_err(|err| {
         ExtractError::Broken(match err {
             crate::xz_decode::XzError::NoDecoder => "xz needs a decoder that is not linked".into(),
-            crate::xz_decode::XzError::Broken(msg) => msg,
         })
     })?;
     read_limited(&mut decoder, MAX_UNCOMPRESSED)
@@ -945,6 +944,21 @@ mod tests {
             extract_member(seven, &name, &again).unwrap();
             assert_eq!(std::fs::read(again.join(&name)).unwrap(), written);
         }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let fixture_path = fixture.path().join("notes.tar.xz");
+        std::fs::write(
+            &fixture_path,
+            include_bytes!("../tests/fixtures/hello-body.tar.xz"),
+        )
+        .unwrap();
+        let fixture_dest = fixture.path().join("out");
+        std::fs::create_dir(&fixture_dest).unwrap();
+        extract_member(&fixture_path, "hello.txt", &fixture_dest).unwrap();
+        assert_eq!(
+            std::fs::read(fixture_dest.join("hello.txt")).unwrap(),
+            b"xz-body"
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         let tar_path = tmp.path().join("notes.tar");

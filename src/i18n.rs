@@ -954,7 +954,13 @@ impl I18n {
             Language::English => format!("Moved {count} item(s) to {dest}"),
             Language::Japanese => format!("{count} 件を {dest} へ移動しました"),
             Language::ChineseSimplified => format!("已将 {count} 个项目移动到 {dest}"),
-            Language::Spanish => format!("Se movieron {count} elementos a {dest}"),
+            Language::Spanish => {
+                if count == 1 {
+                    format!("Se movió 1 elemento a {dest}")
+                } else {
+                    format!("Se movieron {count} elementos a {dest}")
+                }
+            }
             Language::German => format!("{count} Element(e) nach {dest} verschoben"),
         }
     }
@@ -965,7 +971,13 @@ impl I18n {
             Language::English => format!("Copied {count} item(s) to {dest}"),
             Language::Japanese => format!("{count} 件を {dest} へコピーしました"),
             Language::ChineseSimplified => format!("已将 {count} 个项目复制到 {dest}"),
-            Language::Spanish => format!("Se copiaron {count} elementos a {dest}"),
+            Language::Spanish => {
+                if count == 1 {
+                    format!("Se copió 1 elemento a {dest}")
+                } else {
+                    format!("Se copiaron {count} elementos a {dest}")
+                }
+            }
             Language::German => format!("{count} Element(e) nach {dest} kopiert"),
         }
     }
@@ -6108,7 +6120,7 @@ mod u2_tests {
                 "ai_runtime.rs",
                 include_str!("ai_runtime.rs"),
                 &[
-                    "render_job",
+                    "render_row_progress",
                     "render_consent",
                     "render_remove",
                     "render_feature_actions",
@@ -6464,5 +6476,20 @@ mod u2_tests {
                 assert_ne!(a, b);
             }
         }
+    }
+
+    #[test]
+    fn spanish_copy_and_move_of_one_item_are_singular() {
+        let es = I18n::new(Language::Spanish);
+        assert_eq!(es.status_copied_to(1, "Docs"), "Se copió 1 elemento a Docs");
+        assert_eq!(es.status_moved_to(1, "Docs"), "Se movió 1 elemento a Docs");
+        assert_eq!(
+            es.status_copied_to(2, "Docs"),
+            "Se copiaron 2 elementos a Docs"
+        );
+        assert_eq!(
+            es.status_moved_to(2, "Docs"),
+            "Se movieron 2 elementos a Docs"
+        );
     }
 }

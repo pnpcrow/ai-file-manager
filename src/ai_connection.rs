@@ -406,7 +406,11 @@ pub enum AiError {
         body: String,
     },
     Timeout(String),
+    /// The connection was never made: DNS, refused, or the address was wrong.
     Connect(String),
+    /// The request was sent, then the connection failed. Retrying this can
+    /// run the same request twice.
+    Transport(String),
     /// The answer could not be read.
     BadResponse(String),
     /// Marked disconnected after repeated failures, until "reconnect" or this long.
@@ -454,6 +458,7 @@ impl AiError {
             Self::RateLimited { body, .. } => format!("429 {body}"),
             Self::Timeout(_)
             | Self::Connect(_)
+            | Self::Transport(_)
             | Self::BadResponse(_)
             | Self::Disconnected { .. }
             | Self::Stopped(_) => return false,
@@ -466,7 +471,11 @@ impl AiError {
     pub fn counts_toward_disconnect(&self) -> bool {
         matches!(
             self,
-            Self::RateLimited { .. } | Self::Server { .. } | Self::Timeout(_) | Self::Connect(_)
+            Self::RateLimited { .. }
+                | Self::Server { .. }
+                | Self::Timeout(_)
+                | Self::Connect(_)
+                | Self::Transport(_)
         )
     }
 
@@ -594,6 +603,18 @@ impl AiError {
                     "连接失败：{}",
                     "No se pudo conectar: {}",
                     "Verbindung fehlgeschlagen: {}",
+                ],
+                &[why.as_str()],
+            ),
+            Self::Transport(why) => fill(
+                lang,
+                [
+                    "연결이 끊겼습니다: {}",
+                    "The connection dropped: {}",
+                    "接続が切れました: {}",
+                    "连接中断：{}",
+                    "Se cortó la conexión: {}",
+                    "Die Verbindung ist abgebrochen: {}",
                 ],
                 &[why.as_str()],
             ),
@@ -787,8 +808,10 @@ impl OpenAiCompatClient {
                     || text.contains("timed out");
                 Err(if timed_out {
                     AiError::Timeout(text)
-                } else {
+                } else if connect_phase(t.kind()) {
                     AiError::Connect(text)
+                } else {
+                    AiError::Transport(text)
                 })
             }
         }
@@ -1254,7 +1277,10 @@ pub fn test_connection(client: &OpenAiCompatClient, lang: Language) -> TestRepor
     let models = client.models();
     let stop = matches!(
         models,
-        Err(AiError::Auth { .. } | AiError::Connect(_) | AiError::Timeout(_))
+        Err(AiError::Auth { .. }
+            | AiError::Connect(_)
+            | AiError::Transport(_)
+            | AiError::Timeout(_))
     );
     let mut auth_failed = matches!(models, Err(AiError::Auth { .. }));
     steps.push((
@@ -1465,6 +1491,21 @@ fn stopped_chat() -> AiError {
     AiError::Stopped(Halt::Cancelled)
 }
 
+/// Failures that happen before the request is sent. A later I/O error is
+/// [`AiError::Transport`], so a retry cannot run the same request twice.
+fn connect_phase(kind: ureq::ErrorKind) -> bool {
+    matches!(
+        kind,
+        ureq::ErrorKind::InvalidUrl
+            | ureq::ErrorKind::UnknownScheme
+            | ureq::ErrorKind::Dns
+            | ureq::ErrorKind::InsecureRequestHttpsOnly
+            | ureq::ErrorKind::ConnectionFailed
+            | ureq::ErrorKind::InvalidProxyUrl
+            | ureq::ErrorKind::ProxyConnect
+    )
+}
+
 fn connect_stopping(
     addr: std::net::SocketAddr,
     deadline: Instant,
@@ -1496,7 +1537,7 @@ fn write_stopping(
 ) -> Result<(), AiError> {
     stream
         .set_write_timeout(Some(GUARD_POLL))
-        .map_err(|e| AiError::Connect(clean_error_text(&e.to_string(), key)))?;
+        .map_err(|e| AiError::Transport(clean_error_text(&e.to_string(), key)))?;
     let mut sent = 0;
     while sent < bytes.len() {
         if stop.load(Ordering::SeqCst) {
@@ -1510,10 +1551,14 @@ fn write_stopping(
             ));
         }
         match stream.write(&bytes[sent..]) {
-            Ok(0) => return Err(AiError::Connect("the server closed the connection".into())),
+            Ok(0) => {
+                return Err(AiError::Transport(
+                    "the server closed the connection".into(),
+                ))
+            }
             Ok(n) => sent += n,
             Err(e) if io_again(&e) => {}
-            Err(e) => return Err(AiError::Connect(clean_error_text(&e.to_string(), key))),
+            Err(e) => return Err(AiError::Transport(clean_error_text(&e.to_string(), key))),
         }
     }
     Ok(())
@@ -1530,7 +1575,7 @@ fn read_stopping(
 ) -> Result<Vec<u8>, AiError> {
     stream
         .set_read_timeout(Some(GUARD_POLL))
-        .map_err(|e| AiError::Connect(clean_error_text(&e.to_string(), key)))?;
+        .map_err(|e| AiError::Transport(clean_error_text(&e.to_string(), key)))?;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     loop {
@@ -1559,7 +1604,7 @@ fn read_stopping(
                 if stop.load(Ordering::SeqCst) {
                     return Err(stopped_chat());
                 }
-                return Err(AiError::Connect(clean_error_text(&e.to_string(), key)));
+                return Err(AiError::Transport(clean_error_text(&e.to_string(), key)));
             }
         }
     }
@@ -1864,6 +1909,7 @@ mod tests {
         .wrong_endpoint());
         assert!(!AiError::Timeout("use /v1/systemone".into()).wrong_endpoint());
         assert!(!AiError::Connect("not a decision model".into()).wrong_endpoint());
+        assert!(!AiError::Transport("not a decision model".into()).wrong_endpoint());
         assert!(!AiError::BadResponse("without text generation".into()).wrong_endpoint());
     }
 }

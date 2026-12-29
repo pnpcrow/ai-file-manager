@@ -1292,15 +1292,8 @@ fn launch_file(
     role: Role,
     model: &std::path::Path,
 ) -> Result<ServerLaunch, NotReady> {
-    if !model.is_absolute()
-        || !model
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-    {
-        return Err(NotReady::Broken("the model must be a .gguf file".into()));
-    }
-    if !fs::metadata(model).is_ok_and(|m| m.is_file()) {
-        return Err(NotReady::Broken(format!("{} is missing", model.display())));
+    if let Err(err) = crate::gguf::check_user_file(model) {
+        return Err(NotReady::Broken(err.message()));
     }
     let exe = state
         .runtimes

@@ -417,18 +417,10 @@ fn extract_tar(archive: &Path, spec: &Spec, kind: TarKind) -> Result<Vec<u8>, Fa
     }
 }
 
-#[cfg(unix)]
 fn open_xz(file: File, spec: &Spec) -> Result<Vec<u8>, Fail> {
     let dec =
         crate::xz_decode::XzDecoder::open(file).map_err(|err| Fail::Archive(err.to_string()))?;
     scan_tar(dec, spec)
-}
-
-#[cfg(not(unix))]
-fn open_xz(_file: File, _spec: &Spec) -> Result<Vec<u8>, Fail> {
-    Err(Fail::Archive(
-        "xz is decoded with liblzma, which this platform does not open".into(),
-    ))
 }
 
 fn scan_tar<R: Read>(reader: R, spec: &Spec) -> Result<Vec<u8>, Fail> {
@@ -1014,6 +1006,47 @@ mod tests {
             let n = std::io::Read::read(&mut dec, &mut buf).unwrap();
             assert!(n > 0, "the pinned archive did not decode under the limit");
         }
+    }
+
+    #[test]
+    fn a_fixture_tar_xz_extracts_on_every_platform() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ok.tar.xz");
+        fs::write(&path, include_bytes!("../tests/fixtures/dict8m.tar.xz")).unwrap();
+        let spec = Spec {
+            url: String::new(),
+            size: 1,
+            sha256: "ab".into(),
+            packed: Packed::TarXz,
+            exe_name: "ffmpeg".into(),
+            exe_bytes: 4,
+            version: "test".into(),
+        };
+        let dest = tmp.path().join("ffmpeg");
+        extract_ffmpeg(&path, &spec, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"fits");
+    }
+
+    #[test]
+    fn a_fixture_dictionary_past_the_cap_is_refused_on_every_platform() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bomb.tar.xz");
+        let xz = include_bytes!("../tests/fixtures/dict256m.tar.xz");
+        fs::write(&path, xz).unwrap();
+        let spec = Spec {
+            url: String::new(),
+            size: xz.len() as u64,
+            sha256: "ab".into(),
+            packed: Packed::TarXz,
+            exe_name: "ffmpeg".into(),
+            exe_bytes: 64,
+            version: "test".into(),
+        };
+        let err = extract_ffmpeg(&path, &spec, &tmp.path().join("ffmpeg")).unwrap_err();
+        assert!(
+            matches!(err, Fail::Archive(ref msg) if msg.to_ascii_lowercase().contains("memory") || msg.to_ascii_lowercase().contains("mem")),
+            "{err:?}"
+        );
     }
 
     #[test]

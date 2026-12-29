@@ -3,7 +3,10 @@
 //! entries with the same input and output (text in, one vector out) can be added,
 //! including a GGUF file of the user's.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -163,13 +166,7 @@ impl EmbedModel {
                 Some(f) if crate::llm::launch::Role::Embed.features().contains(&f) => None,
                 _ => Some(format!("{f} is not an embedding model")),
             },
-            (None, Some(p)) => {
-                let gguf = p
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-                (!p.is_absolute() || !gguf)
-                    .then(|| "the model must be a full path to a .gguf file".into())
-            }
+            (None, Some(p)) => cached_user_file_problem(p),
             _ => Some("give either a pinned model or a file".into()),
         }
     }
@@ -372,6 +369,90 @@ impl SearchConfig {
             .find(|m| m.id == self.embed_model)
             .filter(|m| m.problem().is_none())
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: SystemTime,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(FileStamp {
+        #[cfg(unix)]
+        dev: {
+            use std::os::unix::fs::MetadataExt;
+            meta.dev()
+        },
+        #[cfg(unix)]
+        ino: {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        },
+        len: meta.len(),
+        modified: meta.modified().ok()?,
+    })
+}
+
+type ProblemCache = HashMap<PathBuf, (FileStamp, Option<String>)>;
+
+static PROBLEM_CACHE: LazyLock<Mutex<ProblemCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+thread_local! {
+    static PROBLEM_FILE_CHECKS: std::sync::atomic::AtomicUsize =
+        const { std::sync::atomic::AtomicUsize::new(0) };
+}
+
+/// How many times [`cached_user_file_problem`] opened a file on this thread.
+#[cfg(test)]
+pub(crate) fn problem_file_checks() -> usize {
+    PROBLEM_FILE_CHECKS.with(|n| n.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Starts the count [`problem_file_checks`] returns at zero.
+#[cfg(test)]
+pub(crate) fn reset_problem_file_checks() {
+    PROBLEM_FILE_CHECKS.with(|n| n.store(0, std::sync::atomic::Ordering::SeqCst));
+}
+
+/// UI rows call [`EmbedModel::problem`] every frame. The header check is
+/// reused while the path, file identity, size, and mtime stay the same.
+/// [`crate::llm::launch`] still calls [`crate::gguf::check_user_file`]
+/// immediately before a real start, so this cache cannot loosen that check.
+fn cached_user_file_problem(path: &Path) -> Option<String> {
+    let Some(stamp) = file_stamp(path) else {
+        #[cfg(test)]
+        PROBLEM_FILE_CHECKS.with(|n| n.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+        return crate::gguf::check_user_file(path)
+            .err()
+            .map(|err| err.message());
+    };
+    {
+        let cache = PROBLEM_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((seen, problem)) = cache.get(path) {
+            if seen == &stamp {
+                return problem.clone();
+            }
+        }
+    }
+    #[cfg(test)]
+    PROBLEM_FILE_CHECKS.with(|n| n.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    let problem = crate::gguf::check_user_file(path)
+        .err()
+        .map(|err| err.message());
+    PROBLEM_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(path.to_path_buf(), (stamp, problem.clone()));
+    problem
 }
 
 /// Splits `text` into pieces of about [`CHUNK_CHARS`] characters sharing
@@ -669,9 +750,12 @@ mod tests {
 
     #[test]
     fn a_saved_list_gets_missing_built_ins_back_and_keeps_own_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let own_path = dir.path().join("m.gguf");
+        std::fs::write(&own_path, crate::gguf::minimal_header(3)).unwrap();
         let own = EmbedModel {
             id: "my-model".into(),
-            file: Some(std::env::temp_dir().join("m.gguf")),
+            file: Some(own_path),
             ..EmbedModel::default()
         };
         let mut c: SearchConfig = serde_json::from_str(&format!(
@@ -700,9 +784,12 @@ mod tests {
 
     #[test]
     fn bad_entries_are_reported_and_not_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let good_path = dir.path().join("x.gguf");
+        std::fs::write(&good_path, crate::gguf::minimal_header(3)).unwrap();
         let good = EmbedModel {
             id: "x".into(),
-            file: Some(std::env::temp_dir().join("x.gguf")),
+            file: Some(good_path),
             ..EmbedModel::default()
         };
         assert_eq!(good.problem(), None);
@@ -736,7 +823,7 @@ mod tests {
                 ..good.clone()
             },
             EmbedModel {
-                file: Some(std::env::temp_dir().join("x.bin")),
+                file: Some(dir.path().join("x.bin")),
                 ..good.clone()
             },
             EmbedModel {
@@ -762,6 +849,30 @@ mod tests {
             };
             assert!(c.selected().is_none());
         }
+    }
+
+    #[test]
+    fn a_user_model_problem_is_cached_until_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cached.gguf");
+        std::fs::write(&path, crate::gguf::minimal_header(3)).unwrap();
+        let model = EmbedModel {
+            id: "cached".into(),
+            file: Some(path.clone()),
+            ..EmbedModel::default()
+        };
+        reset_problem_file_checks();
+        assert_eq!(model.problem(), None);
+        assert_eq!(problem_file_checks(), 1);
+        assert_eq!(model.problem(), None);
+        assert_eq!(
+            problem_file_checks(),
+            1,
+            "the second frame reused the cache"
+        );
+        std::fs::write(&path, b"not a gguf header").unwrap();
+        assert!(model.problem().is_some(), "a changed file is checked again");
+        assert_eq!(problem_file_checks(), 2);
     }
 
     #[test]

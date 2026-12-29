@@ -14,6 +14,23 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::config::Language;
 
+#[cfg(test)]
+thread_local! {
+    static DESTINATION_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a plan recorded whether a destination was already there.
+#[cfg(test)]
+pub(crate) fn destination_checks() -> usize {
+    DESTINATION_CHECKS.with(|n| n.get())
+}
+
+/// Starts the count [`destination_checks`] returns at zero.
+#[cfg(test)]
+pub(crate) fn reset_destination_checks() {
+    DESTINATION_CHECKS.with(|n| n.set(0));
+}
+
 /// One sentence in Korean, English, Japanese, Simplified Chinese, Spanish, German.
 /// Each arm is a real format string, so `{name}` and `{:04X}` stay as written.
 macro_rules! say {
@@ -72,6 +89,9 @@ pub struct Change {
     pub from: Option<PathBuf>,
     /// The path created, written, deleted, or the destination of a copy or move.
     pub to: PathBuf,
+    /// The destination already existed when the plan was made. Display only:
+    /// running the plan checks the disk again and does not read this flag.
+    pub replaces: bool,
 }
 
 /// Why a script may not run. The texts carry what the script wrote.
@@ -379,6 +399,151 @@ impl Plan {
 }
 
 impl Change {
+    /// Lucide icon for a plan-card row.
+    pub fn plan_icon(&self) -> &'static str {
+        match self.kind {
+            ChangeKind::CreateDir => "folder-plus",
+            ChangeKind::Write => "file-text",
+            ChangeKind::Copy => "copy",
+            ChangeKind::Move if self.from.as_deref().and_then(Path::parent) == self.to.parent() => {
+                "pencil"
+            }
+            ChangeKind::Move => "folder-input",
+            ChangeKind::Delete => "trash-2",
+        }
+    }
+
+    /// The source name shown on a plan-card row.
+    pub fn plan_source(&self, root: &Path) -> String {
+        match self.kind {
+            ChangeKind::CreateDir | ChangeKind::Write | ChangeKind::Delete => shown(&self.to, root),
+            ChangeKind::Copy | ChangeKind::Move => self
+                .from
+                .as_deref()
+                .map(|p| shown(p, root))
+                .unwrap_or_else(|| shown(&self.to, root)),
+        }
+    }
+
+    /// `"동작 → 대상"` for a plan-card row.
+    pub fn plan_action_target(&self, root: &Path, lang: Language) -> String {
+        let to = shown(&self.to, root);
+        let name = self
+            .to
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| to.clone());
+        let renamed = self.from.as_deref().and_then(Path::parent) == self.to.parent();
+        let replaces = self.replaces;
+        let (action, target) = match self.kind {
+            ChangeKind::CreateDir => (
+                lang.pick(["만들기", "Create", "作成", "创建", "Crear", "Erstellen"]),
+                to,
+            ),
+            ChangeKind::Write => (
+                if replaces {
+                    lang.pick([
+                        "덮어쓰기",
+                        "Overwrite",
+                        "上書き",
+                        "覆盖",
+                        "Sobrescribir",
+                        "Überschreiben",
+                    ])
+                } else {
+                    lang.pick(["쓰기", "Write", "書き込み", "写入", "Escribir", "Schreiben"])
+                },
+                to,
+            ),
+            ChangeKind::Copy => (
+                if replaces {
+                    lang.pick([
+                        "복사 · 덮어쓰기",
+                        "Copy · overwrite",
+                        "コピー · 上書き",
+                        "复制 · 覆盖",
+                        "Copiar · sobrescribir",
+                        "Kopieren · überschreiben",
+                    ])
+                } else {
+                    lang.pick(["복사", "Copy", "コピー", "复制", "Copiar", "Kopieren"])
+                },
+                to,
+            ),
+            ChangeKind::Move if renamed => (
+                if replaces {
+                    lang.pick([
+                        "이름 바꾸기 · 덮어쓰기",
+                        "Rename · overwrite",
+                        "名前変更 · 上書き",
+                        "重命名 · 覆盖",
+                        "Renombrar · sobrescribir",
+                        "Umbenennen · überschreiben",
+                    ])
+                } else {
+                    lang.pick([
+                        "이름 바꾸기",
+                        "Rename",
+                        "名前変更",
+                        "重命名",
+                        "Renombrar",
+                        "Umbenennen",
+                    ])
+                },
+                name,
+            ),
+            ChangeKind::Move => (
+                if replaces {
+                    lang.pick([
+                        "이동 · 덮어쓰기",
+                        "Move · overwrite",
+                        "移動 · 上書き",
+                        "移动 · 覆盖",
+                        "Mover · sobrescribir",
+                        "Verschieben · überschreiben",
+                    ])
+                } else {
+                    lang.pick(["이동", "Move", "移動", "移动", "Mover", "Verschieben"])
+                },
+                to,
+            ),
+            ChangeKind::Delete => (
+                lang.pick([
+                    "휴지통",
+                    "Trash",
+                    "ゴミ箱",
+                    "回收站",
+                    "Papelera",
+                    "Papierkorb",
+                ]),
+                to,
+            ),
+        };
+        format!("{action} → {target}")
+    }
+
+    /// Accessible name of a plan-card row: source, then action and target.
+    pub fn plan_row_label(&self, root: &Path, lang: Language) -> String {
+        format!(
+            "{}  {}",
+            self.plan_source(root),
+            self.plan_action_target(root, lang)
+        )
+    }
+
+    /// Records whether the destination is already there. Call this when the
+    /// plan is made. Drawing the row reads [`Self::replaces`] and does not
+    /// touch the disk.
+    pub fn note_destination(&mut self) {
+        #[cfg(test)]
+        DESTINATION_CHECKS.with(|n| n.set(n.get() + 1));
+        self.replaces = matches!(
+            self.kind,
+            ChangeKind::Write | ChangeKind::Copy | ChangeKind::Move
+        ) && self.from.as_ref() != Some(&self.to)
+            && self.to.exists();
+    }
+
     /// The change in plain words, paths shown relative to `root`.
     pub fn describe(&self, root: &Path, lang: Language) -> String {
         let to = shown(&self.to, root);
@@ -416,39 +581,81 @@ impl Change {
                     "Erstellt oder überschreibt die Datei '{to}'. Eine bereits vorhandene Datei wird zuerst im App-Papierkorb aufbewahrt.",
                 ]
             ),
-            ChangeKind::Copy => say!(
-                lang,
-                [
-                    "'{from}'을(를) '{to}'(으)로 복사합니다.",
-                    "Copies '{from}' to '{to}'.",
-                    "'{from}' を '{to}' へコピーします。",
-                    "把 '{from}' 复制到 '{to}'。",
-                    "Copia '{from}' en '{to}'.",
-                    "Kopiert '{from}' nach '{to}'.",
-                ]
-            ),
-            ChangeKind::Move if renamed => say!(
-                lang,
-                [
-                    "'{from}'의 이름을 '{name}'(으)로 바꿉니다.",
-                    "Renames '{from}' to '{name}'.",
-                    "'{from}' の名前を '{name}' に変えます。",
-                    "把 '{from}' 重命名为 '{name}'。",
-                    "Cambia el nombre de '{from}' a '{name}'.",
-                    "Benennt '{from}' in '{name}' um.",
-                ]
-            ),
-            ChangeKind::Move => say!(
-                lang,
-                [
-                    "'{from}'을(를) '{to}'(으)로 옮깁니다.",
-                    "Moves '{from}' to '{to}'.",
-                    "'{from}' を '{to}' へ移します。",
-                    "把 '{from}' 移动到 '{to}'。",
-                    "Mueve '{from}' a '{to}'.",
-                    "Verschiebt '{from}' nach '{to}'.",
-                ]
-            ),
+            ChangeKind::Copy => {
+                let mut text = say!(
+                    lang,
+                    [
+                        "'{from}'을(를) '{to}'(으)로 복사합니다.",
+                        "Copies '{from}' to '{to}'.",
+                        "'{from}' を '{to}' へコピーします。",
+                        "把 '{from}' 复制到 '{to}'。",
+                        "Copia '{from}' en '{to}'.",
+                        "Kopiert '{from}' nach '{to}'.",
+                    ]
+                );
+                if self.replaces {
+                    text.push(' ');
+                    text.push_str(lang.pick([
+                        "대상에 있던 파일은 먼저 보관하고, 실행 취소로 되돌릴 수 있습니다.",
+                        "A file already at the destination is kept first, and undo can put it back.",
+                        "移動先にもともとあったファイルは先に保管し、元に戻せます。",
+                        "目标处原有的文件会先保存，并且可以撤销。",
+                        "Un archivo que ya esté en el destino se guarda primero y se puede deshacer.",
+                        "Eine Datei, die schon am Ziel liegt, wird zuerst aufbewahrt und kann rückgängig gemacht werden.",
+                    ]));
+                }
+                text
+            }
+            ChangeKind::Move if renamed => {
+                let mut text = say!(
+                    lang,
+                    [
+                        "'{from}'의 이름을 '{name}'(으)로 바꿉니다.",
+                        "Renames '{from}' to '{name}'.",
+                        "'{from}' の名前を '{name}' に変えます。",
+                        "把 '{from}' 重命名为 '{name}'。",
+                        "Cambia el nombre de '{from}' a '{name}'.",
+                        "Benennt '{from}' in '{name}' um.",
+                    ]
+                );
+                if self.replaces {
+                    text.push(' ');
+                    text.push_str(lang.pick([
+                        "대상에 있던 파일은 먼저 보관하고, 실행 취소로 되돌릴 수 있습니다.",
+                        "A file already at the destination is kept first, and undo can put it back.",
+                        "移動先にもともとあったファイルは先に保管し、元に戻せます。",
+                        "目标处原有的文件会先保存，并且可以撤销。",
+                        "Un archivo que ya esté en el destino se guarda primero y se puede deshacer.",
+                        "Eine Datei, die schon am Ziel liegt, wird zuerst aufbewahrt und kann rückgängig gemacht werden.",
+                    ]));
+                }
+                text
+            }
+            ChangeKind::Move => {
+                let mut text = say!(
+                    lang,
+                    [
+                        "'{from}'을(를) '{to}'(으)로 옮깁니다.",
+                        "Moves '{from}' to '{to}'.",
+                        "'{from}' を '{to}' へ移します。",
+                        "把 '{from}' 移动到 '{to}'。",
+                        "Mueve '{from}' a '{to}'.",
+                        "Verschiebt '{from}' nach '{to}'.",
+                    ]
+                );
+                if self.replaces {
+                    text.push(' ');
+                    text.push_str(lang.pick([
+                        "대상에 있던 파일은 먼저 보관하고, 실행 취소로 되돌릴 수 있습니다.",
+                        "A file already at the destination is kept first, and undo can put it back.",
+                        "移動先にもともとあったファイルは先に保管し、元に戻せます。",
+                        "目标处原有的文件会先保存，并且可以撤销。",
+                        "Un archivo que ya esté en el destino se guarda primero y se puede deshacer.",
+                        "Eine Datei, die schon am Ziel liegt, wird zuerst aufbewahrt und kann rückgängig gemacht werden.",
+                    ]));
+                }
+                text
+            }
             ChangeKind::Delete => say!(
                 lang,
                 [
@@ -3651,6 +3858,7 @@ impl<'a> Ctx<'a> {
             kind,
             from: Some(from),
             to,
+            replaces: false,
         });
     }
 
@@ -3673,6 +3881,7 @@ impl<'a> Ctx<'a> {
             kind,
             from,
             to,
+            replaces: false,
         });
     }
 
@@ -3722,6 +3931,9 @@ impl<'a> Ctx<'a> {
             }
         }
         self.plan.problems.sort_by_key(|p| p.line);
+        for change in &mut self.plan.changes {
+            change.note_destination();
+        }
         self.plan
     }
 }
@@ -4080,6 +4292,7 @@ mod tests {
             kind,
             from,
             to,
+            replaces: false,
         }
     }
 
@@ -5558,6 +5771,7 @@ mod tests {
             kind,
             from: from.map(|f| root.join(f)),
             to: root.join(to),
+            replaces: false,
         };
         assert_eq!(
             c(ChangeKind::CreateDir, None, "out").describe(root, Language::Korean),
@@ -5566,6 +5780,18 @@ mod tests {
         assert_eq!(
             c(ChangeKind::Move, Some("a.txt"), "b.txt").describe(root, Language::Korean),
             "'a.txt'의 이름을 'b.txt'(으)로 바꿉니다."
+        );
+        assert_eq!(
+            c(ChangeKind::Move, Some("a.txt"), "b.txt").plan_row_label(root, Language::Korean),
+            "a.txt  이름 바꾸기 → b.txt"
+        );
+        assert_eq!(
+            c(ChangeKind::Move, Some("a.txt"), "b.txt").plan_icon(),
+            "pencil"
+        );
+        assert_eq!(
+            c(ChangeKind::Copy, Some("a.txt"), "docs/a.txt").plan_row_label(root, Language::Korean),
+            "a.txt  복사 → docs/a.txt"
         );
         assert_eq!(
             c(ChangeKind::Move, Some("a.txt"), "docs/a.txt").describe(root, Language::Korean),
@@ -5582,6 +5808,71 @@ mod tests {
         assert!(c(ChangeKind::Write, None, "n.txt")
             .describe(root, Language::Korean)
             .contains("앱 휴지통에 보관"));
+        assert_eq!(
+            c(ChangeKind::Write, None, "n.txt").plan_row_label(root, Language::Korean),
+            "n.txt  쓰기 → n.txt"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("kept.txt");
+        std::fs::write(&existing, "old").unwrap();
+        let mut overwrite = Change {
+            line: 1,
+            kind: ChangeKind::Write,
+            from: None,
+            to: existing,
+            replaces: false,
+        };
+        overwrite.note_destination();
+        assert!(
+            overwrite
+                .plan_row_label(dir.path(), Language::Korean)
+                .contains("덮어쓰기"),
+            "{}",
+            overwrite.plan_row_label(dir.path(), Language::Korean)
+        );
+        assert!(overwrite
+            .describe(dir.path(), Language::Korean)
+            .contains("앱 휴지통에 보관"));
+        let copy_dest = dir.path().join("docs");
+        std::fs::create_dir(&copy_dest).unwrap();
+        std::fs::write(copy_dest.join("a.txt"), "old").unwrap();
+        let mut copy = Change {
+            line: 1,
+            kind: ChangeKind::Copy,
+            from: Some(dir.path().join("a.txt")),
+            to: copy_dest.join("a.txt"),
+            replaces: false,
+        };
+        copy.note_destination();
+        assert!(
+            copy.plan_row_label(dir.path(), Language::Korean)
+                .contains("덮어쓰기"),
+            "{}",
+            copy.plan_row_label(dir.path(), Language::Korean)
+        );
+        assert!(copy
+            .describe(dir.path(), Language::Korean)
+            .contains("먼저 보관"));
+        let move_dest = dir.path().join("moved.txt");
+        std::fs::write(&move_dest, "old").unwrap();
+        let mut moved = Change {
+            line: 1,
+            kind: ChangeKind::Move,
+            from: Some(dir.path().join("a.txt")),
+            to: move_dest,
+            replaces: false,
+        };
+        moved.note_destination();
+        assert!(
+            moved
+                .plan_row_label(dir.path(), Language::Korean)
+                .contains("덮어쓰기"),
+            "{}",
+            moved.plan_row_label(dir.path(), Language::Korean)
+        );
+        assert!(moved
+            .describe(dir.path(), Language::Korean)
+            .contains("먼저 보관"));
         let p = Problem {
             line: 3,
             reason: Reason::Outside("/etc/x".into()),
@@ -5589,6 +5880,28 @@ mod tests {
         assert_eq!(
             p.message(Language::Korean),
             "3번째 줄: 작업 폴더 밖입니다: /etc/x"
+        );
+    }
+
+    #[test]
+    fn a_plan_records_overwrite_once_and_drawing_does_not_read_the_disk() {
+        let (_tmp, root) = folder();
+        std::fs::write(root.join("kept.txt"), "old").unwrap();
+        reset_destination_checks();
+        let planned = ps("Set-Content -LiteralPath kept.txt -Value new", &root);
+        assert_eq!(planned.changes.len(), 1, "{:?}", planned.problems);
+        assert!(planned.changes[0].replaces);
+        assert!(destination_checks() >= 1);
+        std::fs::remove_file(root.join("kept.txt")).unwrap();
+        reset_destination_checks();
+        let label = planned.changes[0].plan_row_label(&root, Language::Korean);
+        let text = planned.changes[0].describe(&root, Language::Korean);
+        assert!(label.contains("덮어쓰기"), "{label}");
+        assert!(text.contains("앱 휴지통에 보관"), "{text}");
+        assert_eq!(
+            destination_checks(),
+            0,
+            "drawing the row read the destination again"
         );
     }
 }

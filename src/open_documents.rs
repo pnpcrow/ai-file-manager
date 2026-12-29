@@ -150,6 +150,7 @@ impl Batch {
             .map(|d| Command::OpenWindow {
                 dir: Some(d.clone()),
                 args: vec![],
+                activation: None,
             })
             .collect()
     }
@@ -656,6 +657,7 @@ mod tests {
             .map(|d| Command::OpenWindow {
                 dir: Some(PathBuf::from(d)),
                 args: vec![],
+                activation: None,
             })
             .collect();
         assert_eq!(batch.commands(), want);

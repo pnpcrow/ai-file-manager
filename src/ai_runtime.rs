@@ -1811,7 +1811,7 @@ impl ModelInstallerHub {
             ui.small(e);
         }
 
-        self.render_job(ui, ctx, i18n);
+        self.note_open_job(ctx);
         self.render_runtime(ui, ctx, &layout, i18n);
         self.apply_pending_clears(ai, search);
         let entries = embed_entries(search);
@@ -1909,11 +1909,36 @@ impl ModelInstallerHub {
         }
     }
 
-    fn render_job(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, i18n: &I18n) {
+    /// Keeps the speed samples and the repaint going while a download runs.
+    /// Progress itself is drawn in the model row, not in a box above the list.
+    fn note_open_job(&mut self, ctx: &egui::Context) {
         let Some(job) = &self.job else {
             return;
         };
         let feature = job.feature;
+        let dl = job.control.downloaded.load(Ordering::Relaxed);
+        self.note_speed(feature, dl);
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    /// Progress, remaining time, pause, and cancel for the model row that is downloading.
+    fn render_row_progress(&mut self, ui: &mut egui::Ui, feature: Feature, i18n: &I18n) {
+        let Some(job) = &self.job else {
+            if self.offers_resume(feature) {
+                ui.small(i18n.pick([
+                    "일시 정지됨 · 이어 받기를 누르면 계속합니다",
+                    "Paused · Resume continues the download",
+                    "一時停止中 · 再開でダウンロードを続けます",
+                    "已暂停 · 点继续下载可接着进行",
+                    "En pausa · Reanudar sigue la descarga",
+                    "Pausiert · Fortsetzen lädt weiter",
+                ]));
+            }
+            return;
+        };
+        if job.feature != feature {
+            return;
+        }
         let control = Arc::clone(&job.control);
         let dl = control.downloaded.load(Ordering::Relaxed);
         let total = control.total.load(Ordering::Relaxed);
@@ -1928,79 +1953,65 @@ impl ModelInstallerHub {
             0.0
         };
         let mut stop = None;
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong(
-                    i18n.pick([
-                        "{} 설치 중",
-                        "Installing {}",
-                        "{} をインストール中",
-                        "正在安装 {}",
-                        "Instalando {}",
-                        "{} wird installiert",
-                    ])
-                    .replace("{}", feature.label(i18n.lang)),
-                );
-                ui.label(fill(
-                    i18n.lang,
-                    [
-                        "받는 중 {} MB / {} MB · {}",
-                        "Downloading {} MB / {} MB · {}",
-                        "受信中 {} MB / {} MB · {}",
-                        "正在下载 {} MB / {} MB · {}",
-                        "Descargando {} MB / {} MB · {}",
-                        "Lädt {} MB / {} MB · {}",
-                    ],
-                    [
-                        &format!("{:.1}", dl as f64 / 1e6),
-                        &format!("{:.1}", total as f64 / 1e6),
-                        &eta,
-                    ],
-                ));
-                if stopping {
-                    // A stalled connection is noticed only when its read times out.
-                    ui.label(i18n.pick([
-                        "멈추는 중… (연결이 멈춰 있으면 최대 15초)",
-                        "Stopping… (up to 15 s if the connection is stalled)",
-                        "停止中… (接続が止まっている場合は最大 15 秒)",
-                        "正在停止… (连接卡住时最多 15 秒)",
-                        "Deteniendo… (hasta 15 s si la conexión está bloqueada)",
-                        "Wird gestoppt… (bis zu 15 s, wenn die Verbindung hängt)",
-                    ]));
-                } else if ui
+        ui.horizontal(|ui| {
+            ui.label(fill(
+                i18n.lang,
+                [
+                    "받는 중 {} MB / {} MB · {}",
+                    "Downloading {} MB / {} MB · {}",
+                    "受信中 {} MB / {} MB · {}",
+                    "正在下载 {} MB / {} MB · {}",
+                    "Descargando {} MB / {} MB · {}",
+                    "Lädt {} MB / {} MB · {}",
+                ],
+                [
+                    &format!("{:.1}", dl as f64 / 1e6),
+                    &format!("{:.1}", total as f64 / 1e6),
+                    &eta,
+                ],
+            ));
+            if stopping {
+                // A stalled connection is noticed only when its read times out.
+                ui.label(i18n.pick([
+                    "멈추는 중… (연결이 멈춰 있으면 최대 15초)",
+                    "Stopping… (up to 15 s if the connection is stalled)",
+                    "停止中… (接続が止まっている場合は最大 15 秒)",
+                    "正在停止… (连接卡住时最多 15 秒)",
+                    "Deteniendo… (hasta 15 s si la conexión está bloqueada)",
+                    "Wird gestoppt… (bis zu 15 s, wenn die Verbindung hängt)",
+                ]));
+            } else if ui
+                .small_button(i18n.pick([
+                    "⏸ 일시 정지",
+                    "⏸ Pause",
+                    "⏸ 一時停止",
+                    "⏸ 暂停",
+                    "⏸ Pausar",
+                    "⏸ Pause",
+                ]))
+                .clicked()
+            {
+                stop = Some(fetch::PAUSE);
+            }
+            if !stopping
+                && ui
                     .small_button(i18n.pick([
-                        "⏸ 일시 정지",
-                        "⏸ Pause",
-                        "⏸ 一時停止",
-                        "⏸ 暂停",
-                        "⏸ Pausar",
-                        "⏸ Pause",
+                        "✖ 취소",
+                        "✖ Cancel",
+                        "✖ キャンセル",
+                        "✖ 取消",
+                        "✖ Cancelar",
+                        "✖ Abbrechen",
                     ]))
                     .clicked()
-                {
-                    stop = Some(fetch::PAUSE);
-                }
-                if !stopping
-                    && ui
-                        .small_button(i18n.pick([
-                            "✖ 취소",
-                            "✖ Cancel",
-                            "✖ キャンセル",
-                            "✖ 取消",
-                            "✖ Cancelar",
-                            "✖ Abbrechen",
-                        ]))
-                        .clicked()
-                {
-                    stop = Some(fetch::CANCEL);
-                }
-            });
-            ui.add(egui::ProgressBar::new(frac).show_percentage());
+            {
+                stop = Some(fetch::CANCEL);
+            }
         });
+        ui.add(egui::ProgressBar::new(frac).show_percentage());
         if let Some(code) = stop {
             control.stop.store(code, Ordering::Relaxed);
         }
-        ctx.request_repaint_after(Duration::from_millis(100));
     }
 
     /// The local server: what runs, the last error, "unload all", "retry", a try-it
@@ -2756,6 +2767,11 @@ impl ModelInstallerHub {
                 .small()
                 .color(crate::ui_kit::Palette::of(ui).text_3),
         );
+        let downloading = self
+            .job
+            .as_ref()
+            .is_some_and(|job| job.feature == Feature::ClassifyImages);
+        let resume = self.offers_resume(Feature::ClassifyImages);
         if installed {
             if on {
                 ui.small(i18n.see_images_ready());
@@ -2770,26 +2786,47 @@ impl ModelInstallerHub {
                 ai,
                 search,
             );
-        } else if on {
-            let p = crate::ui_kit::Palette::of(ui);
-            ui.colored_label(p.warning, i18n.see_images_missing());
-            let idle = !self.busy() && state.is_ok();
-            if ui
-                .add_enabled(
-                    idle,
-                    egui::Button::new(i18n.pick([
-                        "설치…",
-                        "Install…",
-                        "インストール…",
-                        "安装…",
-                        "Instalar…",
-                        "Installieren…",
-                    ]))
-                    .small(),
-                )
-                .clicked()
-            {
-                self.ask_install(Feature::ClassifyImages);
+            self.render_row_progress(ui, Feature::ClassifyImages, i18n);
+        } else {
+            // While the first install is running or paused, the row shows
+            // progress, pause, cancel, and resume. The idle "설치…" stays off
+            // so it is not drawn twice beside those controls.
+            if on && !downloading && !resume {
+                let p = crate::ui_kit::Palette::of(ui);
+                ui.colored_label(p.warning, i18n.see_images_missing());
+                let idle = !self.busy() && state.is_ok();
+                if ui
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(i18n.pick([
+                            "설치…",
+                            "Install…",
+                            "インストール…",
+                            "安装…",
+                            "Instalar…",
+                            "Installieren…",
+                        ]))
+                        .small(),
+                    )
+                    .clicked()
+                {
+                    self.ask_install(Feature::ClassifyImages);
+                }
+            }
+            // A first install, including one started from "그것도 설치…",
+            // still has to show progress and resume when the toggle is off.
+            if downloading || resume {
+                self.render_feature_actions(
+                    ui,
+                    ctx,
+                    layout,
+                    state,
+                    Feature::ClassifyImages,
+                    i18n,
+                    ai,
+                    search,
+                );
+                self.render_row_progress(ui, Feature::ClassifyImages, i18n);
             }
         }
     }
@@ -2882,10 +2919,17 @@ impl ModelInstallerHub {
             .on_hover_text(format!("{lic_name}\n{summary}"));
             let (color, text) = status_colors(&shown, &p, i18n);
             ui.colored_label(color, text);
-            if !weights_via_bundle {
+            let live = self.job.as_ref().is_some_and(|job| job.feature == feature)
+                || self.offers_resume(feature);
+            if !weights_via_bundle || live {
                 self.render_feature_actions(ui, ctx, layout, state, feature, i18n, ai, search);
             }
         });
+        let live = self.job.as_ref().is_some_and(|job| job.feature == feature)
+            || self.offers_resume(feature);
+        if !weights_via_bundle || live {
+            self.render_row_progress(ui, feature, i18n);
+        }
     }
 
     fn feature_status(
@@ -2935,8 +2979,12 @@ impl ModelInstallerHub {
             {
                 self.start_install(feature, ctx);
             }
+            let downloading = self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.feature == feature);
             let install_label = match &status {
-                FeatureStatus::NotInstalled if resume => None,
+                FeatureStatus::NotInstalled if resume || downloading => None,
                 FeatureStatus::NotInstalled => Some(i18n.pick([
                     "설치…",
                     "Install…",
@@ -3919,5 +3967,269 @@ mod tests {
         assert!(spanish.contains("en pausa"), "{spanish}");
         let german = hub.banner.as_ref().expect("banner").text(Language::German);
         assert!(german.contains("angehalten"), "{german}");
+    }
+
+    #[test]
+    fn a_download_draws_progress_on_the_model_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        let control = std::sync::Arc::new(fetch::Control::default());
+        control.total.store(10_000_000, Ordering::Relaxed);
+        control.downloaded.store(6_200_000, Ordering::Relaxed);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        hub.job = Some(InstallJob {
+            feature: Feature::Script,
+            control,
+            done: rx,
+        });
+        let ctx = egui::Context::default();
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut ai = crate::config::AiConfig::default();
+                let mut search = crate::search::models::SearchConfig::default();
+                let layout = hub.layout.clone().expect("layout");
+                let state = hub.state();
+                let entries = embed_entries(&search);
+                hub.render_card(
+                    ui,
+                    ctx,
+                    &layout,
+                    &state,
+                    Role::Script,
+                    Feature::Script,
+                    None,
+                    &entries,
+                    &I18n::new(Language::Korean),
+                    &mut ai,
+                    &mut search,
+                );
+            });
+        });
+        assert!(
+            heard.iter().any(|(_, name, _)| name.contains("받는 중")),
+            "{heard:?}"
+        );
+        assert!(
+            heard
+                .iter()
+                .any(|(_, name, _)| name.contains("일시 정지") || name.contains("Pause")),
+            "{heard:?}"
+        );
+        assert!(
+            heard
+                .iter()
+                .all(|(_, name, _)| !name.contains("설치 중") || name.contains("받는 중")),
+            "progress stays on the model row: {heard:?}"
+        );
+    }
+
+    #[test]
+    fn a_paused_download_shows_resume_on_the_model_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        hub.paused = Some(Feature::Script);
+        let ctx = egui::Context::default();
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut ai = crate::config::AiConfig::default();
+                let mut search = crate::search::models::SearchConfig::default();
+                let layout = hub.layout.clone().expect("layout");
+                let state = hub.state();
+                let entries = embed_entries(&search);
+                hub.render_card(
+                    ui,
+                    ctx,
+                    &layout,
+                    &state,
+                    Role::Script,
+                    Feature::Script,
+                    None,
+                    &entries,
+                    &I18n::new(Language::Korean),
+                    &mut ai,
+                    &mut search,
+                );
+            });
+        });
+        assert!(
+            heard
+                .iter()
+                .any(|(_, name, _)| name.contains("일시 정지됨")),
+            "{heard:?}"
+        );
+        assert!(
+            heard.iter().any(|(_, name, _)| name.contains("이어 받기")),
+            "{heard:?}"
+        );
+    }
+
+    fn hear_image_toggle(
+        hub: &mut ModelInstallerHub,
+        ai: &mut crate::config::AiConfig,
+    ) -> Vec<(
+        egui::accesskit::Role,
+        String,
+        Option<egui::accesskit::Toggled>,
+    )> {
+        let ctx = egui::Context::default();
+        crate::ui_kit::heard(&ctx, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut search = crate::search::models::SearchConfig::default();
+                let layout = hub.layout.clone().expect("layout");
+                let state = hub.state();
+                hub.render_image_toggle(
+                    ui,
+                    ctx,
+                    &layout,
+                    &state,
+                    &I18n::new(Language::Korean),
+                    ai,
+                    &mut search,
+                );
+            });
+        })
+    }
+
+    #[test]
+    fn a_first_classify_images_download_shows_progress_when_not_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        let control = std::sync::Arc::new(fetch::Control::default());
+        control.total.store(10_000_000, Ordering::Relaxed);
+        control.downloaded.store(6_200_000, Ordering::Relaxed);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        hub.job = Some(InstallJob {
+            feature: Feature::ClassifyImages,
+            control,
+            done: rx,
+        });
+        let mut ai = crate::config::AiConfig {
+            classify_see_images: Some(false),
+            ..crate::config::AiConfig::default()
+        };
+        let heard = hear_image_toggle(&mut hub, &mut ai);
+        assert!(
+            heard.iter().any(|(_, name, _)| name.contains("받는 중")),
+            "{heard:?}"
+        );
+        assert!(
+            heard
+                .iter()
+                .any(|(_, name, _)| name.contains("일시 정지") || name.contains("취소")),
+            "{heard:?}"
+        );
+    }
+
+    #[test]
+    fn a_paused_classify_images_download_shows_resume_when_the_toggle_is_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        hub.paused = Some(Feature::ClassifyImages);
+        let mut ai = crate::config::AiConfig {
+            classify_see_images: Some(false),
+            ..crate::config::AiConfig::default()
+        };
+        let heard = hear_image_toggle(&mut hub, &mut ai);
+        assert!(
+            heard
+                .iter()
+                .any(|(_, name, _)| name.contains("일시 정지됨")),
+            "{heard:?}"
+        );
+        assert!(
+            heard.iter().any(|(_, name, _)| name.contains("이어 받기")),
+            "{heard:?}"
+        );
+    }
+
+    fn install_buttons(
+        heard: &[(
+            egui::accesskit::Role,
+            String,
+            Option<egui::accesskit::Toggled>,
+        )],
+    ) -> usize {
+        heard.iter().filter(|(_, name, _)| name == "설치…").count()
+    }
+
+    #[test]
+    fn a_first_classify_images_download_hides_install_when_the_toggle_is_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        let control = std::sync::Arc::new(fetch::Control::default());
+        control.total.store(10_000_000, Ordering::Relaxed);
+        control.downloaded.store(6_200_000, Ordering::Relaxed);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        hub.job = Some(InstallJob {
+            feature: Feature::ClassifyImages,
+            control,
+            done: rx,
+        });
+        let mut ai = crate::config::AiConfig {
+            classify_see_images: Some(true),
+            ..crate::config::AiConfig::default()
+        };
+        let heard = hear_image_toggle(&mut hub, &mut ai);
+        assert_eq!(install_buttons(&heard), 0, "{heard:?}");
+        assert!(
+            heard.iter().any(|(_, name, _)| name.contains("받는 중")),
+            "{heard:?}"
+        );
+        assert!(
+            heard
+                .iter()
+                .any(|(_, name, _)| name.contains("일시 정지") || name.contains("취소")),
+            "{heard:?}"
+        );
+    }
+
+    #[test]
+    fn a_paused_classify_images_download_hides_install_when_the_toggle_is_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        hub.paused = Some(Feature::ClassifyImages);
+        let mut ai = crate::config::AiConfig {
+            classify_see_images: Some(true),
+            ..crate::config::AiConfig::default()
+        };
+        let heard = hear_image_toggle(&mut hub, &mut ai);
+        assert_eq!(install_buttons(&heard), 0, "{heard:?}");
+        assert!(
+            heard.iter().any(|(_, name, _)| name.contains("이어 받기")),
+            "{heard:?}"
+        );
+    }
+
+    #[test]
+    fn an_idle_classify_images_row_keeps_one_install_button_when_the_toggle_is_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        let mut ai = crate::config::AiConfig {
+            classify_see_images: Some(true),
+            ..crate::config::AiConfig::default()
+        };
+        let heard = hear_image_toggle(&mut hub, &mut ai);
+        assert_eq!(install_buttons(&heard), 1, "{heard:?}");
+    }
+
+    #[test]
+    fn failure_banners_share_the_same_cross_prefix() {
+        let lang = Language::Korean;
+        let failed = HubBanner::Failed {
+            feature: Feature::Script,
+            why: "disk".into(),
+        }
+        .text(lang);
+        let start = HubBanner::StartFailed("no folder".into()).text(lang);
+        let clear = HubBanner::ClearFailed("busy".into()).text(lang);
+        let ended = HubBanner::ThreadEnded(Feature::Script).text(lang);
+        for text in [&failed, &start, &clear, &ended] {
+            assert!(text.starts_with("❌ "), "{text}");
+        }
+        assert!(clear.contains("busy"), "{clear}");
+        assert_eq!(
+            HubBanner::ClearFailed("busy".into()).text(Language::English),
+            "❌ busy"
+        );
     }
 }

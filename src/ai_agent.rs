@@ -2647,14 +2647,38 @@ impl LargeAiAgent {
                         ui.strong(i18n.pick(["실행하면 바뀌는 것 (이 목록 그대로만 실행):", "What running it changes (exactly this list):", "実行すると変わるもの (この一覧どおりに実行):", "执行后会改变的内容 (严格按此列表执行):", "Qué cambia al ejecutarlo (exactamente esta lista):", "Was das Ausführen ändert (genau diese Liste):"]));
                         let changes = review.checked.changes();
                         for (row, c) in changes.iter().enumerate() {
-                            let line = format!("• {}", c.describe(&review.working_dir, lang));
+                            let line = c.plan_row_label(&review.working_dir, lang);
                             let selected = self.plan_selected_row == Some(row);
-                            if ui.selectable_label(selected, line).clicked() {
+                            let hint = c.describe(&review.working_dir, lang);
+                            let clicked = ui
+                                .horizontal(|ui| {
+                                    let (rect, icon) = ui.allocate_exact_size(
+                                        egui::vec2(16.0, 16.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let color = if selected {
+                                        ui.visuals().selection.stroke.color
+                                    } else {
+                                        ui.visuals().text_color()
+                                    };
+                                    crate::lucide::paint(
+                                        ui.painter(),
+                                        rect.center(),
+                                        16.0,
+                                        c.plan_icon(),
+                                        color,
+                                    );
+                                    let label = ui.selectable_label(selected, line);
+                                    icon.on_hover_text(hint.clone()).clicked()
+                                        || label.on_hover_text(hint).clicked()
+                                })
+                                .inner;
+                            if clicked {
                                 self.plan_selected_row = Some(row);
                                 self.plan_focus = Some(PlanFocus::from_change(row, c));
                             }
                         }
-                        let overwrites = changes.iter().any(|c| c.to.exists() && c.from.as_ref() != Some(&c.to));
+                        let overwrites = changes.iter().any(|c| c.replaces);
                         ui.label(if overwrites {
                             i18n.pick([
                                 "덮어쓰는 파일이 있습니다 · 실행 취소 가능",
@@ -4673,6 +4697,7 @@ mod tests {
                 kind: script_safety::ChangeKind::Copy,
                 from: Some(work.join(from)),
                 to: work.join("docs/l"),
+                replaces: false,
             };
             assert_eq!(
                 exec_risk(&copy, &[], "", &work),
@@ -4700,6 +4725,7 @@ mod tests {
             kind: script_safety::ChangeKind::Copy,
             from: Some(root.join("a.txt")),
             to: root.join("docs/x"),
+            replaces: false,
         };
         for script in [
             "cp a.txt docs/x\n./docs/x",

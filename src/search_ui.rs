@@ -1977,7 +1977,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().to_path_buf())));
         let gguf = tmp.path().join("m.gguf");
-        std::fs::write(&gguf, b"x").unwrap();
+        std::fs::write(&gguf, crate::gguf::minimal_header(3)).unwrap();
         let mut cfg = AppConfig::default();
         cfg.search.embed_models.push(EmbedModel {
             id: "own-m".into(),
