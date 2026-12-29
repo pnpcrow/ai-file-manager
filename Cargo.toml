@@ -1,6 +1,6 @@
 [package]
 name = "ai-file-manager"
-version = "0.1.0"
+version = "0.1.1-test.4"
 edition = "2021"
 rust-version = "1.88"
 # Pick dependency versions that still build with rust-version (needs Cargo 1.84+).
