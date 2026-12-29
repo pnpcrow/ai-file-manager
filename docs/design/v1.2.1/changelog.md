@@ -65,4 +65,4 @@ v1·v1.1 폴더는 건드리지 않았다. 바꾸기 전 화면 96장은 `work-a
 - Wayland 활성화 토큰은 검사해 넘긴다. eframe 0.29가 `xdg-activation-v1`을 열어 주지 않아 창에 적용하지는 못한다.
 - 사용자가 지정한 GGUF는 정규 파일, `GGUF` 매직, 버전 2 또는 3, 잘리지 않은 헤더인지 본다. 고정 목록 모델은 이전처럼 크기와 SHA-256으로 확인한다.
 - 설정 저장은 옛 `large_ai_provider`·`endpoint_url`·`model_name`을 다시 쓰지 않는다. 그 필드가 있는 옛 파일은 그대로 읽는다.
-- `Cargo.toml` 버전은 `0.1.0`이다.
+- `Cargo.toml` 버전은 `0.1.1-test.4`이다.

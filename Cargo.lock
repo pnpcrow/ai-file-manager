@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "ai-file-manager"
-version = "0.1.0"
+version = "0.1.1-test.4"
 dependencies = [
  "ai-file-manager",
  "bzip2 0.5.2",
