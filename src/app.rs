@@ -12464,7 +12464,14 @@ impl AiCommanderApp {
         // still reaches the pane handler. A field the user already focused
         // (path, search, rename) never sets `pane_tab`: `shortcuts_blocked`
         // returns first, and that field's own Tab is left to egui.
-        if pane_tab {
+        // A dialog opened in this same frame has already taken its first
+        // focus. The delete dialog gives that focus only once, so clearing it
+        // here would leave the invisible anchor focused. `modal_open` covers
+        // every window `render_modals` draws, and the installer dialogs drawn
+        // just above. The legacy key prompt is not one of those dialogs: no
+        // key opens it in the same frame, and it does not take a one-time
+        // default focus.
+        if pane_tab && !self.modal_open() {
             ctx.memory_mut(|mem| mem.stop_text_input());
         }
 
@@ -39409,6 +39416,42 @@ mod pane_tab_frame_tests {
         paint(app, ctx, Some(egui::Key::Tab), tab_mod(shift))
     }
 
+    fn paint_keys(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        keys: &[egui::Key],
+    ) -> egui::FullOutput {
+        ctx.enable_accesskit();
+        let events = keys
+            .iter()
+            .map(|key| key_event(*key, egui::Modifiers::NONE))
+            .collect();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0 / 60.0,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.frame(ctx))
+    }
+
+    fn focused_accesskit_name(output: &egui::FullOutput) -> Option<String> {
+        let update = output.platform_output.accesskit_update.as_ref()?;
+        update.nodes.iter().find_map(|(id, node)| {
+            if *id == update.focus {
+                node.name().map(str::to_string)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn delete_ready(app: &mut AiCommanderApp) {
+        app.hold_delete_prompt = true;
+        select_name(app, 0, 0, "a.txt");
+        select_name(app, 0, 1, "b.txt");
+    }
+
     fn select_name(app: &mut AiCommanderApp, win: usize, pane: usize, name: &str) {
         let tab = app.window_mgr.windows[win].panes[pane].active_tab_mut();
         let index = tab
@@ -40108,5 +40151,79 @@ mod pane_tab_frame_tests {
     #[test]
     fn tab_in_the_secondary_search_field_does_not_move_the_pane() {
         with_child_window(tab_in_the_secondary_search_field);
+    }
+
+    fn open_delete_dialog(
+        keys: &[egui::Key],
+    ) -> (
+        egui::Context,
+        tempfile::TempDir,
+        AiCommanderApp,
+        egui::FullOutput,
+    ) {
+        let ctx = egui::Context::default();
+        let (tmp, mut app) = loaded(PaneOrientation::HorizontalDual);
+        warm(&mut app, &ctx);
+        delete_ready(&mut app);
+        let output = paint_keys(&mut app, &ctx, keys);
+        (ctx, tmp, app, output)
+    }
+
+    /// Tab and F8 in one painted frame leave the delete dialog on the same
+    /// button that F8 alone focuses. Closing that dialog lets Tab switch panes again.
+    #[test]
+    fn tab_and_f8_in_one_frame_keep_the_delete_dialog_focus() {
+        let trash = I18n::new(AppConfig::default().language)
+            .dlg_trash_go()
+            .to_string();
+
+        let (f8_ctx, _f8_tmp, f8_app, f8_output) = open_delete_dialog(&[egui::Key::F8]);
+        assert!(
+            matches!(f8_app.modal, ModalDialog::ConfirmDelete { .. }),
+            "F8 did not open the delete dialog"
+        );
+        let f8_focus = f8_ctx.memory(|mem| mem.focused());
+        assert_eq!(
+            focused_accesskit_name(&f8_output).as_deref(),
+            Some(trash.as_str())
+        );
+
+        let (ctx, _tmp, mut app, output) = open_delete_dialog(&[egui::Key::Tab, egui::Key::F8]);
+        assert!(
+            matches!(app.modal, ModalDialog::ConfirmDelete { .. }),
+            "Tab and F8 did not open the delete dialog"
+        );
+        assert_eq!(
+            focused_accesskit_name(&output).as_deref(),
+            Some(trash.as_str()),
+            "Tab and F8 left the delete dialog off its default button"
+        );
+        assert_eq!(
+            ctx.memory(|mem| mem.focused()),
+            f8_focus,
+            "Tab and F8 focused a different widget than F8 alone"
+        );
+
+        let _ = paint_keys(&mut app, &ctx, &[egui::Key::Escape]);
+        let _ = paint_keys(&mut app, &ctx, &[]);
+        assert!(
+            matches!(app.modal, ModalDialog::None),
+            "Escape did not close the delete dialog"
+        );
+        let mut seen = vec![app.window_mgr.windows[0].active_pane];
+        for _ in 0..4 {
+            paint_tab(&mut app, &ctx, false);
+            seen.push(app.window_mgr.windows[0].active_pane);
+            assert!(
+                ctx.memory(|mem| mem.focused().is_none()),
+                "after the delete dialog, Tab left a widget with the keyboard"
+            );
+        }
+        let start = seen[0];
+        assert_eq!(
+            seen,
+            vec![start, 1 - start, start, 1 - start, start],
+            "after the delete dialog, Tab stopped switching panes"
+        );
     }
 }
