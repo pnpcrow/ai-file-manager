@@ -3615,8 +3615,13 @@ impl AiCommanderApp {
         ctx.wants_keyboard_input() || self.modal_open()
     }
 
-    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, win_idx: usize) {
-        self.handle_keyboard_shortcuts_inner(ctx, win_idx);
+    /// `true` when this call used Tab or Shift+Tab to move between panes.
+    ///
+    /// The caller drops widget focus at the end of the frame. egui decides
+    /// `focus_direction` from Tab in `begin_pass`, before this runs, so
+    /// `consume_key` cannot stop the title label from taking the key.
+    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, win_idx: usize) -> bool {
+        self.handle_keyboard_shortcuts_inner(ctx, win_idx)
     }
 
     /// Remember the highlighted row so the file list can open its menu.
@@ -5945,7 +5950,7 @@ impl AiCommanderApp {
         }
     }
 
-    fn handle_keyboard_shortcuts_inner(&mut self, ctx: &egui::Context, win_idx: usize) {
+    fn handle_keyboard_shortcuts_inner(&mut self, ctx: &egui::Context, win_idx: usize) -> bool {
         #[cfg(test)]
         {
             self.pane_right_after_keys = None;
@@ -5962,10 +5967,11 @@ impl AiCommanderApp {
             self.execute_toolbar_action(ToolbarActionKind::AiSidebarToggle, ctx, win_idx);
         }
         if self.shortcuts_blocked(ctx) {
-            return;
+            return false;
         }
         self.remember_single_pane();
         let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+        let mut pane_tab = false;
         if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
             win.clamp_active_pane(single);
         }
@@ -6220,8 +6226,12 @@ impl AiCommanderApp {
                         win.active_pane = 1;
                     }
                 } else if i.key_pressed(egui::Key::Tab) && !i.modifiers.ctrl {
+                    // Shift+Tab is this same key. Two panes make the reverse
+                    // step the same index as the forward step. One pane has
+                    // nowhere to go, and Tab stays with egui.
                     if !single {
                         win.active_pane = (win.active_pane + 1) % 2;
+                        pane_tab = true;
                     }
                 } else if i.key_pressed(egui::Key::Enter) {
                     if let Some(entry) = tab.selected_entry().cloned() {
@@ -6344,6 +6354,7 @@ impl AiCommanderApp {
             let current_sel = self.selection_preview_entry(win_idx);
             self.preview.sync_with_selection(ctx, current_sel.as_ref());
         }
+        pane_tab
     }
 
     /// Windows whose results may still be shown.
@@ -10812,7 +10823,7 @@ impl AiCommanderApp {
                     self.end_searches_in_window(win_idx);
                     self.window_mgr.close_window(win_idx);
                 }
-                self.handle_keyboard_shortcuts(ctx, win_idx);
+                let pane_tab = self.handle_keyboard_shortcuts(ctx, win_idx);
 
                 egui::TopBottomPanel::top(chrome_id("top_bar_win", window_id)).show(ctx, |ui| {
                     crate::ui_kit::inert_behind_modal(ui, inert);
@@ -10847,6 +10858,11 @@ impl AiCommanderApp {
                 }
                 ThemeEngine::render_chromeless_window_frame(ctx, border_color);
                 self.end_list_gesture(ctx, win_idx);
+                // Same as the root frame: a pane Tab must not leave a widget
+                // holding the keyboard, or the next Tab never reaches here.
+                if pane_tab {
+                    ctx.memory_mut(|mem| mem.stop_text_input());
+                }
             });
         }
 
@@ -12317,7 +12333,7 @@ impl AiCommanderApp {
         // the highlight would return to the pre-drag selection too late.
         self.settle_changed_listing();
         self.cancel_list_drag_on_escape(ctx, 0);
-        self.handle_keyboard_shortcuts(ctx, 0);
+        let pane_tab = self.handle_keyboard_shortcuts(ctx, 0);
         self.sync_plan_preview();
         // While a dialog is open, nothing behind it takes clicks, Tab or Enter.
         let inert = self.modal_open();
@@ -12439,6 +12455,25 @@ impl AiCommanderApp {
         // Commander Modal Dialogs
         self.render_modals(ctx);
         self.render_legacy_key_prompt(ctx);
+
+        // Tab that moved a pane was already recorded by egui as a widget-focus
+        // move, in `begin_pass`, before these panels were drawn. The title
+        // label takes that focus while the panels paint. `consume_key` does
+        // not clear `focus_direction`. Drop the focus here, after the panels,
+        // so the next frame's `wants_keyboard_input` is false and the next Tab
+        // still reaches the pane handler. A field the user already focused
+        // (path, search, rename) never sets `pane_tab`: `shortcuts_blocked`
+        // returns first, and that field's own Tab is left to egui.
+        // A dialog opened in this same frame has already taken its first
+        // focus. The delete dialog gives that focus only once, so clearing it
+        // here would leave the invisible anchor focused. `modal_open` covers
+        // every window `render_modals` draws, and the installer dialogs drawn
+        // just above. The legacy key prompt is not one of those dialogs: no
+        // key opens it in the same frame, and it does not take a one-time
+        // default focus.
+        if pane_tab && !self.modal_open() {
+            ctx.memory_mut(|mem| mem.stop_text_input());
+        }
 
         // Secondary Multi-Window Viewports
         self.render_secondary_windows(ctx);
@@ -12816,7 +12851,9 @@ mod shortcut_guard_tests {
             events,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
+        let _ = ctx.run(input, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, 0);
+        });
     }
 
     fn press_mods(app: &mut AiCommanderApp, key: egui::Key, modifiers: egui::Modifiers) {
@@ -12834,7 +12871,9 @@ mod shortcut_guard_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
+        let _ = ctx.run(input, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, 0);
+        });
     }
 
     fn ctrl_key() -> egui::Modifiers {
@@ -18863,7 +18902,9 @@ mod keyboard_scroll_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, win_idx));
+        let _ = ctx.run(input, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, win_idx);
+        });
     }
 
     fn scroll_id(
@@ -23033,7 +23074,9 @@ mod range_selection_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(delete, |ctx| app.handle_keyboard_shortcuts(ctx, second));
+        let _ = ctx.run(delete, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, second);
+        });
         let window_id = app.window_mgr.windows[second].window_id;
         match &app.modal {
             ModalDialog::ConfirmDelete {
@@ -23485,7 +23528,9 @@ mod range_selection_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(delete, |ctx| app.handle_keyboard_shortcuts(ctx, second));
+        let _ = ctx.run(delete, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, second);
+        });
         assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
         assert_eq!(
             app.window_mgr.close_window(second),
@@ -25619,7 +25664,9 @@ mod range_selection_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(down, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
+        let _ = ctx.run(down, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, 0);
+        });
         assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt"]);
         assert!(marked(&app, 1, 0).is_empty());
         assert_eq!(anchor_name(&app, 1, 0).as_deref(), Some("c.txt"));
@@ -25636,7 +25683,9 @@ mod range_selection_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(up, |ctx| app.handle_keyboard_shortcuts(ctx, 1));
+        let _ = ctx.run(up, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, 1);
+        });
         assert_eq!(marked(&app, 1, 0), ["b.txt", "c.txt"]);
         assert_eq!(anchor_name(&app, 1, 0).as_deref(), Some("c.txt"));
         assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt"]);
@@ -25666,7 +25715,9 @@ mod range_selection_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
+        let _ = ctx.run(input, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, 0);
+        });
         let marked_root = marked(&app, 0, 0);
         assert!(marked_root.len() > 3, "root range was {marked_root:?}");
         assert!(!marked_root.iter().any(|name| name == ".."));
@@ -25688,7 +25739,9 @@ mod range_selection_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 1));
+        let _ = ctx.run(input, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, 1);
+        });
         assert_eq!(marked(&app, 1, 0), ["a.txt"]);
         assert_eq!(marked(&app, 0, 0), marked_root);
         assert_eq!(cursor(&app, 0, 0), "e.txt");
@@ -33427,7 +33480,7 @@ mod single_pane_copy_tests {
     /// Key handling only, so a later draw cannot put the pane back.
     fn shortcuts(app: &mut AiCommanderApp, ctx: &egui::Context, pressed: &[egui::Key]) {
         let _ = ctx.run(input(keys(pressed)), |ctx| {
-            app.handle_keyboard_shortcuts(ctx, 0);
+            let _ = app.handle_keyboard_shortcuts(ctx, 0);
         });
     }
 
@@ -39270,6 +39323,907 @@ mod settings_destination_tests {
             app.status_text.contains("비어 있는"),
             "full copy names: {}",
             app.status_text
+        );
+    }
+}
+
+/// Consecutive Tab through a painted `frame()`. Calling only the shortcut
+/// handler never draws a widget, so it misses the focus egui gives the title
+/// label on the same Tab.
+#[cfg(test)]
+mod pane_tab_frame_tests {
+    use super::{AiCommanderApp, ModalDialog};
+    use crate::config::{AppConfig, PaneOrientation};
+    use crate::file_clipboard::{self, ClipboardOp};
+    use crate::i18n::I18n;
+    use eframe::egui;
+    use std::sync::{Arc, Mutex};
+
+    const SCREEN: egui::Vec2 = egui::vec2(1200.0, 800.0);
+
+    fn loaded(orientation: PaneOrientation) -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"a").unwrap();
+        std::fs::write(right.join("b.txt"), b"b").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = orientation;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_breadcrumbs = false;
+        let mut app = AiCommanderApp::with_config(left.clone(), cfg);
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .navigate_to(left, false);
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(right, false);
+        app.window_mgr.windows[0].active_pane = 0;
+        (tmp, app)
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn paint(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        key: Option<egui::Key>,
+        modifiers: egui::Modifiers,
+    ) -> egui::FullOutput {
+        ctx.enable_accesskit();
+        let events = key
+            .map(|key| key_event(key, modifiers))
+            .into_iter()
+            .collect();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0 / 60.0,
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.frame(ctx))
+    }
+
+    fn warm(app: &mut AiCommanderApp, ctx: &egui::Context) -> egui::accesskit::NodeId {
+        let mut output = paint(app, ctx, None, egui::Modifiers::NONE);
+        for _ in 0..2 {
+            output = paint(app, ctx, None, egui::Modifiers::NONE);
+        }
+        accesskit_focus(&output)
+    }
+
+    fn tab_mod(shift: bool) -> egui::Modifiers {
+        if shift {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        }
+    }
+
+    fn paint_tab(app: &mut AiCommanderApp, ctx: &egui::Context, shift: bool) -> egui::FullOutput {
+        paint(app, ctx, Some(egui::Key::Tab), tab_mod(shift))
+    }
+
+    fn paint_keys(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        keys: &[egui::Key],
+    ) -> egui::FullOutput {
+        ctx.enable_accesskit();
+        let events = keys
+            .iter()
+            .map(|key| key_event(*key, egui::Modifiers::NONE))
+            .collect();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0 / 60.0,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.frame(ctx))
+    }
+
+    fn focused_accesskit_name(output: &egui::FullOutput) -> Option<String> {
+        let update = output.platform_output.accesskit_update.as_ref()?;
+        update.nodes.iter().find_map(|(id, node)| {
+            if *id == update.focus {
+                node.name().map(str::to_string)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn delete_ready(app: &mut AiCommanderApp) {
+        app.hold_delete_prompt = true;
+        select_name(app, 0, 0, "a.txt");
+        select_name(app, 0, 1, "b.txt");
+    }
+
+    fn select_name(app: &mut AiCommanderApp, win: usize, pane: usize, name: &str) {
+        let tab = app.window_mgr.windows[win].panes[pane].active_tab_mut();
+        let index = tab
+            .entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} missing in window {win} pane {pane}"));
+        tab.selected_idx = index;
+        tab.select_only(index);
+    }
+
+    fn accesskit_focus(output: &egui::FullOutput) -> egui::accesskit::NodeId {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit is on")
+            .focus
+    }
+
+    fn accesskit_names(output: &egui::FullOutput) -> Vec<String> {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit is on")
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.name().map(str::to_string))
+            .collect()
+    }
+
+    fn click_named(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) {
+        let output = paint(app, ctx, None, egui::Modifiers::NONE);
+        let update = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit is on");
+        let at = update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                if node.name() != Some(name) {
+                    return None;
+                }
+                let bounds = node.bounds()?;
+                Some(egui::pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                ))
+            })
+            .unwrap_or_else(|| panic!("no control named {name}"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|input| input.time);
+        for pressed in [true, false] {
+            time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                events: vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.frame(ctx));
+        }
+    }
+
+    fn cycle_root(orientation: PaneOrientation, shift: bool) {
+        let ctx = egui::Context::default();
+        let (_tmp, mut app) = loaded(orientation);
+        let idle_focus = warm(&mut app, &ctx);
+        assert!(
+            ctx.memory(|mem| mem.focused().is_none()),
+            "a warm frame left a widget with the keyboard"
+        );
+        let mut seen = vec![app.window_mgr.windows[0].active_pane];
+        for _ in 0..4 {
+            let output = paint_tab(&mut app, &ctx, shift);
+            seen.push(app.window_mgr.windows[0].active_pane);
+            assert!(
+                ctx.memory(|mem| mem.focused().is_none()),
+                "{orientation:?} shift={shift} left a widget with the keyboard"
+            );
+            assert_eq!(
+                accesskit_focus(&output),
+                idle_focus,
+                "{orientation:?} shift={shift} AccessKit stayed on a widget after pane Tab"
+            );
+            let names = accesskit_names(&output);
+            assert!(
+                names.iter().any(|name| name == "a.txt" || name == "b.txt"),
+                "{orientation:?} AccessKit lost the file rows: {names:?}"
+            );
+        }
+        assert_eq!(seen, vec![0, 1, 0, 1, 0], "{orientation:?} shift={shift}");
+    }
+
+    /// Consecutive Tab and Shift+Tab keep switching panes on a painted frame.
+    #[test]
+    fn consecutive_tab_through_frame_cycles_two_panes() {
+        for orientation in [
+            PaneOrientation::HorizontalDual,
+            PaneOrientation::VerticalDual,
+        ] {
+            cycle_root(orientation, false);
+            cycle_root(orientation, true);
+        }
+    }
+
+    /// After a pane Tab, F5 and F7 still reach the file pane.
+    #[test]
+    fn tab_then_f5_and_f7_still_reach_the_pane() {
+        let ctx = egui::Context::default();
+        let (_tmp, mut app) = loaded(PaneOrientation::HorizontalDual);
+        select_name(&mut app, 0, 0, "a.txt");
+        select_name(&mut app, 0, 1, "b.txt");
+        warm(&mut app, &ctx);
+        paint_tab(&mut app, &ctx, false);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 1);
+        paint(&mut app, &ctx, Some(egui::Key::F5), egui::Modifiers::NONE);
+        let clip = file_clipboard::files().unwrap().expect("F5 after Tab");
+        assert_eq!(clip.op, ClipboardOp::Copy);
+        assert_eq!(
+            clip.paths
+                .iter()
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["b.txt"]
+        );
+
+        let ctx = egui::Context::default();
+        let (_tmp, mut app) = loaded(PaneOrientation::VerticalDual);
+        warm(&mut app, &ctx);
+        paint_tab(&mut app, &ctx, true);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 1);
+        paint(&mut app, &ctx, Some(egui::Key::F7), egui::Modifiers::NONE);
+        assert!(
+            matches!(app.modal, ModalDialog::CreateFolder { .. }),
+            "F7 after Tab did not open the new-folder dialog"
+        );
+    }
+
+    /// A path field the user already focused keeps Tab. The pane stays put.
+    #[test]
+    fn tab_in_the_path_field_does_not_move_the_pane() {
+        let ctx = egui::Context::default();
+        let (_tmp, mut app) = loaded(PaneOrientation::HorizontalDual);
+        let idle_focus = warm(&mut app, &ctx);
+        let window_id = app.window_mgr.windows[0].window_id;
+        let field_id = egui::Id::new(("aifm-path-edit", window_id, 0usize)).with("field");
+        ctx.memory_mut(|mem| mem.request_focus(field_id));
+        paint(&mut app, &ctx, None, egui::Modifiers::NONE);
+        assert_eq!(ctx.memory(|mem| mem.focused()), Some(field_id));
+        let output = paint_tab(&mut app, &ctx, false);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        assert!(
+            ctx.memory(|mem| mem.focused().is_some()),
+            "Tab in the path field cleared keyboard focus"
+        );
+        assert_ne!(
+            accesskit_focus(&output),
+            idle_focus,
+            "Tab in the path field dropped AccessKit focus"
+        );
+    }
+
+    /// The folder search field keeps Tab the same way.
+    #[test]
+    fn tab_in_the_search_field_does_not_move_the_pane() {
+        let ctx = egui::Context::default();
+        let (_tmp, mut app) = loaded(PaneOrientation::HorizontalDual);
+        let idle_focus = warm(&mut app, &ctx);
+        let search = I18n::new(app.config.language).search_in_folder();
+        click_named(&mut app, &ctx, search);
+        assert!(
+            ctx.wants_keyboard_input(),
+            "the search field did not take the key"
+        );
+        let output = paint_tab(&mut app, &ctx, false);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        assert!(
+            ctx.memory(|mem| mem.focused().is_some()),
+            "Tab in the search field cleared keyboard focus"
+        );
+        assert_ne!(
+            accesskit_focus(&output),
+            idle_focus,
+            "Tab in the search field dropped AccessKit focus"
+        );
+    }
+
+    /// Rename keeps its field. Tab stays in the dialog.
+    #[test]
+    fn tab_in_the_rename_dialog_does_not_move_the_pane() {
+        let ctx = egui::Context::default();
+        let (tmp, mut app) = loaded(PaneOrientation::HorizontalDual);
+        let target = tmp.path().join("left").join("a.txt");
+        app.modal = ModalDialog::RenameSingle {
+            target_path: target,
+            new_name: "a.txt".to_string(),
+            problem: None,
+        };
+        let idle_focus = warm(&mut app, &ctx);
+        assert!(ctx.wants_keyboard_input(), "rename did not take the key");
+        let output = paint_tab(&mut app, &ctx, false);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        assert!(matches!(app.modal, ModalDialog::RenameSingle { .. }));
+        assert!(
+            ctx.memory(|mem| mem.focused().is_some()),
+            "Tab in rename cleared keyboard focus"
+        );
+        assert_ne!(
+            accesskit_focus(&output),
+            idle_focus,
+            "Tab in rename dropped AccessKit focus"
+        );
+    }
+
+    /// An open dialog keeps Tab on its own widgets.
+    #[test]
+    fn tab_in_the_new_folder_dialog_does_not_move_the_pane() {
+        let ctx = egui::Context::default();
+        let (_tmp, mut app) = loaded(PaneOrientation::HorizontalDual);
+        warm(&mut app, &ctx);
+        paint(&mut app, &ctx, Some(egui::Key::F7), egui::Modifiers::NONE);
+        paint(&mut app, &ctx, None, egui::Modifiers::NONE);
+        assert!(matches!(app.modal, ModalDialog::CreateFolder { .. }));
+        let start = ctx.memory(|mem| mem.focused());
+        assert!(start.is_some(), "the new-folder dialog did not take focus");
+        paint_tab(&mut app, &ctx, false);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        assert!(matches!(app.modal, ModalDialog::CreateFolder { .. }));
+        assert!(
+            ctx.memory(|mem| mem.focused().is_some()),
+            "Tab in the new-folder dialog cleared keyboard focus"
+        );
+    }
+
+    /// One pane still gives Tab to egui. The stored pane does not change.
+    #[test]
+    fn single_pane_tab_still_moves_widget_focus() {
+        let ctx = egui::Context::default();
+        let (_tmp, mut app) = loaded(PaneOrientation::SinglePane);
+        let idle_focus = warm(&mut app, &ctx);
+        assert!(ctx.memory(|mem| mem.focused().is_none()));
+        let output = paint_tab(&mut app, &ctx, false);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        assert!(
+            ctx.memory(|mem| mem.focused().is_some()),
+            "1-panel Tab no longer moves widget focus"
+        );
+        assert_ne!(
+            accesskit_focus(&output),
+            idle_focus,
+            "1-panel Tab dropped AccessKit focus"
+        );
+        paint_tab(&mut app, &ctx, true);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+    }
+
+    struct ChildPass {
+        events: Vec<egui::Event>,
+        time: f64,
+        request_focus: Option<egui::Id>,
+        focused: Option<egui::Id>,
+        accesskit_focus: Option<egui::accesskit::NodeId>,
+        names: Vec<String>,
+        nodes: Vec<(String, egui::Pos2)>,
+    }
+
+    struct RestoreEmbed(egui::Context);
+
+    impl Drop for RestoreEmbed {
+        fn drop(&mut self) {
+            self.0.set_embed_viewports(true);
+        }
+    }
+
+    fn install_child(probe: &Arc<Mutex<ChildPass>>) {
+        let probe = Arc::clone(probe);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let (events, time, request_focus) = {
+                let mut slot = probe.lock().expect("child pass");
+                (slot.events.clone(), slot.time, slot.request_focus.take())
+            };
+            let mut raw = egui::RawInput {
+                viewport_id: viewport.ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            raw.viewports.entry(viewport.ids.this).or_default().focused = Some(true);
+            ctx.enable_accesskit();
+            let mut focused = None;
+            let output = ctx.run(raw, |ctx| {
+                // Focus is per viewport. Requesting it before this pass would
+                // land on whichever viewport memory still names, not this child.
+                if let Some(id) = request_focus {
+                    ctx.memory_mut(|mem| mem.request_focus(id));
+                }
+                (viewport.viewport_ui_cb)(ctx);
+                // Read while this pass is still the child. After `run` returns,
+                // memory names the parent again.
+                focused = ctx.memory(|mem| mem.focused());
+            });
+            let mut slot = probe.lock().expect("child pass");
+            slot.focused = focused;
+            slot.accesskit_focus = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .map(|update| update.focus);
+            slot.names = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .map(|update| {
+                    update
+                        .nodes
+                        .iter()
+                        .filter_map(|(_, node)| node.name().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            slot.nodes = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .map(|update| {
+                    update
+                        .nodes
+                        .iter()
+                        .filter_map(|(_, node)| {
+                            let name = node.name()?.to_string();
+                            let bounds = node.bounds()?;
+                            Some((
+                                name,
+                                egui::pos2(
+                                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                                ),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        });
+    }
+
+    fn child_frame(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        probe: &Arc<Mutex<ChildPass>>,
+        time: &mut f64,
+        events: Vec<egui::Event>,
+    ) {
+        *time += 0.05;
+        {
+            let mut slot = probe.lock().expect("child pass");
+            slot.events = events;
+            slot.time = *time;
+        }
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            time: Some(*time),
+            predicted_dt: 1.0 / 60.0,
+            focused: true,
+            events: Vec::new(),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    fn with_child_window(body: fn()) {
+        let result = std::thread::spawn(move || {
+            let _guard = super::immediate_viewport_test_lock();
+            body();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn open_child(orientation: PaneOrientation) -> (tempfile::TempDir, AiCommanderApp, usize) {
+        let (tmp, mut app) = loaded(orientation);
+        let child_dir = tmp.path().join("child");
+        std::fs::create_dir(&child_dir).unwrap();
+        std::fs::write(child_dir.join("c.txt"), b"c").unwrap();
+        let child = app.open_window(0, Some(child_dir.clone()));
+        app.window_mgr.windows[child].panes[0]
+            .active_tab_mut()
+            .navigate_to(child_dir.clone(), false);
+        app.window_mgr.windows[child].panes[1]
+            .active_tab_mut()
+            .navigate_to(tmp.path().join("right"), false);
+        app.window_mgr.windows[child].active_pane = 0;
+        (tmp, app, child)
+    }
+
+    fn warm_child(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        probe: &Arc<Mutex<ChildPass>>,
+        time: &mut f64,
+    ) -> egui::accesskit::NodeId {
+        for _ in 0..4 {
+            child_frame(app, ctx, probe, time, Vec::new());
+        }
+        probe
+            .lock()
+            .expect("child pass")
+            .accesskit_focus
+            .expect("child AccessKit is on")
+    }
+
+    fn cycle_child(orientation: PaneOrientation, shift: bool) {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let _restore = RestoreEmbed(ctx.clone());
+        let probe = Arc::new(Mutex::new(ChildPass {
+            events: Vec::new(),
+            time: 1.0,
+            request_focus: None,
+            focused: None,
+            accesskit_focus: None,
+            names: Vec::new(),
+            nodes: Vec::new(),
+        }));
+        install_child(&probe);
+        let (_tmp, mut app, child) = open_child(orientation);
+        let mut time = 1.0;
+        let idle_focus = warm_child(&mut app, &ctx, &probe, &mut time);
+        assert!(
+            probe.lock().expect("child pass").focused.is_none(),
+            "a warm child frame left a widget with the keyboard"
+        );
+        let mut seen = vec![app.window_mgr.windows[child].active_pane];
+        for _ in 0..4 {
+            child_frame(
+                &mut app,
+                &ctx,
+                &probe,
+                &mut time,
+                vec![key_event(egui::Key::Tab, tab_mod(shift))],
+            );
+            seen.push(app.window_mgr.windows[child].active_pane);
+            let slot = probe.lock().expect("child pass");
+            assert!(
+                slot.focused.is_none(),
+                "child {orientation:?} shift={shift} left a widget with the keyboard"
+            );
+            assert_eq!(
+                slot.accesskit_focus,
+                Some(idle_focus),
+                "child {orientation:?} shift={shift} AccessKit stayed on a widget"
+            );
+            assert!(
+                slot.names.iter().any(|name| name == "c.txt"),
+                "child AccessKit lost the file rows: {:?}",
+                slot.names
+            );
+        }
+        assert_eq!(
+            seen,
+            vec![0, 1, 0, 1, 0],
+            "child {orientation:?} shift={shift}"
+        );
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane, 0,
+            "the child Tab moved the root pane"
+        );
+    }
+
+    fn consecutive_tab_in_a_secondary_window() {
+        for orientation in [
+            PaneOrientation::HorizontalDual,
+            PaneOrientation::VerticalDual,
+        ] {
+            cycle_child(orientation, false);
+            cycle_child(orientation, true);
+        }
+    }
+
+    /// The secondary window walks its own panes on consecutive Tab.
+    #[test]
+    fn consecutive_tab_in_a_secondary_window_cycles_two_panes() {
+        with_child_window(consecutive_tab_in_a_secondary_window);
+    }
+
+    fn tab_then_shortcuts_in_a_secondary_window() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let _restore = RestoreEmbed(ctx.clone());
+        let probe = Arc::new(Mutex::new(ChildPass {
+            events: Vec::new(),
+            time: 1.0,
+            request_focus: None,
+            focused: None,
+            accesskit_focus: None,
+            names: Vec::new(),
+            nodes: Vec::new(),
+        }));
+        install_child(&probe);
+        let (_tmp, mut app, child) = open_child(PaneOrientation::HorizontalDual);
+        select_name(&mut app, child, 0, "c.txt");
+        select_name(&mut app, child, 1, "b.txt");
+        let mut time = 1.0;
+        warm_child(&mut app, &ctx, &probe, &mut time);
+        child_frame(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut time,
+            vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        assert_eq!(app.window_mgr.windows[child].active_pane, 1);
+        child_frame(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut time,
+            vec![key_event(egui::Key::F5, egui::Modifiers::NONE)],
+        );
+        let clip = file_clipboard::files()
+            .unwrap()
+            .expect("child F5 after Tab");
+        assert_eq!(clip.op, ClipboardOp::Copy);
+        assert_eq!(
+            clip.paths
+                .iter()
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["b.txt"]
+        );
+
+        child_frame(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut time,
+            vec![key_event(egui::Key::F7, egui::Modifiers::NONE)],
+        );
+        assert!(
+            matches!(app.modal, ModalDialog::CreateFolder { .. }),
+            "child F7 after Tab did not open the new-folder dialog"
+        );
+    }
+
+    /// After Tab in the secondary window, F5 and F7 still run there.
+    #[test]
+    fn tab_then_f5_and_f7_still_reach_the_secondary_pane() {
+        with_child_window(tab_then_shortcuts_in_a_secondary_window);
+    }
+
+    fn click_child_named(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        probe: &Arc<Mutex<ChildPass>>,
+        time: &mut f64,
+        name: &str,
+    ) {
+        let at = probe
+            .lock()
+            .expect("child pass")
+            .nodes
+            .iter()
+            .find(|(node, _)| node == name)
+            .map(|(_, at)| *at)
+            .unwrap_or_else(|| panic!("child has no control named {name}"));
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![egui::Event::PointerMoved(at), press(true)],
+            vec![egui::Event::PointerMoved(at), press(false)],
+        ] {
+            child_frame(app, ctx, probe, time, events);
+        }
+    }
+
+    fn tab_in_the_secondary_path_field() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let _restore = RestoreEmbed(ctx.clone());
+        let probe = Arc::new(Mutex::new(ChildPass {
+            events: Vec::new(),
+            time: 1.0,
+            request_focus: None,
+            focused: None,
+            accesskit_focus: None,
+            names: Vec::new(),
+            nodes: Vec::new(),
+        }));
+        install_child(&probe);
+        let (_tmp, mut app, child) = open_child(PaneOrientation::HorizontalDual);
+        let mut time = 1.0;
+        let idle_focus = warm_child(&mut app, &ctx, &probe, &mut time);
+        let window_id = app.window_mgr.windows[child].window_id;
+        let field_id = egui::Id::new(("aifm-path-edit", window_id, 0usize)).with("field");
+        probe.lock().expect("child pass").request_focus = Some(field_id);
+        child_frame(&mut app, &ctx, &probe, &mut time, Vec::new());
+        assert_eq!(
+            probe.lock().expect("child pass").focused,
+            Some(field_id),
+            "the child path field did not take focus"
+        );
+        child_frame(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut time,
+            vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        assert_eq!(app.window_mgr.windows[child].active_pane, 0);
+        let slot = probe.lock().expect("child pass");
+        assert!(
+            slot.focused.is_some(),
+            "Tab in the child path field cleared keyboard focus"
+        );
+        assert_ne!(
+            slot.accesskit_focus,
+            Some(idle_focus),
+            "Tab in the child path field dropped AccessKit focus"
+        );
+    }
+
+    /// The secondary window's path field keeps Tab.
+    #[test]
+    fn tab_in_the_secondary_path_field_does_not_move_the_pane() {
+        with_child_window(tab_in_the_secondary_path_field);
+    }
+
+    fn tab_in_the_secondary_search_field() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let _restore = RestoreEmbed(ctx.clone());
+        let probe = Arc::new(Mutex::new(ChildPass {
+            events: Vec::new(),
+            time: 1.0,
+            request_focus: None,
+            focused: None,
+            accesskit_focus: None,
+            names: Vec::new(),
+            nodes: Vec::new(),
+        }));
+        install_child(&probe);
+        let (_tmp, mut app, child) = open_child(PaneOrientation::HorizontalDual);
+        let mut time = 1.0;
+        let idle_focus = warm_child(&mut app, &ctx, &probe, &mut time);
+        let search = I18n::new(app.config.language)
+            .search_in_folder()
+            .to_string();
+        click_child_named(&mut app, &ctx, &probe, &mut time, &search);
+        assert!(
+            probe.lock().expect("child pass").focused.is_some(),
+            "the child search field did not take the key"
+        );
+        child_frame(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut time,
+            vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        assert_eq!(app.window_mgr.windows[child].active_pane, 0);
+        let slot = probe.lock().expect("child pass");
+        assert!(
+            slot.focused.is_some(),
+            "Tab in the child search field cleared keyboard focus"
+        );
+        assert_ne!(
+            slot.accesskit_focus,
+            Some(idle_focus),
+            "Tab in the child search field dropped AccessKit focus"
+        );
+    }
+
+    /// The secondary window's search field keeps Tab.
+    #[test]
+    fn tab_in_the_secondary_search_field_does_not_move_the_pane() {
+        with_child_window(tab_in_the_secondary_search_field);
+    }
+
+    fn open_delete_dialog(
+        keys: &[egui::Key],
+    ) -> (
+        egui::Context,
+        tempfile::TempDir,
+        AiCommanderApp,
+        egui::FullOutput,
+    ) {
+        let ctx = egui::Context::default();
+        let (tmp, mut app) = loaded(PaneOrientation::HorizontalDual);
+        warm(&mut app, &ctx);
+        delete_ready(&mut app);
+        let output = paint_keys(&mut app, &ctx, keys);
+        (ctx, tmp, app, output)
+    }
+
+    /// Tab and F8 in one painted frame leave the delete dialog on the same
+    /// button that F8 alone focuses. Closing that dialog lets Tab switch panes again.
+    #[test]
+    fn tab_and_f8_in_one_frame_keep_the_delete_dialog_focus() {
+        let trash = I18n::new(AppConfig::default().language)
+            .dlg_trash_go()
+            .to_string();
+
+        let (f8_ctx, _f8_tmp, f8_app, f8_output) = open_delete_dialog(&[egui::Key::F8]);
+        assert!(
+            matches!(f8_app.modal, ModalDialog::ConfirmDelete { .. }),
+            "F8 did not open the delete dialog"
+        );
+        let f8_focus = f8_ctx.memory(|mem| mem.focused());
+        assert_eq!(
+            focused_accesskit_name(&f8_output).as_deref(),
+            Some(trash.as_str())
+        );
+
+        let (ctx, _tmp, mut app, output) = open_delete_dialog(&[egui::Key::Tab, egui::Key::F8]);
+        assert!(
+            matches!(app.modal, ModalDialog::ConfirmDelete { .. }),
+            "Tab and F8 did not open the delete dialog"
+        );
+        assert_eq!(
+            focused_accesskit_name(&output).as_deref(),
+            Some(trash.as_str()),
+            "Tab and F8 left the delete dialog off its default button"
+        );
+        assert_eq!(
+            ctx.memory(|mem| mem.focused()),
+            f8_focus,
+            "Tab and F8 focused a different widget than F8 alone"
+        );
+
+        let _ = paint_keys(&mut app, &ctx, &[egui::Key::Escape]);
+        let _ = paint_keys(&mut app, &ctx, &[]);
+        assert!(
+            matches!(app.modal, ModalDialog::None),
+            "Escape did not close the delete dialog"
+        );
+        let mut seen = vec![app.window_mgr.windows[0].active_pane];
+        for _ in 0..4 {
+            paint_tab(&mut app, &ctx, false);
+            seen.push(app.window_mgr.windows[0].active_pane);
+            assert!(
+                ctx.memory(|mem| mem.focused().is_none()),
+                "after the delete dialog, Tab left a widget with the keyboard"
+            );
+        }
+        let start = seen[0];
+        assert_eq!(
+            seen,
+            vec![start, 1 - start, start, 1 - start, start],
+            "after the delete dialog, Tab stopped switching panes"
         );
     }
 }
