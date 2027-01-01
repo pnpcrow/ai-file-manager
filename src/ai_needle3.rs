@@ -3353,7 +3353,7 @@ impl Needle3Engine {
                 }
                 ConflictDecision::OverwriteWithSource => {
                     let recheck = self.recheck_scan_write(&item, &item.dest_path);
-                    match transfer_checked(
+                    match transfer_overwrite_checked(
                         &item.source_path,
                         &item.dest_path,
                         item.is_move_op,
@@ -6250,6 +6250,26 @@ fn transfer_checked(
             }
             crate::pinned_write::Fail::Copy(err) => TransferErr::Copy(err),
         }),
+    }
+}
+
+/// Overwrite of two plain folders merges. Any other pair keeps the previous
+/// copy or move, including a folder onto a destination link.
+fn transfer_overwrite_checked(
+    source: &Path,
+    dest: &Path,
+    is_move: bool,
+    recheck: Recheck,
+) -> Result<(), TransferErr> {
+    match recheck {
+        Recheck::Plain
+            if crate::fs_engine::plain_directory(source)
+                && crate::fs_engine::plain_directory(dest) =>
+        {
+            crate::fs_engine::merge_folder_overwrite(source, dest, is_move)
+                .map_err(TransferErr::Copy)
+        }
+        other => transfer_checked(source, dest, is_move, other),
     }
 }
 
@@ -12068,6 +12088,193 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), b"new");
         assert!(!src.exists());
         assert!(!dst.with_file_name("note_1.txt").exists());
+    }
+
+    fn plant_folder_merge(src: &Path, dst: &Path) {
+        fs::create_dir(src).unwrap();
+        fs::create_dir(dst).unwrap();
+        fs::write(src.join("same.txt"), b"source-same").unwrap();
+        fs::write(dst.join("same.txt"), b"dest-same").unwrap();
+        fs::write(src.join("only-src.txt"), b"only-src").unwrap();
+        fs::write(dst.join("only-dst.txt"), b"only-dst").unwrap();
+        fs::create_dir(src.join("nested")).unwrap();
+        fs::create_dir(dst.join("nested")).unwrap();
+        fs::write(src.join("nested").join("same-nested.txt"), b"source-nested").unwrap();
+        fs::write(dst.join("nested").join("same-nested.txt"), b"dest-nested").unwrap();
+        fs::write(
+            src.join("nested").join("only-src-nested.txt"),
+            b"only-src-nested",
+        )
+        .unwrap();
+        fs::write(
+            dst.join("nested").join("only-dst-nested.txt"),
+            b"only-dst-nested",
+        )
+        .unwrap();
+    }
+
+    fn assert_folder_merge(src: &Path, dst: &Path, is_move: bool) {
+        assert_eq!(fs::read(dst.join("same.txt")).unwrap(), b"source-same");
+        assert_eq!(fs::read(dst.join("only-src.txt")).unwrap(), b"only-src");
+        assert_eq!(fs::read(dst.join("only-dst.txt")).unwrap(), b"only-dst");
+        assert_eq!(
+            fs::read(dst.join("nested").join("same-nested.txt")).unwrap(),
+            b"source-nested"
+        );
+        assert_eq!(
+            fs::read(dst.join("nested").join("only-src-nested.txt")).unwrap(),
+            b"only-src-nested"
+        );
+        assert_eq!(
+            fs::read(dst.join("nested").join("only-dst-nested.txt")).unwrap(),
+            b"only-dst-nested"
+        );
+        if is_move {
+            assert!(!src.exists(), "the merged source folder stayed");
+        } else {
+            assert_eq!(fs::read(src.join("same.txt")).unwrap(), b"source-same");
+            assert_eq!(
+                fs::read(src.join("nested").join("same-nested.txt")).unwrap(),
+                b"source-nested"
+            );
+            assert!(src.join("only-src.txt").is_file());
+        }
+    }
+
+    fn apply_folder_overwrite(src: &Path, dst: &Path, is_move: bool) {
+        let mut item = conflict_item(src, dst, is_move, ConflictDecision::OverwriteWithSource);
+        item.tag = ConflictTag::CopyMove { queued_by: None };
+        let _ = apply_ko(vec![item]);
+    }
+
+    /// Same volume, overwrite merges both folders. Move and copy share the
+    /// same destination result.
+    #[test]
+    fn overwrite_merges_folders_on_the_same_volume() {
+        for is_move in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("Photos");
+            let dst = tmp.path().join("dest").join("Photos");
+            fs::create_dir(tmp.path().join("dest")).unwrap();
+            plant_folder_merge(&src, &dst);
+            apply_folder_overwrite(&src, &dst, is_move);
+            assert_folder_merge(&src, &dst, is_move);
+        }
+    }
+
+    /// A directory on a different mount from `from`, when the environment has one.
+    #[cfg(unix)]
+    fn other_filesystem_dir(from: &Path) -> Option<tempfile::TempDir> {
+        use std::os::unix::fs::MetadataExt;
+        let from_dev = fs::metadata(from).ok()?.dev();
+        for root in ["/dev/shm", "/var/tmp", "/tmp"] {
+            let root = Path::new(root);
+            if !root.is_dir() {
+                continue;
+            }
+            let Ok(dir) = tempfile::TempDir::new_in(root) else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(dir.path()) else {
+                continue;
+            };
+            if meta.dev() != from_dev {
+                return Some(dir);
+            }
+        }
+        None
+    }
+
+    /// Cross-volume overwrite uses the same merge result as the same volume.
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_merges_folders_across_volumes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(other) = other_filesystem_dir(tmp.path()) else {
+            crate::fs_safe::skip_environment(
+                "overwrite_merges_folders_across_volumes skipped: /dev/shm, /var/tmp, and /tmp are the same filesystem as the temp dir",
+            );
+            return;
+        };
+        for is_move in [true, false] {
+            let src = tmp.path().join(format!("Photos-move-{is_move}"));
+            let dst = other.path().join(format!("Photos-move-{is_move}"));
+            plant_folder_merge(&src, &dst);
+            apply_folder_overwrite(&src, &dst, is_move);
+            assert_folder_merge(&src, &dst, is_move);
+        }
+    }
+
+    /// One child cannot merge. Children that already moved stay moved, and
+    /// the source folder keeps what did not leave.
+    #[test]
+    fn a_failed_folder_merge_keeps_the_source_items_that_remain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("Photos");
+        let dst = tmp.path().join("dest").join("Photos");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(tmp.path().join("dest")).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("ok.txt"), b"moved-ok").unwrap();
+        fs::create_dir(src.join("blocked")).unwrap();
+        fs::write(src.join("blocked").join("inside.txt"), b"stay").unwrap();
+        fs::write(dst.join("blocked"), b"dest-file").unwrap();
+        fs::write(dst.join("keep.txt"), b"keep-dst").unwrap();
+
+        apply_folder_overwrite(&src, &dst, true);
+
+        assert!(
+            src.is_dir(),
+            "the source folder was removed after a failed merge"
+        );
+        assert!(
+            src.join("blocked").join("inside.txt").is_file(),
+            "the item that failed to merge was deleted from the source"
+        );
+        assert_eq!(
+            fs::read(src.join("blocked").join("inside.txt")).unwrap(),
+            b"stay"
+        );
+        assert_eq!(fs::read(dst.join("blocked")).unwrap(), b"dest-file");
+        assert_eq!(fs::read(dst.join("keep.txt")).unwrap(), b"keep-dst");
+        assert!(
+            !src.join("ok.txt").exists(),
+            "the child that merged stayed in the source"
+        );
+        assert_eq!(fs::read(dst.join("ok.txt")).unwrap(), b"moved-ok");
+    }
+
+    /// A file and a folder with the same name are not merged.
+    #[test]
+    fn overwrite_does_not_merge_a_file_with_a_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_src = tmp.path().join("note");
+        let folder_dst = tmp.path().join("dest-folder").join("note");
+        fs::create_dir(tmp.path().join("dest-folder")).unwrap();
+        fs::write(&file_src, b"file-bytes").unwrap();
+        fs::create_dir(&folder_dst).unwrap();
+        fs::write(folder_dst.join("inside.txt"), b"folder-bytes").unwrap();
+        apply_folder_overwrite(&file_src, &folder_dst, true);
+        assert_eq!(fs::read(&file_src).unwrap(), b"file-bytes");
+        assert!(folder_dst.is_dir());
+        assert_eq!(
+            fs::read(folder_dst.join("inside.txt")).unwrap(),
+            b"folder-bytes"
+        );
+
+        let folder_src = tmp.path().join("album");
+        let file_dst = tmp.path().join("dest-file").join("album");
+        fs::create_dir(tmp.path().join("dest-file")).unwrap();
+        fs::create_dir(&folder_src).unwrap();
+        fs::write(folder_src.join("inside.txt"), b"album-bytes").unwrap();
+        fs::write(&file_dst, b"dest-file-bytes").unwrap();
+        apply_folder_overwrite(&folder_src, &file_dst, true);
+        assert!(folder_src.is_dir());
+        assert_eq!(
+            fs::read(folder_src.join("inside.txt")).unwrap(),
+            b"album-bytes"
+        );
+        assert_eq!(fs::read(&file_dst).unwrap(), b"dest-file-bytes");
     }
 
     /// Skip leaves both files where they are.

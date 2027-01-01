@@ -4878,6 +4878,195 @@ pub fn move_path(src: &Path, dst: &Path) -> Result<(), CopyReport> {
     }
 }
 
+/// A directory named by `path` itself. A symlink or junction is not this,
+/// even when it points at a directory.
+pub(crate) fn plain_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeKind {
+    File,
+    Dir,
+    Link,
+}
+
+fn merge_kind(path: &Path) -> Result<MergeKind, CopyReport> {
+    let meta = fs::symlink_metadata(path).map_err(|err| CopyReport::plain(err.to_string()))?;
+    if is_link(&meta) {
+        Ok(MergeKind::Link)
+    } else if meta.is_dir() {
+        Ok(MergeKind::Dir)
+    } else if meta.is_file() {
+        Ok(MergeKind::File)
+    } else {
+        Err(CopyReport::plain(format!(
+            "refused a special file: {}",
+            path.display()
+        )))
+    }
+}
+
+/// Folder overwrite chosen in the conflict dialog. Same-name files take the
+/// source bytes. A name only the destination had stays. Nested folders merge.
+/// A move deletes the source folder only after every child has left it.
+///
+/// `move_path` is not used for the two folders themselves: a same-volume
+/// rename onto a non-empty folder stays a failure there.
+pub(crate) fn merge_folder_overwrite(
+    src: &Path,
+    dst: &Path,
+    is_move: bool,
+) -> Result<(), CopyReport> {
+    if !dst.is_absolute() {
+        return Err(CopyReport::plain("destination is not an absolute path"));
+    }
+    if destination_is_inside_source(src, dst) {
+        return Err(CopyReport::plain(COPIED_INTO_ITSELF));
+    }
+    if !plain_directory(src) || !plain_directory(dst) {
+        return Err(CopyReport::plain(format!(
+            "folder merge needs two folders: {} -> {}",
+            src.display(),
+            dst.display()
+        )));
+    }
+    merge_plain_directories(src, dst, is_move)
+}
+
+fn merge_plain_directories(src: &Path, dst: &Path, is_move: bool) -> Result<(), CopyReport> {
+    let _depth = CopyDepth::enter().map_err(CopyReport::plain)?;
+    if let Some(id) = directory_identity(src) {
+        if copy_dir_seen(&id) {
+            return Err(CopyReport::plain(COPIED_INTO_ITSELF));
+        }
+    }
+    let _frame = directory_identity(src).and_then(|id| {
+        let path = dunce::canonicalize(src).ok()?;
+        Some(CopyDirFrame::push(id, path))
+    });
+    // The destination may have been replaced by a link after the caller
+    // looked. Recheck before reading children, and do not follow that link.
+    if !plain_directory(dst) {
+        return Err(CopyReport::plain(format!(
+            "refused a link: {}",
+            dst.display()
+        )));
+    }
+    let entries = fs::read_dir(src).map_err(|err| CopyReport::plain(err.to_string()))?;
+    let mut first_err = None;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(CopyReport::plain(err.to_string()));
+                }
+                continue;
+            }
+        };
+        let child_src = src.join(entry.file_name());
+        let child_dst = dst.join(entry.file_name());
+        if let Err(err) = merge_one_child(&child_src, &child_dst, is_move) {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+    if is_move {
+        // A child that failed is still in `src`. Removing the folder only
+        // when it is empty keeps that child.
+        if directory_is_empty(src) && first_err.is_none() {
+            remove_emptied_source_dir(src)?;
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn merge_one_child(src: &Path, dst: &Path, is_move: bool) -> Result<(), CopyReport> {
+    let src_kind = merge_kind(src)?;
+    // `destination_is_inside_source` follows a symlink. `up → ..` would then
+    // look like the parent folder, and the move would be refused. A link is
+    // transferred as the link itself.
+    if src_kind != MergeKind::Link && destination_is_inside_source(src, dst) {
+        return Err(CopyReport::plain(COPIED_INTO_ITSELF));
+    }
+    let dst_kind = if path_present(dst) {
+        Some(merge_kind(dst)?)
+    } else {
+        None
+    };
+    if src_kind == MergeKind::Dir && dst_kind == Some(MergeKind::Dir) {
+        return merge_plain_directories(src, dst, is_move);
+    }
+    if src_kind == MergeKind::Dir && matches!(dst_kind, Some(MergeKind::File)) {
+        return Err(CopyReport::plain(format!(
+            "cannot merge a folder onto a file: {}",
+            dst.display()
+        )));
+    }
+    if src_kind == MergeKind::File && dst_kind == Some(MergeKind::Dir) {
+        return Err(CopyReport::plain(format!(
+            "cannot merge a file onto a folder: {}",
+            dst.display()
+        )));
+    }
+    if src_kind == MergeKind::Link && is_move {
+        return move_link_node(src, dst);
+    }
+    // A destination link is replaced by the copy or the rename. Neither
+    // follows it. A missing name, a file, or a link uses the same transfer
+    // as a single-item overwrite.
+    if is_move {
+        move_path(src, dst)
+    } else {
+        copy_path_recursive(src, dst).map(|_| ())
+    }
+}
+
+/// Renames the link entry. The target is not opened. A cross-volume rename
+/// copies the link text and then removes only that link.
+fn move_link_node(src: &Path, dst: &Path) -> Result<(), CopyReport> {
+    if !dst.is_absolute() {
+        return Err(CopyReport::plain("destination is not an absolute path"));
+    }
+    match crate::nofollow::rename_replacing(src, dst) {
+        Ok(()) => Ok(()),
+        Err(crate::nofollow::OpenError::Link(path)) => Err(CopyReport::plain(format!(
+            "refused a link: {}",
+            path.display()
+        ))),
+        Err(crate::nofollow::OpenError::Special(path))
+        | Err(crate::nofollow::OpenError::Reparse(path)) => Err(CopyReport::plain(format!(
+            "refused a special file: {}",
+            path.display()
+        ))),
+        Err(crate::nofollow::OpenError::Io(err)) if rename_crosses_devices(&err) => {
+            copy_symlink_node(src, dst)?;
+            match fs::remove_file(src) {
+                Ok(()) => Ok(()),
+                Err(err) => Err(CopyReport::plain(err.to_string())),
+            }
+        }
+        Err(err) => Err(CopyReport::plain(err.to_string())),
+    }
+}
+
+/// Removes `src` only when it has no entries left. A child that did not move
+/// stays, and the folder stays with it.
+fn remove_emptied_source_dir(src: &Path) -> Result<(), CopyReport> {
+    if !directory_is_empty(src) {
+        return Err(CopyReport::plain(format!(
+            "source folder is not empty: {}",
+            src.display()
+        )));
+    }
+    fs::remove_dir(src).map_err(|err| CopyReport::plain(err.to_string()))
+}
+
 /// True when a rename failed because the two paths are on different volumes.
 ///
 /// Toolchain 1.88 maps Unix `EXDEV` and Windows `ERROR_NOT_SAME_DEVICE` (17)
@@ -8540,7 +8729,8 @@ mod listed_entry_tests {
     }
 
     /// A folder link `self → .` or `up → ..` is copied as that link.
-    /// A move whose rename fails takes the same copy.
+    /// A folder overwrite merge moves those links the same way, and a name
+    /// only the destination had stays.
     #[cfg(unix)]
     #[test]
     fn a_copied_or_moved_folder_keeps_links_to_dot_and_dotdot() {
@@ -8564,46 +8754,19 @@ mod listed_entry_tests {
             .is_symlink());
         assert_eq!(fs::read(src.join("note.txt")).unwrap(), b"keep");
 
-        // Same-volume rename onto a non-empty folder is `ENOTEMPTY` and must
-        // not copy. The copy fallback is only for a rename that crosses devices.
-        let Some(moved_root) = other_filesystem_dir(tmp.path()) else {
-            crate::fs_safe::skip_environment(
-                "skipping a_copied_or_moved_folder_keeps_links_to_dot_and_dotdot move: no second filesystem",
-            );
-            return;
-        };
-        let moved = moved_root.path().join("moved");
+        let moved = tmp.path().join("moved");
         fs::create_dir(&moved).unwrap();
         fs::write(moved.join("blocker.txt"), b"block").unwrap();
-        move_path(&src, &moved).unwrap();
-        assert!(!src.exists(), "the move fallback left the source");
+        merge_folder_overwrite(&src, &moved, true).unwrap();
+        assert!(!src.exists(), "the folder merge left the source");
         assert_eq!(fs::read(moved.join("note.txt")).unwrap(), b"keep");
         assert_eq!(fs::read_link(moved.join("self")).unwrap(), Path::new("."));
         assert_eq!(fs::read_link(moved.join("up")).unwrap(), Path::new(".."));
+        assert!(fs::symlink_metadata(moved.join("self"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(fs::read(moved.join("blocker.txt")).unwrap(), b"block");
-    }
-
-    /// A directory on a different mount from `from`, when the environment has one.
-    #[cfg(unix)]
-    fn other_filesystem_dir(from: &Path) -> Option<tempfile::TempDir> {
-        use std::os::unix::fs::MetadataExt;
-        let from_dev = fs::metadata(from).ok()?.dev();
-        for root in ["/dev/shm", "/var/tmp", "/tmp"] {
-            let root = Path::new(root);
-            if !root.is_dir() {
-                continue;
-            }
-            let Ok(dir) = tempfile::TempDir::new_in(root) else {
-                continue;
-            };
-            let Ok(meta) = fs::metadata(dir.path()) else {
-                continue;
-            };
-            if meta.dev() != from_dev {
-                return Some(dir);
-            }
-        }
-        None
     }
 
     /// A copy that fails after the destination folder exists leaves that folder
