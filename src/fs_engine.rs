@@ -4884,6 +4884,11 @@ pub(crate) fn plain_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
 }
 
+/// A regular file named by `path` itself. A symlink or junction is not this.
+pub(crate) fn plain_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !is_link(&meta))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MergeKind {
     File,
@@ -4931,7 +4936,9 @@ pub(crate) fn refuse_overwrite_kind_mismatch(src: &Path, dst: &Path) -> Result<(
 
 /// Folder overwrite chosen in the conflict dialog. Same-name files take the
 /// source bytes. A name only the destination had stays. Nested folders merge.
-/// A move deletes the source folder only after every child has left it.
+/// A destination file that will be replaced is moved into that file's own
+/// folder `.conflicts` first. A move deletes the source folder only after
+/// every child has left it.
 ///
 /// `move_path` is not used for the two folders themselves: a same-volume
 /// rename onto a non-empty folder stays a failure there.
@@ -4939,6 +4946,7 @@ pub(crate) fn merge_folder_overwrite(
     src: &Path,
     dst: &Path,
     is_move: bool,
+    book: &mut crate::conflict_auto::Book,
 ) -> Result<(), CopyReport> {
     if !dst.is_absolute() {
         return Err(CopyReport::plain("destination is not an absolute path"));
@@ -4953,10 +4961,15 @@ pub(crate) fn merge_folder_overwrite(
             dst.display()
         )));
     }
-    merge_plain_directories(src, dst, is_move)
+    merge_plain_directories(src, dst, is_move, book)
 }
 
-fn merge_plain_directories(src: &Path, dst: &Path, is_move: bool) -> Result<(), CopyReport> {
+fn merge_plain_directories(
+    src: &Path,
+    dst: &Path,
+    is_move: bool,
+    book: &mut crate::conflict_auto::Book,
+) -> Result<(), CopyReport> {
     let _depth = CopyDepth::enter().map_err(CopyReport::plain)?;
     if let Some(id) = directory_identity(src) {
         if copy_dir_seen(&id) {
@@ -4977,19 +4990,29 @@ fn merge_plain_directories(src: &Path, dst: &Path, is_move: bool) -> Result<(), 
     }
     let entries = fs::read_dir(src).map_err(|err| CopyReport::plain(err.to_string()))?;
     let mut first_err = None;
+    let mut children = Vec::new();
     for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
+        match entry {
+            Ok(entry) => children.push(entry.file_name()),
             Err(err) => {
                 if first_err.is_none() {
                     first_err = Some(CopyReport::plain(err.to_string()));
                 }
-                continue;
             }
-        };
-        let child_src = src.join(entry.file_name());
-        let child_dst = dst.join(entry.file_name());
-        if let Err(err) = merge_one_child(&child_src, &child_dst, is_move) {
+        }
+    }
+    // `.conflicts` last, the same order as resolve-for-me. Parking a replaced
+    // file creates that folder; doing it before this pass moves a source
+    // `.conflicts` keeps the parked file out of the moved tree.
+    children.sort_by(|left, right| {
+        crate::conflict_auto::is_conflicts_dir_name(left)
+            .cmp(&crate::conflict_auto::is_conflicts_dir_name(right))
+            .then_with(|| left.cmp(right))
+    });
+    for name in children {
+        let child_src = src.join(&name);
+        let child_dst = dst.join(&name);
+        if let Err(err) = merge_one_child(&child_src, &child_dst, is_move, book) {
             if first_err.is_none() {
                 first_err = Some(err);
             }
@@ -5008,7 +5031,12 @@ fn merge_plain_directories(src: &Path, dst: &Path, is_move: bool) -> Result<(), 
     }
 }
 
-fn merge_one_child(src: &Path, dst: &Path, is_move: bool) -> Result<(), CopyReport> {
+fn merge_one_child(
+    src: &Path,
+    dst: &Path,
+    is_move: bool,
+    book: &mut crate::conflict_auto::Book,
+) -> Result<(), CopyReport> {
     let src_kind = merge_kind(src)?;
     // `destination_is_inside_source` follows a symlink. `up → ..` would then
     // look like the parent folder, and the move would be refused. A link is
@@ -5021,8 +5049,17 @@ fn merge_one_child(src: &Path, dst: &Path, is_move: bool) -> Result<(), CopyRepo
     } else {
         None
     };
+    // A real `.conflicts` directory is one item. Its files are not merged,
+    // so a parked file already in the destination is not parked again.
+    if src_kind == MergeKind::Dir
+        && src
+            .file_name()
+            .is_some_and(crate::conflict_auto::is_conflicts_dir_name)
+    {
+        return transfer_conflicts_opaque(src, dst, is_move, book);
+    }
     if src_kind == MergeKind::Dir && dst_kind == Some(MergeKind::Dir) {
-        return merge_plain_directories(src, dst, is_move);
+        return merge_plain_directories(src, dst, is_move, book);
     }
     if src_kind == MergeKind::Dir && matches!(dst_kind, Some(MergeKind::File)) {
         return Err(CopyReport::plain(format!(
@@ -5036,17 +5073,86 @@ fn merge_one_child(src: &Path, dst: &Path, is_move: bool) -> Result<(), CopyRepo
             dst.display()
         )));
     }
+    if src_kind == MergeKind::File && dst_kind == Some(MergeKind::File) {
+        return replace_plain_file(src, dst, is_move, book);
+    }
     if src_kind == MergeKind::Link && is_move {
-        return move_link_node(src, dst);
+        move_link_node(src, dst)?;
+        crate::conflict_auto::note_placed(book, dst, is_move.then(|| src.to_path_buf()));
+        return Ok(());
     }
     // A destination link is replaced by the copy or the rename. Neither
-    // follows it. A missing name, a file, or a link uses the same transfer
-    // as a single-item overwrite.
+    // follows it. A missing name or a link uses the same transfer as a
+    // single-item overwrite. Links stay on that path: parking them is out
+    // of scope for this change.
     if is_move {
-        move_path(src, dst)
+        move_path(src, dst)?;
     } else {
-        copy_path_recursive(src, dst).map(|_| ())
+        copy_path_recursive(src, dst)?;
     }
+    if dst_kind.is_none() {
+        crate::conflict_auto::note_placed(book, dst, is_move.then(|| src.to_path_buf()));
+    }
+    Ok(())
+}
+
+/// Park the destination file, then place the source on the free name.
+/// A park failure leaves the destination where it was. A place failure
+/// puts the parked file back when that name is still free.
+fn replace_plain_file(
+    src: &Path,
+    dst: &Path,
+    is_move: bool,
+    book: &mut crate::conflict_auto::Book,
+) -> Result<(), CopyReport> {
+    let parked = crate::conflict_auto::park_replaced(dst, book)?;
+    if crate::conflict_auto::fail_place_now(dst) {
+        return Err(crate::conflict_auto::abandon_parked(
+            book,
+            &parked,
+            dst,
+            CopyReport::plain("could not put the winning file in place"),
+        ));
+    }
+    match crate::conflict_resolve::transfer_no_replace(src, dst, is_move) {
+        Ok(()) => {
+            crate::conflict_auto::note_parked_replace(
+                book,
+                dst,
+                is_move.then(|| src.to_path_buf()),
+            );
+            Ok(())
+        }
+        Err(err) => Err(crate::conflict_auto::abandon_parked(
+            book,
+            &parked,
+            dst,
+            CopyReport::from(err.to_string()),
+        )),
+    }
+}
+
+/// `.conflicts` is one item. If the destination has no such name, the tree
+/// is copied or moved as one. If the name is taken, the incoming tree is
+/// kept beside it under the same `name_1` suffix as Keep both.
+fn transfer_conflicts_opaque(
+    src: &Path,
+    dst: &Path,
+    is_move: bool,
+    book: &mut crate::conflict_auto::Book,
+) -> Result<(), CopyReport> {
+    let target = if path_present(dst) {
+        crate::conflict_auto::unique_name(dst)?
+    } else {
+        dst.to_path_buf()
+    };
+    if is_move {
+        move_path(src, &target)?;
+    } else {
+        copy_path_recursive(src, &target)?;
+    }
+    crate::conflict_auto::note_placed(book, &target, is_move.then(|| src.to_path_buf()));
+    Ok(())
 }
 
 /// Renames the link entry. The target is not opened. A cross-volume rename
@@ -8779,7 +8885,8 @@ mod listed_entry_tests {
         let moved = tmp.path().join("moved");
         fs::create_dir(&moved).unwrap();
         fs::write(moved.join("blocker.txt"), b"block").unwrap();
-        merge_folder_overwrite(&src, &moved, true).unwrap();
+        let mut book = crate::conflict_auto::Book::default();
+        merge_folder_overwrite(&src, &moved, true, &mut book).unwrap();
         assert!(!src.exists(), "the folder merge left the source");
         assert_eq!(fs::read(moved.join("note.txt")).unwrap(), b"keep");
         assert_eq!(fs::read_link(moved.join("self")).unwrap(), Path::new("."));

@@ -26655,6 +26655,96 @@ mod range_selection_tests {
         assert!(!left.join("clash.txt").exists());
         assert!(!right.join("clash_1.txt").exists());
         assert!(crate::file_clipboard::files().unwrap().is_none());
+        let parked = std::fs::read_dir(right.join(".conflicts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(std::fs::read(&parked).unwrap(), b"old-bytes");
+        let shown = all_names(&tree(&mut app, &ctx));
+        assert!(shown.contains(".conflicts 폴더 열기"), "{shown}");
+        assert!(shown.contains("이전 충돌 정리 취소"), "{shown}");
+        click_named(
+            &mut app,
+            &ctx,
+            "이전 충돌 정리 취소",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(std::fs::read(left.join("clash.txt")).unwrap(), b"new-bytes");
+        assert_eq!(
+            std::fs::read(right.join("clash.txt")).unwrap(),
+            b"old-bytes"
+        );
+        assert!(!right.join(".conflicts").exists());
+    }
+
+    /// A folder move that parks in two `.conflicts` folders keeps that count
+    /// on the notice the window shows after the apply refresh.
+    #[test]
+    fn nested_folder_overwrite_keeps_the_park_folder_count_on_the_status_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let src = left.join("Photos");
+        let dst = right.join("Photos");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::create_dir(src.join("nested")).unwrap();
+        std::fs::create_dir(dst.join("nested")).unwrap();
+        std::fs::write(src.join("same.txt"), b"source-same").unwrap();
+        std::fs::write(src.join("only-src.txt"), b"only-src").unwrap();
+        std::fs::write(src.join("nested").join("same-nested.txt"), b"source-nested").unwrap();
+        std::fs::write(
+            src.join("nested").join("only-src-nested.txt"),
+            b"only-src-nested",
+        )
+        .unwrap();
+        std::fs::write(dst.join("same.txt"), b"dest-same").unwrap();
+        std::fs::write(dst.join("only-dst.txt"), b"only-dst").unwrap();
+        std::fs::write(dst.join("nested").join("same-nested.txt"), b"dest-nested").unwrap();
+        std::fs::write(
+            dst.join("nested").join("only-dst-nested.txt"),
+            b"only-dst-nested",
+        )
+        .unwrap();
+        let mut app = panes_at(&left, &right);
+        let ctx = egui::Context::default();
+        cut_everything_into_the_other_pane(&mut app, &ctx);
+        assert!(
+            app.needle3.open_modal && !app.needle3.pending_conflicts.is_empty(),
+            "the folder clash did not open the conflict window"
+        );
+        decide_and_apply(
+            &mut app,
+            &ctx,
+            crate::ai_needle3::ConflictDecision::OverwriteWithSource,
+        );
+        assert_eq!(std::fs::read(dst.join("same.txt")).unwrap(), b"source-same");
+        assert!(dst.join(".conflicts").is_dir());
+        assert!(dst.join("nested").join(".conflicts").is_dir());
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let line = app.needle3.status_line().unwrap_or("");
+        assert!(
+            line.contains(&i18n.status_conflicts_resolved(1)),
+            "the resolved notice is missing: {line}"
+        );
+        assert!(
+            line.contains(&i18n.conflict_park_folders(2)),
+            "the status line dropped the park folder count: {line}"
+        );
+        let shown = all_names(&tree(&mut app, &ctx));
+        assert!(
+            shown.contains(&i18n.conflict_park_folders(2)),
+            "the window did not show the park folder count: {shown}"
+        );
+        assert!(
+            shown.contains("모든 .conflicts 폴더 열기"),
+            "the open-all button is missing: {shown}"
+        );
     }
 
     fn set_mtime(path: &std::path::Path, secs: u64) {
@@ -36493,6 +36583,145 @@ mod conflict_pin_tests {
         assert!(
             !joined.contains("파일은 그대로입니다"),
             "the notice said nothing changed after a row was applied: {joined}"
+        );
+        let parked = std::fs::read_dir(dirs.a.join(".conflicts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(read(&parked), b"kept-bytes");
+        let _ = dirs.tmp;
+    }
+
+    /// A pinned scan overwrite parks the destination through the pin handle.
+    #[test]
+    fn a_pinned_overwrite_parks_the_destination_file() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = pin_a(&dirs);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &kept,
+            false,
+            crate::config::Language::Korean,
+        );
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert_eq!(resolved, 1);
+        assert_eq!(read(&kept), b"a-bytes");
+        assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
+        let parked = std::fs::read_dir(dirs.a.join(".conflicts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(read(&parked), b"kept-bytes");
+        let restored = engine.undo_last_conflict_auto(&I18n::new(Language::Korean));
+        assert!(restored > 0);
+        assert_eq!(read(&kept), b"kept-bytes");
+        assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
+        let _ = dirs.tmp;
+    }
+
+    /// A pinned copy whose place fails puts the parked destination back and
+    /// removes the empty `.conflicts` folder this pass created.
+    #[test]
+    fn a_pinned_replace_restores_the_destination_when_the_place_fails() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = pin_a(&dirs);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &kept,
+            false,
+            crate::config::Language::Korean,
+        );
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let _fail = crate::conflict_auto::FailNextPlace::arm();
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert_eq!(resolved, 0);
+        assert_eq!(read(&kept), b"kept-bytes");
+        assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
+        assert!(
+            !dirs.a.join(".conflicts").exists(),
+            "the empty .conflicts folder was left behind"
+        );
+        assert_eq!(
+            engine.undo_last_conflict_auto(&I18n::new(Language::Korean)),
+            0
+        );
+        assert_eq!(engine.last_conflict_failures(), 1);
+        let _ = dirs.tmp;
+    }
+
+    /// A pinned place failure leaves the parked file when the old name is taken.
+    #[test]
+    fn a_pinned_replace_keeps_the_parked_file_when_the_destination_name_is_taken() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = pin_a(&dirs);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &kept,
+            false,
+            crate::config::Language::Korean,
+        );
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let _fail = crate::conflict_auto::FailNextPlace::arm_with_outside_file();
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert_eq!(resolved, 0);
+        assert_eq!(read(&kept), b"from-outside");
+        assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
+        let parked = std::fs::read_dir(dirs.a.join(".conflicts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(read(&parked), b"kept-bytes");
+        assert_eq!(engine.last_conflict_failures(), 1);
+        assert!(dirs.a.join(".conflicts").is_dir());
+        let _ = dirs.tmp;
+    }
+
+    /// A pinned park that cannot use `.conflicts` is not reported as outside the pin.
+    #[test]
+    fn a_pinned_park_failure_is_not_reported_as_outside_the_pin() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        std::fs::write(dirs.a.join(".conflicts"), b"not-a-folder").unwrap();
+        let mut engine = pin_a(&dirs);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &kept,
+            false,
+            crate::config::Language::Korean,
+        );
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let i18n = I18n::new(Language::Korean);
+        let resolved = engine.apply_conflict_resolutions(&i18n);
+        assert_eq!(resolved, 0);
+        assert_eq!(read(&kept), b"kept-bytes");
+        assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
+        assert_eq!(read(&dirs.a.join(".conflicts")), b"not-a-folder");
+        let line = engine.queued_notice_texts().join("\n");
+        assert!(
+            line.contains(&i18n.conflict_park_failed()),
+            "park failure notice missing: {line}"
+        );
+        assert!(
+            !line.contains("폴더 밖"),
+            "park failure was reported as outside the pin: {line}"
         );
         let _ = dirs.tmp;
     }

@@ -118,7 +118,7 @@ struct Parked {
     original_pin: Option<PinAnchor>,
 }
 
-/// Counts, the undo record, and the first `.conflicts` folder this pass used.
+/// Counts, the undo record, and the `.conflicts` folders this pass used.
 #[derive(Debug, Default)]
 pub(crate) struct Book {
     pub counts: Counts,
@@ -126,7 +126,12 @@ pub(crate) struct Book {
     /// The first destination folder, in the order pairs were applied, whose
     /// `.conflicts` received a loser.
     pub conflicts_dir: Option<PathBuf>,
+    /// Every `.conflicts` folder that received a loser, first one first.
+    pub conflicts_dirs: Vec<PathBuf>,
 }
+
+/// Park failed, so the destination file was left where it was.
+pub(crate) const PARK_FAILED: &str = "the existing file could not be parked in .conflicts";
 
 /// Result of undoing one pass.
 #[derive(Debug)]
@@ -180,12 +185,170 @@ pub(crate) fn apply_one(
     resolve_files(source, dest, is_move, use_created, book)
 }
 
+/// Manual Replace of two plain files. The source always wins. The destination
+/// file is moved into its own folder's `.conflicts` first, the same park
+/// [`source_wins`] uses, and the undo record is the same [`Book`].
+pub(crate) fn overwrite_plain_file(
+    source: &Path,
+    dest: &Path,
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), CopyReport> {
+    if destination_is_inside_source(source, dest) {
+        return Err(CopyReport::from(COPIED_INTO_ITSELF));
+    }
+    source_wins(source, dest, is_move, book)
+}
+
+/// Park a destination file that a folder merge is about to replace.
+/// The parked path is returned so a failed place can put it back.
+pub(crate) fn park_replaced(dest: &Path, book: &mut Book) -> Result<PathBuf, CopyReport> {
+    let parent = parent_of(dest)?;
+    park_loser(dest, &parent, book)
+}
+
+/// Record a name that landed at `dest` during a manual overwrite or merge.
+/// `restore_to` is the cut's old path. A copy has none.
+pub(crate) fn note_placed(book: &mut Book, dest: &Path, restore_to: Option<PathBuf>) {
+    remember_placed(book, dest, restore_to);
+}
+
+/// After a parked destination was replaced, remember the `.conflicts` folder
+/// the open button uses.
+pub(crate) fn note_parked_replace(book: &mut Book, dest: &Path, restore_to: Option<PathBuf>) {
+    remember_placed(book, dest, restore_to);
+    if let Ok(parent) = parent_of(dest) {
+        remember_conflicts(book, &parent);
+    }
+}
+
+/// The destination is already in `.conflicts` and the place failed. Put the
+/// parked file back when the old name is free. The returned report is the
+/// one the caller shows.
+pub(crate) fn abandon_parked(
+    book: &mut Book,
+    parked: &Path,
+    original: &Path,
+    err: CopyReport,
+) -> CopyReport {
+    let parent = original
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(original);
+    abandon_place(book, parent, parked, original, err)
+}
+
+/// Manual Replace while the pin directory handle stays open. A destination
+/// file is parked through that handle before the source is placed. A
+/// directory destination stays the refusal [`crate::pinned_write::PinnedWrite::commit`]
+/// already returned.
+pub(crate) fn overwrite_pinned(
+    write: crate::pinned_write::PinnedWrite,
+    source: &Path,
+    source_steps: Option<Vec<crate::pinned_write::RelStep>>,
+    dest: &Path,
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), CopyReport> {
+    crate::pinned_write::take_pinned_gap();
+    if lexical_destination_inside_source(source, dest) {
+        return Err(CopyReport::from(COPIED_INTO_ITSELF));
+    }
+    let (session, steps) = write.into_session();
+    overwrite_pinned_file(
+        &session,
+        source,
+        source_steps.as_deref(),
+        dest,
+        &steps,
+        is_move,
+        book,
+    )
+    .map_err(fail_report)
+}
+
+fn overwrite_pinned_file(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+    dest: &Path,
+    dest_steps: &[crate::pinned_write::RelStep],
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::{Fail, Node};
+    let source_is_file = if let Some(steps) = source_steps {
+        match session.classify(steps)? {
+            Node::Link => return Err(Fail::Link),
+            Node::File => true,
+            Node::Dir | Node::Missing => false,
+        }
+    } else {
+        if parent_has_link(source) {
+            return Err(Fail::Link);
+        }
+        let meta = fs::symlink_metadata(source).map_err(|err| Fail::Copy(io_report(err)))?;
+        if is_link_like(&meta) {
+            return Err(Fail::Link);
+        }
+        meta.is_file()
+    };
+    if !source_is_file {
+        return Err(Fail::Unreadable);
+    }
+    match session.classify(dest_steps)? {
+        Node::Link => Err(Fail::Link),
+        Node::Dir => Err(Fail::Unreadable),
+        Node::Missing => {
+            place_and_remember(
+                session,
+                source,
+                source_steps,
+                dest,
+                dest_steps,
+                is_move,
+                book,
+            )?;
+            Ok(())
+        }
+        Node::File => {
+            let parked = park_pinned(session, dest, dest_steps, book)?;
+            if fail_place_now(dest) {
+                let err = Fail::Copy(CopyReport::from("could not put the winning file in place"));
+                return Err(restore_pinned_park(session, book, &parked, dest_steps, err));
+            }
+            if let Err(err) = place_and_remember(
+                session,
+                source,
+                source_steps,
+                dest,
+                dest_steps,
+                is_move,
+                book,
+            ) {
+                return Err(restore_pinned_park(session, book, &parked, dest_steps, err));
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn undo_pass(bundle: AutoUndo) -> UndoOutcome {
     let mut restored = 0usize;
     let mut skipped_names = Vec::new();
     let mut skipped_placed = Vec::new();
     let mut skipped_parked = Vec::new();
+    let parked_records = bundle.parked;
+    let mut held_copies = Vec::new();
     for placed in bundle.placed {
+        // A copy occupies the name the parked file must take back. If that
+        // parked file is gone, deleting the copy would leave the name empty.
+        if copy_parked_backup_missing(&placed, &parked_records) {
+            skipped_names.push(file_name(&placed.path));
+            held_copies.push(placed.path.clone());
+            skipped_placed.push(placed);
+            continue;
+        }
         match undo_placed(&placed) {
             Ok(n) => restored += n,
             Err(()) => {
@@ -194,7 +357,13 @@ pub(crate) fn undo_pass(bundle: AutoUndo) -> UndoOutcome {
             }
         }
     }
-    for parked in bundle.parked {
+    for parked in parked_records {
+        if held_copies.iter().any(|path| path == &parked.original)
+            && fs::symlink_metadata(&parked.path).is_err()
+        {
+            skipped_parked.push(parked);
+            continue;
+        }
         match undo_parked(&parked) {
             Ok(()) => restored += 1,
             Err(()) => {
@@ -323,17 +492,17 @@ fn source_wins(
     let parent = parent_of(dest)?;
     let parked = park_loser(dest, &parent, book)?;
     if fail_place_now(dest) {
-        return abandon_place(
+        return Err(abandon_place(
             book,
             &parent,
             &parked,
             dest,
             CopyReport::from("could not put the winning file in place"),
-        );
+        ));
     }
     let placed = place(source, dest, is_move);
     if let Err(err) = placed {
-        return abandon_place(book, &parent, &parked, dest, err);
+        return Err(abandon_place(book, &parent, &parked, dest, err));
     }
     remember_placed(book, dest, is_move.then(|| source.to_path_buf()));
     remember_conflicts(book, &parent);
@@ -379,16 +548,16 @@ fn abandon_place(
     parked: &Path,
     original: &Path,
     err: CopyReport,
-) -> Result<(), CopyReport> {
+) -> CopyReport {
     match restore_over_partial(parked, original) {
         Ok(()) => {
             forget_park(book, parked);
-            Err(err)
+            err
         }
         Err(restore) => {
             remember_conflicts(book, parent);
             book.counts.moved += 1;
-            Err(CopyReport::from(format!("{err}; {restore}")))
+            CopyReport::from(format!("{err}; {restore}"))
         }
     }
 }
@@ -396,7 +565,15 @@ fn abandon_place(
 fn park_loser(loser: &Path, dest_dir: &Path, book: &mut Book) -> Result<PathBuf, CopyReport> {
     let conflicts = dest_dir.join(CONFLICTS_DIR_NAME);
     let created = fs::symlink_metadata(&conflicts).is_err();
-    let parked = move_into_conflicts(loser, dest_dir).map_err(CopyReport::from)?;
+    let parked = match move_into_conflicts(loser, dest_dir) {
+        Ok(parked) => parked,
+        Err(_) => {
+            if created {
+                let _ = remove_if_empty_dir(&conflicts);
+            }
+            return Err(CopyReport::from(PARK_FAILED));
+        }
+    };
     if created {
         book.undo.created_conflicts_dirs.push(MadeDir {
             path: conflicts,
@@ -440,9 +617,7 @@ fn forget_park(book: &mut Book, parked: &Path) {
 }
 
 fn remember_conflicts(book: &mut Book, parent: &Path) {
-    if book.conflicts_dir.is_none() {
-        book.conflicts_dir = Some(parent.join(CONFLICTS_DIR_NAME));
-    }
+    remember_conflicts_path(book, parent);
 }
 
 fn remember_placed(book: &mut Book, path: &Path, restore_to: Option<PathBuf>) {
@@ -476,6 +651,14 @@ fn remember_placed(book: &mut Book, path: &Path, restore_to: Option<PathBuf>) {
             restore_pin: None,
         });
     }
+}
+
+fn copy_parked_backup_missing(placed: &Placed, parked: &[Parked]) -> bool {
+    let copy = matches!(&placed.kind, PlacedKind::File { restore_to: None })
+        && placed.restore_pin.is_none();
+    copy && parked
+        .iter()
+        .any(|item| item.original == placed.path && fs::symlink_metadata(&item.path).is_err())
 }
 
 fn undo_placed(placed: &Placed) -> Result<usize, ()> {
@@ -762,7 +945,7 @@ fn place(source: &Path, dest: &Path, is_move: bool) -> Result<(), CopyReport> {
 
 /// `stem_N.ext`, the same shape as `ensure_unique_destination`. Occupancy is
 /// the directory entry itself, so a dangling link still counts as taken.
-fn unique_name(dest: &Path) -> Result<PathBuf, CopyReport> {
+pub(crate) fn unique_name(dest: &Path) -> Result<PathBuf, CopyReport> {
     if fs::symlink_metadata(dest).is_err() {
         return Ok(dest.to_path_buf());
     }
@@ -1048,13 +1231,10 @@ fn source_wins_pinned(
     let parked = park_pinned(session, dest, dest_steps, book)?;
     if fail_place_now(dest) {
         let err = Fail::Copy(CopyReport::from("could not put the winning file in place"));
-        if session.move_name(&parked, dest_steps).is_ok() {
-            if let Some(item) = book.undo.parked.pop() {
-                let _ = item;
-            }
-            return Err(err);
+        let err = restore_pinned_park(session, book, &parked, dest_steps, err);
+        if matches!(&err, Fail::Copy(report) if report.contains("in the way")) {
+            book.counts.moved += 1;
         }
-        book.counts.moved += 1;
         return Err(err);
     }
     if let Err(err) = place_and_remember(
@@ -1066,10 +1246,7 @@ fn source_wins_pinned(
         is_move,
         book,
     ) {
-        if session.move_name(&parked, dest_steps).is_ok() {
-            let _ = book.undo.parked.pop();
-        }
-        return Err(err);
+        return Err(restore_pinned_park(session, book, &parked, dest_steps, err));
     }
     book.counts.moved += 1;
     Ok(())
@@ -1468,9 +1645,11 @@ fn park_pinned(
     let name = final_name(steps).ok_or(Fail::Unreadable)?;
     let mut conflicts = parent.clone();
     conflicts.push(RelStep::Name(std::ffi::OsString::from(CONFLICTS_DIR_NAME)));
+    let mut created = false;
     match session.classify(&conflicts)? {
         Node::Missing => {
             if session.make_dir(&conflicts)? {
+                created = true;
                 book.undo.created_conflicts_dirs.push(MadeDir {
                     path: joined(session, &conflicts),
                     pin: Some(anchor(session, &conflicts)),
@@ -1479,12 +1658,24 @@ fn park_pinned(
         }
         Node::Dir => {}
         Node::Link => return Err(Fail::Link),
-        Node::File => return Err(Fail::Unreadable),
+        Node::File => return Err(Fail::Copy(CopyReport::from(PARK_FAILED))),
     }
-    let parked_name = free_child(session, &conflicts, name)?;
-    let mut parked = conflicts;
+    let parked_name = match free_child(session, &conflicts, name) {
+        Ok(name) => name,
+        Err(err) => {
+            drop_created_conflicts(session, book, &conflicts, created);
+            return Err(err);
+        }
+    };
+    let mut parked = conflicts.clone();
     parked.push(RelStep::Name(parked_name));
-    session.move_name(steps, &parked)?;
+    if let Err(err) = session.move_name(steps, &parked) {
+        drop_created_conflicts(session, book, &conflicts, created);
+        return Err(match err {
+            Fail::Copy(_) | Fail::Unreadable => Fail::Copy(CopyReport::from(PARK_FAILED)),
+            other => other,
+        });
+    }
     let leaf = session.open_leaf(&parked)?;
     let stamp = EntryStamp::from_open_file(&leaf);
     drop(leaf);
@@ -1497,6 +1688,76 @@ fn park_pinned(
     });
     remember_conflicts_path(book, &joined(session, &parent));
     Ok(parked)
+}
+
+/// After a failed place, put the parked file back. A restore that works
+/// drops the park record and a `.conflicts` folder this pass created if it
+/// is empty. A restore that cannot take the old name leaves the parked file.
+fn restore_pinned_park(
+    session: &crate::pinned_write::PinSession,
+    book: &mut Book,
+    parked: &[crate::pinned_write::RelStep],
+    dest_steps: &[crate::pinned_write::RelStep],
+    err: crate::pinned_write::Fail,
+) -> crate::pinned_write::Fail {
+    if session.move_name(parked, dest_steps).is_ok() {
+        forget_park_pinned(session, book, parked);
+        return err;
+    }
+    if let Some(parent) = parent_steps(dest_steps) {
+        remember_conflicts_path(book, &joined(session, &parent));
+    }
+    err
+}
+
+fn forget_park_pinned(
+    session: &crate::pinned_write::PinSession,
+    book: &mut Book,
+    parked: &[crate::pinned_write::RelStep],
+) {
+    let path = joined(session, parked);
+    if book
+        .undo
+        .parked
+        .last()
+        .is_some_and(|item| item.path == path)
+    {
+        book.undo.parked.pop();
+    } else {
+        book.undo.parked.retain(|item| item.path != path);
+    }
+    let Some(dir_steps) = parent_steps(parked) else {
+        return;
+    };
+    let dir = joined(session, &dir_steps);
+    if book
+        .undo
+        .created_conflicts_dirs
+        .iter()
+        .any(|made| made.path == dir)
+        && session.remove_empty_dir(&dir_steps).is_ok()
+    {
+        book.undo
+            .created_conflicts_dirs
+            .retain(|made| made.path != dir);
+    }
+}
+
+fn drop_created_conflicts(
+    session: &crate::pinned_write::PinSession,
+    book: &mut Book,
+    conflicts: &[crate::pinned_write::RelStep],
+    created: bool,
+) {
+    if !created {
+        return;
+    }
+    let dir = joined(session, conflicts);
+    if session.remove_empty_dir(conflicts).is_ok() {
+        book.undo
+            .created_conflicts_dirs
+            .retain(|made| made.path != dir);
+    }
 }
 
 fn park_outside_pinned(
@@ -1522,7 +1783,7 @@ fn park_outside_pinned(
         }
         Node::Dir => {}
         Node::Link => return Err(Fail::Link),
-        Node::File => return Err(Fail::Unreadable),
+        Node::File => return Err(Fail::Copy(CopyReport::from(PARK_FAILED))),
     }
     let parked_name = free_child(session, &conflicts, name)?;
     let mut parked = conflicts;
@@ -1761,12 +2022,16 @@ fn final_name(steps: &[crate::pinned_write::RelStep]) -> Option<&std::ffi::OsStr
 }
 
 fn remember_conflicts_path(book: &mut Book, parent: &Path) {
+    let dir = parent.join(CONFLICTS_DIR_NAME);
+    if !book.conflicts_dirs.iter().any(|seen| seen == &dir) {
+        book.conflicts_dirs.push(dir.clone());
+    }
     if book.conflicts_dir.is_none() {
-        book.conflicts_dir = Some(parent.join(CONFLICTS_DIR_NAME));
+        book.conflicts_dir = Some(dir);
     }
 }
 
-fn is_conflicts_dir_name(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn is_conflicts_dir_name(name: &std::ffi::OsStr) -> bool {
     name.to_string_lossy()
         .eq_ignore_ascii_case(CONFLICTS_DIR_NAME)
 }
@@ -1859,7 +2124,7 @@ impl Drop for FailNextPlace {
     }
 }
 
-fn fail_place_now(dest: &Path) -> bool {
+pub(crate) fn fail_place_now(dest: &Path) -> bool {
     #[cfg(test)]
     {
         FAIL_PLACE.with(|slot| {
