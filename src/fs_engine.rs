@@ -4867,13 +4867,251 @@ pub fn move_path(src: &Path, dst: &Path) -> Result<(), CopyReport> {
             "refused a special file: {}",
             path.display()
         ))),
-        // Cross-volume rename fails. Copy, then delete the source. A link
-        // error above does not take this path.
-        Err(_) => {
+        // Cross-volume rename fails. Copy, then delete the source. Any other
+        // rename error is returned as-is so a same-volume failure cannot
+        // overwrite the destination.
+        Err(crate::nofollow::OpenError::Io(err)) if rename_crosses_devices(&err) => {
             copy_path_recursive(src, dst)?;
             delete_path(src).map(|_| ()).map_err(CopyReport::from)
         }
+        Err(err) => Err(CopyReport::plain(err.to_string())),
     }
+}
+
+/// A directory named by `path` itself. A symlink or junction is not this,
+/// even when it points at a directory.
+pub(crate) fn plain_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeKind {
+    File,
+    Dir,
+    Link,
+}
+
+fn merge_kind(path: &Path) -> Result<MergeKind, CopyReport> {
+    let meta = fs::symlink_metadata(path).map_err(|err| CopyReport::plain(err.to_string()))?;
+    if is_link(&meta) {
+        Ok(MergeKind::Link)
+    } else if meta.is_dir() {
+        Ok(MergeKind::Dir)
+    } else if meta.is_file() {
+        Ok(MergeKind::File)
+    } else {
+        Err(CopyReport::plain(format!(
+            "refused a special file: {}",
+            path.display()
+        )))
+    }
+}
+
+/// Overwrite refuses a plain file against a plain folder. A link on either
+/// side is left to the existing copy or move. Missing paths are not this check.
+pub(crate) fn refuse_overwrite_kind_mismatch(src: &Path, dst: &Path) -> Result<(), CopyReport> {
+    let Ok(src_kind) = merge_kind(src) else {
+        return Ok(());
+    };
+    let Ok(dst_kind) = merge_kind(dst) else {
+        return Ok(());
+    };
+    match (src_kind, dst_kind) {
+        (MergeKind::Dir, MergeKind::File) => Err(CopyReport::plain(format!(
+            "cannot merge a folder onto a file: {}",
+            dst.display()
+        ))),
+        (MergeKind::File, MergeKind::Dir) => Err(CopyReport::plain(format!(
+            "cannot merge a file onto a folder: {}",
+            dst.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Folder overwrite chosen in the conflict dialog. Same-name files take the
+/// source bytes. A name only the destination had stays. Nested folders merge.
+/// A move deletes the source folder only after every child has left it.
+///
+/// `move_path` is not used for the two folders themselves: a same-volume
+/// rename onto a non-empty folder stays a failure there.
+pub(crate) fn merge_folder_overwrite(
+    src: &Path,
+    dst: &Path,
+    is_move: bool,
+) -> Result<(), CopyReport> {
+    if !dst.is_absolute() {
+        return Err(CopyReport::plain("destination is not an absolute path"));
+    }
+    if destination_is_inside_source(src, dst) {
+        return Err(CopyReport::plain(COPIED_INTO_ITSELF));
+    }
+    if !plain_directory(src) || !plain_directory(dst) {
+        return Err(CopyReport::plain(format!(
+            "folder merge needs two folders: {} -> {}",
+            src.display(),
+            dst.display()
+        )));
+    }
+    merge_plain_directories(src, dst, is_move)
+}
+
+fn merge_plain_directories(src: &Path, dst: &Path, is_move: bool) -> Result<(), CopyReport> {
+    let _depth = CopyDepth::enter().map_err(CopyReport::plain)?;
+    if let Some(id) = directory_identity(src) {
+        if copy_dir_seen(&id) {
+            return Err(CopyReport::plain(COPIED_INTO_ITSELF));
+        }
+    }
+    let _frame = directory_identity(src).and_then(|id| {
+        let path = dunce::canonicalize(src).ok()?;
+        Some(CopyDirFrame::push(id, path))
+    });
+    // The destination may have been replaced by a link after the caller
+    // looked. Recheck before reading children, and do not follow that link.
+    if !plain_directory(dst) {
+        return Err(CopyReport::plain(format!(
+            "refused a link: {}",
+            dst.display()
+        )));
+    }
+    let entries = fs::read_dir(src).map_err(|err| CopyReport::plain(err.to_string()))?;
+    let mut first_err = None;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(CopyReport::plain(err.to_string()));
+                }
+                continue;
+            }
+        };
+        let child_src = src.join(entry.file_name());
+        let child_dst = dst.join(entry.file_name());
+        if let Err(err) = merge_one_child(&child_src, &child_dst, is_move) {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+    if is_move {
+        // A child that failed is still in `src`. Removing the folder only
+        // when it is empty keeps that child.
+        if directory_is_empty(src) && first_err.is_none() {
+            remove_emptied_source_dir(src)?;
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn merge_one_child(src: &Path, dst: &Path, is_move: bool) -> Result<(), CopyReport> {
+    let src_kind = merge_kind(src)?;
+    // `destination_is_inside_source` follows a symlink. `up → ..` would then
+    // look like the parent folder, and the move would be refused. A link is
+    // transferred as the link itself.
+    if src_kind != MergeKind::Link && destination_is_inside_source(src, dst) {
+        return Err(CopyReport::plain(COPIED_INTO_ITSELF));
+    }
+    let dst_kind = if path_present(dst) {
+        Some(merge_kind(dst)?)
+    } else {
+        None
+    };
+    if src_kind == MergeKind::Dir && dst_kind == Some(MergeKind::Dir) {
+        return merge_plain_directories(src, dst, is_move);
+    }
+    if src_kind == MergeKind::Dir && matches!(dst_kind, Some(MergeKind::File)) {
+        return Err(CopyReport::plain(format!(
+            "cannot merge a folder onto a file: {}",
+            dst.display()
+        )));
+    }
+    if src_kind == MergeKind::File && dst_kind == Some(MergeKind::Dir) {
+        return Err(CopyReport::plain(format!(
+            "cannot merge a file onto a folder: {}",
+            dst.display()
+        )));
+    }
+    if src_kind == MergeKind::Link && is_move {
+        return move_link_node(src, dst);
+    }
+    // A destination link is replaced by the copy or the rename. Neither
+    // follows it. A missing name, a file, or a link uses the same transfer
+    // as a single-item overwrite.
+    if is_move {
+        move_path(src, dst)
+    } else {
+        copy_path_recursive(src, dst).map(|_| ())
+    }
+}
+
+/// Renames the link entry. The target is not opened. A cross-volume rename
+/// copies the link text and then removes only that link.
+fn move_link_node(src: &Path, dst: &Path) -> Result<(), CopyReport> {
+    if !dst.is_absolute() {
+        return Err(CopyReport::plain("destination is not an absolute path"));
+    }
+    match crate::nofollow::rename_replacing(src, dst) {
+        Ok(()) => Ok(()),
+        Err(crate::nofollow::OpenError::Link(path)) => Err(CopyReport::plain(format!(
+            "refused a link: {}",
+            path.display()
+        ))),
+        Err(crate::nofollow::OpenError::Special(path))
+        | Err(crate::nofollow::OpenError::Reparse(path)) => Err(CopyReport::plain(format!(
+            "refused a special file: {}",
+            path.display()
+        ))),
+        Err(crate::nofollow::OpenError::Io(err)) if rename_crosses_devices(&err) => {
+            copy_symlink_node(src, dst)?;
+            match fs::remove_file(src) {
+                Ok(()) => Ok(()),
+                Err(err) => Err(CopyReport::plain(err.to_string())),
+            }
+        }
+        Err(err) => Err(CopyReport::plain(err.to_string())),
+    }
+}
+
+/// Removes `src` only when it has no entries left. A child that did not move
+/// stays, and the folder stays with it.
+fn remove_emptied_source_dir(src: &Path) -> Result<(), CopyReport> {
+    if !directory_is_empty(src) {
+        return Err(CopyReport::plain(format!(
+            "source folder is not empty: {}",
+            src.display()
+        )));
+    }
+    fs::remove_dir(src).map_err(|err| CopyReport::plain(err.to_string()))
+}
+
+/// True when a rename failed because the two paths are on different volumes.
+///
+/// Toolchain 1.88 maps Unix `EXDEV` and Windows `ERROR_NOT_SAME_DEVICE` (17)
+/// to [`std::io::ErrorKind::CrossesDevices`]. The raw codes stay as a fallback
+/// when the kind is not filled in.
+pub(crate) fn rename_crosses_devices(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if err.raw_os_error() == Some(libc::EXDEV) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_NOT_SAME_DEVICE: i32 = 17;
+        if err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Why the rename dialog cannot use a new name.
@@ -6214,6 +6452,22 @@ pub fn split_file_into_parts(source: &Path, chunk_size: u64) -> Result<Vec<PathB
     }
     let mut file = crate::fs_safe::open_regular(source, true)?;
     let base = split_series_base(source)?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| format!("could not read {}: {err}", source.display()))?
+        .len();
+    refuse_occupied_split_parts(&base, file_len, chunk_size)?;
+    write_split_parts(&mut file, &base, chunk_size)
+}
+
+/// Writes `.001`… parts. The caller decides whether occupied names were
+/// refused first. A name that appears after that check still fails
+/// `create_new`, and only parts this call created are removed.
+fn write_split_parts(
+    file: &mut fs::File,
+    base: &Path,
+    chunk_size: u64,
+) -> Result<Vec<PathBuf>, String> {
     let mut part_num = 1usize;
     let mut created_parts = Vec::new();
     let mut buf = vec![0u8; 65536];
@@ -6229,7 +6483,7 @@ pub fn split_file_into_parts(source: &Path, chunk_size: u64) -> Result<Vec<PathB
                 Ok(n) => n,
                 Err(err) => {
                     drop(part_file);
-                    return Err(discard_parts(&created_parts, &part_path, err.to_string()));
+                    return Err(discard_created_parts(&created_parts, err.to_string()));
                 }
             };
             if n == 0 {
@@ -6237,16 +6491,19 @@ pub fn split_file_into_parts(source: &Path, chunk_size: u64) -> Result<Vec<PathB
             }
             if part_file.is_none() {
                 match crate::nofollow::create_new(&part_path) {
-                    Ok(created) => part_file = Some(created),
+                    Ok(created) => {
+                        created_parts.push(part_path.clone());
+                        part_file = Some(created);
+                    }
                     Err(err) => {
-                        return Err(discard_parts(&created_parts, &part_path, err.to_string()));
+                        return Err(discard_created_parts(&created_parts, err.to_string()));
                     }
                 }
             }
             if let Some(pf) = part_file.as_mut() {
                 if let Err(err) = pf.write_all(&buf[..n]) {
                     drop(part_file);
-                    return Err(discard_parts(&created_parts, &part_path, err.to_string()));
+                    return Err(discard_created_parts(&created_parts, err.to_string()));
                 }
             }
             remaining_in_part -= n as u64;
@@ -6254,9 +6511,8 @@ pub fn split_file_into_parts(source: &Path, chunk_size: u64) -> Result<Vec<PathB
 
         if let Some(part_file) = part_file {
             if let Err(err) = part_file.sync_all() {
-                return Err(discard_parts(&created_parts, &part_path, err.to_string()));
+                return Err(discard_created_parts(&created_parts, err.to_string()));
             }
-            created_parts.push(part_path);
             part_num += 1;
         } else {
             break;
@@ -6264,6 +6520,21 @@ pub fn split_file_into_parts(source: &Path, chunk_size: u64) -> Result<Vec<PathB
     }
 
     Ok(created_parts)
+}
+
+/// Fail before writing when any part name this split would create is taken.
+fn refuse_occupied_split_parts(base: &Path, file_len: u64, chunk_size: u64) -> Result<(), String> {
+    if file_len == 0 {
+        return Ok(());
+    }
+    let part_count = file_len.div_ceil(chunk_size);
+    for n in 1..=part_count {
+        let part_path = PathBuf::from(format!("{}.{:03}", base.display(), n));
+        if fs::symlink_metadata(&part_path).is_ok() {
+            return Err(format!("the name exists: {}", part_path.display()));
+        }
+    }
+    Ok(())
 }
 
 fn split_series_base(source: &Path) -> Result<PathBuf, String> {
@@ -6280,10 +6551,12 @@ fn split_series_base(source: &Path) -> Result<PathBuf, String> {
     Err(format!("No free name beside {}", source.display()))
 }
 
-fn discard_parts(created: &[PathBuf], current: &Path, err: String) -> String {
+/// Removes only the part files this split created. A name that was already
+/// on disk is left alone, including a folder, which `delete_verified` would
+/// otherwise empty.
+fn discard_created_parts(created: &[PathBuf], err: String) -> String {
     let mut note = err;
-    let current = current.to_path_buf();
-    for path in created.iter().chain(std::iter::once(&current)) {
+    for path in created {
         if fs::symlink_metadata(path).is_err() {
             continue;
         }
@@ -8478,7 +8751,8 @@ mod listed_entry_tests {
     }
 
     /// A folder link `self → .` or `up → ..` is copied as that link.
-    /// A move whose rename fails takes the same copy.
+    /// A folder overwrite merge moves those links the same way, and a name
+    /// only the destination had stays.
     #[cfg(unix)]
     #[test]
     fn a_copied_or_moved_folder_keeps_links_to_dot_and_dotdot() {
@@ -8505,11 +8779,15 @@ mod listed_entry_tests {
         let moved = tmp.path().join("moved");
         fs::create_dir(&moved).unwrap();
         fs::write(moved.join("blocker.txt"), b"block").unwrap();
-        move_path(&src, &moved).unwrap();
-        assert!(!src.exists(), "the move fallback left the source");
+        merge_folder_overwrite(&src, &moved, true).unwrap();
+        assert!(!src.exists(), "the folder merge left the source");
         assert_eq!(fs::read(moved.join("note.txt")).unwrap(), b"keep");
         assert_eq!(fs::read_link(moved.join("self")).unwrap(), Path::new("."));
         assert_eq!(fs::read_link(moved.join("up")).unwrap(), Path::new(".."));
+        assert!(fs::symlink_metadata(moved.join("self"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(fs::read(moved.join("blocker.txt")).unwrap(), b"block");
     }
 
@@ -11654,5 +11932,220 @@ mod relative_destination_tests {
                 "{name}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod split_and_move_regression_tests {
+    use super::*;
+
+    fn write_bytes(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+    }
+
+    /// An existing `.002` file is not this split's part. A failed split must
+    /// leave it, and must still roll back the `.001` this call created.
+    #[test]
+    fn split_failure_keeps_an_existing_part_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("data.bin");
+        write_bytes(&source, &vec![7u8; 2 * 1024 * 1024]);
+        let victim = tmp.path().join("data.bin.002");
+        write_bytes(&victim, b"keep-me");
+
+        let err = split_file_into_parts(&source, 1024 * 1024).unwrap_err();
+        assert!(
+            victim.is_file(),
+            "existing .002 was deleted after split failed: {err}"
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+        assert!(source.is_file(), "the source file must stay");
+        assert!(
+            !tmp.path().join("data.bin.001").exists(),
+            "the part this split created should be rolled back"
+        );
+    }
+
+    /// An existing `.002` folder is not this split's part. Recursive delete
+    /// must not empty it when `create_new` fails.
+    #[test]
+    fn split_failure_keeps_an_existing_part_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("data.bin");
+        write_bytes(&source, &vec![7u8; 2 * 1024 * 1024]);
+        let victim = tmp.path().join("data.bin.002");
+        fs::create_dir(&victim).unwrap();
+        write_bytes(&victim.join("inside.txt"), b"nested");
+
+        let err = split_file_into_parts(&source, 1024 * 1024).unwrap_err();
+        assert!(
+            victim.is_dir(),
+            "existing .002 folder was deleted after split failed: {err}"
+        );
+        assert_eq!(fs::read(victim.join("inside.txt")).unwrap(), b"nested");
+        assert!(source.is_file(), "the source file must stay");
+        assert!(
+            !tmp.path().join("data.bin.001").exists(),
+            "the part this split created should be rolled back"
+        );
+    }
+
+    /// The pre-check names the occupied part and fails before any part is
+    /// written. `create_new` alone reports `the name exists` without the path.
+    #[test]
+    fn split_precheck_fails_before_creating_any_part() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("data.bin");
+        write_bytes(&source, &vec![7u8; 2 * 1024 * 1024]);
+        let victim = tmp.path().join("data.bin.002");
+        write_bytes(&victim, b"keep-me");
+
+        let err = split_file_into_parts(&source, 1024 * 1024).unwrap_err();
+        assert!(
+            err.contains(&victim.display().to_string()),
+            "pre-check did not name the occupied part: {err}"
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+        assert!(
+            !tmp.path().join("data.bin.001").exists(),
+            "pre-check created a part before failing: {err}"
+        );
+        assert!(source.is_file(), "the source file must stay");
+    }
+
+    /// Pre-check skipped: `.001` is created, then `.002` `create_new` fails.
+    /// Rollback must keep the foreign `.002` file.
+    #[test]
+    fn split_write_without_precheck_keeps_an_existing_part_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("data.bin");
+        write_bytes(&source, &vec![7u8; 2 * 1024 * 1024]);
+        let victim = tmp.path().join("data.bin.002");
+        write_bytes(&victim, b"keep-me");
+        let mut file = crate::fs_safe::open_regular(&source, true).unwrap();
+        let base = split_series_base(&source).unwrap();
+
+        let err = write_split_parts(&mut file, &base, 1024 * 1024).unwrap_err();
+        assert!(
+            victim.is_file(),
+            "rollback deleted the existing .002 file: {err}"
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+        assert!(source.is_file(), "the source file must stay");
+        assert!(
+            !tmp.path().join("data.bin.001").exists(),
+            "the part this write created should be rolled back"
+        );
+    }
+
+    /// Same rollback path when the occupied `.002` name is a folder.
+    #[test]
+    fn split_write_without_precheck_keeps_an_existing_part_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("data.bin");
+        write_bytes(&source, &vec![7u8; 2 * 1024 * 1024]);
+        let victim = tmp.path().join("data.bin.002");
+        fs::create_dir(&victim).unwrap();
+        write_bytes(&victim.join("inside.txt"), b"nested");
+        let mut file = crate::fs_safe::open_regular(&source, true).unwrap();
+        let base = split_series_base(&source).unwrap();
+
+        let err = write_split_parts(&mut file, &base, 1024 * 1024).unwrap_err();
+        assert!(
+            victim.is_dir(),
+            "rollback deleted the existing .002 folder: {err}"
+        );
+        assert_eq!(fs::read(victim.join("inside.txt")).unwrap(), b"nested");
+        assert!(source.is_file(), "the source file must stay");
+        assert!(
+            !tmp.path().join("data.bin.001").exists(),
+            "the part this write created should be rolled back"
+        );
+    }
+
+    /// Same volume, destination folder is not empty. Rename fails with
+    /// `ENOTEMPTY`. Copying into that folder would overwrite `keep.txt`.
+    #[test]
+    fn move_path_does_not_merge_onto_a_nonempty_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        write_bytes(&src.join("from_src.txt"), b"src-overwrite");
+        write_bytes(&dst.join("keep.txt"), b"keep-bytes");
+
+        let err = move_path(&src, &dst).unwrap_err();
+        assert!(
+            src.join("from_src.txt").is_file(),
+            "source folder was removed after a same-volume rename failure: {err}"
+        );
+        assert_eq!(
+            fs::read(src.join("from_src.txt")).unwrap(),
+            b"src-overwrite"
+        );
+        assert_eq!(fs::read(dst.join("keep.txt")).unwrap(), b"keep-bytes");
+        assert!(
+            !dst.join("from_src.txt").exists(),
+            "the destination folder was merged: {err}"
+        );
+    }
+
+    /// Toolchain 1.88 reports a cross-device rename as `CrossesDevices`.
+    /// The raw Unix `EXDEV` and Windows `ERROR_NOT_SAME_DEVICE` codes match too.
+    #[test]
+    fn rename_crosses_devices_detects_cross_volume_errors() {
+        let crosses = std::io::Error::from(std::io::ErrorKind::CrossesDevices);
+        assert!(rename_crosses_devices(&crosses));
+        #[cfg(unix)]
+        {
+            let exdev = std::io::Error::from_raw_os_error(libc::EXDEV);
+            assert!(rename_crosses_devices(&exdev));
+            let not_empty = std::io::Error::from_raw_os_error(libc::ENOTEMPTY);
+            assert!(!rename_crosses_devices(&not_empty));
+            let denied = std::io::Error::from_raw_os_error(libc::EACCES);
+            assert!(!rename_crosses_devices(&denied));
+        }
+        #[cfg(windows)]
+        {
+            let not_same = std::io::Error::from_raw_os_error(17);
+            assert!(rename_crosses_devices(&not_same));
+            let denied = std::io::Error::from_raw_os_error(5);
+            assert!(!rename_crosses_devices(&denied));
+        }
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(!rename_crosses_devices(&other));
+    }
+
+    /// Parent of the source is not writable, so rename fails with `EACCES`.
+    /// The destination file must stay as it was.
+    #[cfg(unix)]
+    #[test]
+    fn move_path_permission_denied_leaves_the_destination() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("srcparent");
+        fs::create_dir(&parent).unwrap();
+        let src = parent.join("file.txt");
+        let dst = tmp.path().join("file.txt");
+        write_bytes(&src, b"source-bytes");
+        write_bytes(&dst, b"dest-bytes");
+        let Some(_guard) = crate::test_perm::readonly_dir_or_skip(
+            &parent,
+            "move_path_permission_denied_leaves_the_destination",
+        ) else {
+            return;
+        };
+
+        let err = move_path(&src, &dst).unwrap_err();
+        assert_eq!(
+            fs::read(&dst).unwrap(),
+            b"dest-bytes",
+            "destination was overwritten after permission denied: {err}"
+        );
+        let mut perms = fs::metadata(&parent).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&parent, perms).unwrap();
+        assert_eq!(fs::read(&src).unwrap(), b"source-bytes");
     }
 }
