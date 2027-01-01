@@ -36560,6 +36560,105 @@ mod conflict_pin_tests {
         let _ = dirs.tmp;
     }
 
+    /// A pinned copy whose place fails puts the parked destination back and
+    /// removes the empty `.conflicts` folder this pass created.
+    #[test]
+    fn a_pinned_replace_restores_the_destination_when_the_place_fails() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = pin_a(&dirs);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &kept,
+            false,
+            crate::config::Language::Korean,
+        );
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let _fail = crate::conflict_auto::FailNextPlace::arm();
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert_eq!(resolved, 0);
+        assert_eq!(read(&kept), b"kept-bytes");
+        assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
+        assert!(
+            !dirs.a.join(".conflicts").exists(),
+            "the empty .conflicts folder was left behind"
+        );
+        assert_eq!(
+            engine.undo_last_conflict_auto(&I18n::new(Language::Korean)),
+            0
+        );
+        assert_eq!(engine.last_conflict_failures(), 1);
+        let _ = dirs.tmp;
+    }
+
+    /// A pinned place failure leaves the parked file when the old name is taken.
+    #[test]
+    fn a_pinned_replace_keeps_the_parked_file_when_the_destination_name_is_taken() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = pin_a(&dirs);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &kept,
+            false,
+            crate::config::Language::Korean,
+        );
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let _fail = crate::conflict_auto::FailNextPlace::arm_with_outside_file();
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert_eq!(resolved, 0);
+        assert_eq!(read(&kept), b"from-outside");
+        assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
+        let parked = std::fs::read_dir(dirs.a.join(".conflicts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(read(&parked), b"kept-bytes");
+        assert_eq!(engine.last_conflict_failures(), 1);
+        assert!(dirs.a.join(".conflicts").is_dir());
+        let _ = dirs.tmp;
+    }
+
+    /// A pinned park that cannot use `.conflicts` is not reported as outside the pin.
+    #[test]
+    fn a_pinned_park_failure_is_not_reported_as_outside_the_pin() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        std::fs::write(dirs.a.join(".conflicts"), b"not-a-folder").unwrap();
+        let mut engine = pin_a(&dirs);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &kept,
+            false,
+            crate::config::Language::Korean,
+        );
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let i18n = I18n::new(Language::Korean);
+        let resolved = engine.apply_conflict_resolutions(&i18n);
+        assert_eq!(resolved, 0);
+        assert_eq!(read(&kept), b"kept-bytes");
+        assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
+        assert_eq!(read(&dirs.a.join(".conflicts")), b"not-a-folder");
+        let line = engine.queued_notice_texts().join("\n");
+        assert!(
+            line.contains(&i18n.conflict_park_failed()),
+            "park failure notice missing: {line}"
+        );
+        assert!(
+            !line.contains("폴더 밖"),
+            "park failure was reported as outside the pin: {line}"
+        );
+        let _ = dirs.tmp;
+    }
+
     /// `..` is folded before the pin check. A path that climbs out of A does
     /// not write. A path that climbs and stays inside A still does.
     #[test]

@@ -636,6 +636,16 @@ struct ConflictOutcome {
     auto_counts: Option<crate::conflict_auto::Counts>,
 }
 
+fn append_park_folders(i18n: &I18n, text: &mut String, n: usize) {
+    if n <= 1 {
+        return;
+    }
+    if !text.is_empty() {
+        text.push(' ');
+    }
+    text.push_str(&i18n.conflict_park_folders(n));
+}
+
 fn conflict_failure_name(
     i18n: &I18n,
     file_name: String,
@@ -824,6 +834,9 @@ pub struct Needle3Engine {
     /// `.conflicts` from the latest pass that parked a loser. The open button
     /// uses it. A pass that parked nothing leaves the previous folder.
     auto_conflicts_dir: Option<PathBuf>,
+    /// Every `.conflicts` folder from that pass. The open button opens each
+    /// one that is still a folder.
+    auto_conflicts_dirs: Vec<PathBuf>,
     #[cfg(test)]
     notice_clock: Option<Instant>,
 }
@@ -889,6 +902,7 @@ impl Default for Needle3Engine {
             conflict_cancel_requested: false,
             conflict_auto_undo: Vec::new(),
             auto_conflicts_dir: None,
+            auto_conflicts_dirs: Vec::new(),
             notice_save_error: None,
             notice_save_warned: false,
             notice_lang: crate::config::Language::Korean,
@@ -910,6 +924,14 @@ impl Default for Needle3Engine {
 }
 
 impl Needle3Engine {
+    fn remember_pass_conflicts(&mut self, book: &crate::conflict_auto::Book) {
+        if book.conflicts_dirs.is_empty() {
+            return;
+        }
+        self.auto_conflicts_dirs = book.conflicts_dirs.clone();
+        self.auto_conflicts_dir = book.conflicts_dir.clone();
+    }
+
     /// A fresh engine whose only setup is the conflict list under test.
     #[cfg(test)]
     fn with_pending_conflicts(items: Vec<ConflictItemAnalysis>) -> Self {
@@ -3418,11 +3440,9 @@ impl Needle3Engine {
             }
         }
 
+        self.remember_pass_conflicts(&book);
         if book.undo.has_work() {
             self.conflict_auto_undo.push(book.undo);
-        }
-        if book.conflicts_dir.is_some() {
-            self.auto_conflicts_dir = book.conflicts_dir;
         }
 
         // Every refused overwrite was blocked before a write. Nothing was
@@ -3474,6 +3494,7 @@ impl Needle3Engine {
                 class = NoticeClass::Attention;
             }
         }
+        append_park_folders(i18n, &mut text, book.conflicts_dirs.len());
         self.conflict_applies = self.conflict_applies.saturating_add(1);
         self.post_notice(Post {
             kind: NoticeKind::ConflictResolved,
@@ -3576,11 +3597,9 @@ impl Needle3Engine {
                 }
             }
         }
+        self.remember_pass_conflicts(&book);
         if book.undo.has_work() {
             self.conflict_auto_undo.push(book.undo);
-        }
-        if book.conflicts_dir.is_some() {
-            self.auto_conflicts_dir = book.conflicts_dir;
         }
         self.pending_conflicts = put_back;
         if (refused_pin > 0 || refused_link > 0)
@@ -3618,6 +3637,7 @@ impl Needle3Engine {
                 class = NoticeClass::Attention;
             }
         }
+        append_park_folders(i18n, &mut text, book.conflicts_dirs.len());
         self.last_conflict = Some(ConflictOutcome {
             resolved,
             skipped_changed,
@@ -4990,8 +5010,22 @@ impl Needle3Engine {
     fn render_conflict_followups(&mut self, ui: &mut egui::Ui, i18n: &I18n) -> bool {
         let mut changed = false;
         let can_undo = !self.conflict_auto_undo.is_empty();
-        let open_dir = self.auto_conflicts_dir.clone().filter(|dir| dir.is_dir());
-        if !can_undo && open_dir.is_none() {
+        let open_dirs: Vec<PathBuf> = self
+            .auto_conflicts_dirs
+            .iter()
+            .filter(|dir| dir.is_dir())
+            .cloned()
+            .collect();
+        let open_dirs = if open_dirs.is_empty() {
+            self.auto_conflicts_dir
+                .clone()
+                .filter(|dir| dir.is_dir())
+                .into_iter()
+                .collect()
+        } else {
+            open_dirs
+        };
+        if !can_undo && open_dirs.is_empty() {
             return false;
         }
         ui.horizontal_wrapped(|ui| {
@@ -4999,17 +5033,25 @@ impl Needle3Engine {
                 let _ = self.undo_last_conflict_auto(i18n);
                 changed = true;
             }
-            if let Some(dir) = open_dir {
-                if ui.button(i18n.conflict_open_conflicts_folder()).clicked() {
-                    if let Err(err) = crate::preview::open_with_system_default(&dir) {
-                        self.post_notice(Post {
-                            kind: NoticeKind::ConflictResolved,
-                            class: NoticeClass::Attention,
-                            persist: false,
-                            text: err,
-                            dedup: Dedup::WhileSameText,
-                            suppress: false,
-                        });
+            if !open_dirs.is_empty() {
+                let label = if open_dirs.len() > 1 {
+                    i18n.conflict_open_all_conflicts_folders()
+                } else {
+                    i18n.conflict_open_conflicts_folder()
+                };
+                if ui.button(label).clicked() {
+                    for dir in &open_dirs {
+                        if let Err(err) = crate::preview::open_with_system_default(dir) {
+                            self.post_notice(Post {
+                                kind: NoticeKind::ConflictResolved,
+                                class: NoticeClass::Attention,
+                                persist: false,
+                                text: err,
+                                dedup: Dedup::WhileSameText,
+                                suppress: false,
+                            });
+                            break;
+                        }
                     }
                 }
             }
@@ -12561,6 +12603,25 @@ mod tests {
         assert_eq!(fs::read(dst.join("same.txt")).unwrap(), b"brand-new");
         assert_one_parked(&dst, b"dest-same");
         assert_eq!(fs::read(dst.join("only-dst.txt")).unwrap(), b"only-dst");
+        // The changed name stays. The source file that was moved onto it is
+        // not put back, because that would move the new file away.
+        assert!(!src.join("same.txt").exists());
+        assert_eq!(
+            fs::read(src.join("nested").join("same-nested.txt")).unwrap(),
+            b"source-nested"
+        );
+        assert_eq!(
+            fs::read(dst.join("nested").join("same-nested.txt")).unwrap(),
+            b"dest-nested"
+        );
+        assert_eq!(
+            fs::read(dst.join("nested").join("only-dst-nested.txt")).unwrap(),
+            b"only-dst-nested"
+        );
+        assert!(src.join("only-src.txt").is_file());
+        assert!(!dst.join("only-src.txt").exists());
+        assert!(src.join("nested").join("only-src-nested.txt").is_file());
+        assert!(!dst.join("nested").join("only-src-nested.txt").exists());
     }
 
     /// `.conflicts` sitting as a file cannot become the park folder. The
@@ -12582,6 +12643,16 @@ mod tests {
                 b"not-a-folder"
             );
             assert_eq!(engine.last_conflict_failures(), 1);
+            let i18n = I18n::new(crate::config::Language::Korean);
+            let line = engine.queued_notice_texts().join("\n");
+            assert!(
+                line.contains(&i18n.conflict_park_failed()),
+                "park failure notice missing: {line}"
+            );
+            assert!(
+                !line.contains("폴더 밖"),
+                "park failure was reported as outside the folder: {line}"
+            );
         }
     }
 
@@ -13135,5 +13206,322 @@ mod tests {
         assert_eq!(n3.organize_undo_stack.len(), 1);
         assert_eq!(n3.organize_undo_stack[0], vec![(organized, orig)]);
         assert!(!tmp.path().join("photo.txt").exists());
+    }
+
+    #[cfg(unix)]
+    struct RestoreMode {
+        path: PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::symlink_metadata(&self.path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(self.mode);
+                let _ = fs::set_permissions(&self.path, perms);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn chmod_unreadable(path: &Path) -> RestoreMode {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::symlink_metadata(path).unwrap().permissions().mode();
+        let mut perms = fs::symlink_metadata(path).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(path, perms).unwrap();
+        RestoreMode {
+            path: path.to_path_buf(),
+            mode,
+        }
+    }
+
+    fn plant_park_name_collisions(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let now = Local::now();
+        for offset in 0..3 {
+            let at = now + chrono::Duration::seconds(offset);
+            let path = crate::conflict_resolve::conflicts_path_for(Path::new("same.txt"), dir, at);
+            fs::write(path, b"source-park-name").unwrap();
+        }
+    }
+
+    /// Manual folder merge treats `.conflicts` as one item and handles it last.
+    /// A parked destination file is not parked again, and undo puts `same.txt` back.
+    #[test]
+    fn folder_merge_does_not_repark_an_existing_conflicts_folder() {
+        for is_move in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("Photos");
+            let dst = tmp.path().join("dest").join("Photos");
+            fs::create_dir(tmp.path().join("dest")).unwrap();
+            fs::create_dir(&src).unwrap();
+            fs::create_dir(&dst).unwrap();
+            fs::write(src.join("same.txt"), b"source-same").unwrap();
+            fs::write(dst.join("same.txt"), b"dest-same").unwrap();
+            fs::create_dir(dst.join(".conflicts")).unwrap();
+            fs::write(dst.join(".conflicts").join("kept.txt"), b"dest-kept").unwrap();
+            plant_park_name_collisions(&src.join(".conflicts"));
+            fs::write(src.join(".conflicts").join("kept.txt"), b"source-kept").unwrap();
+            let mut item =
+                conflict_item(&src, &dst, is_move, ConflictDecision::OverwriteWithSource);
+            item.tag = ConflictTag::CopyMove { queued_by: None };
+            let mut engine = apply_engine(vec![item]);
+            assert_eq!(fs::read(dst.join("same.txt")).unwrap(), b"source-same");
+            assert_eq!(
+                fs::read(dst.join(".conflicts").join("kept.txt")).unwrap(),
+                b"dest-kept",
+                "the destination park file was merged as an ordinary file"
+            );
+            assert!(
+                !dst.join(".conflicts").join(".conflicts").exists(),
+                "the destination park file was parked again"
+            );
+            assert_eq!(
+                fs::read(dst.join(".conflicts_1").join("kept.txt")).unwrap(),
+                b"source-kept"
+            );
+            let parked = parked_files(&dst);
+            assert!(
+                parked
+                    .iter()
+                    .any(|path| fs::read(path).unwrap() == b"dest-same"),
+                "{parked:?}"
+            );
+            let i18n = I18n::new(crate::config::Language::Korean);
+            assert!(engine.undo_last_conflict_auto(&i18n) > 0);
+            assert_eq!(
+                fs::read(dst.join("same.txt")).unwrap(),
+                b"dest-same",
+                "undo left the destination name empty"
+            );
+            assert_eq!(fs::read(src.join("same.txt")).unwrap(), b"source-same");
+            assert_eq!(
+                fs::read(dst.join(".conflicts").join("kept.txt")).unwrap(),
+                b"dest-kept"
+            );
+        }
+    }
+
+    /// A copy whose place fails puts the parked destination back.
+    #[test]
+    fn replace_restores_the_destination_when_the_place_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("left").join("note.txt");
+        let dst = tmp.path().join("dest").join("note.txt");
+        plant_file_pair(&src, &dst);
+        let item = {
+            let mut item = conflict_item(&src, &dst, false, ConflictDecision::OverwriteWithSource);
+            item.tag = ConflictTag::CopyMove { queued_by: None };
+            item
+        };
+        #[cfg(unix)]
+        let restored = {
+            let _mode = chmod_unreadable(&src);
+            if !crate::test_perm::skip_unless_unreadable(
+                &src,
+                "replace_restores_the_destination_when_the_place_fails",
+            ) {
+                return;
+            }
+            apply_engine(vec![item])
+        };
+        #[cfg(not(unix))]
+        let restored = {
+            let _fail = crate::conflict_auto::FailNextPlace::arm();
+            apply_engine(vec![item])
+        };
+        assert_eq!(fs::read(&src).unwrap(), b"source-bytes");
+        assert_eq!(fs::read(&dst).unwrap(), b"dest-bytes");
+        assert!(!dst.parent().unwrap().join(".conflicts").exists());
+        assert_eq!(restored.last_conflict_failures(), 1);
+        assert!(restored.conflict_auto_undo.is_empty());
+    }
+
+    /// If the destination name is taken again, the parked file stays in `.conflicts`.
+    #[test]
+    fn replace_keeps_the_parked_file_when_the_destination_name_is_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("left").join("note.txt");
+        let dst = tmp.path().join("dest").join("note.txt");
+        plant_file_pair(&src, &dst);
+        let mut item = conflict_item(&src, &dst, false, ConflictDecision::OverwriteWithSource);
+        item.tag = ConflictTag::CopyMove { queued_by: None };
+        let _fail = crate::conflict_auto::FailNextPlace::arm_with_outside_file();
+        let engine = apply_engine(vec![item]);
+        assert_eq!(fs::read(&src).unwrap(), b"source-bytes");
+        assert_eq!(fs::read(&dst).unwrap(), b"from-outside");
+        assert_one_parked(dst.parent().unwrap(), b"dest-bytes");
+        assert_eq!(engine.last_conflict_failures(), 1);
+        assert!(!engine.conflict_auto_undo.is_empty());
+    }
+
+    /// Folder merge uses the same restore when a replaced file cannot be placed.
+    #[test]
+    fn folder_merge_restores_the_destination_when_the_place_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("Photos");
+        let dst = tmp.path().join("dest").join("Photos");
+        fs::create_dir(tmp.path().join("dest")).unwrap();
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("same.txt"), b"source-same").unwrap();
+        fs::write(dst.join("same.txt"), b"dest-same").unwrap();
+        let mut item = conflict_item(&src, &dst, false, ConflictDecision::OverwriteWithSource);
+        item.tag = ConflictTag::CopyMove { queued_by: None };
+        #[cfg(unix)]
+        let engine = {
+            let _mode = chmod_unreadable(&src.join("same.txt"));
+            if !crate::test_perm::skip_unless_unreadable(
+                &src.join("same.txt"),
+                "folder_merge_restores_the_destination_when_the_place_fails",
+            ) {
+                return;
+            }
+            apply_engine(vec![item])
+        };
+        #[cfg(not(unix))]
+        let engine = {
+            let _fail = crate::conflict_auto::FailNextPlace::arm();
+            apply_engine(vec![item])
+        };
+        assert_eq!(fs::read(src.join("same.txt")).unwrap(), b"source-same");
+        assert_eq!(fs::read(dst.join("same.txt")).unwrap(), b"dest-same");
+        assert!(!dst.join(".conflicts").exists());
+        assert_eq!(engine.last_conflict_failures(), 1);
+    }
+
+    /// Folder merge leaves the parked file when the destination name is taken again.
+    #[test]
+    fn folder_merge_keeps_the_parked_file_when_the_destination_name_is_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("Photos");
+        let dst = tmp.path().join("dest").join("Photos");
+        fs::create_dir(tmp.path().join("dest")).unwrap();
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("same.txt"), b"source-same").unwrap();
+        fs::write(dst.join("same.txt"), b"dest-same").unwrap();
+        let mut item = conflict_item(&src, &dst, false, ConflictDecision::OverwriteWithSource);
+        item.tag = ConflictTag::CopyMove { queued_by: None };
+        let _fail = crate::conflict_auto::FailNextPlace::arm_with_outside_file();
+        let engine = apply_engine(vec![item]);
+        assert_eq!(fs::read(src.join("same.txt")).unwrap(), b"source-same");
+        assert_eq!(fs::read(dst.join("same.txt")).unwrap(), b"from-outside");
+        assert_one_parked(&dst, b"dest-same");
+        assert_eq!(engine.last_conflict_failures(), 1);
+    }
+
+    /// A park that creates `.conflicts` and then fails removes that empty folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_park_removes_the_conflicts_folder_it_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("left").join("note.txt");
+        let dest_dir = tmp.path().join("dest");
+        let dst = dest_dir.join("note.txt");
+        plant_file_pair(&src, &dst);
+        let mut item = conflict_item(&src, &dst, false, ConflictDecision::OverwriteWithSource);
+        item.tag = ConflictTag::CopyMove { queued_by: None };
+        let _cross = crate::conflict_resolve::ForceCrossVolume::arm();
+        let _mode = chmod_unreadable(&dst);
+        if !crate::test_perm::skip_unless_unreadable(
+            &dst,
+            "a_failed_park_removes_the_conflicts_folder_it_created",
+        ) {
+            return;
+        }
+        let engine = apply_engine(vec![item]);
+        drop(_mode);
+        assert_eq!(fs::read(&dst).unwrap(), b"dest-bytes");
+        assert_eq!(fs::read(&src).unwrap(), b"source-bytes");
+        assert!(
+            !dest_dir.join(".conflicts").exists(),
+            "the empty .conflicts folder was left behind"
+        );
+        assert!(engine.conflict_auto_undo.is_empty());
+        assert_eq!(engine.last_conflict_failures(), 1);
+    }
+
+    /// Windows share lock: another handle without delete sharing blocks the park.
+    #[cfg(windows)]
+    #[test]
+    fn a_share_locked_destination_does_not_leave_an_empty_conflicts_folder() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("left").join("note.txt");
+        let dest_dir = tmp.path().join("dest");
+        let dst = dest_dir.join("note.txt");
+        plant_file_pair(&src, &dst);
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&dst)
+            .unwrap();
+        let mut item = conflict_item(&src, &dst, false, ConflictDecision::OverwriteWithSource);
+        item.tag = ConflictTag::CopyMove { queued_by: None };
+        let engine = apply_engine(vec![item]);
+        drop(lock);
+        if fs::read(&dst).unwrap() != b"dest-bytes" {
+            crate::fs_safe::skip_environment(
+                "a_share_locked_destination_does_not_leave_an_empty_conflicts_folder skipped: the share lock did not block the park",
+            );
+            return;
+        }
+        assert_eq!(fs::read(&src).unwrap(), b"source-bytes");
+        assert!(
+            !dest_dir.join(".conflicts").exists(),
+            "the empty .conflicts folder was left behind"
+        );
+        assert!(engine.conflict_auto_undo.is_empty());
+    }
+
+    /// Copy undo leaves the placed file when the parked backup is gone.
+    #[test]
+    fn undo_of_copy_replace_keeps_the_placed_file_when_the_park_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("left").join("note.txt");
+        let dst = tmp.path().join("dest").join("note.txt");
+        plant_file_pair(&src, &dst);
+        let mut engine = apply_file_overwrite(&src, &dst, false);
+        let parked = parked_files(dst.parent().unwrap());
+        assert_eq!(parked.len(), 1);
+        fs::remove_file(&parked[0]).unwrap();
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let _ = engine.undo_last_conflict_auto(&i18n);
+        assert_eq!(
+            fs::read(&dst).unwrap(),
+            b"source-bytes",
+            "undo deleted the placed file after the park was gone"
+        );
+        assert_eq!(fs::read(&src).unwrap(), b"source-bytes");
+        let line = engine.queued_notice_texts().join("\n");
+        assert!(line.contains("note.txt"), "{line}");
+    }
+
+    /// Nested parks land in more than one `.conflicts` folder.
+    #[test]
+    fn nested_overwrite_names_every_park_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("Photos");
+        let dst = tmp.path().join("dest").join("Photos");
+        fs::create_dir(tmp.path().join("dest")).unwrap();
+        plant_folder_merge(&src, &dst);
+        let mut item = conflict_item(&src, &dst, true, ConflictDecision::OverwriteWithSource);
+        item.tag = ConflictTag::CopyMove { queued_by: None };
+        let engine = apply_engine(vec![item]);
+        assert!(dst.join(".conflicts").is_dir());
+        assert!(dst.join("nested").join(".conflicts").is_dir());
+        assert_eq!(engine.auto_conflicts_dirs.len(), 2);
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let line = engine.queued_notice_texts().join("\n");
+        assert!(
+            line.contains(&i18n.conflict_park_folders(2)),
+            "notice did not name both park folders: {line}"
+        );
     }
 }

@@ -1102,6 +1102,9 @@ impl I18n {
         if let Some(path) = err.strip_prefix("No free name beside ") {
             return self.no_free_name_beside(path);
         }
+        if err.as_ref() == crate::conflict_auto::PARK_FAILED {
+            return self.conflict_park_failed();
+        }
         err.to_string()
     }
 
@@ -1976,6 +1979,43 @@ impl I18n {
             "Abrir carpeta .conflicts",
             "Ordner .conflicts öffnen",
         ])
+    }
+
+    /// Opens every `.conflicts` folder from the last pass.
+    pub fn conflict_open_all_conflicts_folders(&self) -> &'static str {
+        self.pick([
+            "모든 .conflicts 폴더 열기",
+            "Open all .conflicts folders",
+            "すべての .conflicts フォルダーを開く",
+            "打开全部 .conflicts 文件夹",
+            "Abrir todas las carpetas .conflicts",
+            "Alle .conflicts-Ordner öffnen",
+        ])
+    }
+
+    /// How many folders received a parked file.
+    pub fn conflict_park_folders(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("보관 폴더 {n}곳"),
+            Language::English => format!("{n} park folders"),
+            Language::Japanese => format!("保管フォルダー {n} か所"),
+            Language::ChineseSimplified => format!("存放文件夹 {n} 处"),
+            Language::Spanish => format!("{n} carpetas de resguardo"),
+            Language::German => format!("{n} Ablageordner"),
+        }
+    }
+
+    /// The existing file could not be moved into `.conflicts`, so it stayed.
+    pub fn conflict_park_failed(&self) -> String {
+        self.pick([
+            "기존 파일을 .conflicts에 보관하지 못해 바꾸지 않았습니다",
+            "Did not replace because the existing file could not be parked in .conflicts",
+            "既存のファイルを .conflicts に保管できなかったため置き換えませんでした",
+            "未能将现有文件存入 .conflicts，因此没有替换",
+            "No se reemplazó porque el archivo existente no se pudo guardar en .conflicts",
+            "Nicht ersetzt, weil die vorhandene Datei nicht in .conflicts abgelegt werden konnte",
+        ])
+        .to_string()
     }
 
     /// Undoes the last “resolve for me” pass.
@@ -6441,6 +6481,14 @@ mod u2_tests {
                 i.conflict_open_conflicts_folder().contains(".conflicts"),
                 "{lang:?}"
             );
+            assert!(
+                i.conflict_open_all_conflicts_folders()
+                    .contains(".conflicts"),
+                "{lang:?}"
+            );
+            assert!(!i.conflict_park_failed().trim().is_empty(), "{lang:?}");
+            assert!(i.conflict_park_failed().contains(".conflicts"), "{lang:?}");
+            assert!(i.conflict_park_folders(2).contains('2'), "{lang:?}");
             for (text, needle) in [
                 (i.conflict_auto_moved_notice(3), ".conflicts"),
                 (i.conflict_auto_skipped_same(3), "3"),
@@ -6471,6 +6519,17 @@ mod u2_tests {
             ko.conflict_auto_moved_notice(4),
             "4개를 .conflicts로 옮겼어요"
         );
+        assert_eq!(
+            ko.conflict_park_failed(),
+            "기존 파일을 .conflicts에 보관하지 못해 바꾸지 않았습니다"
+        );
+        assert_eq!(ko.conflict_park_folders(2), "보관 폴더 2곳");
+        assert_eq!(
+            ko.conflict_open_all_conflicts_folders(),
+            "모든 .conflicts 폴더 열기"
+        );
+        let report = crate::fs_engine::CopyReport::from(crate::conflict_auto::PARK_FAILED);
+        assert_eq!(ko.copy_error(&report), ko.conflict_park_failed());
         for (i, a) in buttons.iter().enumerate() {
             for b in &buttons[i + 1..] {
                 assert_ne!(a, b);
