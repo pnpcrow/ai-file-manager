@@ -2011,6 +2011,7 @@ mod command_safety_tests {
             .join("\n")
     }
 
+    #[cfg(unix)]
     fn wait_until_idle(session: &mut TtySession) {
         let start = Instant::now();
         while session.is_running && start.elapsed() < Duration::from_secs(5) {
@@ -2020,6 +2021,7 @@ mod command_safety_tests {
         session.poll_output();
     }
 
+    #[cfg(unix)]
     fn marker_exists(roots: &[&Path], name: &str) -> bool {
         roots.iter().any(|root| root.join(name).exists())
     }
