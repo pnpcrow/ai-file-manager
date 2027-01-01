@@ -2,7 +2,7 @@ use crate::fs_engine::{format_bytes, read_directory_entries, SortSpec};
 use crate::i18n::I18n;
 use crate::tabs_windows::strip_windows_unc_prefix;
 use eframe::egui;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -184,6 +184,35 @@ pub enum TtyEvent {
 }
 
 const DONE_MARKER: &str = "__AICMD_DONE__";
+
+/// Bytes the TTY `cat`/`type` fast path reads on the UI thread.
+///
+/// The fast path already shows at most 500 lines. 1 MiB covers that prefix for
+/// ordinary text, and it bounds the stall if someone `cat`s a multi-gigabyte
+/// file or a growing log. A larger regular file shows this prefix and a
+/// truncation line instead of reading the rest on the UI thread.
+pub(crate) const CAT_FAST_READ_LIMIT: u64 = 1024 * 1024;
+
+fn read_cat_fast_path(path: &Path, limit: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut total = 0u64;
+    loop {
+        if total >= limit {
+            let mut extra = [0u8; 1];
+            let n = file.read(&mut extra)?;
+            return Ok((buf, n > 0));
+        }
+        let want = ((limit - total) as usize).min(chunk.len());
+        let n = file.read(&mut chunk[..want])?;
+        if n == 0 {
+            return Ok((buf, false));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        total += n as u64;
+    }
+}
 
 struct PersistentShell {
     shell_kind: ShellKind,
@@ -510,23 +539,13 @@ impl PersistentShell {
         });
     }
 
-    fn send_command(&self, cwd: &Path, cmd: &str) -> bool {
-        let cwd_str = cwd.to_string_lossy();
-        let payload = match self.shell_kind {
-            ShellKind::PowerShell => {
-                let escaped_cwd = cwd_str.replace('\'', "''");
-                format!(
-                    "Set-Location -LiteralPath '{escaped_cwd}'; & {{ {cmd} }} | Out-String -Stream -Width 160; [Console]::Out.WriteLine('{DONE_MARKER}')\n"
-                )
-            }
-            ShellKind::Cmd => {
-                format!("cd /d \"{cwd_str}\" & {cmd} & echo {DONE_MARKER}\r\n")
-            }
-            ShellKind::BashOrSh => {
-                format!("cd \"{cwd_str}\" && {cmd}; echo {DONE_MARKER}\n")
-            }
-        };
-        self.stdin_tx.send(payload).is_ok()
+    fn send_command(&self, cwd: &Path, cmd: &str) -> Result<(), DispatchError> {
+        let payload = shell_payload(self.shell_kind, cwd, cmd).map_err(DispatchError::Quote)?;
+        if self.stdin_tx.send(payload).is_ok() {
+            Ok(())
+        } else {
+            Err(DispatchError::Closed)
+        }
     }
 
     fn terminate(&mut self) {
@@ -543,6 +562,66 @@ impl PersistentShell {
     #[cfg(unix)]
     fn reap_group(&self) {
         reap_group_id(self.child_pid);
+    }
+}
+
+enum DispatchError {
+    /// The working directory cannot be written into this shell's `cd`.
+    Quote(String),
+    /// The shell's stdin pipe is gone.
+    Closed,
+}
+
+/// POSIX single quotes. `'` is closed, escaped, and reopened.
+fn quote_posix_cwd(cwd: &str) -> String {
+    format!("'{}'", cwd.replace('\'', "'\\''"))
+}
+
+/// PowerShell single quotes. `'` is doubled. `$`, backtick, and `"` stay literal.
+fn quote_powershell_cwd(cwd: &str) -> String {
+    format!("'{}'", cwd.replace('\'', "''"))
+}
+
+/// CMD double quotes. `"`, `%`, and line breaks cannot be quoted safely on the
+/// interactive command line, so those paths are refused. A trailing `\` is
+/// doubled so it does not escape the closing quote. `&|<>^` are literal inside
+/// the quotes.
+fn quote_cmd_cwd(cwd: &str) -> Result<String, String> {
+    if cwd.is_empty() {
+        return Err("the working directory is empty".to_string());
+    }
+    if cwd
+        .chars()
+        .any(|ch| matches!(ch, '"' | '%' | '\n' | '\r' | '\0'))
+    {
+        return Err(format!("CMD cannot quote this working directory: {cwd}"));
+    }
+    let mut quoted = String::from("\"");
+    quoted.push_str(cwd);
+    if cwd.ends_with('\\') {
+        quoted.push('\\');
+    }
+    quoted.push('"');
+    Ok(quoted)
+}
+
+fn shell_payload(kind: ShellKind, cwd: &Path, cmd: &str) -> Result<String, String> {
+    let cwd_str = cwd.to_string_lossy();
+    match kind {
+        ShellKind::PowerShell => {
+            let escaped_cwd = quote_powershell_cwd(&cwd_str);
+            Ok(format!(
+                "Set-Location -LiteralPath {escaped_cwd}; & {{ {cmd} }} | Out-String -Stream -Width 160; [Console]::Out.WriteLine('{DONE_MARKER}')\n"
+            ))
+        }
+        ShellKind::Cmd => {
+            let quoted = quote_cmd_cwd(&cwd_str)?;
+            Ok(format!("cd /d {quoted} & {cmd} & echo {DONE_MARKER}\r\n"))
+        }
+        ShellKind::BashOrSh => {
+            let quoted = quote_posix_cwd(&cwd_str);
+            Ok(format!("cd {quoted} && {cmd}; echo {DONE_MARKER}\n"))
+        }
     }
 }
 
@@ -855,12 +934,39 @@ impl TtySession {
                 } else {
                     self.cwd.join(arg)
                 };
-                match std::fs::read(&path) {
-                    Ok(bytes) => {
+                // `metadata` follows a symlink. A FIFO or device is not a
+                // regular file, so this path does not open it: opening a FIFO
+                // with no writer blocks the UI thread. Only a regular file
+                // stays on the fast path.
+                let meta = match std::fs::metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        self.lines.push(TerminalLine::plain(
+                            format!("{}: {}", path.display(), e),
+                            TermColor::Danger,
+                        ));
+                        return true;
+                    }
+                };
+                if !meta.is_file() {
+                    return false;
+                }
+                match read_cat_fast_path(&path, CAT_FAST_READ_LIMIT) {
+                    Ok((bytes, truncated)) => {
                         let text = decode_console_bytes(&bytes);
                         for line in text.lines().take(500) {
                             self.lines
                                 .push(TerminalLine::plain(line.to_string(), TermColor::Text));
+                        }
+                        if truncated {
+                            self.lines.push(TerminalLine::plain(
+                                format!(
+                                    "(showing the first {} of {}; the rest was not read)",
+                                    format_bytes(CAT_FAST_READ_LIMIT),
+                                    format_bytes(meta.len())
+                                ),
+                                TermColor::Muted,
+                            ));
                         }
                     }
                     Err(e) => {
@@ -937,21 +1043,41 @@ impl TtySession {
         let sent = if let Some(ps) = &self.persistent_shell {
             ps.send_command(&cwd_snapshot, &cmd)
         } else {
-            false
+            Err(DispatchError::Closed)
         };
 
-        if !sent {
-            // Fallback respawn if persistent shell pipe was closed
-            self.persistent_shell = None;
-            self.ensure_shell_ready();
-            if let Some(ps) = &self.persistent_shell {
-                let _ = ps.send_command(&cwd_snapshot, &cmd);
-            } else {
+        match sent {
+            Ok(()) => {}
+            Err(DispatchError::Quote(err)) => {
                 self.is_running = false;
-                self.lines.push(TerminalLine::plain(
-                    "Failed to dispatch command to shell session.",
-                    TermColor::Danger,
-                ));
+                self.lines.push(TerminalLine::plain(err, TermColor::Danger));
+            }
+            Err(DispatchError::Closed) => {
+                // Fallback respawn if persistent shell pipe was closed
+                self.persistent_shell = None;
+                self.ensure_shell_ready();
+                if let Some(ps) = &self.persistent_shell {
+                    match ps.send_command(&cwd_snapshot, &cmd) {
+                        Ok(()) => {}
+                        Err(DispatchError::Quote(err)) => {
+                            self.is_running = false;
+                            self.lines.push(TerminalLine::plain(err, TermColor::Danger));
+                        }
+                        Err(DispatchError::Closed) => {
+                            self.is_running = false;
+                            self.lines.push(TerminalLine::plain(
+                                "Failed to dispatch command to shell session.",
+                                TermColor::Danger,
+                            ));
+                        }
+                    }
+                } else {
+                    self.is_running = false;
+                    self.lines.push(TerminalLine::plain(
+                        "Failed to dispatch command to shell session.",
+                        TermColor::Danger,
+                    ));
+                }
             }
         }
     }
@@ -1868,5 +1994,215 @@ mod reap_tests {
     #[test]
     fn a_missing_job_kills_before_the_leader_is_reaped() {
         super::missing_job_kills_before_try_wait();
+    }
+}
+
+#[cfg(test)]
+mod command_safety_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn collect_output(session: &TtySession) -> String {
+        session
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|span| span.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn wait_until_idle(session: &mut TtySession) {
+        let start = Instant::now();
+        while session.is_running && start.elapsed() < Duration::from_secs(5) {
+            session.poll_output();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        session.poll_output();
+    }
+
+    fn marker_exists(roots: &[&Path], name: &str) -> bool {
+        roots.iter().any(|root| root.join(name).exists())
+    }
+
+    /// A folder whose name contains `$(...)` must not run that substitution
+    /// when a later command is sent to the shell.
+    #[cfg(unix)]
+    #[test]
+    fn tty_cwd_with_command_substitution_does_not_create_the_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("$(touch tty-pwned)");
+        std::fs::create_dir(&cwd).unwrap();
+        let mut session = TtySession::new(21, cwd.clone(), ShellKind::BashOrSh);
+        session.execute_command("echo hello-from-subst");
+        wait_until_idle(&mut session);
+        let out = collect_output(&session);
+        assert!(
+            !marker_exists(&[tmp.path(), cwd.as_path(), Path::new(".")], "tty-pwned"),
+            "cwd command substitution created tty-pwned; output: {out}"
+        );
+        assert!(
+            out.contains("hello-from-subst"),
+            "the command did not run in the folder: {out}"
+        );
+    }
+
+    /// A folder whose name contains `"` must not close the `cd "..."` quoting.
+    #[cfg(unix)]
+    #[test]
+    fn tty_cwd_with_a_double_quote_does_not_create_the_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("quote\"; touch tty-quote; echo \"");
+        std::fs::create_dir(&cwd).unwrap();
+        let mut session = TtySession::new(22, cwd.clone(), ShellKind::BashOrSh);
+        session.execute_command("echo hello-from-quote");
+        wait_until_idle(&mut session);
+        let out = collect_output(&session);
+        assert!(
+            !marker_exists(&[tmp.path(), cwd.as_path(), Path::new(".")], "tty-quote"),
+            "cwd quote break created tty-quote; output: {out}"
+        );
+        assert!(
+            out.contains("hello-from-quote"),
+            "the command did not run in the folder: {out}"
+        );
+    }
+
+    /// `cat` of a relative FIFO must return on the UI thread. The open itself
+    /// blocks when no writer is present, so the test waits on another thread.
+    #[cfg(unix)]
+    #[test]
+    fn tty_cat_of_a_relative_fifo_returns_within_a_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let cwd = tmp.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut session = TtySession::new(23, cwd, ShellKind::BashOrSh);
+            session.execute_command("cat pipe.fifo");
+            let _ = tx.send(collect_output(&session));
+        });
+
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(_) => {}
+            Err(_) => {
+                let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+                panic!("cat of a relative FIFO did not return within 3 seconds");
+            }
+        }
+    }
+
+    #[test]
+    fn tty_cat_of_a_regular_file_shows_its_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("note.txt");
+        std::fs::write(&path, b"fast-cat-line\n").unwrap();
+        let mut session = TtySession::new(24, tmp.path().to_path_buf(), ShellKind::BashOrSh);
+        session.execute_command("cat note.txt");
+        let out = collect_output(&session);
+        assert!(
+            out.contains("fast-cat-line"),
+            "regular file was not shown: {out}"
+        );
+        assert!(
+            !session.is_running,
+            "regular file cat should stay on the fast path"
+        );
+    }
+
+    #[test]
+    fn tty_cat_of_a_file_over_the_fast_path_limit_shows_a_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("big.txt");
+        let mut body = b"START-MARKER\n".to_vec();
+        body.resize(CAT_FAST_READ_LIMIT as usize + 64, b'A');
+        body.extend_from_slice(b"\nEND-MARKER\n");
+        std::fs::write(&path, &body).unwrap();
+        let mut session = TtySession::new(25, tmp.path().to_path_buf(), ShellKind::BashOrSh);
+        let start = Instant::now();
+        session.execute_command("cat big.txt");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "large regular file cat stalled the caller"
+        );
+        let out = collect_output(&session);
+        assert!(out.contains("START-MARKER"), "prefix missing: {out}");
+        assert!(
+            !out.contains("END-MARKER"),
+            "the fast path read past the size limit: {out}"
+        );
+        assert!(
+            out.contains("the rest was not read"),
+            "missing truncation notice: {out}"
+        );
+        assert!(
+            !session.is_running,
+            "oversized regular file should stay on the fast path"
+        );
+    }
+
+    #[test]
+    fn bash_cwd_quoting_escapes_single_quotes_and_keeps_substitutions_literal() {
+        assert_eq!(quote_posix_cwd("/tmp/plain"), "'/tmp/plain'");
+        assert_eq!(
+            quote_posix_cwd("/tmp/$(touch tty-pwned)"),
+            "'/tmp/$(touch tty-pwned)'"
+        );
+        assert_eq!(
+            quote_posix_cwd("/tmp/quote\"; touch x; echo \""),
+            "'/tmp/quote\"; touch x; echo \"'"
+        );
+        assert_eq!(quote_posix_cwd("/tmp/it's"), "'/tmp/it'\\''s'");
+        assert_eq!(quote_posix_cwd("/tmp/`id`"), "'/tmp/`id`'");
+        let payload = shell_payload(
+            ShellKind::BashOrSh,
+            Path::new("/tmp/$(touch tty-pwned)"),
+            "echo hello",
+        )
+        .unwrap();
+        assert!(
+            payload.starts_with("cd '/tmp/$(touch tty-pwned)' && echo hello;"),
+            "{payload}"
+        );
+        assert!(!payload.contains("cd \""), "{payload}");
+    }
+
+    #[test]
+    fn cmd_cwd_quoting_refuses_unquotable_paths_and_protects_metacharacters() {
+        assert_eq!(quote_cmd_cwd(r"C:\Users\me").unwrap(), r#""C:\Users\me""#);
+        assert_eq!(quote_cmd_cwd(r"C:\").unwrap(), r#""C:\\""#);
+        assert_eq!(
+            quote_cmd_cwd(r"C:\foo&bar|baz<>^").unwrap(),
+            r#""C:\foo&bar|baz<>^""#
+        );
+        assert!(quote_cmd_cwd(r#"C:\quote"name"#).is_err());
+        assert!(quote_cmd_cwd("C:\\has%PATH%").is_err());
+        assert!(quote_cmd_cwd("C:\\line\nbreak").is_err());
+        assert!(quote_cmd_cwd("C:\\line\rbreak").is_err());
+        let payload =
+            shell_payload(ShellKind::Cmd, Path::new(r"C:\foo&bar"), "echo hello").unwrap();
+        assert!(
+            payload.starts_with(r#"cd /d "C:\foo&bar" & echo hello &"#),
+            "{payload}"
+        );
+        assert!(shell_payload(ShellKind::Cmd, Path::new(r#"C:\a"b"#), "echo hello").is_err());
+    }
+
+    #[test]
+    fn powershell_cwd_quoting_doubles_single_quotes() {
+        assert_eq!(quote_powershell_cwd(r"C:\plain"), r"'C:\plain'");
+        assert_eq!(quote_powershell_cwd(r"C:\it's"), r"'C:\it''s'");
+        assert_eq!(quote_powershell_cwd(r"C:\$(touch x)"), r"'C:\$(touch x)'");
+        let payload =
+            shell_payload(ShellKind::PowerShell, Path::new(r"C:\it's"), "echo hello").unwrap();
+        assert!(
+            payload.contains("Set-Location -LiteralPath 'C:\\it''s'"),
+            "{payload}"
+        );
     }
 }

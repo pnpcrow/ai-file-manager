@@ -2033,12 +2033,19 @@ impl Needle3Engine {
         self.organize_undo_seq.pop();
         let mut restored = 0;
         let mut failed_names = Vec::new();
+        let mut failed_pairs = Vec::new();
         for (current_loc, orig_loc) in pairs {
-            if move_path(&current_loc, &orig_loc).is_ok() {
+            if rename_onto_free(&current_loc, &orig_loc).is_ok() {
                 restored += 1;
             } else {
                 failed_names.push(file_name_of(&orig_loc));
+                failed_pairs.push((current_loc, orig_loc));
             }
+        }
+        if !failed_pairs.is_empty() {
+            self.organize_undo_seq
+                .push(crate::fs_engine::next_undo_seq());
+            self.organize_undo_stack.push(failed_pairs);
         }
         self.last_undo_failures = failed_names.len();
         let (class, persist, text) = if failed_names.is_empty() {
@@ -12513,5 +12520,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Undo must not replace a file that appeared at the original path, and
+    /// the failed pair must go back on the undo stack.
+    #[test]
+    fn undo_last_organize_does_not_overwrite_a_new_file_and_restacks_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let orig = tmp.path().join("photo.txt");
+        let organized_dir = tmp.path().join("Images");
+        fs::create_dir(&organized_dir).unwrap();
+        let organized = organized_dir.join("photo.txt");
+        fs::write(&organized, b"organized-bytes").unwrap();
+        fs::write(&orig, b"new-user-bytes").unwrap();
+
+        let mut n3 = Needle3Engine::default();
+        n3.organize_undo_stack
+            .push(vec![(organized.clone(), orig.clone())]);
+        let restored = n3.undo_last_organize(Language::English);
+
+        assert_eq!(
+            fs::read(&orig).unwrap(),
+            b"new-user-bytes",
+            "undo overwrote the file that appeared at the original path"
+        );
+        assert_eq!(fs::read(&organized).unwrap(), b"organized-bytes");
+        assert_eq!(restored, 0);
+        assert_eq!(n3.last_undo_failures, 1);
+        assert_eq!(
+            n3.organize_undo_stack.len(),
+            1,
+            "the failed pair was dropped from the undo stack"
+        );
+        assert_eq!(
+            n3.organize_undo_stack[0],
+            vec![(organized.clone(), orig.clone())]
+        );
+
+        fs::remove_file(&orig).unwrap();
+        let restored = n3.undo_last_organize(Language::English);
+        assert_eq!(restored, 1);
+        assert_eq!(n3.last_undo_failures, 0);
+        assert!(n3.organize_undo_stack.is_empty());
+        assert_eq!(fs::read(&orig).unwrap(), b"organized-bytes");
+        assert!(!organized.exists());
+    }
+
+    /// A missing organized file cannot be restored. The pair stays on the stack.
+    #[test]
+    fn undo_last_organize_restacks_a_pair_when_the_moved_file_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let orig = tmp.path().join("photo.txt");
+        let organized = tmp.path().join("Images").join("photo.txt");
+        let mut n3 = Needle3Engine::default();
+        n3.organize_undo_stack
+            .push(vec![(organized.clone(), orig.clone())]);
+
+        let restored = n3.undo_last_organize(Language::English);
+        assert_eq!(restored, 0);
+        assert_eq!(n3.last_undo_failures, 1);
+        assert_eq!(n3.organize_undo_stack.len(), 1);
+        assert_eq!(n3.organize_undo_stack[0], vec![(organized, orig)]);
+        assert!(!tmp.path().join("photo.txt").exists());
     }
 }
