@@ -26655,6 +26655,29 @@ mod range_selection_tests {
         assert!(!left.join("clash.txt").exists());
         assert!(!right.join("clash_1.txt").exists());
         assert!(crate::file_clipboard::files().unwrap().is_none());
+        let parked = std::fs::read_dir(right.join(".conflicts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(std::fs::read(&parked).unwrap(), b"old-bytes");
+        let shown = all_names(&tree(&mut app, &ctx));
+        assert!(shown.contains(".conflicts 폴더 열기"), "{shown}");
+        assert!(shown.contains("이전 충돌 정리 취소"), "{shown}");
+        click_named(
+            &mut app,
+            &ctx,
+            "이전 충돌 정리 취소",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(std::fs::read(left.join("clash.txt")).unwrap(), b"new-bytes");
+        assert_eq!(
+            std::fs::read(right.join("clash.txt")).unwrap(),
+            b"old-bytes"
+        );
+        assert!(!right.join(".conflicts").exists());
     }
 
     fn set_mtime(path: &std::path::Path, secs: u64) {
@@ -36494,6 +36517,46 @@ mod conflict_pin_tests {
             !joined.contains("파일은 그대로입니다"),
             "the notice said nothing changed after a row was applied: {joined}"
         );
+        let parked = std::fs::read_dir(dirs.a.join(".conflicts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(read(&parked), b"kept-bytes");
+        let _ = dirs.tmp;
+    }
+
+    /// A pinned scan overwrite parks the destination through the pin handle.
+    #[test]
+    fn a_pinned_overwrite_parks_the_destination_file() {
+        let dirs = tree();
+        let kept = dirs.a.join("kept.txt");
+        std::fs::write(&kept, b"kept-bytes").unwrap();
+        let mut engine = pin_a(&dirs);
+        let mut item = Needle3Engine::analyze_conflict(
+            &dirs.a.join("a.txt"),
+            &kept,
+            false,
+            crate::config::Language::Korean,
+        );
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        engine.pending_conflicts = vec![item];
+        let resolved = engine.apply_conflict_resolutions(&I18n::new(Language::Korean));
+        assert_eq!(resolved, 1);
+        assert_eq!(read(&kept), b"a-bytes");
+        assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
+        let parked = std::fs::read_dir(dirs.a.join(".conflicts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(read(&parked), b"kept-bytes");
+        let restored = engine.undo_last_conflict_auto(&I18n::new(Language::Korean));
+        assert!(restored > 0);
+        assert_eq!(read(&kept), b"kept-bytes");
+        assert_eq!(read(&dirs.a.join("a.txt")), b"a-bytes");
         let _ = dirs.tmp;
     }
 

@@ -180,6 +180,164 @@ pub(crate) fn apply_one(
     resolve_files(source, dest, is_move, use_created, book)
 }
 
+/// Manual Replace of two plain files. The source always wins. The destination
+/// file is moved into its own folder's `.conflicts` first, the same park
+/// [`source_wins`] uses, and the undo record is the same [`Book`].
+pub(crate) fn overwrite_plain_file(
+    source: &Path,
+    dest: &Path,
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), CopyReport> {
+    if destination_is_inside_source(source, dest) {
+        return Err(CopyReport::from(COPIED_INTO_ITSELF));
+    }
+    source_wins(source, dest, is_move, book)
+}
+
+/// Park a destination file that a folder merge is about to replace.
+/// The parked path is returned so a failed place can put it back.
+pub(crate) fn park_replaced(dest: &Path, book: &mut Book) -> Result<PathBuf, CopyReport> {
+    let parent = parent_of(dest)?;
+    park_loser(dest, &parent, book)
+}
+
+/// Record a name that landed at `dest` during a manual overwrite or merge.
+/// `restore_to` is the cut's old path. A copy has none.
+pub(crate) fn note_placed(book: &mut Book, dest: &Path, restore_to: Option<PathBuf>) {
+    remember_placed(book, dest, restore_to);
+}
+
+/// After a parked destination was replaced, remember the `.conflicts` folder
+/// the open button uses.
+pub(crate) fn note_parked_replace(book: &mut Book, dest: &Path, restore_to: Option<PathBuf>) {
+    remember_placed(book, dest, restore_to);
+    if let Ok(parent) = parent_of(dest) {
+        remember_conflicts(book, &parent);
+    }
+}
+
+/// The destination is already in `.conflicts` and the place failed. Put the
+/// parked file back when the old name is free. The returned report is the
+/// one the caller shows.
+pub(crate) fn abandon_parked(
+    book: &mut Book,
+    parked: &Path,
+    original: &Path,
+    err: CopyReport,
+) -> CopyReport {
+    let parent = original
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(original);
+    match abandon_place(book, parent, parked, original, err) {
+        Ok(()) => CopyReport::from("the parked file was restored"),
+        Err(err) => err,
+    }
+}
+
+/// Manual Replace while the pin directory handle stays open. A destination
+/// file is parked through that handle before the source is placed. A
+/// directory destination stays the refusal [`crate::pinned_write::PinnedWrite::commit`]
+/// already returned.
+pub(crate) fn overwrite_pinned(
+    write: crate::pinned_write::PinnedWrite,
+    source: &Path,
+    source_steps: Option<Vec<crate::pinned_write::RelStep>>,
+    dest: &Path,
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), CopyReport> {
+    crate::pinned_write::take_pinned_gap();
+    if lexical_destination_inside_source(source, dest) {
+        return Err(CopyReport::from(COPIED_INTO_ITSELF));
+    }
+    let (session, steps) = write.into_session();
+    overwrite_pinned_file(
+        &session,
+        source,
+        source_steps.as_deref(),
+        dest,
+        &steps,
+        is_move,
+        book,
+    )
+    .map_err(fail_report)
+}
+
+fn overwrite_pinned_file(
+    session: &crate::pinned_write::PinSession,
+    source: &Path,
+    source_steps: Option<&[crate::pinned_write::RelStep]>,
+    dest: &Path,
+    dest_steps: &[crate::pinned_write::RelStep],
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), crate::pinned_write::Fail> {
+    use crate::pinned_write::{Fail, Node};
+    let source_is_file = if let Some(steps) = source_steps {
+        match session.classify(steps)? {
+            Node::Link => return Err(Fail::Link),
+            Node::File => true,
+            Node::Dir | Node::Missing => false,
+        }
+    } else {
+        if parent_has_link(source) {
+            return Err(Fail::Link);
+        }
+        let meta = fs::symlink_metadata(source).map_err(|err| Fail::Copy(io_report(err)))?;
+        if is_link_like(&meta) {
+            return Err(Fail::Link);
+        }
+        meta.is_file()
+    };
+    if !source_is_file {
+        return Err(Fail::Unreadable);
+    }
+    match session.classify(dest_steps)? {
+        Node::Link => Err(Fail::Link),
+        Node::Dir => Err(Fail::Unreadable),
+        Node::Missing => {
+            place_and_remember(
+                session,
+                source,
+                source_steps,
+                dest,
+                dest_steps,
+                is_move,
+                book,
+            )?;
+            Ok(())
+        }
+        Node::File => {
+            let parked = park_pinned(session, dest, dest_steps, book)?;
+            if fail_place_now(dest) {
+                let err = Fail::Copy(CopyReport::from("could not put the winning file in place"));
+                if session.move_name(&parked, dest_steps).is_ok() {
+                    let _ = book.undo.parked.pop();
+                    return Err(err);
+                }
+                return Err(err);
+            }
+            if let Err(err) = place_and_remember(
+                session,
+                source,
+                source_steps,
+                dest,
+                dest_steps,
+                is_move,
+                book,
+            ) {
+                if session.move_name(&parked, dest_steps).is_ok() {
+                    let _ = book.undo.parked.pop();
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn undo_pass(bundle: AutoUndo) -> UndoOutcome {
     let mut restored = 0usize;
     let mut skipped_names = Vec::new();

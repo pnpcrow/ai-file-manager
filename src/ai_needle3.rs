@@ -3291,6 +3291,7 @@ impl Needle3Engine {
         let mut skipped_unidentified = 0usize;
         let mut failed_names = Vec::new();
         let mut failures = Vec::new();
+        let mut book = crate::conflict_auto::Book::default();
         let mut put_back = Vec::new();
         let mut refused_pin = 0usize;
         let mut refused_link = 0usize;
@@ -3353,11 +3354,14 @@ impl Needle3Engine {
                 }
                 ConflictDecision::OverwriteWithSource => {
                     let recheck = self.recheck_scan_write(&item, &item.dest_path);
+                    let source_steps = self.source_pin_steps(&item.source_path);
                     match transfer_overwrite_checked(
                         &item.source_path,
                         &item.dest_path,
                         item.is_move_op,
                         recheck,
+                        source_steps,
+                        &mut book,
                     ) {
                         Ok(()) => resolved += 1,
                         Err(TransferErr::Block(block)) => {
@@ -3412,6 +3416,13 @@ impl Needle3Engine {
                     }
                 }
             }
+        }
+
+        if book.undo.has_work() {
+            self.conflict_auto_undo.push(book.undo);
+        }
+        if book.conflicts_dir.is_some() {
+            self.auto_conflicts_dir = book.conflicts_dir;
         }
 
         // Every refused overwrite was blocked before a write. Nothing was
@@ -6253,26 +6264,49 @@ fn transfer_checked(
     }
 }
 
-/// Overwrite of two plain folders merges. Any other pair keeps the previous
+/// Overwrite of two plain folders merges. Two plain files park the destination
+/// in `.conflicts` and then place the source. Any other pair keeps the previous
 /// copy or move, including a folder onto a destination link.
 fn transfer_overwrite_checked(
     source: &Path,
     dest: &Path,
     is_move: bool,
     recheck: Recheck,
+    source_steps: Option<Vec<crate::pinned_write::RelStep>>,
+    book: &mut crate::conflict_auto::Book,
 ) -> Result<(), TransferErr> {
     match recheck {
         Recheck::Plain
             if crate::fs_engine::plain_directory(source)
                 && crate::fs_engine::plain_directory(dest) =>
         {
-            crate::fs_engine::merge_folder_overwrite(source, dest, is_move)
+            crate::fs_engine::merge_folder_overwrite(source, dest, is_move, book)
+                .map_err(TransferErr::Copy)
+        }
+        Recheck::Plain
+            if crate::fs_engine::plain_file(source) && crate::fs_engine::plain_file(dest) =>
+        {
+            crate::conflict_auto::overwrite_plain_file(source, dest, is_move, book)
                 .map_err(TransferErr::Copy)
         }
         Recheck::Plain => {
             crate::fs_engine::refuse_overwrite_kind_mismatch(source, dest)
                 .map_err(TransferErr::Copy)?;
             transfer_checked(source, dest, is_move, Recheck::Plain)
+        }
+        Recheck::Pinned(write)
+            if crate::fs_engine::plain_file(source) && crate::fs_engine::plain_file(dest) =>
+        {
+            crate::conflict_auto::overwrite_pinned(write, source, source_steps, dest, is_move, book)
+                .map_err(|err| {
+                    if err == crate::conflict_auto::PIN_LINK_NOT_FOLLOWED {
+                        TransferErr::Block(PinBlock::ThroughLink)
+                    } else if err.contains("the pin folder could not be used") {
+                        TransferErr::Block(PinBlock::Outside)
+                    } else {
+                        TransferErr::Copy(err)
+                    }
+                })
         }
         other => transfer_checked(source, dest, is_move, other),
     }
@@ -12289,6 +12323,265 @@ mod tests {
                 b"album-bytes"
             );
             assert_eq!(fs::read(&file_dst).unwrap(), b"dest-file-bytes");
+        }
+    }
+
+    fn apply_engine(items: Vec<ConflictItemAnalysis>) -> Needle3Engine {
+        let mut engine = Needle3Engine::with_pending_conflicts(items);
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let _ = engine.apply_conflict_resolutions(&i18n);
+        engine
+    }
+
+    fn parked_files(dir: &Path) -> Vec<PathBuf> {
+        let conflicts = dir.join(".conflicts");
+        let mut files: Vec<_> = fs::read_dir(&conflicts)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn assert_one_parked(dir: &Path, bytes: &[u8]) {
+        let files = parked_files(dir);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(fs::read(&files[0]).unwrap(), bytes);
+    }
+
+    fn plant_file_pair(src: &Path, dst: &Path) {
+        if let Some(parent) = src.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(src, b"source-bytes").unwrap();
+        fs::write(dst, b"dest-bytes").unwrap();
+    }
+
+    fn assert_file_replaced(src: &Path, dst: &Path, is_move: bool) {
+        assert_eq!(fs::read(dst).unwrap(), b"source-bytes");
+        assert_one_parked(dst.parent().unwrap(), b"dest-bytes");
+        if is_move {
+            assert!(!src.exists(), "the replaced source stayed");
+        } else {
+            assert_eq!(fs::read(src).unwrap(), b"source-bytes");
+        }
+    }
+
+    fn apply_file_overwrite(src: &Path, dst: &Path, is_move: bool) -> Needle3Engine {
+        let mut item = conflict_item(src, dst, is_move, ConflictDecision::OverwriteWithSource);
+        item.tag = ConflictTag::CopyMove { queued_by: None };
+        apply_engine(vec![item])
+    }
+
+    fn assert_folder_parked(dst: &Path) {
+        assert_one_parked(dst, b"dest-same");
+        assert_one_parked(&dst.join("nested"), b"dest-nested");
+        assert_eq!(fs::read(dst.join("only-dst.txt")).unwrap(), b"only-dst");
+        assert_eq!(
+            fs::read(dst.join("nested").join("only-dst-nested.txt")).unwrap(),
+            b"only-dst-nested"
+        );
+        assert!(
+            !dst.join(".conflicts").join("only-dst.txt").exists(),
+            "a destination-only file was parked"
+        );
+    }
+
+    /// Replace parks the existing destination file, then puts the source there.
+    #[test]
+    fn replace_parks_the_destination_file_on_move_and_copy() {
+        for is_move in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("left").join("note.txt");
+            let dst = tmp.path().join("dest").join("note.txt");
+            plant_file_pair(&src, &dst);
+            apply_file_overwrite(&src, &dst, is_move);
+            assert_file_replaced(&src, &dst, is_move);
+        }
+    }
+
+    /// Cross-volume replace uses the same park result as the same volume.
+    #[cfg(unix)]
+    #[test]
+    fn replace_parks_the_destination_file_across_volumes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(other) = other_filesystem_dir(tmp.path()) else {
+            crate::fs_safe::skip_environment(
+                "replace_parks_the_destination_file_across_volumes skipped: /dev/shm, /var/tmp, and /tmp are the same filesystem as the temp dir",
+            );
+            return;
+        };
+        for is_move in [true, false] {
+            let src = tmp.path().join(format!("left-{is_move}")).join("note.txt");
+            let dst = other
+                .path()
+                .join(format!("dest-{is_move}"))
+                .join("note.txt");
+            plant_file_pair(&src, &dst);
+            apply_file_overwrite(&src, &dst, is_move);
+            assert_file_replaced(&src, &dst, is_move);
+        }
+    }
+
+    /// Folder merge parks only the same-name files that were replaced,
+    /// including files in a nested folder. Destination-only files stay.
+    #[test]
+    fn folder_merge_parks_only_the_replaced_files() {
+        for is_move in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("Photos");
+            let dst = tmp.path().join("dest").join("Photos");
+            fs::create_dir(tmp.path().join("dest")).unwrap();
+            plant_folder_merge(&src, &dst);
+            apply_folder_overwrite(&src, &dst, is_move);
+            assert_folder_merge(&src, &dst, is_move);
+            assert_folder_parked(&dst);
+        }
+    }
+
+    /// Cross-volume folder merge parks the same replaced files.
+    #[cfg(unix)]
+    #[test]
+    fn folder_merge_parks_only_the_replaced_files_across_volumes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(other) = other_filesystem_dir(tmp.path()) else {
+            crate::fs_safe::skip_environment(
+                "folder_merge_parks_only_the_replaced_files_across_volumes skipped: /dev/shm, /var/tmp, and /tmp are the same filesystem as the temp dir",
+            );
+            return;
+        };
+        for is_move in [true, false] {
+            let src = tmp.path().join(format!("Photos-move-{is_move}"));
+            let dst = other.path().join(format!("Photos-move-{is_move}"));
+            plant_folder_merge(&src, &dst);
+            apply_folder_overwrite(&src, &dst, is_move);
+            assert_folder_merge(&src, &dst, is_move);
+            assert_folder_parked(&dst);
+        }
+    }
+
+    /// Undo of a file replace puts the parked destination back. A move
+    /// returns the source; a copy deletes the placed file.
+    #[test]
+    fn undo_of_replace_puts_the_files_back() {
+        for is_move in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("left").join("note.txt");
+            let dst = tmp.path().join("dest").join("note.txt");
+            plant_file_pair(&src, &dst);
+            let mut engine = apply_file_overwrite(&src, &dst, is_move);
+            let i18n = I18n::new(crate::config::Language::Korean);
+            assert!(engine.undo_last_conflict_auto(&i18n) > 0);
+            assert_eq!(fs::read(&src).unwrap(), b"source-bytes");
+            assert_eq!(fs::read(&dst).unwrap(), b"dest-bytes");
+            assert!(!dst.parent().unwrap().join(".conflicts").exists());
+        }
+    }
+
+    /// Undo of a folder merge restores replaced files and the source tree.
+    #[test]
+    fn undo_of_folder_merge_puts_the_files_back() {
+        for is_move in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("Photos");
+            let dst = tmp.path().join("dest").join("Photos");
+            fs::create_dir(tmp.path().join("dest")).unwrap();
+            plant_folder_merge(&src, &dst);
+            let mut item =
+                conflict_item(&src, &dst, is_move, ConflictDecision::OverwriteWithSource);
+            item.tag = ConflictTag::CopyMove { queued_by: None };
+            let mut engine = apply_engine(vec![item]);
+            let i18n = I18n::new(crate::config::Language::Korean);
+            assert!(engine.undo_last_conflict_auto(&i18n) > 0);
+            assert_eq!(fs::read(src.join("same.txt")).unwrap(), b"source-same");
+            assert_eq!(fs::read(dst.join("same.txt")).unwrap(), b"dest-same");
+            assert_eq!(
+                fs::read(src.join("nested").join("same-nested.txt")).unwrap(),
+                b"source-nested"
+            );
+            assert_eq!(
+                fs::read(dst.join("nested").join("same-nested.txt")).unwrap(),
+                b"dest-nested"
+            );
+            assert_eq!(fs::read(dst.join("only-dst.txt")).unwrap(), b"only-dst");
+            assert_eq!(
+                fs::read(dst.join("nested").join("only-dst-nested.txt")).unwrap(),
+                b"only-dst-nested"
+            );
+            if is_move {
+                assert!(src.join("only-src.txt").is_file());
+                assert!(!dst.join("only-src.txt").exists());
+            } else {
+                assert_eq!(fs::read(src.join("only-src.txt")).unwrap(), b"only-src");
+                assert!(!dst.join("only-src.txt").exists());
+            }
+            assert!(!dst.join(".conflicts").exists());
+            assert!(!dst.join("nested").join(".conflicts").exists());
+        }
+    }
+
+    /// A new file at the destination is not overwritten by undo.
+    #[test]
+    fn undo_of_replace_does_not_overwrite_a_new_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("left").join("note.txt");
+        let dst = tmp.path().join("dest").join("note.txt");
+        plant_file_pair(&src, &dst);
+        let mut engine = apply_file_overwrite(&src, &dst, true);
+        replace_file(&dst, b"brand-new");
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let _ = engine.undo_last_conflict_auto(&i18n);
+        assert_eq!(fs::read(&dst).unwrap(), b"brand-new");
+        assert_one_parked(dst.parent().unwrap(), b"dest-bytes");
+        let line = engine.queued_notice_texts().join("\n");
+        assert!(
+            line.contains(&i18n.status_conflicts_changed(1)) || line.contains("note.txt"),
+            "{line}"
+        );
+    }
+
+    /// A new file on a merged name is not overwritten by undo.
+    #[test]
+    fn undo_of_folder_merge_does_not_overwrite_a_new_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("Photos");
+        let dst = tmp.path().join("dest").join("Photos");
+        fs::create_dir(tmp.path().join("dest")).unwrap();
+        plant_folder_merge(&src, &dst);
+        let mut item = conflict_item(&src, &dst, true, ConflictDecision::OverwriteWithSource);
+        item.tag = ConflictTag::CopyMove { queued_by: None };
+        let mut engine = apply_engine(vec![item]);
+        replace_file(&dst.join("same.txt"), b"brand-new");
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let _ = engine.undo_last_conflict_auto(&i18n);
+        assert_eq!(fs::read(dst.join("same.txt")).unwrap(), b"brand-new");
+        assert_one_parked(&dst, b"dest-same");
+        assert_eq!(fs::read(dst.join("only-dst.txt")).unwrap(), b"only-dst");
+    }
+
+    /// `.conflicts` sitting as a file cannot become the park folder. The
+    /// destination file stays, and the source is not placed.
+    #[test]
+    fn replace_does_not_overwrite_when_conflicts_cannot_be_created() {
+        for is_move in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("left").join("note.txt");
+            let dest_dir = tmp.path().join("dest");
+            let dst = dest_dir.join("note.txt");
+            plant_file_pair(&src, &dst);
+            fs::write(dest_dir.join(".conflicts"), b"not-a-folder").unwrap();
+            let engine = apply_file_overwrite(&src, &dst, is_move);
+            assert_eq!(fs::read(&src).unwrap(), b"source-bytes");
+            assert_eq!(fs::read(&dst).unwrap(), b"dest-bytes");
+            assert_eq!(
+                fs::read(dest_dir.join(".conflicts")).unwrap(),
+                b"not-a-folder"
+            );
+            assert_eq!(engine.last_conflict_failures(), 1);
         }
     }
 
