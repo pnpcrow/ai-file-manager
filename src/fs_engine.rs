@@ -4907,6 +4907,28 @@ fn merge_kind(path: &Path) -> Result<MergeKind, CopyReport> {
     }
 }
 
+/// Overwrite refuses a plain file against a plain folder. A link on either
+/// side is left to the existing copy or move. Missing paths are not this check.
+pub(crate) fn refuse_overwrite_kind_mismatch(src: &Path, dst: &Path) -> Result<(), CopyReport> {
+    let Ok(src_kind) = merge_kind(src) else {
+        return Ok(());
+    };
+    let Ok(dst_kind) = merge_kind(dst) else {
+        return Ok(());
+    };
+    match (src_kind, dst_kind) {
+        (MergeKind::Dir, MergeKind::File) => Err(CopyReport::plain(format!(
+            "cannot merge a folder onto a file: {}",
+            dst.display()
+        ))),
+        (MergeKind::File, MergeKind::Dir) => Err(CopyReport::plain(format!(
+            "cannot merge a file onto a folder: {}",
+            dst.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Folder overwrite chosen in the conflict dialog. Same-name files take the
 /// source bytes. A name only the destination had stays. Nested folders merge.
 /// A move deletes the source folder only after every child has left it.

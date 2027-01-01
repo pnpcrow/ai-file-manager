@@ -6269,6 +6269,11 @@ fn transfer_overwrite_checked(
             crate::fs_engine::merge_folder_overwrite(source, dest, is_move)
                 .map_err(TransferErr::Copy)
         }
+        Recheck::Plain => {
+            crate::fs_engine::refuse_overwrite_kind_mismatch(source, dest)
+                .map_err(TransferErr::Copy)?;
+            transfer_checked(source, dest, is_move, Recheck::Plain)
+        }
         other => transfer_checked(source, dest, is_move, other),
     }
 }
@@ -12141,10 +12146,10 @@ mod tests {
         }
     }
 
-    fn apply_folder_overwrite(src: &Path, dst: &Path, is_move: bool) {
+    fn apply_folder_overwrite(src: &Path, dst: &Path, is_move: bool) -> String {
         let mut item = conflict_item(src, dst, is_move, ConflictDecision::OverwriteWithSource);
         item.tag = ConflictTag::CopyMove { queued_by: None };
-        let _ = apply_ko(vec![item]);
+        apply_ko(vec![item])
     }
 
     /// Same volume, overwrite merges both folders. Move and copy share the
@@ -12247,34 +12252,82 @@ mod tests {
     /// A file and a folder with the same name are not merged.
     #[test]
     fn overwrite_does_not_merge_a_file_with_a_folder() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file_src = tmp.path().join("note");
-        let folder_dst = tmp.path().join("dest-folder").join("note");
-        fs::create_dir(tmp.path().join("dest-folder")).unwrap();
-        fs::write(&file_src, b"file-bytes").unwrap();
-        fs::create_dir(&folder_dst).unwrap();
-        fs::write(folder_dst.join("inside.txt"), b"folder-bytes").unwrap();
-        apply_folder_overwrite(&file_src, &folder_dst, true);
-        assert_eq!(fs::read(&file_src).unwrap(), b"file-bytes");
-        assert!(folder_dst.is_dir());
-        assert_eq!(
-            fs::read(folder_dst.join("inside.txt")).unwrap(),
-            b"folder-bytes"
-        );
+        for is_move in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let file_src = tmp.path().join("note");
+            let folder_dst = tmp.path().join("dest-folder").join("note");
+            fs::create_dir(tmp.path().join("dest-folder")).unwrap();
+            fs::write(&file_src, b"file-bytes").unwrap();
+            fs::create_dir(&folder_dst).unwrap();
+            fs::write(folder_dst.join("inside.txt"), b"folder-bytes").unwrap();
+            let file_onto_folder = apply_folder_overwrite(&file_src, &folder_dst, is_move);
+            assert!(
+                file_onto_folder.contains("cannot merge a file onto a folder"),
+                "{file_onto_folder}"
+            );
+            assert_eq!(fs::read(&file_src).unwrap(), b"file-bytes");
+            assert!(folder_dst.is_dir());
+            assert_eq!(
+                fs::read(folder_dst.join("inside.txt")).unwrap(),
+                b"folder-bytes"
+            );
 
-        let folder_src = tmp.path().join("album");
-        let file_dst = tmp.path().join("dest-file").join("album");
-        fs::create_dir(tmp.path().join("dest-file")).unwrap();
-        fs::create_dir(&folder_src).unwrap();
-        fs::write(folder_src.join("inside.txt"), b"album-bytes").unwrap();
-        fs::write(&file_dst, b"dest-file-bytes").unwrap();
-        apply_folder_overwrite(&folder_src, &file_dst, true);
-        assert!(folder_src.is_dir());
-        assert_eq!(
-            fs::read(folder_src.join("inside.txt")).unwrap(),
-            b"album-bytes"
+            let folder_src = tmp.path().join("album");
+            let file_dst = tmp.path().join("dest-file").join("album");
+            fs::create_dir(tmp.path().join("dest-file")).unwrap();
+            fs::create_dir(&folder_src).unwrap();
+            fs::write(folder_src.join("inside.txt"), b"album-bytes").unwrap();
+            fs::write(&file_dst, b"dest-file-bytes").unwrap();
+            let folder_onto_file = apply_folder_overwrite(&folder_src, &file_dst, is_move);
+            assert!(
+                folder_onto_file.contains("cannot merge a folder onto a file"),
+                "{folder_onto_file}"
+            );
+            assert!(folder_src.is_dir());
+            assert_eq!(
+                fs::read(folder_src.join("inside.txt")).unwrap(),
+                b"album-bytes"
+            );
+            assert_eq!(fs::read(&file_dst).unwrap(), b"dest-file-bytes");
+        }
+    }
+
+    /// The overwrite kind check names the mismatch before any rename.
+    #[test]
+    fn overwrite_kind_mismatch_is_refused_before_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("album");
+        let file = tmp.path().join("album-file");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("inside.txt"), b"album-bytes").unwrap();
+        fs::write(&file, b"dest-file-bytes").unwrap();
+
+        let folder_onto_file =
+            crate::fs_engine::refuse_overwrite_kind_mismatch(&folder, &file).unwrap_err();
+        assert!(
+            folder_onto_file
+                .to_string()
+                .contains("cannot merge a folder onto a file"),
+            "{folder_onto_file}"
         );
-        assert_eq!(fs::read(&file_dst).unwrap(), b"dest-file-bytes");
+        let file_onto_folder =
+            crate::fs_engine::refuse_overwrite_kind_mismatch(&file, &folder).unwrap_err();
+        assert!(
+            file_onto_folder
+                .to_string()
+                .contains("cannot merge a file onto a folder"),
+            "{file_onto_folder}"
+        );
+        assert!(folder.is_dir());
+        assert_eq!(fs::read(folder.join("inside.txt")).unwrap(), b"album-bytes");
+        assert_eq!(fs::read(&file).unwrap(), b"dest-file-bytes");
+
+        let other_file = tmp.path().join("other-file");
+        fs::write(&other_file, b"other").unwrap();
+        crate::fs_engine::refuse_overwrite_kind_mismatch(&file, &other_file).unwrap();
+        let other_folder = tmp.path().join("other-folder");
+        fs::create_dir(&other_folder).unwrap();
+        crate::fs_engine::refuse_overwrite_kind_mismatch(&folder, &other_folder).unwrap();
     }
 
     /// Skip leaves both files where they are.
