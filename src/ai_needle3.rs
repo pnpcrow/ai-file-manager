@@ -634,6 +634,9 @@ struct ConflictOutcome {
     /// Set by “resolve for me”. A refresh keeps these sentences when it
     /// rewrites the notice to name a link copy that was left behind.
     auto_counts: Option<crate::conflict_auto::Counts>,
+    /// `.conflicts` folders this pass parked into. The refresh rewrite keeps
+    /// the count when more than one folder received a file.
+    park_folders: usize,
 }
 
 fn append_park_folders(i18n: &I18n, text: &mut String, n: usize) {
@@ -3468,6 +3471,7 @@ impl Needle3Engine {
             skipped_unidentified,
             failures,
             auto_counts: None,
+            park_folders: book.conflicts_dirs.len(),
         });
         let (mut class, persist, mut text) = conflict_result_notice(
             i18n,
@@ -3644,6 +3648,7 @@ impl Needle3Engine {
             skipped_unidentified,
             failures,
             auto_counts: Some(book.counts),
+            park_folders: book.conflicts_dirs.len(),
         });
         self.conflict_applies = self.conflict_applies.saturating_add(1);
         self.post_notice(Post {
@@ -3701,7 +3706,7 @@ impl Needle3Engine {
             .iter()
             .map(|(name, err)| conflict_failure_name(i18n, name.clone(), err, reports))
             .collect::<Vec<_>>();
-        let (_, _, text) = if let Some(counts) = &outcome.auto_counts {
+        let (_, _, mut text) = if let Some(counts) = &outcome.auto_counts {
             auto_result_notice(
                 i18n,
                 counts,
@@ -3719,6 +3724,7 @@ impl Needle3Engine {
                 &failed,
             )
         };
+        append_park_folders(i18n, &mut text, outcome.park_folders);
         let _ = self
             .notice_queue
             .rewrite_kind(NoticeKind::ConflictResolved, text);
@@ -13513,15 +13519,21 @@ mod tests {
         plant_folder_merge(&src, &dst);
         let mut item = conflict_item(&src, &dst, true, ConflictDecision::OverwriteWithSource);
         item.tag = ConflictTag::CopyMove { queued_by: None };
-        let engine = apply_engine(vec![item]);
+        let mut engine = apply_engine(vec![item]);
         assert!(dst.join(".conflicts").is_dir());
         assert!(dst.join("nested").join(".conflicts").is_dir());
         assert_eq!(engine.auto_conflicts_dirs.len(), 2);
         let i18n = I18n::new(crate::config::Language::Korean);
-        let line = engine.queued_notice_texts().join("\n");
+        let queued = engine.queued_notice_texts().join("\n");
+        assert!(
+            queued.contains(&i18n.conflict_park_folders(2)),
+            "notice did not name both park folders: {queued}"
+        );
+        engine.settle_conflict_link_notice(&i18n, &[]);
+        let line = engine.status_line().unwrap_or("");
         assert!(
             line.contains(&i18n.conflict_park_folders(2)),
-            "notice did not name both park folders: {line}"
+            "the settled notice did not name both park folders: {line}"
         );
     }
 }

@@ -26680,6 +26680,73 @@ mod range_selection_tests {
         assert!(!right.join(".conflicts").exists());
     }
 
+    /// A folder move that parks in two `.conflicts` folders keeps that count
+    /// on the notice the window shows after the apply refresh.
+    #[test]
+    fn nested_folder_overwrite_keeps_the_park_folder_count_on_the_status_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let src = left.join("Photos");
+        let dst = right.join("Photos");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::create_dir(src.join("nested")).unwrap();
+        std::fs::create_dir(dst.join("nested")).unwrap();
+        std::fs::write(src.join("same.txt"), b"source-same").unwrap();
+        std::fs::write(src.join("only-src.txt"), b"only-src").unwrap();
+        std::fs::write(src.join("nested").join("same-nested.txt"), b"source-nested").unwrap();
+        std::fs::write(
+            src.join("nested").join("only-src-nested.txt"),
+            b"only-src-nested",
+        )
+        .unwrap();
+        std::fs::write(dst.join("same.txt"), b"dest-same").unwrap();
+        std::fs::write(dst.join("only-dst.txt"), b"only-dst").unwrap();
+        std::fs::write(dst.join("nested").join("same-nested.txt"), b"dest-nested").unwrap();
+        std::fs::write(
+            dst.join("nested").join("only-dst-nested.txt"),
+            b"only-dst-nested",
+        )
+        .unwrap();
+        let mut app = panes_at(&left, &right);
+        let ctx = egui::Context::default();
+        cut_everything_into_the_other_pane(&mut app, &ctx);
+        assert!(
+            app.needle3.open_modal && !app.needle3.pending_conflicts.is_empty(),
+            "the folder clash did not open the conflict window"
+        );
+        decide_and_apply(
+            &mut app,
+            &ctx,
+            crate::ai_needle3::ConflictDecision::OverwriteWithSource,
+        );
+        assert_eq!(std::fs::read(dst.join("same.txt")).unwrap(), b"source-same");
+        assert!(dst.join(".conflicts").is_dir());
+        assert!(dst.join("nested").join(".conflicts").is_dir());
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let line = app.needle3.status_line().unwrap_or("");
+        assert!(
+            line.contains(&i18n.status_conflicts_resolved(1)),
+            "the resolved notice is missing: {line}"
+        );
+        assert!(
+            line.contains(&i18n.conflict_park_folders(2)),
+            "the status line dropped the park folder count: {line}"
+        );
+        let shown = all_names(&tree(&mut app, &ctx));
+        assert!(
+            shown.contains(&i18n.conflict_park_folders(2)),
+            "the window did not show the park folder count: {shown}"
+        );
+        assert!(
+            shown.contains("모든 .conflicts 폴더 열기"),
+            "the open-all button is missing: {shown}"
+        );
+    }
+
     fn set_mtime(path: &std::path::Path, secs: u64) {
         use std::time::{Duration, UNIX_EPOCH};
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
