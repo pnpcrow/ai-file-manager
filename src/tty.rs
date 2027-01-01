@@ -193,8 +193,35 @@ const DONE_MARKER: &str = "__AICMD_DONE__";
 /// truncation line instead of reading the rest on the UI thread.
 pub(crate) const CAT_FAST_READ_LIMIT: u64 = 1024 * 1024;
 
-fn read_cat_fast_path(path: &Path, limit: u64) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut file = std::fs::File::open(path)?;
+/// Opens `path` for the cat fast path. On Unix the open is `O_NONBLOCK`, so a
+/// FIFO that replaced a regular file after the first `metadata` check returns
+/// instead of waiting for a writer. The opened handle is then checked with
+/// `fstat`. `Ok(None)` means the handle is not a regular file.
+///
+/// `O_NONBLOCK` is left set on a regular file. POSIX says that flag does not
+/// change reads of a regular file: data is returned, or 0 at end of file.
+/// Clearing it would need `fcntl`, which this path does not add.
+fn open_cat_fast_path(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(file))
+}
+
+fn read_cat_fast_path(path: &Path, limit: u64) -> std::io::Result<Option<(Vec<u8>, bool)>> {
+    let Some(mut file) = open_cat_fast_path(path)? else {
+        return Ok(None);
+    };
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut total = 0u64;
@@ -202,12 +229,12 @@ fn read_cat_fast_path(path: &Path, limit: u64) -> std::io::Result<(Vec<u8>, bool
         if total >= limit {
             let mut extra = [0u8; 1];
             let n = file.read(&mut extra)?;
-            return Ok((buf, n > 0));
+            return Ok(Some((buf, n > 0)));
         }
         let want = ((limit - total) as usize).min(chunk.len());
         let n = file.read(&mut chunk[..want])?;
         if n == 0 {
-            return Ok((buf, false));
+            return Ok(Some((buf, false)));
         }
         buf.extend_from_slice(&chunk[..n]);
         total += n as u64;
@@ -952,7 +979,7 @@ impl TtySession {
                     return false;
                 }
                 match read_cat_fast_path(&path, CAT_FAST_READ_LIMIT) {
-                    Ok((bytes, truncated)) => {
+                    Ok(Some((bytes, truncated))) => {
                         let text = decode_console_bytes(&bytes);
                         for line in text.lines().take(500) {
                             self.lines
@@ -968,15 +995,17 @@ impl TtySession {
                                 TermColor::Muted,
                             ));
                         }
+                        true
                     }
+                    Ok(None) => false,
                     Err(e) => {
                         self.lines.push(TerminalLine::plain(
                             format!("{}: {}", path.display(), e),
                             TermColor::Danger,
                         ));
+                        true
                     }
                 }
-                true
             }
             _ => false,
         }
@@ -2095,6 +2124,36 @@ mod command_safety_tests {
             Err(_) => {
                 let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
                 panic!("cat of a relative FIFO did not return within 3 seconds");
+            }
+        }
+    }
+
+    /// The handle re-check must return for a FIFO even when the first path
+    /// lookup is skipped. Opening without `O_NONBLOCK` would wait for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn read_cat_fast_path_returns_immediately_for_a_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let path = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = read_cat_fast_path(&path, CAT_FAST_READ_LIMIT);
+            let _ = tx.send(result);
+        });
+
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(None)) => {}
+            Ok(other) => panic!("FIFO was treated as a regular file: {other:?}"),
+            Err(_) => {
+                let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+                panic!("read_cat_fast_path of a FIFO did not return within 3 seconds");
             }
         }
     }

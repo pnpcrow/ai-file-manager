@@ -6246,6 +6246,17 @@ pub fn split_file_into_parts(source: &Path, chunk_size: u64) -> Result<Vec<PathB
         .map_err(|err| format!("could not read {}: {err}", source.display()))?
         .len();
     refuse_occupied_split_parts(&base, file_len, chunk_size)?;
+    write_split_parts(&mut file, &base, chunk_size)
+}
+
+/// Writes `.001`… parts. The caller decides whether occupied names were
+/// refused first. A name that appears after that check still fails
+/// `create_new`, and only parts this call created are removed.
+fn write_split_parts(
+    file: &mut fs::File,
+    base: &Path,
+    chunk_size: u64,
+) -> Result<Vec<PathBuf>, String> {
     let mut part_num = 1usize;
     let mut created_parts = Vec::new();
     let mut buf = vec![0u8; 65536];
@@ -11791,6 +11802,79 @@ mod split_and_move_regression_tests {
         assert!(
             !tmp.path().join("data.bin.001").exists(),
             "the part this split created should be rolled back"
+        );
+    }
+
+    /// The pre-check names the occupied part and fails before any part is
+    /// written. `create_new` alone reports `the name exists` without the path.
+    #[test]
+    fn split_precheck_fails_before_creating_any_part() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("data.bin");
+        write_bytes(&source, &vec![7u8; 2 * 1024 * 1024]);
+        let victim = tmp.path().join("data.bin.002");
+        write_bytes(&victim, b"keep-me");
+
+        let err = split_file_into_parts(&source, 1024 * 1024).unwrap_err();
+        assert!(
+            err.contains(&victim.display().to_string()),
+            "pre-check did not name the occupied part: {err}"
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+        assert!(
+            !tmp.path().join("data.bin.001").exists(),
+            "pre-check created a part before failing: {err}"
+        );
+        assert!(source.is_file(), "the source file must stay");
+    }
+
+    /// Pre-check skipped: `.001` is created, then `.002` `create_new` fails.
+    /// Rollback must keep the foreign `.002` file.
+    #[test]
+    fn split_write_without_precheck_keeps_an_existing_part_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("data.bin");
+        write_bytes(&source, &vec![7u8; 2 * 1024 * 1024]);
+        let victim = tmp.path().join("data.bin.002");
+        write_bytes(&victim, b"keep-me");
+        let mut file = crate::fs_safe::open_regular(&source, true).unwrap();
+        let base = split_series_base(&source).unwrap();
+
+        let err = write_split_parts(&mut file, &base, 1024 * 1024).unwrap_err();
+        assert!(
+            victim.is_file(),
+            "rollback deleted the existing .002 file: {err}"
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+        assert!(source.is_file(), "the source file must stay");
+        assert!(
+            !tmp.path().join("data.bin.001").exists(),
+            "the part this write created should be rolled back"
+        );
+    }
+
+    /// Same rollback path when the occupied `.002` name is a folder.
+    #[test]
+    fn split_write_without_precheck_keeps_an_existing_part_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("data.bin");
+        write_bytes(&source, &vec![7u8; 2 * 1024 * 1024]);
+        let victim = tmp.path().join("data.bin.002");
+        fs::create_dir(&victim).unwrap();
+        write_bytes(&victim.join("inside.txt"), b"nested");
+        let mut file = crate::fs_safe::open_regular(&source, true).unwrap();
+        let base = split_series_base(&source).unwrap();
+
+        let err = write_split_parts(&mut file, &base, 1024 * 1024).unwrap_err();
+        assert!(
+            victim.is_dir(),
+            "rollback deleted the existing .002 folder: {err}"
+        );
+        assert_eq!(fs::read(victim.join("inside.txt")).unwrap(), b"nested");
+        assert!(source.is_file(), "the source file must stay");
+        assert!(
+            !tmp.path().join("data.bin.001").exists(),
+            "the part this write created should be rolled back"
         );
     }
 
