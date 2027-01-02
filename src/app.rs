@@ -761,6 +761,7 @@ fn user_paths_equal(left: &Path, right: &Path) -> bool {
     }
 }
 
+#[cfg(test)]
 fn user_path_key(path: &Path, parents: &mut HashMap<PathBuf, PathBuf>) -> std::ffi::OsString {
     let normalized = normalized_user_path(path, parents);
     #[cfg(windows)]
@@ -773,18 +774,46 @@ fn user_path_key(path: &Path, parents: &mut HashMap<PathBuf, PathBuf>) -> std::f
     }
 }
 
-/// Unix `Path` equality ignores a trailing separator. The root `/` stays `/`.
-/// Normalized path that keeps the spelling. Restore selection compares this
-/// before it falls back to a case-insensitive key.
-fn restored_exact_path(path: &Path, parents: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
+/// Exact spelling and the case-folded key, from one normalization.
+/// Restore selection looks up the exact key first and uses the folded key
+/// only when that spelling is not in the list.
+fn restored_keys(
+    path: &Path,
+    parents: &mut HashMap<PathBuf, PathBuf>,
+) -> (std::ffi::OsString, std::ffi::OsString) {
+    note_restore_normalize();
     let normalized = normalized_user_path(path, parents);
-    #[cfg(not(windows))]
-    {
-        PathBuf::from(unix_path_key(normalized))
-    }
     #[cfg(windows)]
     {
-        normalized
+        let exact = normalized.as_os_str().to_os_string();
+        let folded = std::ffi::OsString::from(normalized.to_string_lossy().to_ascii_lowercase());
+        (exact, folded)
+    }
+    #[cfg(not(windows))]
+    {
+        let exact = unix_path_key(normalized);
+        (exact.clone(), exact)
+    }
+}
+
+/// Key used by the restore-selection indexes. Equality is counted in tests so
+/// a scan of every listed row for every restored path cannot hide behind a
+/// parent-canonicalize counter.
+#[derive(Clone, Debug)]
+struct RestoreKey(std::ffi::OsString);
+
+impl PartialEq for RestoreKey {
+    fn eq(&self, other: &Self) -> bool {
+        note_restore_key_compare();
+        self.0 == other.0
+    }
+}
+
+impl Eq for RestoreKey {}
+
+impl std::hash::Hash for RestoreKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
     }
 }
 
@@ -808,6 +837,8 @@ fn unix_path_key(path: PathBuf) -> std::ffi::OsString {
 #[cfg(test)]
 thread_local! {
     static USER_PATH_CANONICALIZE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RESTORE_NORMALIZE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RESTORE_KEY_COMPARES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -826,6 +857,38 @@ fn reset_user_path_canonicalize_calls() {
 #[cfg(test)]
 fn user_path_canonicalize_calls() -> u64 {
     USER_PATH_CANONICALIZE_CALLS.with(|calls| calls.get())
+}
+
+#[cfg(test)]
+fn note_restore_normalize() {
+    RESTORE_NORMALIZE_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_restore_normalize() {}
+
+#[cfg(test)]
+fn note_restore_key_compare() {
+    RESTORE_KEY_COMPARES.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_restore_key_compare() {}
+
+#[cfg(test)]
+fn reset_restore_select_counts() {
+    RESTORE_NORMALIZE_CALLS.with(|calls| calls.set(0));
+    RESTORE_KEY_COMPARES.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+fn restore_normalize_calls() -> u64 {
+    RESTORE_NORMALIZE_CALLS.with(|calls| calls.get())
+}
+
+#[cfg(test)]
+fn restore_key_compares() -> u64 {
+    RESTORE_KEY_COMPARES.with(|calls| calls.get())
 }
 
 /// One Ctrl+Z step. `Unrecorded` is a batch that reached the trash with no
@@ -6037,55 +6100,38 @@ impl AiCommanderApp {
     }
 
     /// After a refresh, the restored names are the selection, like Explorer.
-    /// Each parent is canonicalized once. Comparing every restored path with
-    /// every listed row used to canonicalize both parents on every pair.
-    /// An exact spelling wins. A case-insensitive match is used only when
-    /// that spelling is not in the list, so `Report.txt` does not also
-    /// select `report.TXT`.
+    /// Each parent is canonicalized once, and each path is normalized once.
+    /// The listing is indexed by exact spelling and by the folded key, so a
+    /// restored path does not scan every row. An exact spelling wins. A
+    /// case-insensitive match is used only when that spelling is not in the
+    /// list, so `Report.txt` does not also select `report.TXT`.
     fn select_restored(&mut self, paths: &[PathBuf]) {
         let mut parents = HashMap::new();
-        let wanted: Vec<(PathBuf, std::ffi::OsString)> = paths
+        let wanted: Vec<(RestoreKey, RestoreKey)> = paths
             .iter()
             .map(|path| {
-                (
-                    restored_exact_path(path, &mut parents),
-                    user_path_key(path, &mut parents),
-                )
+                let (exact, folded) = restored_keys(path, &mut parents);
+                (RestoreKey(exact), RestoreKey(folded))
             })
             .collect();
         for win in &mut self.window_mgr.windows {
             for pane in &mut win.panes {
                 let tab = pane.active_tab_mut();
-                let listed: Vec<(PathBuf, std::ffi::OsString)> = tab
-                    .entries
-                    .iter()
-                    .map(|entry| {
-                        (
-                            restored_exact_path(&entry.path, &mut parents),
-                            user_path_key(&entry.path, &mut parents),
-                        )
-                    })
-                    .collect();
+                let mut exact_at: HashMap<RestoreKey, Vec<usize>> = HashMap::new();
+                let mut folded_at: HashMap<RestoreKey, Vec<usize>> = HashMap::new();
+                for (index, entry) in tab.entries.iter().enumerate() {
+                    let (exact, folded) = restored_keys(&entry.path, &mut parents);
+                    exact_at.entry(RestoreKey(exact)).or_default().push(index);
+                    folded_at.entry(RestoreKey(folded)).or_default().push(index);
+                }
                 let mut hits = Vec::new();
                 let mut seen = HashSet::new();
                 for (exact, folded) in &wanted {
-                    let exact_hits: Vec<usize> = listed
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (listed_exact, _))| listed_exact == exact)
-                        .map(|(index, _)| index)
-                        .collect();
-                    let chosen = if exact_hits.is_empty() {
-                        listed
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, (_, listed_folded))| listed_folded == folded)
-                            .map(|(index, _)| index)
-                            .collect::<Vec<_>>()
-                    } else {
-                        exact_hits
+                    let chosen = match exact_at.get(exact) {
+                        Some(found) if !found.is_empty() => found.as_slice(),
+                        _ => folded_at.get(folded).map(Vec::as_slice).unwrap_or(&[]),
                     };
-                    for index in chosen {
+                    for &index in chosen {
                         if seen.insert(index) {
                             hits.push(index);
                         }
@@ -43031,6 +43077,58 @@ mod bulk_delete_path_tests {
             calls <= 8,
             "restored selection canonicalized {calls} parents for {} paths",
             paths.len()
+        );
+        let tab = tab(&app);
+        assert_eq!(tab.marked_paths.len(), paths.len());
+        assert!(paths.iter().all(|path| tab.marked_paths.contains(path)));
+    }
+
+    #[test]
+    fn selecting_two_thousand_restored_paths_stays_linear() {
+        let names: Vec<String> = (0..2000).map(|i| format!("{i:04}.txt")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (_tmp, mut app) = app_with_files(&name_refs);
+        // `select_restored` indexes every pane, including the pane that is
+        // not on screen. Count those rows too.
+        let listed: usize = app
+            .window_mgr
+            .windows
+            .iter()
+            .flat_map(|win| win.panes.iter())
+            .map(|pane| pane.active_tab().entries.len())
+            .sum();
+        let paths: Vec<PathBuf> = tab(&app)
+            .entries
+            .iter()
+            .filter(|entry| entry.category != FileCategory::ParentDir)
+            .map(|entry| entry.path.clone())
+            .collect();
+        assert_eq!(paths.len(), 2000);
+        super::reset_restore_select_counts();
+        app.select_restored(&paths);
+        let normalizes = super::restore_normalize_calls();
+        let compares = super::restore_key_compares();
+        let items = (listed + paths.len()) as u64;
+        assert!(
+            normalizes <= items + 4,
+            "restored selection normalized {normalizes} paths for {listed} listed rows and {} restored paths",
+            paths.len()
+        );
+        // Hash lookups compare a few keys each. Scanning every listed row for
+        // every restored path is at least 2000 * 2000 comparisons.
+        let bound = items * 8;
+        assert!(
+            compares > 0,
+            "restored selection did not compare the indexed keys"
+        );
+        assert!(
+            compares <= bound,
+            "restored selection compared {compares} keys, linear bound {bound}"
+        );
+        let mut parents = std::collections::HashMap::new();
+        assert_eq!(
+            super::user_path_key(&paths[0], &mut parents),
+            super::user_path_key(&paths[0], &mut parents)
         );
         let tab = tab(&app);
         assert_eq!(tab.marked_paths.len(), paths.len());
