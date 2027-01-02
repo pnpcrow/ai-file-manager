@@ -1878,9 +1878,12 @@ impl AiCommanderApp {
     }
 
     /// Closes the open dialog as if Cancel was pressed: nothing it asks about is done.
-    fn cancel_dialog(&mut self) {
+    fn cancel_dialog(&mut self, ctx: &egui::Context) {
         self.modal = ModalDialog::None;
         self.needle3.runtime.dialog = None;
+        crate::ui_kit::forget_default_focus(ctx, "file_delete");
+        crate::ui_kit::forget_default_focus(ctx, "trash_restore");
+        crate::ui_kit::forget_default_focus(ctx, "ai_remove_files");
     }
 
     /// A dialog was just opened from the secondary window `opener` (by id): bring the
@@ -1912,7 +1915,7 @@ impl AiCommanderApp {
                 ctx.request_repaint_after(HANDOFF_FOCUS_TIMEOUT - waited);
                 return;
             }
-            self.cancel_dialog();
+            self.cancel_dialog(ctx);
             self.status_text = if self.config.language == Language::Korean {
                 "메인 창을 앞으로 가져오지 못해 대화상자를 취소했어요. 아무것도 바뀌지 않았어요."
             } else {
@@ -8397,6 +8400,11 @@ impl AiCommanderApp {
                 let path_w = (ui.available_width() - 190.0).max(90.0);
                 if header_tools {
                 } else if editing {
+                    // Focus is requested on the frame the field is drawn. Asking
+                    // on the click frame, before this `TextEdit` exists, left
+                    // AccessKit pointing at a node that was not in the tree.
+                    let focus_id = edit_id.with("focus");
+                    let take_focus = ui.data(|d| d.get_temp::<bool>(focus_id).unwrap_or(false));
                     let path_resp = ui.add(
                         egui::TextEdit::singleline(&mut tab.path_input)
                             .id(field_id)
@@ -8404,6 +8412,10 @@ impl AiCommanderApp {
                             .min_size(egui::vec2(0.0, 26.0)),
                     );
                     crate::ui_kit::name_if_empty(&path_resp, i18n.path_field());
+                    if take_focus {
+                        path_resp.request_focus();
+                        ui.data_mut(|d| d.insert_temp(focus_id, false));
+                    }
                     if path_resp.lost_focus() {
                         if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             let target = PathBuf::from(tab.path_input.trim());
@@ -8424,8 +8436,10 @@ impl AiCommanderApp {
                     }
                     if edit {
                         tab.path_input = tab.current_dir.display().to_string();
-                        ui.data_mut(|d| d.insert_temp(edit_id, true));
-                        ui.memory_mut(|m| m.request_focus(field_id));
+                        ui.data_mut(|d| {
+                            d.insert_temp(edit_id, true);
+                            d.insert_temp(edit_id.with("focus"), true);
+                        });
                     }
                 }
                 if self
@@ -10457,6 +10471,15 @@ impl AiCommanderApp {
         if let Some(next) = opened_by_clash {
             self.modal = next;
         }
+        // The one-time default focus lasts only while that dialog is drawn.
+        // Closing it, including a close that opens the next dialog, forgets
+        // the flag so the following open focuses the safe answer again.
+        if !matches!(self.modal, ModalDialog::ConfirmDelete { .. }) {
+            crate::ui_kit::forget_default_focus(ctx, "file_delete");
+        }
+        if !matches!(self.modal, ModalDialog::TrashRestore { .. }) {
+            crate::ui_kit::forget_default_focus(ctx, "trash_restore");
+        }
     }
 
     fn secondary_viewport(window_id: usize) -> egui::ViewportId {
@@ -10813,7 +10836,7 @@ impl AiCommanderApp {
                 let dialog_open = self.modal_open();
                 self.cancel_list_drag_on_escape(ctx, win_idx);
                 if dialog_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    self.cancel_dialog();
+                    self.cancel_dialog(ctx);
                 }
                 let dialog_was_open = self.modal_open();
                 if ctx.input(|i| i.viewport().focused == Some(true)) {
@@ -13899,6 +13922,50 @@ mod modal_focus_tests {
             Some(trash),
             "the anchor snapped focus back onto 휴지통으로 보내기"
         );
+    }
+
+    /// Closing the delete dialog forgets its one-time default focus. The next
+    /// open focuses 휴지통으로 보내기 again, and Tab still leaves that button.
+    #[test]
+    fn reopening_the_delete_dialog_focuses_yes_again_and_tab_still_moves() {
+        use egui::Key::Tab;
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let file = tmp.path().join("files").join("a.txt");
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .marked_paths
+            .insert(file.clone());
+        let mut dialog = super::selection_delete_dialog(&app, vec![file]);
+        if let super::ModalDialog::ConfirmDelete { prompt, .. } = &mut dialog {
+            *prompt = crate::design::DeletePrompt::Trash;
+        }
+        let ctx = egui::Context::default();
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let trash = i18n.dlg_trash_go().to_string();
+        for open in 1..=2 {
+            app.modal = dialog.clone();
+            run(&mut app, &ctx, &[]);
+            run(&mut app, &ctx, &[]);
+            assert_eq!(
+                focused_label(&ctx).as_deref(),
+                Some(trash.as_str()),
+                "open {open}: the delete dialog did not focus 휴지통으로 보내기"
+            );
+            run(&mut app, &ctx, &[Tab]);
+            assert_ne!(
+                focused_label(&ctx).as_deref(),
+                Some(trash.as_str()),
+                "open {open}: Tab stayed on 휴지통으로 보내기"
+            );
+            run(&mut app, &ctx, &[egui::Key::Escape]);
+            run(&mut app, &ctx, &[]);
+            assert!(
+                matches!(app.modal, super::ModalDialog::None),
+                "open {open}: Escape did not close the delete dialog"
+            );
+        }
     }
 
     /// Initial focus and one Tab, for the Windows, KDE, and GNOME button orders.
@@ -24524,6 +24591,64 @@ mod range_selection_tests {
         confirm_delete(&mut app, &ctx);
         assert_eq!(std::fs::read(&kept).unwrap(), bytes);
         drop(_guard);
+    }
+
+    /// Closing the restore question forgets its one-time default focus. The next
+    /// open focuses 바꾸기 again, and Tab still leaves that button.
+    #[test]
+    fn reopening_the_trash_restore_dialog_focuses_replace_again_and_tab_still_moves() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let file = tmp.path().join("files").join("a.txt");
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.debug.show_interactive_widgets = true);
+        warm(&mut app, &ctx);
+        let replace = crate::i18n::I18n::new(app.config.language)
+            .trash_replace()
+            .to_string();
+        let dialog = || super::ModalDialog::TrashRestore {
+            pending: vec![crate::trash::Trashed {
+                original: file.clone(),
+                stored: file.clone(),
+                info: None,
+                record: crate::trash::TrashRecord::Plain,
+            }],
+            ask_permanent: false,
+            occupant: None,
+        };
+        for open in 1..=2 {
+            app.modal = dialog();
+            run(&mut app, &ctx);
+            run(&mut app, &ctx);
+            assert_eq!(
+                focused_label(&ctx).as_deref(),
+                Some(replace.as_str()),
+                "open {open}: the restore dialog did not focus 바꾸기"
+            );
+            press(
+                &mut app,
+                &ctx,
+                Some(egui::Key::Tab),
+                egui::Modifiers::NONE,
+                false,
+            );
+            assert_ne!(
+                focused_label(&ctx).as_deref(),
+                Some(replace.as_str()),
+                "open {open}: Tab stayed on 바꾸기"
+            );
+            press(
+                &mut app,
+                &ctx,
+                Some(egui::Key::Escape),
+                egui::Modifiers::NONE,
+                false,
+            );
+            run(&mut app, &ctx);
+            assert!(
+                matches!(app.modal, ModalDialog::None),
+                "open {open}: Escape did not close the restore dialog"
+            );
+        }
     }
 
     /// The original name is taken again. Undo asks with that name, and does not
@@ -40453,6 +40578,179 @@ mod pane_tab_frame_tests {
             seen,
             vec![start, 1 - start, start, 1 - start, start],
             "after the delete dialog, Tab stopped switching panes"
+        );
+    }
+}
+
+/// AccessKit must never name a focused node that this frame did not draw.
+/// Clicking the empty part of the path bar used to focus the path field on
+/// the same frame, before that field existed.
+#[cfg(test)]
+mod path_bar_accesskit_tests {
+    use super::AiCommanderApp;
+    use crate::config::{AppConfig, PaneOrientation};
+    use eframe::egui;
+    use std::collections::HashSet;
+
+    const SCREEN: egui::Vec2 = egui::vec2(1600.0, 1000.0);
+
+    fn app() -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        cfg.layout.show_breadcrumbs = true;
+        let app = AiCommanderApp::with_config(dir, cfg);
+        (tmp, app)
+    }
+
+    fn paint(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            time: Some(time),
+            predicted_dt: 1.0 / 60.0,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.frame(ctx))
+    }
+
+    fn note_tree(
+        nodes: &mut HashSet<egui::accesskit::NodeId>,
+        output: &egui::FullOutput,
+    ) -> egui::accesskit::TreeUpdate {
+        let update = output
+            .platform_output
+            .accesskit_update
+            .clone()
+            .expect("AccessKit is on");
+        if update.tree.is_some() {
+            nodes.clear();
+        }
+        for (id, _) in &update.nodes {
+            nodes.insert(*id);
+        }
+        let in_update = update.nodes.iter().any(|(id, _)| *id == update.focus);
+        assert!(
+            in_update || nodes.contains(&update.focus),
+            "AccessKit focus {:?} is not in the node list",
+            update.focus
+        );
+        update
+    }
+
+    fn path_bar_click_point(update: &egui::accesskit::TreeUpdate, path: &str) -> egui::Pos2 {
+        let bar = update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                if node.name() != Some(path) {
+                    return None;
+                }
+                node.bounds()
+            })
+            .unwrap_or_else(|| panic!("path bar {path} is not in the AccessKit tree"));
+        let segments: Vec<egui::accesskit::Rect> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                let bounds = node.bounds()?;
+                let name = node.name()?;
+                if name == path {
+                    return None;
+                }
+                let inside = bounds.x0 >= bar.x0 - 1.0
+                    && bounds.x1 <= bar.x1 + 1.0
+                    && bounds.y0 >= bar.y0 - 1.0
+                    && bounds.y1 <= bar.y1 + 1.0;
+                inside.then_some(bounds)
+            })
+            .collect();
+        let y = ((bar.y0 + bar.y1) / 2.0) as f32;
+        let mut x = (bar.x1 - 10.0) as f32;
+        while x > bar.x0 as f32 + 8.0 {
+            let hit_segment = segments.iter().any(|seg| {
+                (x as f64) >= seg.x0
+                    && (x as f64) <= seg.x1
+                    && (y as f64) >= seg.y0
+                    && (y as f64) <= seg.y1
+            });
+            if !hit_segment {
+                return egui::pos2(x, y);
+            }
+            x -= 4.0;
+        }
+        panic!("path bar {path} has no empty place to click: {bar:?} {segments:?}");
+    }
+
+    /// Clicking the empty part of the path bar opens the path field. Every
+    /// AccessKit update in that flow keeps focus on a node that exists.
+    #[test]
+    fn clicking_the_empty_path_bar_keeps_accesskit_focus_in_the_tree() {
+        let (_tmp, mut app) = app();
+        assert!(app.config.layout.show_breadcrumbs);
+        let ctx = egui::Context::default();
+        let mut nodes = HashSet::new();
+        let mut time = 1.0;
+        let mut last = paint(&mut app, &ctx, time, Vec::new());
+        note_tree(&mut nodes, &last);
+        for _ in 0..3 {
+            time += 0.05;
+            last = paint(&mut app, &ctx, time, Vec::new());
+            note_tree(&mut nodes, &last);
+        }
+        let path = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .display()
+            .to_string();
+        let update = last
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit is on");
+        let at = path_bar_click_point(update, &path);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for event in [egui::Event::PointerMoved(at), press(true), press(false)] {
+            time += 0.05;
+            last = paint(&mut app, &ctx, time, vec![event]);
+            note_tree(&mut nodes, &last);
+        }
+        time += 0.05;
+        last = paint(&mut app, &ctx, time, Vec::new());
+        let after = note_tree(&mut nodes, &last);
+        let window_id = app.window_mgr.windows[0].window_id;
+        let field_id = egui::Id::new(("aifm-path-edit", window_id, 0usize)).with("field");
+        assert_eq!(
+            ctx.memory(|mem| mem.focused()),
+            Some(field_id),
+            "the path field did not take focus after the empty path bar was clicked"
+        );
+        let field_name = crate::i18n::I18n::new(app.config.language).path_field();
+        let focused = after
+            .nodes
+            .iter()
+            .find_map(|(id, node)| (*id == after.focus).then(|| node.name().map(str::to_string)));
+        assert_eq!(
+            focused.flatten().as_deref(),
+            Some(field_name),
+            "AccessKit focus after the path bar click is not the path field"
         );
     }
 }

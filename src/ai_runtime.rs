@@ -1884,12 +1884,16 @@ impl ModelInstallerHub {
         self.poll_change();
         self.apply_pending_clears(ai, search);
         let Some(dialog) = self.dialog.clone() else {
+            ui_kit::forget_default_focus(ctx, "ai_remove_files");
             return;
         };
         let shown = match dialog {
-            HubDialog::Consent(plan) => ui_kit::modal(ctx, "ai_install_consent", 640.0, |ui| {
-                self.render_consent(ui, ctx, &plan, i18n)
-            }),
+            HubDialog::Consent(plan) => {
+                ui_kit::forget_default_focus(ctx, "ai_remove_files");
+                ui_kit::modal(ctx, "ai_install_consent", 640.0, |ui| {
+                    self.render_consent(ui, ctx, &plan, i18n)
+                })
+            }
             HubDialog::Remove {
                 feature,
                 freed,
@@ -1897,6 +1901,7 @@ impl ModelInstallerHub {
             } => {
                 let Some(layout) = self.layout.clone() else {
                     self.dialog = None;
+                    ui_kit::forget_default_focus(ctx, "ai_remove_files");
                     return;
                 };
                 ui_kit::modal(ctx, "ai_remove_files", 460.0, |ui| {
@@ -1906,6 +1911,9 @@ impl ModelInstallerHub {
         };
         if shown.dismissed {
             self.dialog = None;
+        }
+        if !matches!(self.dialog, Some(HubDialog::Remove { .. })) {
+            ui_kit::forget_default_focus(ctx, "ai_remove_files");
         }
     }
 
@@ -3756,6 +3764,46 @@ mod tests {
             keys_frame(&mut hub, &ctx, &[press]);
             assert!(hub.dialog.is_none(), "{press:?}");
             assert!(hub.change.is_none());
+        }
+    }
+
+    /// Closing the remove dialog forgets its one-time default focus. The next
+    /// open focuses Close again, and Tab still leaves that button.
+    #[test]
+    fn reopening_the_remove_model_dialog_focuses_close_again_and_tab_still_moves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.debug.show_interactive_widgets = true);
+        let focused_label = |ctx: &egui::Context| {
+            let id = ctx.memory(|m| m.focused())?;
+            ctx.viewport(|vp| vp.prev_pass.widgets.info(id).and_then(|i| i.label.clone()))
+        };
+        let open = |hub: &mut ModelInstallerHub| {
+            hub.dialog = Some(HubDialog::Remove {
+                feature: Feature::Classify,
+                freed: 1,
+                next: Vec::new(),
+            });
+        };
+        for round in 1..=2 {
+            open(&mut hub);
+            keys_frame(&mut hub, &ctx, &[]);
+            keys_frame(&mut hub, &ctx, &[]);
+            assert_eq!(
+                focused_label(&ctx).as_deref(),
+                Some("닫기"),
+                "open {round}: the remove dialog did not focus Close"
+            );
+            keys_frame(&mut hub, &ctx, &[egui::Key::Tab]);
+            assert_ne!(
+                focused_label(&ctx).as_deref(),
+                Some("닫기"),
+                "open {round}: Tab stayed on Close"
+            );
+            keys_frame(&mut hub, &ctx, &[egui::Key::Escape]);
+            keys_frame(&mut hub, &ctx, &[]);
+            assert!(hub.dialog.is_none(), "open {round}: Escape did not close");
         }
     }
 

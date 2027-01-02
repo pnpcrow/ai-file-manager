@@ -550,6 +550,22 @@ pub fn describe(response: &egui::Response, text: &str) {
     });
 }
 
+fn default_focus_flag(modal_id: &str) -> egui::Id {
+    egui::Id::new((modal_id, "default_focus_given"))
+}
+
+/// Drops the one-time default-focus flag of [`modal`] `modal_id`.
+///
+/// Call this when that dialog is no longer drawn, so the next open focuses
+/// the safe answer again. [`focus_by_default`] sets the flag while the dialog
+/// stays open, which is what keeps Tab from being pulled back to that button.
+pub fn forget_default_focus(ctx: &egui::Context, modal_id: &str) {
+    let given = default_focus_flag(modal_id);
+    ctx.data_mut(|data| {
+        data.remove::<bool>(given);
+    });
+}
+
 /// Gives `button` the keyboard focus once, when [`modal`] `modal_id` opens
 /// and nothing inside it is focused yet, so a dialog opens on its safe answer.
 ///
@@ -560,7 +576,7 @@ pub fn describe(response: &egui::Response, text: &str) {
 /// A dialog that starts on the modal anchor (a permanent delete with no
 /// default, then a Close row) still takes that anchor once.
 pub fn focus_by_default(button: &egui::Response, modal_id: &str) {
-    let given = egui::Id::new((modal_id, "default_focus_given"));
+    let given = default_focus_flag(modal_id);
     let already = button
         .ctx
         .data(|data| data.get_temp::<bool>(given).unwrap_or(false));
@@ -646,10 +662,11 @@ pub fn modal<R>(
         Some(inner)
     });
     let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    ModalResponse {
-        inner,
-        dismissed: backdrop_clicked || escape,
+    let dismissed = backdrop_clicked || escape;
+    if dismissed {
+        forget_default_focus(ctx, id);
     }
+    ModalResponse { inner, dismissed }
 }
 
 /// One frame of `run` with AccessKit on.
