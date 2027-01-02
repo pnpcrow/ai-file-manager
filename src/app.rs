@@ -41908,7 +41908,7 @@ mod bulk_delete_path_tests {
     use crate::config::{AppConfig, PaneOrientation};
     use crate::fs_engine::{
         path_present_calls, paths_match_ignore_case_calls, pick_listed_path, same_entry_calls,
-        same_listed_entry, FileCategory,
+        same_listed_entry, FileCategory, ListedPathIndex,
     };
     use eframe::egui;
     use std::collections::HashSet;
@@ -42295,25 +42295,25 @@ mod bulk_delete_path_tests {
         let (_tmp, mut app) = app_with_files(&["a.txt", "A.txt"]);
         tab_mut(&mut app).refresh(true);
         let dir = tab(&app).current_dir.clone();
-        let stored = dir.join("A.txt");
-        let index = listed_index(tab(&app));
-        let correct = listed_entry_path(&index, &stored);
-        let listed: Vec<&Path> = tab(&app)
-            .entries
-            .iter()
-            .filter(|entry| entry.category != FileCategory::ParentDir)
-            .map(|entry| entry.path.as_path())
-            .collect();
+        let lower = dir.join("a.txt");
+        let upper = dir.join("A.txt");
+        if !(lower.exists() && upper.exists()) {
+            return;
+        }
+        // The case-only sibling is listed first, so the first ignore-case hit
+        // is not the exact spelling. Directory order is not part of the check.
+        let listed = [upper.as_path(), lower.as_path()];
+        let index = ListedPathIndex::from_paths(listed);
+        let stored = lower.as_path();
+        let correct = listed_entry_path(&index, stored);
         let case_first = listed.iter().copied().find(|path| {
             path.file_name()
-                .map(|name| name.to_string_lossy().eq_ignore_ascii_case("A.txt"))
+                .map(|name| name.to_string_lossy().eq_ignore_ascii_case("a.txt"))
                 .unwrap_or(false)
         });
-        if dir.join("a.txt").exists() && dir.join("A.txt").exists() {
-            assert_eq!(correct.as_deref(), Some(stored.as_path()));
-            assert_eq!(case_first, Some(dir.join("a.txt").as_path()));
-            assert_ne!(correct.as_deref(), case_first);
-        }
+        assert_eq!(correct.as_deref(), Some(stored));
+        assert_eq!(case_first, listed.first().copied());
+        assert_ne!(correct.as_deref(), case_first);
     }
 
     #[test]

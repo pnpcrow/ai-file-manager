@@ -12518,15 +12518,18 @@ mod listed_path_index_tests {
     fn preferring_a_case_only_candidate_disagrees_with_the_index() {
         let lower = PathBuf::from("folder/a.txt");
         let upper = PathBuf::from("folder/A.txt");
+        // The case-only sibling is listed first, so the first ignore-case hit
+        // is not the exact spelling. The order is written here, not read from disk.
         let listed = [lower.as_path(), upper.as_path()];
         let index = ListedPathIndex::from_paths(listed);
-        let stored = Path::new("folder/A.txt");
-        assert_eq!(index.pick(stored), Some(upper.as_path()));
+        let stored = upper.as_path();
+        assert_eq!(index.pick(stored), Some(stored));
         let case_first = listed
             .iter()
             .copied()
             .find(|path| paths_match_ignore_case(path, stored));
-        assert_eq!(case_first, Some(lower.as_path()));
+        assert_eq!(case_first, listed.first().copied());
+        assert_ne!(case_first, Some(stored));
         assert_ne!(
             case_first,
             index.pick(stored),
