@@ -581,18 +581,12 @@ pub fn focus_by_default(button: &egui::Response, modal_id: &str) {
         .ctx
         .data(|data| data.get_temp::<bool>(given).unwrap_or(false));
     let focused = button.ctx.memory(|memory| memory.focused());
-    let anchor = modal_focus_anchor(modal_id);
-    // A previous dialog, or the previous question, can leave the keyboard on a
-    // widget this modal does not contain. That is not a Tab inside this dialog,
-    // so the default answer still takes the focus once.
-    let outside = focused.is_some_and(|id| {
-        id != anchor
-            && button
-                .ctx
-                .read_response(id)
-                .is_none_or(|response| response.layer_id != button.layer_id)
-    });
-    if !already && (focused.is_none() || focused == Some(anchor) || outside) {
+    // The first frame of an open takes the default even when the previous
+    // dialog left the keyboard on a button this open draws again under the
+    // same id. Windows puts Cancel after the default, so Tab then Cancel
+    // leaves that reused id focused. Later frames keep the flag, and Tab
+    // can leave the default.
+    if !already && focused != Some(button.id) {
         button.request_focus();
     }
     button.ctx.data_mut(|data| data.insert_temp(given, true));

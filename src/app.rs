@@ -10534,10 +10534,11 @@ impl AiCommanderApp {
                 pane,
                 tab_id,
                 prompt,
-            } => {
-                let reach = self.delete_targets(targets, *source, *window_id, *pane, *tab_id);
-                Some((*prompt, targets.clone(), delete_is_offered(&reach)))
-            }
+            } => Some(delete_question_key(
+                *prompt,
+                targets,
+                &self.delete_targets(targets, *source, *window_id, *pane, *tab_id),
+            )),
             _ => None,
         };
         remember_dialog_question(ctx, "file_delete", delete_question);
@@ -12632,6 +12633,31 @@ fn relaunch(exe: std::io::Result<PathBuf>, dir: Option<PathBuf>) -> Option<std::
     }
 }
 
+/// Identifies the delete question without cloning every target path.
+///
+/// A file can disappear while it is still listed. The reach stays
+/// [`DeleteTargets::Paths`], the trash button stays, and the sentence becomes
+/// the already-gone line. That is a new question, so the default button has
+/// to take the focus again. The hash covers the prompt, whether delete is
+/// still offered, whether the dialog is still asking, and each target with
+/// whether it is still on disk.
+fn delete_question_key(
+    prompt: crate::design::DeletePrompt,
+    targets: &[PathBuf],
+    reach: &DeleteTargets,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    prompt.hash(&mut hasher);
+    delete_is_offered(reach).hash(&mut hasher);
+    matches!(delete_question(reach), DeleteSentence::Ask(_)).hash(&mut hasher);
+    for path in targets {
+        path.hash(&mut hasher);
+        path_present(path).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Remembers the question a modal id is asking. A different question under the
 /// same id forgets the one-time default focus, so the new answer can take it.
 fn remember_dialog_question<T: Clone + PartialEq + Send + Sync + 'static>(
@@ -14149,11 +14175,20 @@ mod modal_focus_tests {
     }
 
     /// Confirm, cancel, the backdrop, another dialog, and `cancel_dialog` each
-    /// close the delete question. Opening it again focuses 휴지통으로 보내기.
+    /// close the delete question. Opening it again focuses the trash answer.
+    /// Windows, KDE, and GNOME put those two buttons in different orders.
     #[test]
     fn closing_the_delete_dialog_each_way_focuses_yes_on_the_next_open() {
+        use crate::design::Desktop;
+        for desktop in [Desktop::Windows, Desktop::Kde, Desktop::Gnome] {
+            close_delete_dialog_each_way(desktop);
+        }
+    }
+
+    fn close_delete_dialog_each_way(desktop: crate::design::Desktop) {
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
+        app.delete_desktop_override = Some(desktop);
         let file = tmp.path().join("files").join("a.txt");
         let other = tmp.path().join("files").join("b.txt");
         std::fs::write(&other, "y").unwrap();
@@ -14165,12 +14200,14 @@ mod modal_focus_tests {
             .marked_paths
             .insert(file.clone());
         let ctx = egui::Context::default();
-        let trash = crate::i18n::I18n::new(app.config.language)
-            .dlg_trash_go()
-            .to_string();
-        let cancel = crate::i18n::I18n::new(app.config.language)
-            .dlg_cancel()
-            .to_string();
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let trash = if desktop == crate::design::Desktop::Kde {
+            i18n.dlg_trash_go_kde()
+        } else {
+            i18n.dlg_trash_go()
+        }
+        .to_string();
+        let cancel = i18n.dlg_cancel().to_string();
 
         open_trash_dialog(&mut app, &ctx, &file);
         assert_trash_focused(&ctx, &trash, "confirm");
@@ -14222,6 +14259,74 @@ mod modal_focus_tests {
         app.cancel_dialog(&ctx);
         open_trash_dialog(&mut app, &ctx, &other);
         assert_trash_focused(&ctx, &trash, "after cancel_dialog");
+    }
+
+    /// The real app leaves a vanished file on the list until the next refresh.
+    /// The reach stays `Paths`, delete stays offered, and the trash button
+    /// stays. The sentence becomes the already-gone line, and that default
+    /// button keeps the keyboard.
+    #[test]
+    fn a_listed_file_that_vanished_keeps_the_trash_button_focused() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        app.hold_delete_prompt = true;
+        app.delete_desktop_override = Some(crate::design::Desktop::Windows);
+        let file = tmp.path().join("files").join("a.txt");
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .marked_paths
+            .insert(file.clone());
+        let ctx = egui::Context::default();
+        let trash = crate::i18n::I18n::new(app.config.language)
+            .dlg_trash_go()
+            .to_string();
+        open_trash_dialog(&mut app, &ctx, &file);
+        assert_trash_focused(&ctx, &trash, "before the file vanished");
+        std::fs::remove_file(&file).unwrap();
+        let super::ModalDialog::ConfirmDelete {
+            targets,
+            source,
+            window_id,
+            pane,
+            tab_id,
+            ..
+        } = app.modal.clone()
+        else {
+            panic!("the delete question closed before the file vanished");
+        };
+        let reach = app.delete_targets(&targets, source, window_id, pane, tab_id);
+        assert!(
+            matches!(reach, super::DeleteTargets::Paths(_)),
+            "a listed file that vanished left the delete reach"
+        );
+        assert!(
+            super::delete_is_offered(&reach),
+            "the vanished file stopped offering delete"
+        );
+        assert!(
+            matches!(
+                super::delete_question(&reach),
+                super::DeleteSentence::AlreadyGone
+            ),
+            "the vanished file was still asked about"
+        );
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        assert!(
+            matches!(app.modal, super::ModalDialog::ConfirmDelete { .. }),
+            "the delete question closed when the listed file vanished"
+        );
+        assert_trash_focused(&ctx, &trash, "after the listed file vanished");
+        assert!(
+            app.window_mgr.windows[0]
+                .active_pane_mut()
+                .active_tab()
+                .entries
+                .iter()
+                .any(|entry| entry.name == "a.txt"),
+            "the vanished file left the list before the refresh"
+        );
     }
 
     /// The marked file disappears while the delete question is open. The same
