@@ -388,6 +388,13 @@ struct DeleteDialogCache {
     presence_complete: bool,
     /// True when every target has been restatted in the current sweep.
     sweep_complete: bool,
+    /// The one recheck sweep starts on the frame after the dialog opens.
+    /// A finished sweep stays finished until the dialog is rebuilt.
+    sweep_started: bool,
+    /// Question key from the last presence change. Reused while the flags stay put.
+    question_key: u64,
+    question_prompt: Option<crate::design::DeletePrompt>,
+    question_key_ready: bool,
 }
 
 /// Names and totals the delete card draws. Kept together so the offer stays
@@ -401,8 +408,10 @@ struct DeleteOfferCard<'a> {
 
 /// How many names the delete card draws, plus the first name left off.
 const DELETE_CARD_VISIBLE: usize = 4;
-/// Hidden targets restatted on each frame while the dialog stays open.
+/// Hidden targets restatted in one batch while the opening sweep is unfinished.
 const DELETE_PRESENCE_BATCH: usize = 64;
+/// After that sweep, visible rows are checked again on this interval.
+const DELETE_VISIBLE_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The sentence a delete dialog shows: the question, or the line after confirm.
 enum DeleteSentence {
@@ -568,42 +577,114 @@ fn delete_targets_computes() -> u64 {
     DELETE_TARGETS_COMPUTES.with(|calls| calls.get())
 }
 
+#[cfg(test)]
+thread_local! {
+    static DELETE_SWEEP_REPAINTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_delete_sweep_repaint() {
+    DELETE_SWEEP_REPAINTS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_delete_sweep_repaint() {}
+
+#[cfg(test)]
+fn reset_delete_sweep_repaints() {
+    DELETE_SWEEP_REPAINTS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+fn delete_sweep_repaints() -> u64 {
+    DELETE_SWEEP_REPAINTS.with(|calls| calls.get())
+}
+
+/// Ask for the next frame while the opening presence sweep is unfinished.
+fn request_delete_sweep_frame(ctx: &egui::Context) {
+    note_delete_sweep_repaint();
+    ctx.request_repaint();
+}
+
+/// After the sweep, check the visible rows again without redrawing every frame.
+fn request_delete_visible_recheck(ctx: &egui::Context) {
+    ctx.request_repaint_after(DELETE_VISIBLE_RECHECK);
+}
+
 fn scan_presence(
     flags: &mut [bool],
     seen: &mut [bool],
     paths: &[PathBuf],
     scan_from: &mut usize,
-) -> usize {
+) -> (usize, bool) {
     let n = paths.len();
     if n == 0 {
-        return 0;
+        return (0, false);
     }
+    let mut changed = false;
     let visible = n.min(DELETE_CARD_VISIBLE);
     for index in 0..visible {
-        flags[index] = path_present(&paths[index]);
-        if let Some(slot) = seen.get_mut(index) {
-            *slot = true;
-        }
+        changed |= set_present(flags, seen, paths, index);
     }
     if n <= DELETE_CARD_VISIBLE + DELETE_PRESENCE_BATCH {
         for index in visible..n {
-            flags[index] = path_present(&paths[index]);
-            if let Some(slot) = seen.get_mut(index) {
-                *slot = true;
-            }
+            changed |= set_present(flags, seen, paths, index);
         }
     } else {
         let hidden = n - visible;
         for step in 0..DELETE_PRESENCE_BATCH {
             let index = visible + (*scan_from + step) % hidden;
-            flags[index] = path_present(&paths[index]);
-            if let Some(slot) = seen.get_mut(index) {
-                *slot = true;
-            }
+            changed |= set_present(flags, seen, paths, index);
         }
         *scan_from = (*scan_from + DELETE_PRESENCE_BATCH) % hidden;
     }
-    flags.iter().filter(|present| **present).count()
+    (flags.iter().filter(|present| **present).count(), changed)
+}
+
+/// While the dialog stays open after the sweep, only the rows the card shows
+/// are checked again. Hidden rows wait for confirm.
+fn scan_visible_presence(
+    flags: &mut [bool],
+    seen: &mut [bool],
+    paths: &[PathBuf],
+) -> (usize, bool) {
+    let visible = paths.len().min(DELETE_CARD_VISIBLE);
+    let mut changed = false;
+    for index in 0..visible {
+        changed |= set_present(flags, seen, paths, index);
+    }
+    (flags.iter().filter(|present| **present).count(), changed)
+}
+
+/// Confirm restats hidden rows the idle dialog is no longer watching.
+fn scan_hidden_presence(flags: &mut [bool], paths: &[PathBuf]) -> (usize, bool) {
+    let visible = paths.len().min(DELETE_CARD_VISIBLE);
+    let mut changed = false;
+    for (index, path) in paths.iter().enumerate().skip(visible) {
+        let present = path_present(path);
+        if let Some(flag) = flags.get_mut(index) {
+            if *flag != present {
+                changed = true;
+            }
+            *flag = present;
+        }
+    }
+    (flags.iter().filter(|present| **present).count(), changed)
+}
+
+fn set_present(flags: &mut [bool], seen: &mut [bool], paths: &[PathBuf], index: usize) -> bool {
+    let present = path_present(&paths[index]);
+    let mut changed = false;
+    if let Some(flag) = flags.get_mut(index) {
+        if *flag != present {
+            changed = true;
+        }
+        *flag = present;
+    }
+    if let Some(slot) = seen.get_mut(index) {
+        *slot = true;
+    }
+    changed
 }
 
 /// Restat every path this sweep has not checked yet. Confirm uses this so a
@@ -6288,11 +6369,23 @@ impl AiCommanderApp {
         } = cache;
         *present_count = scan_unseen(reach_present, reach_seen, reach_paths(reach));
         scan_unseen(target_present, target_seen, targets);
-        *sweep_complete = sweep_finished(reach_seen) && sweep_finished(target_seen);
-        if *present_count != before {
+        // The idle dialog stops watching hidden rows once the sweep ends.
+        // Confirm still restats those rows, and any row the sweep has not seen.
+        let mut changed = false;
+        if *sweep_complete {
+            let (reach_count, reach_changed) =
+                scan_hidden_presence(reach_present, reach_paths(reach));
+            let (_, target_changed) = scan_hidden_presence(target_present, targets);
+            *present_count = reach_count;
+            changed = reach_changed || target_changed;
+        } else {
+            *sweep_complete = sweep_finished(reach_seen) && sweep_finished(target_seen);
+        }
+        if *present_count != before || changed {
             let (files, bytes) = card_totals_from_parts(card_parts, target_present);
             *card_files = files;
             *card_bytes = bytes;
+            cache.question_key_ready = false;
         }
     }
 
@@ -6300,6 +6393,67 @@ impl AiCommanderApp {
         self.delete_dialog_cache
             .as_ref()
             .is_some_and(|cache| !cache.sweep_complete)
+    }
+
+    /// One pass of the open dialog. The opening sweep checks hidden rows in
+    /// batches. After it finishes, only the visible rows are checked again.
+    fn refresh_open_delete_presence(&mut self) {
+        let pass = self.delete_dialog_pass;
+        let Some(cache) = self.delete_dialog_cache.as_mut() else {
+            return;
+        };
+        if cache.scanned_pass == pass {
+            return;
+        }
+        if !cache.sweep_started {
+            cache.reach_seen.fill(false);
+            cache.target_seen.fill(false);
+            cache.sweep_started = true;
+            cache.sweep_complete = false;
+        }
+        let before = cache.present_count;
+        let DeleteDialogCache {
+            reach,
+            reach_present,
+            reach_seen,
+            present_count,
+            targets,
+            target_present,
+            target_seen,
+            scan_from,
+            target_scan_from,
+            scanned_pass,
+            presence_complete,
+            sweep_complete,
+            card_files,
+            card_bytes,
+            card_parts,
+            question_key_ready,
+            ..
+        } = cache;
+        let changed = if *sweep_complete {
+            let (reach_count, reach_changed) =
+                scan_visible_presence(reach_present, reach_seen, reach_paths(reach));
+            let (_, target_changed) = scan_visible_presence(target_present, target_seen, targets);
+            *present_count = reach_count;
+            reach_changed || target_changed
+        } else {
+            let (reach_count, reach_changed) =
+                scan_presence(reach_present, reach_seen, reach_paths(reach), scan_from);
+            let (_, target_changed) =
+                scan_presence(target_present, target_seen, targets, target_scan_from);
+            *present_count = reach_count;
+            *sweep_complete = sweep_finished(reach_seen) && sweep_finished(target_seen);
+            reach_changed || target_changed
+        };
+        *scanned_pass = pass;
+        *presence_complete = false;
+        if *present_count != before || changed {
+            let (files, bytes) = card_totals_from_parts(card_parts, target_present);
+            *card_files = files;
+            *card_bytes = bytes;
+            *question_key_ready = false;
+        }
     }
 
     fn ensure_delete_dialog_cache(
@@ -6311,46 +6465,7 @@ impl AiCommanderApp {
         tab_id: u64,
     ) {
         if self.delete_cache_matches(targets, source, window_id, pane, tab_id) {
-            let pass = self.delete_dialog_pass;
-            if let Some(cache) = self.delete_dialog_cache.as_mut() {
-                if cache.scanned_pass != pass {
-                    if cache.sweep_complete {
-                        cache.reach_seen.fill(false);
-                        cache.target_seen.fill(false);
-                        cache.sweep_complete = false;
-                    }
-                    let before = cache.present_count;
-                    let DeleteDialogCache {
-                        reach,
-                        reach_present,
-                        reach_seen,
-                        present_count,
-                        targets,
-                        target_present,
-                        target_seen,
-                        scan_from,
-                        target_scan_from,
-                        scanned_pass,
-                        presence_complete,
-                        sweep_complete,
-                        card_files,
-                        card_bytes,
-                        card_parts,
-                        ..
-                    } = cache;
-                    *present_count =
-                        scan_presence(reach_present, reach_seen, reach_paths(reach), scan_from);
-                    scan_presence(target_present, target_seen, targets, target_scan_from);
-                    *scanned_pass = pass;
-                    *presence_complete = false;
-                    *sweep_complete = sweep_finished(reach_seen) && sweep_finished(target_seen);
-                    if *present_count != before {
-                        let (files, bytes) = card_totals_from_parts(card_parts, target_present);
-                        *card_files = files;
-                        *card_bytes = bytes;
-                    }
-                }
-            }
+            self.refresh_open_delete_presence();
             return;
         }
         #[cfg(test)]
@@ -6401,8 +6516,41 @@ impl AiCommanderApp {
             target_scan_from: 0,
             scanned_pass: self.delete_dialog_pass,
             presence_complete: true,
-            sweep_complete: true,
+            sweep_complete: false,
+            sweep_started: false,
+            question_key: 0,
+            question_prompt: None,
+            question_key_ready: false,
         });
+    }
+
+    fn delete_dialog_question_key(&mut self, prompt: crate::design::DeletePrompt) -> u64 {
+        let cache = self
+            .delete_dialog_cache
+            .as_mut()
+            .expect("delete dialog cache");
+        if cache.question_key_ready && cache.question_prompt == Some(prompt) {
+            return cache.question_key;
+        }
+        let key = delete_question_key(
+            prompt,
+            &cache.targets,
+            &cache.reach,
+            &cache.target_present,
+            cache.present_count,
+        );
+        cache.question_key = key;
+        cache.question_prompt = Some(prompt);
+        cache.question_key_ready = true;
+        key
+    }
+
+    fn request_delete_dialog_frame(&self, ctx: &egui::Context) {
+        if self.delete_sweep_incomplete() {
+            request_delete_sweep_frame(ctx);
+        } else if self.delete_dialog_cache.is_some() {
+            request_delete_visible_recheck(ctx);
+        }
     }
 
     fn compute_delete_targets(
@@ -10559,9 +10707,7 @@ impl AiCommanderApp {
                 // Drawn from the same reach confirm uses below, including a
                 // closed window (`open == false`), which is zero paths.
                 self.ensure_delete_dialog_cache(&targets, source, window_id, pane, tab_id);
-                if self.delete_sweep_incomplete() {
-                    ctx.request_repaint();
-                }
+                self.request_delete_dialog_frame(ctx);
                 let (reach, present_count, card_files, card_bytes, missing_flags) = {
                     let cache = self
                         .delete_dialog_cache
@@ -11328,7 +11474,7 @@ impl AiCommanderApp {
     /// are gone offers Close. The flag from the previous question would leave
     /// the new answer unfocused.
     fn note_dialog_questions(&mut self, ctx: &egui::Context) {
-        let delete_question = match &self.modal {
+        let delete_open = match &self.modal {
             ModalDialog::ConfirmDelete {
                 targets,
                 source,
@@ -11338,35 +11484,32 @@ impl AiCommanderApp {
                 prompt,
             } => Some((
                 *prompt,
-                targets.clone(),
                 *source,
                 *window_id,
                 *pane,
                 *tab_id,
+                self.delete_cache_matches(targets, *source, *window_id, *pane, *tab_id),
             )),
             _ => None,
         };
         let delete_question =
-            delete_question.map(|(prompt, targets, source, window_id, pane, tab_id)| {
-                self.ensure_delete_dialog_cache(&targets, source, window_id, pane, tab_id);
-                // Ordinary frames keep the batch budget. The key uses the flags
-                // that batch just updated, and a repaint continues the sweep so
-                // a hidden vanish is not left until the next input. Confirm
-                // rechecks every path this sweep has not seen.
-                if self.delete_sweep_incomplete() {
-                    ctx.request_repaint();
+            delete_open.map(|(prompt, source, window_id, pane, tab_id, matched)| {
+                if !matched {
+                    let targets = match &self.modal {
+                        ModalDialog::ConfirmDelete { targets, .. } => targets.clone(),
+                        _ => Vec::new(),
+                    };
+                    self.ensure_delete_dialog_cache(&targets, source, window_id, pane, tab_id);
+                } else {
+                    // The cache already holds these targets. Refresh presence
+                    // without cloning the list on every frame.
+                    self.refresh_open_delete_presence();
                 }
-                let cache = self
-                    .delete_dialog_cache
-                    .as_ref()
-                    .expect("delete dialog cache");
-                delete_question_key(
-                    prompt,
-                    &targets,
-                    &cache.reach,
-                    &cache.target_present,
-                    cache.present_count,
-                )
+                // The opening sweep asks for the next frame until it finishes.
+                // After that, visible rows are checked again on a delay. Confirm
+                // rechecks every path this sweep has not seen, and the hidden rows.
+                self.request_delete_dialog_frame(ctx);
+                self.delete_dialog_question_key(prompt)
             });
         remember_dialog_question(ctx, "file_delete", delete_question);
         let restore_question = match &self.modal {
@@ -43184,10 +43327,62 @@ mod bulk_delete_path_tests {
         idle_frame(&mut app, &ctx);
         idle_frame(&mut app, &ctx);
         press_delete(&mut app, &ctx);
+        super::reset_delete_sweep_repaints();
         idle_frame(&mut app, &ctx);
         assert!(
-            ctx.has_requested_repaint(),
+            app.delete_dialog_cache
+                .as_ref()
+                .is_some_and(|cache| !cache.sweep_complete),
+            "the opening sweep finished before the hidden rows were checked"
+        );
+        assert!(
+            super::delete_sweep_repaints() > 0,
             "a sweep that had not finished did not ask for another frame"
+        );
+    }
+
+    #[test]
+    fn a_finished_presence_sweep_stops_asking_for_frames() {
+        let names: Vec<String> = (0..200).map(|i| format!("{i:03}.txt")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (_tmp, mut app) = app_with_files(&name_refs);
+        app.hold_delete_prompt = true;
+        tab_mut(&mut app).select_all_files();
+        let ctx = egui::Context::default();
+        idle_frame(&mut app, &ctx);
+        idle_frame(&mut app, &ctx);
+        press_delete(&mut app, &ctx);
+        let mut finished = false;
+        for _ in 0..12 {
+            idle_frame(&mut app, &ctx);
+            if app
+                .delete_dialog_cache
+                .as_ref()
+                .is_some_and(|cache| cache.sweep_complete)
+            {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "the presence sweep did not finish");
+        super::reset_delete_sweep_repaints();
+        reset_delete_dialog_counts();
+        idle_frame(&mut app, &ctx);
+        assert!(
+            app.delete_dialog_cache
+                .as_ref()
+                .is_some_and(|cache| cache.sweep_complete),
+            "a finished sweep started again without input"
+        );
+        assert_eq!(
+            super::delete_sweep_repaints(),
+            0,
+            "a finished sweep asked for another frame with no input"
+        );
+        assert!(
+            path_present_calls() <= (super::DELETE_CARD_VISIBLE as u64) * 2 + 4,
+            "a finished sweep checked hidden rows: {}",
+            path_present_calls()
         );
     }
 
