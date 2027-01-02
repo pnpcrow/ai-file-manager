@@ -366,6 +366,10 @@ struct DeleteDialogCache {
     reach_index: Option<ReachPathIndex>,
     target_present: Vec<bool>,
     reach_present: Vec<bool>,
+    /// `symlink_metadata` from the rebuild that filled `reach_present`.
+    /// A later batch scan does not refresh these, so trash classification
+    /// uses them only while `presence_complete` is true.
+    reach_meta: Vec<Option<std::fs::Metadata>>,
     present_count: usize,
     card_files: usize,
     card_bytes: u64,
@@ -510,11 +514,30 @@ fn reach_paths(reach: &DeleteTargets) -> &[PathBuf] {
     }
 }
 
-fn delete_card_summary(targets: &[PathBuf]) -> (usize, u64) {
+/// Card totals. A path whose `symlink_metadata` is already known, and that is
+/// not a link, does not need `metadata` again. A link still follows, because
+/// the card counts the target.
+fn delete_card_summary_known(
+    targets: &[PathBuf],
+    known_paths: &[PathBuf],
+    known_meta: &[Option<std::fs::Metadata>],
+) -> (usize, u64) {
     let mut files = 0usize;
     let mut bytes = 0u64;
+    let known_at: HashMap<&Path, usize> = known_paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (path.as_path(), index))
+        .collect();
     for path in targets {
-        let meta = delete_card_metadata(path);
+        let known = known_at
+            .get(path.as_path())
+            .and_then(|index| known_meta.get(*index))
+            .and_then(|meta| meta.as_ref());
+        let meta = match known {
+            Some(meta) if !metadata_is_link(meta) => Some(meta.clone()),
+            _ => delete_card_metadata(path),
+        };
         let is_dir = meta.as_ref().is_some_and(|meta| meta.is_dir());
         if !is_dir {
             files += 1;
@@ -522,6 +545,22 @@ fn delete_card_summary(targets: &[PathBuf]) -> (usize, u64) {
         }
     }
     (files, bytes)
+}
+
+fn metadata_is_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        let kind = meta.file_type();
+        kind.is_symlink_dir() || kind.is_symlink_file()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn delete_card_metadata(path: &Path) -> Option<std::fs::Metadata> {
@@ -611,22 +650,34 @@ fn trash_status(i18n: &I18n, counts: TrashCounts) -> String {
 
 /// The same file after a canonical parent and, on Windows, case folding.
 fn same_user_path(left: &Path, right: &Path) -> bool {
-    fn norm(path: &Path) -> PathBuf {
-        let Some(name) = path.file_name() else {
-            return dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        };
-        let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        else {
-            return path.to_path_buf();
-        };
-        dunce::canonicalize(parent)
-            .unwrap_or_else(|_| parent.to_path_buf())
-            .join(name)
-    }
-    let left = norm(left);
-    let right = norm(right);
+    let mut parents = HashMap::new();
+    let left = normalized_user_path(left, &mut parents);
+    let right = normalized_user_path(right, &mut parents);
+    user_paths_equal(&left, &right)
+}
+
+fn normalized_user_path(path: &Path, parents: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
+    let Some(name) = path.file_name() else {
+        note_user_path_canonicalize();
+        return dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    };
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return path.to_path_buf();
+    };
+    let canonical = parents
+        .entry(parent.to_path_buf())
+        .or_insert_with(|| {
+            note_user_path_canonicalize();
+            dunce::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+        })
+        .clone();
+    canonical.join(name)
+}
+
+fn user_paths_equal(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
         left.to_string_lossy()
@@ -636,6 +687,41 @@ fn same_user_path(left: &Path, right: &Path) -> bool {
     {
         left == right
     }
+}
+
+fn user_path_key(path: &Path, parents: &mut HashMap<PathBuf, PathBuf>) -> std::ffi::OsString {
+    let normalized = normalized_user_path(path, parents);
+    #[cfg(windows)]
+    {
+        std::ffi::OsString::from(normalized.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        normalized.into_os_string()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static USER_PATH_CANONICALIZE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_user_path_canonicalize() {
+    USER_PATH_CANONICALIZE_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_user_path_canonicalize() {}
+
+#[cfg(test)]
+fn reset_user_path_canonicalize_calls() {
+    USER_PATH_CANONICALIZE_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+fn user_path_canonicalize_calls() -> u64 {
+    USER_PATH_CANONICALIZE_CALLS.with(|calls| calls.get())
 }
 
 /// One Ctrl+Z step. `Unrecorded` is a batch that reached the trash with no
@@ -4239,7 +4325,16 @@ impl AiCommanderApp {
             .as_ref()
             .filter(|cache| cache.presence_complete && cache.reach_present.len() == paths.len())
             .map(|cache| cache.reach_present.clone());
-        let bins = crate::trash::has_bin_each(&paths);
+        let bins = match self.delete_dialog_cache.as_ref() {
+            Some(cache)
+                if cache.presence_complete
+                    && cache.reach_meta.len() == paths.len()
+                    && cache.reach_present.len() == paths.len() =>
+            {
+                crate::trash::has_bin_each_known(&paths, &cache.reach_meta)
+            }
+            _ => crate::trash::has_bin_each(&paths),
+        };
         for (index, path) in paths.into_iter().enumerate() {
             let here = present
                 .as_ref()
@@ -5788,7 +5883,14 @@ impl AiCommanderApp {
     }
 
     /// After a refresh, the restored names are the selection, like Explorer.
+    /// Each parent is canonicalized once. Comparing every restored path with
+    /// every listed row used to canonicalize both parents on every pair.
     fn select_restored(&mut self, paths: &[PathBuf]) {
+        let mut parents = HashMap::new();
+        let wanted: HashSet<std::ffi::OsString> = paths
+            .iter()
+            .map(|path| user_path_key(path, &mut parents))
+            .collect();
         for win in &mut self.window_mgr.windows {
             for pane in &mut win.panes {
                 let tab = pane.active_tab_mut();
@@ -5796,7 +5898,7 @@ impl AiCommanderApp {
                     .entries
                     .iter()
                     .enumerate()
-                    .filter(|(_, entry)| paths.iter().any(|path| same_user_path(path, &entry.path)))
+                    .filter(|(_, entry)| wanted.contains(&user_path_key(&entry.path, &mut parents)))
                     .map(|(index, _)| index)
                     .collect();
                 if hits.is_empty() {
@@ -5976,10 +6078,18 @@ impl AiCommanderApp {
             _ => None,
         };
         let paths = reach_paths(&reach);
-        let reach_present: Vec<bool> = paths.iter().map(|path| path_present(path)).collect();
+        let reach_meta: Vec<Option<std::fs::Metadata>> = paths
+            .iter()
+            .map(|path| std::fs::symlink_metadata(path).ok())
+            .collect();
+        let reach_present: Vec<bool> = reach_meta.iter().map(Option::is_some).collect();
         let present_count = reach_present.iter().filter(|present| **present).count();
-        let target_present: Vec<bool> = targets.iter().map(|path| path_present(path)).collect();
-        let (card_files, card_bytes) = delete_card_summary(targets);
+        let target_present: Vec<bool> = if paths == targets {
+            reach_present.clone()
+        } else {
+            targets.iter().map(|path| path_present(path)).collect()
+        };
+        let (card_files, card_bytes) = delete_card_summary_known(targets, paths, &reach_meta);
         self.delete_dialog_cache = Some(DeleteDialogCache {
             targets: targets.to_vec(),
             source,
@@ -5992,6 +6102,7 @@ impl AiCommanderApp {
             reach_index,
             target_present,
             reach_present,
+            reach_meta,
             present_count,
             card_files,
             card_bytes,
@@ -42370,5 +42481,30 @@ mod bulk_delete_path_tests {
             app.selection_paths(window_id, 0, tab_id, &targets).unwrap(),
             old_selection_paths(tab(&app), &targets)
         );
+    }
+
+    #[test]
+    fn selecting_two_thousand_restored_paths_canonicalizes_each_parent_once() {
+        let names: Vec<String> = (0..2000).map(|i| format!("{i:04}.txt")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (_tmp, mut app) = app_with_files(&name_refs);
+        let paths: Vec<PathBuf> = tab(&app)
+            .entries
+            .iter()
+            .filter(|entry| entry.category != FileCategory::ParentDir)
+            .map(|entry| entry.path.clone())
+            .collect();
+        assert_eq!(paths.len(), 2000);
+        super::reset_user_path_canonicalize_calls();
+        app.select_restored(&paths);
+        let calls = super::user_path_canonicalize_calls();
+        assert!(
+            calls <= 8,
+            "restored selection canonicalized {calls} parents for {} paths",
+            paths.len()
+        );
+        let tab = tab(&app);
+        assert_eq!(tab.marked_paths.len(), paths.len());
+        assert!(paths.iter().all(|path| tab.marked_paths.contains(path)));
     }
 }

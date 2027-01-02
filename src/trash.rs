@@ -81,7 +81,7 @@ pub enum TrashMove {
 /// Whether `path` can go to a trash. A missing path is not a bin question.
 pub fn has_bin(path: &Path) -> bool {
     let mut cache = BinCache::new();
-    cache.has_bin(path)
+    cache.has_bin(path, None)
 }
 
 /// Bin answers for `paths`, in the same order. Files that share a parent
@@ -89,7 +89,18 @@ pub fn has_bin(path: &Path) -> bool {
 /// [`has_bin`].
 pub fn has_bin_each(paths: &[PathBuf]) -> Vec<bool> {
     let mut cache = BinCache::new();
-    paths.iter().map(|path| cache.has_bin(path)).collect()
+    paths.iter().map(|path| cache.has_bin(path, None)).collect()
+}
+
+/// Same answers as [`has_bin_each`], using metadata the caller already read.
+/// `metas` is aligned with `paths`. `None` means that path was missing.
+pub(crate) fn has_bin_each_known(paths: &[PathBuf], metas: &[Option<fs::Metadata>]) -> Vec<bool> {
+    let mut cache = BinCache::new();
+    paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| cache.has_bin(path, metas.get(index).map(|meta| meta.as_ref())))
+        .collect()
 }
 
 /// Parent folder whose volume decides the bin. A mount folder, a junction,
@@ -137,16 +148,23 @@ impl BinCache {
         }
     }
 
-    fn has_bin(&mut self, path: &Path) -> bool {
-        let meta = fs::symlink_metadata(path).ok();
-        let query = volume_query_path(path, meta.as_ref());
+    fn has_bin(&mut self, path: &Path, known: Option<Option<&fs::Metadata>>) -> bool {
+        let owned;
+        let meta = match known {
+            Some(meta) => meta,
+            None => {
+                owned = fs::symlink_metadata(path).ok();
+                owned.as_ref()
+            }
+        };
+        let query = volume_query_path(path, meta);
         let root = self.volume_root(&query);
         #[cfg(test)]
         if let Some(available) = test_has_bin(path) {
             let _ = root;
             return available;
         }
-        self.os_has_bin(path, root.as_deref(), meta.as_ref())
+        self.os_has_bin(path, root.as_deref(), meta)
     }
 
     #[cfg(windows)]
@@ -1373,20 +1391,10 @@ fn canonical_original_cached(path: &Path, parents: &mut HashMap<PathBuf, PathBuf
 }
 
 /// `\\?\C:\...` and `C:\...` name the same file. `\\?\UNC\server\share` is
-/// `\\server\share`. The recycle `$I` record stores the spelling without the
-/// verbatim prefix, while `canonicalize` adds it.
-#[cfg(any(windows, test))]
-fn strip_verbatim_original(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('/', "\\");
-    if let Some(rest) = strip_original_prefix(&text, r"\\?\UNC\") {
-        return format!(r"\\{rest}");
-    }
-    if let Some(rest) = strip_original_prefix(&text, r"\\?\") {
-        return rest.to_string();
-    }
-    text
-}
-
+/// `\\server\share`. Other verbatim paths, including `\\?\Volume{GUID}\...`
+/// and `\\.\...`, stay as they are. The recycle `$I` record stores the
+/// spelling without the drive or UNC verbatim prefix, while `canonicalize`
+/// adds it.
 #[cfg(any(windows, test))]
 fn strip_original_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     let prefix = prefix.as_bytes();
@@ -1398,16 +1406,101 @@ fn strip_original_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-#[cfg(test)]
-fn same_original(left: &Path, right: &Path) -> bool {
-    let left = strip_verbatim_original(left);
-    let right = strip_verbatim_original(right);
-    left == right || left.eq_ignore_ascii_case(&right)
+/// `\\?\` followed by a drive path `X:\`. `\\?\C:` and `\\?\Volume{...}` do not match.
+#[cfg(any(windows, test))]
+fn verbatim_drive_rest(text: &str) -> Option<&str> {
+    let rest = strip_original_prefix(text, r"\\?\")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        Some(rest)
+    } else {
+        None
+    }
 }
 
-#[cfg(windows)]
+/// Components of a recycle original path. A trailing separator and repeated
+/// separators do not change the components, which is what `Path` equality did.
+/// `/` is a separator only on Windows, and not inside a verbatim path.
+#[cfg(any(windows, test))]
+fn original_components(path: &Path) -> Vec<String> {
+    let raw = path.to_string_lossy();
+    let verbatim = strip_original_prefix(&raw, r"\\?\").is_some();
+    #[cfg(windows)]
+    let owned;
+    #[cfg(windows)]
+    let text = if verbatim {
+        raw.as_ref()
+    } else {
+        owned = raw.replace('/', "\\");
+        owned.as_str()
+    };
+    #[cfg(not(windows))]
+    let text = raw.as_ref();
+    let slash_is_separator = cfg!(windows) && !verbatim;
+    let stripped;
+    let text = if let Some(rest) = strip_original_prefix(text, r"\\?\UNC\") {
+        stripped = format!(r"\\{rest}");
+        stripped.as_str()
+    } else if let Some(rest) = verbatim_drive_rest(text) {
+        rest
+    } else {
+        text
+    };
+    split_original_components(text, slash_is_separator)
+}
+
+#[cfg(any(windows, test))]
+fn split_original_components(text: &str, slash_is_separator: bool) -> Vec<String> {
+    let is_sep = |ch: char| ch == '\\' || (slash_is_separator && ch == '/');
+    let verbatim = strip_original_prefix(text, r"\\?\").is_some();
+    let device = strip_original_prefix(text, r"\\.\").is_some();
+    let unc = text.starts_with(r"\\") && !verbatim && !device;
+    let mut parts = Vec::new();
+    if unc {
+        parts.push(r"\\".to_string());
+        for piece in text[2..].split(is_sep) {
+            if !piece.is_empty() {
+                parts.push(piece.to_string());
+            }
+        }
+        return parts;
+    }
+    let rooted = text.starts_with('\\') || (slash_is_separator && text.starts_with('/'));
+    if rooted {
+        parts.push("\\".to_string());
+    }
+    for piece in text.split(is_sep) {
+        if !piece.is_empty() {
+            parts.push(piece.to_string());
+        }
+    }
+    // `C:\` is the drive root. `C:` is not that root, so the separator stays.
+    if parts.len() == 1
+        && parts[0].len() == 2
+        && parts[0].as_bytes()[0].is_ascii_alphabetic()
+        && parts[0].as_bytes()[1] == b':'
+        && text
+            .as_bytes()
+            .get(2)
+            .is_some_and(|sep| *sep == b'\\' || (slash_is_separator && *sep == b'/'))
+    {
+        parts.push("\\".to_string());
+    }
+    parts
+}
+
+#[cfg(test)]
+fn same_original(left: &Path, right: &Path) -> bool {
+    original_match_key(left) == original_match_key(right)
+}
+
+#[cfg(any(windows, test))]
 fn original_match_key(path: &Path) -> String {
-    strip_verbatim_original(path).to_ascii_lowercase()
+    original_components(path)
+        .into_iter()
+        .map(|part| part.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("\\")
 }
 
 #[cfg(target_os = "macos")]
@@ -2258,6 +2351,63 @@ mod tests {
         assert!(same_original(
             Path::new(r"\\?\UNC\Server\Share\A.txt"),
             Path::new(r"\\server\share\a.txt"),
+        ));
+    }
+
+    #[test]
+    fn same_original_does_not_equate_a_volume_guid_with_a_relative_path() {
+        let verbatim = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir\a.txt";
+        let relative = r"Volume{01234567-89ab-cdef-0123-456789abcdef}\dir\a.txt";
+        assert!(!same_original(Path::new(verbatim), Path::new(relative)));
+        assert!(same_original(Path::new(verbatim), Path::new(verbatim)));
+        assert!(!same_original(
+            Path::new(r"\\.\C:\dir\a.txt"),
+            Path::new(r"C:\dir\a.txt"),
+        ));
+    }
+
+    #[test]
+    fn same_original_ignores_a_trailing_separator() {
+        assert!(same_original(Path::new(r"C:\a\b"), Path::new(r"C:\a\b\"),));
+        assert!(same_original(
+            Path::new(r"\\?\C:\a\b\"),
+            Path::new(r"C:\a\b"),
+        ));
+        assert!(same_original(
+            Path::new(r"\\server\share\dir\a.txt\"),
+            Path::new(r"\\server\share\dir\a.txt"),
+        ));
+        assert!(!same_original(Path::new(r"C:\"), Path::new(r"C:")));
+    }
+
+    #[test]
+    fn same_original_ignores_a_repeated_separator() {
+        assert!(same_original(Path::new(r"C:\a\\b"), Path::new(r"C:\a\b"),));
+        assert!(same_original(
+            Path::new(r"\\?\C:\a\\b"),
+            Path::new(r"C:\a\b"),
+        ));
+        assert!(same_original(
+            Path::new(r"\\server\share\\dir\a.txt"),
+            Path::new(r"\\server\share\dir\a.txt"),
+        ));
+    }
+
+    #[test]
+    fn same_original_treats_slash_as_separator_only_on_windows() {
+        #[cfg(windows)]
+        assert!(same_original(
+            Path::new(r"C:/files/a.txt"),
+            Path::new(r"C:\files\a.txt"),
+        ));
+        #[cfg(not(windows))]
+        assert!(!same_original(
+            Path::new(r"C:/files/a.txt"),
+            Path::new(r"C:\files\a.txt"),
+        ));
+        assert!(!same_original(
+            Path::new(r"\\?\C:\files/a.txt"),
+            Path::new(r"\\?\C:\files\a.txt"),
         ));
     }
 
