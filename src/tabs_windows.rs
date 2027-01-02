@@ -350,11 +350,14 @@ impl TabState {
     /// A file that comes back later, even with the same name, stays unmarked.
     fn retain_visible_marks(&mut self) {
         let before = self.marked_paths.len();
-        self.marked_paths.retain(|path| {
-            self.entries
-                .iter()
-                .any(|entry| entry.category != FileCategory::ParentDir && entry.path == *path)
-        });
+        let listed: HashSet<&Path> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.category != FileCategory::ParentDir)
+            .map(|entry| entry.path.as_path())
+            .collect();
+        self.marked_paths
+            .retain(|path| listed.contains(path.as_path()));
         if self.marked_paths.len() != before {
             self.forget_shift_range();
         }

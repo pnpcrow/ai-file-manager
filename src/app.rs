@@ -8,10 +8,10 @@ use crate::file_clipboard::{self, ClipboardOp};
 use crate::fs_engine::{
     combine_file_parts, compare_directories, compare_two_files, compute_checksums,
     copy_path_recursive, create_directory, delete_path_if_same, format_bytes, kept_link_copy,
-    list_available_drives, lost_link_copy, move_path, pack_to_zip, path_present, pick_listed_path,
-    same_listed_entry, search_files_recursive, settled_kept_path, split_file_into_parts,
-    unpack_zip, unused_zip_path, CombineOutcome, DirSyncEntry, FileCategory, FileChecksumInfo,
-    FileCompareResult, FileEntry, LinkCopyReclaim, SearchResultItem, SyncStatus,
+    list_available_drives, lost_link_copy, move_path, pack_to_zip, path_present, same_listed_entry,
+    search_files_recursive, settled_kept_path, split_file_into_parts, unpack_zip, unused_zip_path,
+    CombineOutcome, DirSyncEntry, FileCategory, FileChecksumInfo, FileCompareResult, FileEntry,
+    LinkCopyReclaim, ListedPathIndex, ReachPathIndex, SearchResultItem, SyncStatus,
 };
 use crate::i18n::I18n;
 use crate::image_editor::render_image_context_menu;
@@ -338,6 +338,7 @@ pub enum DeleteOrigin {
 /// [`AiCommanderApp::delete_targets`] is the only place that decides this.
 /// The question and the confirm button both read it, so they cannot disagree
 /// about a file that left the list or a window that has already closed.
+#[derive(Clone)]
 enum DeleteTargets {
     /// The opening window is closed (`open == false`) or its tab is gone.
     TabMissing,
@@ -349,6 +350,43 @@ enum DeleteTargets {
     /// Still in reach, in the order `delete_path` will see them.
     Paths(Vec<PathBuf>),
 }
+
+/// Reach and presence for one delete question. Rebuilt when the targets, the
+/// tab listing, or the selection change. Hidden rows are restatted in batches
+/// so a file that vanished is still noticed without stating every path.
+struct DeleteDialogCache {
+    targets: Vec<PathBuf>,
+    source: DeleteOrigin,
+    window_id: usize,
+    pane: usize,
+    tab_id: u64,
+    listing_epoch: Option<u64>,
+    marked: HashSet<PathBuf>,
+    reach: DeleteTargets,
+    reach_index: Option<ReachPathIndex>,
+    target_present: Vec<bool>,
+    reach_present: Vec<bool>,
+    present_count: usize,
+    card_files: usize,
+    card_bytes: u64,
+    scan_from: usize,
+    target_scan_from: usize,
+    scanned_pass: u64,
+}
+
+/// Names and totals the delete card draws. Kept together so the offer stays
+/// within the argument limit.
+struct DeleteOfferCard<'a> {
+    targets: &'a [PathBuf],
+    missing_flags: &'a [bool],
+    files: usize,
+    bytes: u64,
+}
+
+/// How many names the delete card draws, plus the first name left off.
+const DELETE_CARD_VISIBLE: usize = 4;
+/// Hidden targets restatted on each frame while the dialog stays open.
+const DELETE_PRESENCE_BATCH: usize = 64;
 
 /// The sentence a delete dialog shows: the question, or the line after confirm.
 enum DeleteSentence {
@@ -377,11 +415,20 @@ fn delete_sentence(i18n: &I18n, sentence: DeleteSentence) -> String {
 /// asks nothing: confirm will not count them as deleted.
 fn delete_question(reach: &DeleteTargets) -> DeleteSentence {
     match reach {
+        DeleteTargets::Paths(paths) => {
+            let present = paths.iter().filter(|path| path_present(path)).count();
+            delete_question_with_present(reach, present)
+        }
+        _ => delete_question_with_present(reach, 0),
+    }
+}
+
+fn delete_question_with_present(reach: &DeleteTargets, present: usize) -> DeleteSentence {
+    match reach {
         DeleteTargets::TabMissing => DeleteSentence::TabMissing,
         DeleteTargets::AlreadyGone => DeleteSentence::AlreadyGone,
         DeleteTargets::LeftTheList => DeleteSentence::LeftTheList,
-        DeleteTargets::Paths(paths) => {
-            let present = paths.iter().filter(|path| path_present(path)).count();
+        DeleteTargets::Paths(_) => {
             if present == 0 {
                 DeleteSentence::AlreadyGone
             } else {
@@ -400,23 +447,26 @@ fn delete_is_offered(reach: &DeleteTargets) -> bool {
 /// What `delete_path` did. `Ok(false)` is a file that was already missing, so
 /// it is neither a deletion nor a failure. Every call failing must not become
 /// "deleted 0".
+fn listed_index(tab: &crate::tabs_windows::TabState) -> ListedPathIndex {
+    ListedPathIndex::from_paths(
+        tab.entries
+            .iter()
+            .filter(|entry| entry.category != FileCategory::ParentDir)
+            .map(|entry| entry.path.as_path()),
+    )
+}
+
 /// The list row `stored` names, if it is still in `tab`. Parent `..` is not a file.
-fn listed_entry_path(tab: &crate::tabs_windows::TabState, stored: &Path) -> Option<PathBuf> {
-    let listed: Vec<&Path> = tab
-        .entries
-        .iter()
-        .filter(|entry| entry.category != FileCategory::ParentDir)
-        .map(|entry| entry.path.as_path())
-        .collect();
-    // Exact spelling wins inside `pick_listed_path`. A case-only candidate is
-    // returned only when that spelling is absent. On Unix it still has to be
-    // the same entry, so a case-sensitive folder does not fold `A` into `a`.
-    let picked = pick_listed_path(stored, &listed)?;
+fn listed_entry_path(index: &ListedPathIndex, stored: &Path) -> Option<PathBuf> {
+    // Exact spelling wins inside the index. A case-only candidate is returned
+    // only when that spelling is absent. On Unix it still has to be the same
+    // entry, so a case-sensitive folder does not fold `A` into `a`.
+    let picked = index.pick(stored)?;
     same_listed_entry(stored, picked).then(|| picked.to_path_buf())
 }
 
-fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
-    if !out.iter().any(|have| have == &path) {
+fn push_unique_path(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
+    if seen.insert(path.clone()) {
         out.push(path);
     }
 }
@@ -425,10 +475,22 @@ fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
 ///
 /// A spelling that resolves to a listed path uses that path. `a.txt/` does not
 /// exist as a file, but the listed `a.txt` does, and confirm deletes that one.
-fn delete_card_missing(stored: &Path, reach: &DeleteTargets) -> bool {
+fn delete_card_missing(
+    stored: &Path,
+    reach: &DeleteTargets,
+    index: Option<&ReachPathIndex>,
+) -> bool {
     match reach {
         DeleteTargets::Paths(paths) => {
-            if let Some(resolved) = paths.iter().find(|path| same_listed_entry(stored, path)) {
+            let resolved = if let Some(index) = index {
+                index.resolve(stored)
+            } else {
+                paths
+                    .iter()
+                    .find(|path| same_listed_entry(stored, path))
+                    .map(PathBuf::as_path)
+            };
+            if let Some(resolved) = resolved {
                 !path_present(resolved)
             } else {
                 !path_present(stored)
@@ -436,6 +498,80 @@ fn delete_card_missing(stored: &Path, reach: &DeleteTargets) -> bool {
         }
         _ => !path_present(stored),
     }
+}
+
+fn reach_paths(reach: &DeleteTargets) -> &[PathBuf] {
+    match reach {
+        DeleteTargets::Paths(paths) => paths,
+        _ => &[],
+    }
+}
+
+fn delete_card_summary(targets: &[PathBuf]) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for path in targets {
+        let meta = delete_card_metadata(path);
+        let is_dir = meta.as_ref().is_some_and(|meta| meta.is_dir());
+        if !is_dir {
+            files += 1;
+            bytes += meta.map(|meta| meta.len()).unwrap_or(0);
+        }
+    }
+    (files, bytes)
+}
+
+fn delete_card_metadata(path: &Path) -> Option<std::fs::Metadata> {
+    #[cfg(test)]
+    DELETE_CARD_METADATA_CALLS.with(|calls| calls.set(calls.get() + 1));
+    std::fs::metadata(path).ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    static DELETE_CARD_METADATA_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DELETE_TARGETS_COMPUTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_delete_dialog_counts() {
+    DELETE_CARD_METADATA_CALLS.with(|calls| calls.set(0));
+    DELETE_TARGETS_COMPUTES.with(|calls| calls.set(0));
+    crate::fs_engine::reset_path_compare_counts();
+}
+
+#[cfg(test)]
+fn delete_card_metadata_calls() -> u64 {
+    DELETE_CARD_METADATA_CALLS.with(|calls| calls.get())
+}
+
+#[cfg(test)]
+fn delete_targets_computes() -> u64 {
+    DELETE_TARGETS_COMPUTES.with(|calls| calls.get())
+}
+
+fn scan_presence(flags: &mut [bool], paths: &[PathBuf], scan_from: &mut usize) -> usize {
+    let n = paths.len();
+    if n == 0 {
+        return 0;
+    }
+    let visible = n.min(DELETE_CARD_VISIBLE);
+    for index in 0..visible {
+        flags[index] = path_present(&paths[index]);
+    }
+    if n <= DELETE_CARD_VISIBLE + DELETE_PRESENCE_BATCH {
+        for index in visible..n {
+            flags[index] = path_present(&paths[index]);
+        }
+    } else {
+        let hidden = n - visible;
+        for step in 0..DELETE_PRESENCE_BATCH {
+            let index = visible + (*scan_from + step) % hidden;
+            flags[index] = path_present(&paths[index]);
+        }
+        *scan_from = (*scan_from + DELETE_PRESENCE_BATCH) % hidden;
+    }
+    flags.iter().filter(|present| **present).count()
 }
 
 struct TrashCounts {
@@ -922,6 +1058,12 @@ pub struct AiCommanderApp {
     /// Yes deletes a path only when this id is still that file. A volume that
     /// gives no id, and a path with no stamp, are not deleted.
     confirm_ids: Vec<(PathBuf, Option<crate::fs_engine::EntryStamp>)>,
+    /// Exact path of each confirm-delete stamp, so Yes does not scan the list.
+    confirm_id_at: HashMap<PathBuf, usize>,
+    /// Reach and presence for the open delete dialog.
+    delete_dialog_cache: Option<DeleteDialogCache>,
+    /// Bumped once per frame so presence is restatted once, not once per lookup.
+    delete_dialog_pass: u64,
     /// The delete sentence on each window's status bar. Drawing another
     /// window does not clear a window that still shows the same folder.
     delete_notices: HashMap<usize, DeleteNotice>,
@@ -1700,6 +1842,9 @@ impl AiCommanderApp {
             no_bin_delete: false,
             pending_trash: Vec::new(),
             confirm_ids: Vec::new(),
+            confirm_id_at: HashMap::new(),
+            delete_dialog_cache: None,
+            delete_dialog_pass: 0,
             delete_notices: HashMap::new(),
             #[cfg(test)]
             hold_delete_prompt: false,
@@ -3807,10 +3952,8 @@ impl AiCommanderApp {
         tab_id: u64,
         prompt: crate::design::DeletePrompt,
     ) {
-        self.confirm_ids = targets
-            .iter()
-            .map(|path| (path.clone(), crate::fs_engine::EntryStamp::capture(path)))
-            .collect();
+        self.remember_confirm_ids(&targets);
+        self.delete_dialog_cache = None;
         self.modal = ModalDialog::ConfirmDelete {
             targets,
             source,
@@ -3890,7 +4033,8 @@ impl AiCommanderApp {
         let DeleteTargets::Paths(paths) = reach else {
             self.status_text = delete_sentence(&i18n, delete_question(&reach));
             self.clear_delete_notice(window_id);
-            self.confirm_ids.clear();
+            self.clear_confirm_ids();
+            self.delete_dialog_cache = None;
             self.modal = ModalDialog::None;
             return true;
         };
@@ -3901,7 +4045,8 @@ impl AiCommanderApp {
         if present.is_empty() {
             self.status_text = i18n.delete_already_gone().to_string();
             self.clear_delete_notice(window_id);
-            self.confirm_ids.clear();
+            self.clear_confirm_ids();
+            self.delete_dialog_cache = None;
             self.modal = ModalDialog::None;
             return true;
         }
@@ -3932,7 +4077,8 @@ impl AiCommanderApp {
         } else {
             self.clear_delete_notice(window_id);
         }
-        self.confirm_ids.clear();
+        self.clear_confirm_ids();
+        self.delete_dialog_cache = None;
         self.no_bin_delete = false;
         self.pending_trash.clear();
         self.modal = ModalDialog::None;
@@ -3945,8 +4091,7 @@ impl AiCommanderApp {
         &self,
         ui: &mut egui::Ui,
         i18n: &I18n,
-        targets: &[PathBuf],
-        missing_flags: &[bool],
+        card: DeleteOfferCard<'_>,
         subtitle: Option<&str>,
         prompt: crate::design::DeletePrompt,
     ) -> Option<DialogChoice> {
@@ -3999,7 +4144,14 @@ impl AiCommanderApp {
             });
         }
         ui.add_space(6.0);
-        draw_delete_targets(ui, i18n, targets, missing_flags);
+        draw_delete_targets(
+            ui,
+            i18n,
+            card.targets,
+            card.missing_flags,
+            card.files,
+            card.bytes,
+        );
         if permanent {
             ui.add_space(8.0);
             egui::Frame::none()
@@ -4019,10 +4171,32 @@ impl AiCommanderApp {
     }
 
     fn stamp_for(&self, path: &Path) -> Option<&crate::fs_engine::EntryStamp> {
+        if let Some(&index) = self.confirm_id_at.get(path) {
+            return self
+                .confirm_ids
+                .get(index)
+                .and_then(|(_, stamp)| stamp.as_ref());
+        }
         self.confirm_ids
             .iter()
             .find(|(saved, _)| same_user_path(saved, path))
             .and_then(|(_, stamp)| stamp.as_ref())
+    }
+
+    fn remember_confirm_ids(&mut self, targets: &[PathBuf]) {
+        self.confirm_ids = targets
+            .iter()
+            .map(|path| (path.clone(), crate::fs_engine::EntryStamp::capture(path)))
+            .collect();
+        self.confirm_id_at.clear();
+        for (index, (path, _)) in self.confirm_ids.iter().enumerate() {
+            self.confirm_id_at.entry(path.clone()).or_insert(index);
+        }
+    }
+
+    fn clear_confirm_ids(&mut self) {
+        self.confirm_ids.clear();
+        self.confirm_id_at.clear();
     }
 
     /// Delete and the Delete menu. A volume with a trash gets the files with
@@ -5701,6 +5875,118 @@ impl AiCommanderApp {
     /// not the spelling stored in the dialog. A symlink is matched by its own
     /// name and is not followed.
     fn delete_targets(
+        &mut self,
+        targets: &[PathBuf],
+        source: DeleteOrigin,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+    ) -> DeleteTargets {
+        self.ensure_delete_dialog_cache(targets, source, window_id, pane, tab_id);
+        self.delete_dialog_cache
+            .as_ref()
+            .map(|cache| cache.reach.clone())
+            .unwrap_or(DeleteTargets::TabMissing)
+    }
+
+    fn delete_cache_matches(
+        &self,
+        targets: &[PathBuf],
+        source: DeleteOrigin,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+    ) -> bool {
+        let Some(cache) = self.delete_dialog_cache.as_ref() else {
+            return false;
+        };
+        if cache.targets != targets
+            || cache.source != source
+            || cache.window_id != window_id
+            || cache.pane != pane
+            || cache.tab_id != tab_id
+        {
+            return false;
+        }
+        match self.opening_tab(window_id, pane, tab_id) {
+            Some(tab) => {
+                cache.listing_epoch == Some(tab.listing_epoch) && cache.marked == tab.marked_paths
+            }
+            None => cache.listing_epoch.is_none(),
+        }
+    }
+
+    fn ensure_delete_dialog_cache(
+        &mut self,
+        targets: &[PathBuf],
+        source: DeleteOrigin,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+    ) {
+        if self.delete_cache_matches(targets, source, window_id, pane, tab_id) {
+            let pass = self.delete_dialog_pass;
+            if let Some(cache) = self.delete_dialog_cache.as_mut() {
+                if cache.scanned_pass != pass {
+                    let DeleteDialogCache {
+                        reach,
+                        reach_present,
+                        present_count,
+                        targets,
+                        target_present,
+                        scan_from,
+                        target_scan_from,
+                        scanned_pass,
+                        ..
+                    } = cache;
+                    *present_count = scan_presence(reach_present, reach_paths(reach), scan_from);
+                    scan_presence(target_present, targets, target_scan_from);
+                    *scanned_pass = pass;
+                }
+            }
+            return;
+        }
+        #[cfg(test)]
+        DELETE_TARGETS_COMPUTES.with(|calls| calls.set(calls.get() + 1));
+        let listing_epoch = self
+            .opening_tab(window_id, pane, tab_id)
+            .map(|tab| tab.listing_epoch);
+        let marked = self
+            .opening_tab(window_id, pane, tab_id)
+            .map(|tab| tab.marked_paths.clone())
+            .unwrap_or_default();
+        let reach = self.compute_delete_targets(targets, source, window_id, pane, tab_id);
+        let reach_index = match &reach {
+            DeleteTargets::Paths(paths) => Some(ReachPathIndex::from_paths(paths)),
+            _ => None,
+        };
+        let paths = reach_paths(&reach);
+        let reach_present: Vec<bool> = paths.iter().map(|path| path_present(path)).collect();
+        let present_count = reach_present.iter().filter(|present| **present).count();
+        let target_present: Vec<bool> = targets.iter().map(|path| path_present(path)).collect();
+        let (card_files, card_bytes) = delete_card_summary(targets);
+        self.delete_dialog_cache = Some(DeleteDialogCache {
+            targets: targets.to_vec(),
+            source,
+            window_id,
+            pane,
+            tab_id,
+            listing_epoch,
+            marked,
+            reach,
+            reach_index,
+            target_present,
+            reach_present,
+            present_count,
+            card_files,
+            card_bytes,
+            scan_from: 0,
+            target_scan_from: 0,
+            scanned_pass: self.delete_dialog_pass,
+        });
+    }
+
+    fn compute_delete_targets(
         &self,
         targets: &[PathBuf],
         source: DeleteOrigin,
@@ -5766,10 +6052,12 @@ impl AiCommanderApp {
         let Some(tab) = self.opening_tab(window_id, pane, tab_id) else {
             return targets.to_vec();
         };
+        let index = listed_index(tab);
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
         for stored in targets {
-            let path = listed_entry_path(tab, stored).unwrap_or_else(|| stored.clone());
-            push_unique_path(&mut out, path);
+            let path = listed_entry_path(&index, stored).unwrap_or_else(|| stored.clone());
+            push_unique_path(&mut out, &mut seen, path);
         }
         out
     }
@@ -5783,14 +6071,16 @@ impl AiCommanderApp {
         targets: &[PathBuf],
     ) -> Option<Vec<PathBuf>> {
         let tab = self.opening_tab(window_id, pane, tab_id)?;
-        let actionable = tab.actionable_paths();
+        let index = listed_index(tab);
+        let actionable: HashSet<PathBuf> = tab.actionable_paths().into_iter().collect();
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
         for stored in targets {
-            let Some(path) = listed_entry_path(tab, stored) else {
+            let Some(path) = listed_entry_path(&index, stored) else {
                 continue;
             };
-            if actionable.iter().any(|item| item == &path) {
-                push_unique_path(&mut out, path);
+            if actionable.contains(&path) {
+                push_unique_path(&mut out, &mut seen, path);
             }
         }
         Some(out)
@@ -9819,15 +10109,32 @@ impl AiCommanderApp {
                 // does not record them again, so a swapped file is not the
                 // one Yes deletes.
                 if self.confirm_ids.is_empty() {
-                    self.confirm_ids = targets
-                        .iter()
-                        .map(|path| (path.clone(), crate::fs_engine::EntryStamp::capture(path)))
-                        .collect();
+                    self.remember_confirm_ids(&targets);
                 }
                 // Drawn from the same reach confirm uses below, including a
                 // closed window (`open == false`), which is zero paths.
-                let reach = self.delete_targets(&targets, source, window_id, pane, tab_id);
-                let sentence = delete_question(&reach);
+                self.ensure_delete_dialog_cache(&targets, source, window_id, pane, tab_id);
+                let (reach, present_count, card_files, card_bytes, missing_flags) = {
+                    let cache = self
+                        .delete_dialog_cache
+                        .as_ref()
+                        .expect("delete dialog cache");
+                    let missing_flags: Vec<bool> = targets
+                        .iter()
+                        .take(3)
+                        .map(|path| {
+                            delete_card_missing(path, &cache.reach, cache.reach_index.as_ref())
+                        })
+                        .collect();
+                    (
+                        cache.reach.clone(),
+                        cache.present_count,
+                        cache.card_files,
+                        cache.card_bytes,
+                        missing_flags,
+                    )
+                };
+                let sentence = delete_question_with_present(&reach, present_count);
                 let asking = matches!(&sentence, DeleteSentence::Ask(_));
                 let question = if self.no_bin_delete {
                     if let DeleteSentence::Ask(n) = sentence {
@@ -9842,10 +10149,6 @@ impl AiCommanderApp {
                 let closed_status = (!asking).then(|| question.clone());
                 // The card marks the path confirm will use, so `a.txt/` is not
                 // "already gone" when the listed `a.txt` is still there.
-                let missing_flags: Vec<bool> = targets
-                    .iter()
-                    .map(|path| delete_card_missing(path, &reach))
-                    .collect();
                 let shown = crate::ui_kit::modal(ctx, "file_delete", 480.0, |ui| {
                     if !offer_delete {
                         let p = crate::ui_kit::Palette::of(ui);
@@ -9869,7 +10172,18 @@ impl AiCommanderApp {
                     // volume with no trash, and a list that is already gone,
                     // still say so under the title.
                     let subtitle = (self.no_bin_delete || !asking).then_some(question.as_str());
-                    self.draw_delete_offer(ui, &i18n, &targets, &missing_flags, subtitle, prompt)
+                    self.draw_delete_offer(
+                        ui,
+                        &i18n,
+                        DeleteOfferCard {
+                            targets: &targets,
+                            missing_flags: &missing_flags,
+                            files: card_files,
+                            bytes: card_bytes,
+                        },
+                        subtitle,
+                        prompt,
+                    )
                 });
                 match shown.inner.flatten() {
                     Some(DialogChoice::Confirm) if prompt == crate::design::DeletePrompt::Trash => {
@@ -10500,7 +10814,8 @@ impl AiCommanderApp {
             if matches!(self.modal, ModalDialog::ConfirmDelete { .. }) {
                 self.no_bin_delete = false;
                 self.pending_trash.clear();
-                self.confirm_ids.clear();
+                self.clear_confirm_ids();
+                self.delete_dialog_cache = None;
             }
             self.modal = ModalDialog::None;
         }
@@ -10525,7 +10840,7 @@ impl AiCommanderApp {
     /// delete, a restore can ask before that delete, and a delete whose files
     /// are gone offers Close. The flag from the previous question would leave
     /// the new answer unfocused.
-    fn note_dialog_questions(&self, ctx: &egui::Context) {
+    fn note_dialog_questions(&mut self, ctx: &egui::Context) {
         let delete_question = match &self.modal {
             ModalDialog::ConfirmDelete {
                 targets,
@@ -10534,13 +10849,31 @@ impl AiCommanderApp {
                 pane,
                 tab_id,
                 prompt,
-            } => Some(delete_question_key(
+            } => Some((
                 *prompt,
-                targets,
-                &self.delete_targets(targets, *source, *window_id, *pane, *tab_id),
+                targets.clone(),
+                *source,
+                *window_id,
+                *pane,
+                *tab_id,
             )),
             _ => None,
         };
+        let delete_question =
+            delete_question.map(|(prompt, targets, source, window_id, pane, tab_id)| {
+                self.ensure_delete_dialog_cache(&targets, source, window_id, pane, tab_id);
+                let cache = self
+                    .delete_dialog_cache
+                    .as_ref()
+                    .expect("delete dialog cache");
+                delete_question_key(
+                    prompt,
+                    &targets,
+                    &cache.reach,
+                    &cache.target_present,
+                    cache.present_count,
+                )
+            });
         remember_dialog_question(ctx, "file_delete", delete_question);
         let restore_question = match &self.modal {
             ModalDialog::TrashRestore {
@@ -11533,18 +11866,10 @@ fn draw_delete_targets(
     i18n: &I18n,
     targets: &[PathBuf],
     missing_flags: &[bool],
+    files: usize,
+    bytes: u64,
 ) {
     let p = crate::ui_kit::Palette::of(ui);
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    for path in targets {
-        let meta = std::fs::metadata(path).ok();
-        let is_dir = meta.as_ref().is_some_and(|meta| meta.is_dir());
-        if !is_dir {
-            files += 1;
-            bytes += meta.map(|meta| meta.len()).unwrap_or(0);
-        }
-    }
     if targets.len() > 1 {
         ui.label(
             egui::RichText::new(i18n.dlg_items_summary(targets.len()))
@@ -11561,8 +11886,7 @@ fn draw_delete_targets(
     crate::ui_kit::card(ui, |ui| {
         for ((path, name), missing) in targets.iter().zip(names).zip(missing_flags) {
             ui.horizontal(|ui| {
-                let size = std::fs::metadata(path)
-                    .ok()
+                let size = delete_card_metadata(path)
                     .filter(|meta| meta.is_file())
                     .map(|meta| format_bytes(meta.len()))
                     .unwrap_or_default();
@@ -12370,6 +12694,7 @@ impl AiCommanderApp {
     }
 
     fn frame(&mut self, ctx: &egui::Context) {
+        self.delete_dialog_pass = self.delete_dialog_pass.wrapping_add(1);
         crate::file_drag::remember_repaint_context(ctx);
         #[cfg(all(unix, not(target_os = "macos")))]
         self.apply_drag_cap_notice();
@@ -12645,15 +12970,21 @@ fn delete_question_key(
     prompt: crate::design::DeletePrompt,
     targets: &[PathBuf],
     reach: &DeleteTargets,
+    target_present: &[bool],
+    present_count: usize,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     prompt.hash(&mut hasher);
     delete_is_offered(reach).hash(&mut hasher);
-    matches!(delete_question(reach), DeleteSentence::Ask(_)).hash(&mut hasher);
-    for path in targets {
+    matches!(
+        delete_question_with_present(reach, present_count),
+        DeleteSentence::Ask(_)
+    )
+    .hash(&mut hasher);
+    for (path, present) in targets.iter().zip(target_present) {
         path.hash(&mut hasher);
-        path_present(path).hash(&mut hasher);
+        present.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -41562,5 +41893,466 @@ mod path_bar_accesskit_tests {
         let after = paint(&mut app, &ctx, time, Vec::new());
         let update = note_tree(&mut tree, &after);
         assert_breadcrumbs_back(&app, &ctx, &update);
+    }
+}
+
+/// Delete-path lookup stays the same after the listed-path index, and the
+/// work stays linear in the number of rows.
+#[cfg(test)]
+mod bulk_delete_path_tests {
+    use super::{
+        delete_card_metadata_calls, delete_card_missing, delete_targets_computes,
+        listed_entry_path, listed_index, push_unique_path, reset_delete_dialog_counts,
+        AiCommanderApp, DeleteOrigin, DeleteTargets,
+    };
+    use crate::config::{AppConfig, PaneOrientation};
+    use crate::fs_engine::{
+        path_present_calls, paths_match_ignore_case_calls, pick_listed_path, same_entry_calls,
+        same_listed_entry, FileCategory,
+    };
+    use eframe::egui;
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    fn old_listed_entry_path(
+        tab: &crate::tabs_windows::TabState,
+        stored: &Path,
+    ) -> Option<PathBuf> {
+        let listed: Vec<&Path> = tab
+            .entries
+            .iter()
+            .filter(|entry| entry.category != FileCategory::ParentDir)
+            .map(|entry| entry.path.as_path())
+            .collect();
+        let picked = pick_listed_path(stored, &listed)?;
+        same_listed_entry(stored, picked).then(|| picked.to_path_buf())
+    }
+
+    fn old_push_unique(out: &mut Vec<PathBuf>, path: PathBuf) {
+        if !out.iter().any(|have| have == &path) {
+            out.push(path);
+        }
+    }
+
+    fn old_context_row_paths(
+        tab: Option<&crate::tabs_windows::TabState>,
+        targets: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let Some(tab) = tab else {
+            return targets.to_vec();
+        };
+        let mut out = Vec::new();
+        for stored in targets {
+            let path = old_listed_entry_path(tab, stored).unwrap_or_else(|| stored.clone());
+            old_push_unique(&mut out, path);
+        }
+        out
+    }
+
+    fn old_selection_paths(
+        tab: &crate::tabs_windows::TabState,
+        targets: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let actionable = tab.actionable_paths();
+        let mut out = Vec::new();
+        for stored in targets {
+            let Some(path) = old_listed_entry_path(tab, stored) else {
+                continue;
+            };
+            if actionable.iter().any(|item| item == &path) {
+                old_push_unique(&mut out, path);
+            }
+        }
+        out
+    }
+
+    fn old_delete_card_missing(stored: &Path, reach: &DeleteTargets) -> bool {
+        match reach {
+            DeleteTargets::Paths(paths) => {
+                if let Some(resolved) = paths.iter().find(|path| same_listed_entry(stored, path)) {
+                    !crate::fs_engine::path_present(resolved)
+                } else {
+                    !crate::fs_engine::path_present(stored)
+                }
+            }
+            _ => !crate::fs_engine::path_present(stored),
+        }
+    }
+
+    fn app_with_files(names: &[&str]) -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        for name in names {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        cfg.layout.show_hidden_files = true;
+        let app = AiCommanderApp::with_config(dir, cfg);
+        (tmp, app)
+    }
+
+    fn tab(app: &AiCommanderApp) -> &crate::tabs_windows::TabState {
+        app.window_mgr.windows[0].active_pane().active_tab()
+    }
+
+    fn tab_mut(app: &mut AiCommanderApp) -> &mut crate::tabs_windows::TabState {
+        app.window_mgr.windows[0].active_pane_mut().active_tab_mut()
+    }
+
+    fn press_delete(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            predicted_dt: 1.0 / 60.0,
+            events: vec![egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    fn idle_frame(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    #[test]
+    fn listed_lookup_matches_the_previous_scan_for_spelling_rules() {
+        let (_tmp, mut app) = app_with_files(&["a.txt", "A.txt", ".hidden", "b.txt"]);
+        tab_mut(&mut app).refresh(true);
+        let dir = tab(&app).current_dir.clone();
+        let index = listed_index(tab(&app));
+        let stored = [
+            dir.join("a.txt"),
+            dir.join("A.txt"),
+            dir.join("a.TXT"),
+            dir.join("A.TXT"),
+            PathBuf::from(format!("{}/", dir.join("a.txt").display())),
+            dir.join(".").join("a.txt"),
+            dir.join("b.txt"),
+            dir.join("missing.txt"),
+            dir.join(".."),
+            dir.join(".hidden"),
+        ];
+        for path in &stored {
+            assert_eq!(
+                listed_entry_path(&index, path),
+                old_listed_entry_path(tab(&app), path),
+                "{}",
+                path.display()
+            );
+        }
+        let parent = tab(&app)
+            .entries
+            .iter()
+            .find(|entry| entry.category == FileCategory::ParentDir)
+            .map(|entry| entry.path.clone());
+        if let Some(parent) = parent {
+            assert_eq!(listed_entry_path(&index, &parent), None);
+            assert_eq!(old_listed_entry_path(tab(&app), &parent), None);
+        }
+    }
+
+    #[test]
+    fn selection_and_context_paths_match_the_previous_scan() {
+        let (_tmp, mut app) = app_with_files(&["a.txt", "A.txt", "b.txt", ".hidden"]);
+        tab_mut(&mut app).refresh(true);
+        let dir = tab(&app).current_dir.clone();
+        {
+            let tab = tab_mut(&mut app);
+            tab.marked_paths.insert(dir.join("a.txt"));
+            tab.marked_paths.insert(dir.join("b.txt"));
+        }
+        let targets = vec![
+            dir.join("b.txt"),
+            PathBuf::from(format!("{}/", dir.join("a.txt").display())),
+            dir.join("a.txt"),
+            dir.join("A.txt"),
+            dir.join("missing.txt"),
+            dir.join(".."),
+            dir.join(".hidden"),
+            dir.join("b.txt"),
+        ];
+        let window_id = app.window_mgr.windows[0].window_id;
+        let tab_id = tab(&app).id;
+        let selection = app
+            .selection_paths(window_id, 0, tab_id, &targets)
+            .expect("tab");
+        assert_eq!(selection, old_selection_paths(tab(&app), &targets));
+        assert_eq!(
+            selection,
+            vec![dir.join("b.txt"), dir.join("a.txt")],
+            "order follows the targets and drops duplicates"
+        );
+        let context = app.context_row_paths(window_id, 0, tab_id, &targets);
+        assert_eq!(context, old_context_row_paths(Some(tab(&app)), &targets));
+        let gone = app.context_row_paths(window_id + 99, 0, tab_id, &targets);
+        assert_eq!(gone, old_context_row_paths(None, &targets));
+    }
+
+    #[test]
+    fn delete_card_missing_matches_the_previous_scan() {
+        let (tmp, mut app) = app_with_files(&["a.txt", "b.txt"]);
+        let dir = tmp.path().join("files");
+        tab_mut(&mut app).marked_paths.insert(dir.join("a.txt"));
+        tab_mut(&mut app).marked_paths.insert(dir.join("b.txt"));
+        let window_id = app.window_mgr.windows[0].window_id;
+        let tab_id = tab(&app).id;
+        let targets = tab(&app).actionable_paths();
+        let reach = app.delete_targets(&targets, DeleteOrigin::Selection, window_id, 0, tab_id);
+        let index = match &reach {
+            DeleteTargets::Paths(paths) => {
+                Some(crate::fs_engine::ReachPathIndex::from_paths(paths))
+            }
+            _ => None,
+        };
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        for stored in [
+            dir.join("a.txt"),
+            dir.join("b.txt"),
+            PathBuf::from(format!("{}/", dir.join("b.txt").display())),
+            dir.join("missing.txt"),
+        ] {
+            assert_eq!(
+                delete_card_missing(&stored, &reach, index.as_ref()),
+                old_delete_card_missing(&stored, &reach),
+                "{}",
+                stored.display()
+            );
+        }
+        assert!(delete_card_missing(
+            &dir.join("a.txt"),
+            &reach,
+            index.as_ref()
+        ));
+        assert!(!delete_card_missing(
+            &PathBuf::from(format!("{}/", dir.join("b.txt").display())),
+            &reach,
+            index.as_ref()
+        ));
+    }
+
+    #[test]
+    fn listed_lookup_matches_the_previous_scan_on_random_lists() {
+        let names: Vec<String> = (0..2000).map(|i| format!("f{i:04}.txt")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (_tmp, mut app) = app_with_files(&name_refs);
+        let dir = tab(&app).current_dir.clone();
+        {
+            let tab = tab_mut(&mut app);
+            for name in names.iter().step_by(2) {
+                tab.marked_paths.insert(dir.join(name));
+            }
+        }
+        let mut seed = 0xC0FFEE_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        let index = listed_index(tab(&app));
+        let mut targets = Vec::new();
+        for _ in 0..2000 {
+            let name = &names[next() as usize % names.len()];
+            let stored = match next() % 6 {
+                0 => dir.join(name),
+                1 => PathBuf::from(format!("{}/", dir.join(name).display())),
+                2 => dir.join(".").join(name),
+                3 => dir.join(name.to_uppercase()),
+                4 => dir.join("missing.txt"),
+                _ => dir.join(name),
+            };
+            assert_eq!(
+                listed_entry_path(&index, &stored),
+                old_listed_entry_path(tab(&app), &stored),
+                "{}",
+                stored.display()
+            );
+            targets.push(stored);
+        }
+        let window_id = app.window_mgr.windows[0].window_id;
+        let tab_id = tab(&app).id;
+        assert_eq!(
+            app.selection_paths(window_id, 0, tab_id, &targets).unwrap(),
+            old_selection_paths(tab(&app), &targets)
+        );
+        assert_eq!(
+            app.context_row_paths(window_id, 0, tab_id, &targets),
+            old_context_row_paths(Some(tab(&app)), &targets)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listed_lookup_keeps_a_symlink_as_its_own_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        let target = tmp.path().join("outside.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(dir, cfg);
+        tab_mut(&mut app).refresh(false);
+        let index = listed_index(tab(&app));
+        assert_eq!(
+            listed_entry_path(&index, &link),
+            old_listed_entry_path(tab(&app), &link)
+        );
+        assert_eq!(listed_entry_path(&index, &link), Some(link));
+    }
+
+    #[test]
+    fn delete_targets_for_two_thousand_rows_stays_linear() {
+        let names: Vec<String> = (0..2000).map(|i| format!("{i:04}.txt")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (_tmp, mut app) = app_with_files(&name_refs);
+        tab_mut(&mut app).select_all_files();
+        let targets = tab(&app).actionable_paths();
+        assert!(targets.len() >= 2000, "{}", targets.len());
+        let window_id = app.window_mgr.windows[0].window_id;
+        let tab_id = tab(&app).id;
+        app.delete_dialog_cache = None;
+        reset_delete_dialog_counts();
+        let reach = app.delete_targets(&targets, DeleteOrigin::Selection, window_id, 0, tab_id);
+        assert!(matches!(reach, DeleteTargets::Paths(ref paths) if paths.len() == targets.len()));
+        assert_eq!(
+            paths_match_ignore_case_calls(),
+            0,
+            "delete_targets still compared paths one listed row at a time"
+        );
+        assert!(
+            same_entry_calls() <= targets.len() as u64,
+            "same_entry ran {} times for {} targets",
+            same_entry_calls(),
+            targets.len()
+        );
+        assert_eq!(delete_targets_computes(), 1);
+    }
+
+    #[test]
+    fn an_open_delete_dialog_does_not_stat_every_target_on_each_frame() {
+        let names: Vec<String> = (0..200).map(|i| format!("{i:03}.txt")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (_tmp, mut app) = app_with_files(&name_refs);
+        app.hold_delete_prompt = true;
+        tab_mut(&mut app).select_all_files();
+        let ctx = egui::Context::default();
+        idle_frame(&mut app, &ctx);
+        idle_frame(&mut app, &ctx);
+        press_delete(&mut app, &ctx);
+        assert!(matches!(
+            app.modal,
+            super::ModalDialog::ConfirmDelete { .. }
+        ));
+        idle_frame(&mut app, &ctx);
+        reset_delete_dialog_counts();
+        idle_frame(&mut app, &ctx);
+        assert_eq!(
+            delete_targets_computes(),
+            0,
+            "the open dialog rebuilt delete_targets"
+        );
+        assert!(
+            delete_card_metadata_calls() <= 3,
+            "the card stated {} paths",
+            delete_card_metadata_calls()
+        );
+        assert!(
+            path_present_calls()
+                <= (super::DELETE_CARD_VISIBLE + super::DELETE_PRESENCE_BATCH) as u64 * 2 + 8,
+            "the open dialog stated every target: {}",
+            path_present_calls()
+        );
+        assert_eq!(paths_match_ignore_case_calls(), 0);
+    }
+
+    #[test]
+    fn a_broken_case_only_first_lookup_disagrees_with_listed_entry_path() {
+        let (_tmp, mut app) = app_with_files(&["a.txt", "A.txt"]);
+        tab_mut(&mut app).refresh(true);
+        let dir = tab(&app).current_dir.clone();
+        let stored = dir.join("A.txt");
+        let index = listed_index(tab(&app));
+        let correct = listed_entry_path(&index, &stored);
+        let listed: Vec<&Path> = tab(&app)
+            .entries
+            .iter()
+            .filter(|entry| entry.category != FileCategory::ParentDir)
+            .map(|entry| entry.path.as_path())
+            .collect();
+        let case_first = listed.iter().copied().find(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().eq_ignore_ascii_case("A.txt"))
+                .unwrap_or(false)
+        });
+        if dir.join("a.txt").exists() && dir.join("A.txt").exists() {
+            assert_eq!(correct.as_deref(), Some(stored.as_path()));
+            assert_eq!(case_first, Some(dir.join("a.txt").as_path()));
+            assert_ne!(correct.as_deref(), case_first);
+        }
+    }
+
+    #[test]
+    fn unique_paths_keep_the_first_spelling_in_order() {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        push_unique_path(&mut out, &mut seen, PathBuf::from("b"));
+        push_unique_path(&mut out, &mut seen, PathBuf::from("a"));
+        push_unique_path(&mut out, &mut seen, PathBuf::from("b"));
+        assert_eq!(out, vec![PathBuf::from("b"), PathBuf::from("a")]);
+    }
+
+    #[test]
+    fn two_thousand_random_targets_match_the_previous_selection_scan() {
+        let names: Vec<String> = (0..2000).map(|i| format!("{i:04}.txt")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (_tmp, mut app) = app_with_files(&name_refs);
+        let dir = tab(&app).current_dir.clone();
+        tab_mut(&mut app).select_all_files();
+        let mut seed = 0x51EE_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        let mut targets = Vec::new();
+        for _ in 0..2000 {
+            let name = &names[next() as usize % names.len()];
+            targets.push(match next() % 4 {
+                0 => dir.join(name),
+                1 => PathBuf::from(format!("{}/", dir.join(name).display())),
+                2 => dir.join(".").join(name),
+                _ => dir.join(name),
+            });
+        }
+        let window_id = app.window_mgr.windows[0].window_id;
+        let tab_id = tab(&app).id;
+        assert_eq!(
+            app.selection_paths(window_id, 0, tab_id, &targets).unwrap(),
+            old_selection_paths(tab(&app), &targets)
+        );
     }
 }

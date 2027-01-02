@@ -3,6 +3,7 @@ use md5::Md5;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -5310,6 +5311,7 @@ fn differs_only_in_case(a: &str, b: &str) -> bool {
 /// the other would do nothing and report success.
 #[cfg(unix)]
 fn same_entry(a: &Path, b: &Path) -> bool {
+    note_same_entry_call();
     use std::os::unix::fs::MetadataExt;
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
     let case_only = match (name(a), name(b)) {
@@ -5335,6 +5337,7 @@ fn same_entry(a: &Path, b: &Path) -> bool {
 /// Windows renames `a.txt` to `A.txt` without replacing, so no check is needed.
 #[cfg(not(unix))]
 fn same_entry(_: &Path, _: &Path) -> bool {
+    note_same_entry_call();
     false
 }
 
@@ -5387,6 +5390,7 @@ pub(crate) fn pick_listed_path<'a>(stored: &Path, listed: &[&'a Path]) -> Option
 }
 
 fn paths_match_ignore_case(a: &Path, b: &Path) -> bool {
+    note_paths_match_ignore_case_call();
     let left: Vec<_> = a.components().collect();
     let right: Vec<_> = b.components().collect();
     left.len() == right.len()
@@ -5402,6 +5406,157 @@ fn lexical_path(path: &Path) -> PathBuf {
     path.components()
         .filter(|component| !matches!(component, std::path::Component::CurDir))
         .collect()
+}
+
+/// Component strings folded the same way as [`paths_match_ignore_case`].
+fn folded_path_key(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
+}
+
+/// Listed rows, indexed once so each stored path is an O(1) lookup.
+///
+/// Exact spelling wins. A case-only spelling is the first listed path with
+/// that folded key, and only when no listed path spells the stored path
+/// exactly. The caller still applies [`same_listed_entry`] on Unix.
+pub(crate) struct ListedPathIndex {
+    paths: Vec<PathBuf>,
+    exact: HashMap<PathBuf, usize>,
+    folded: HashMap<Vec<String>, usize>,
+}
+
+impl ListedPathIndex {
+    pub(crate) fn from_paths<'a>(listed: impl IntoIterator<Item = &'a Path>) -> Self {
+        let mut paths = Vec::new();
+        let mut exact = HashMap::new();
+        let mut folded = HashMap::new();
+        for path in listed {
+            let index = paths.len();
+            let spelled = lexical_path(path);
+            exact.entry(spelled.clone()).or_insert(index);
+            folded.entry(folded_path_key(&spelled)).or_insert(index);
+            paths.push(path.to_path_buf());
+        }
+        Self {
+            paths,
+            exact,
+            folded,
+        }
+    }
+
+    /// Same choice as [`pick_listed_path`].
+    pub(crate) fn pick(&self, stored: &Path) -> Option<&Path> {
+        if self.paths.len() <= 1 {
+            let listed: Vec<&Path> = self.paths.iter().map(PathBuf::as_path).collect();
+            return pick_listed_path(stored, &listed);
+        }
+        let stored = lexical_path(stored);
+        if let Some(&index) = self.exact.get(&stored) {
+            return Some(self.paths[index].as_path());
+        }
+        self.folded
+            .get(&folded_path_key(&stored))
+            .map(|&index| self.paths[index].as_path())
+    }
+}
+
+/// Reach paths for the delete card. Unlike [`ListedPathIndex::pick`], a
+/// case-only candidate that [`same_listed_entry`] rejects is skipped so a
+/// later spelling can still match, which is what the old linear scan did.
+pub(crate) struct ReachPathIndex {
+    paths: Vec<PathBuf>,
+    exact: HashMap<PathBuf, usize>,
+    folded: HashMap<Vec<String>, Vec<usize>>,
+}
+
+impl ReachPathIndex {
+    pub(crate) fn from_paths(paths: &[PathBuf]) -> Self {
+        let mut exact = HashMap::new();
+        let mut folded: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
+        for (index, path) in paths.iter().enumerate() {
+            let spelled = lexical_path(path);
+            exact.entry(spelled.clone()).or_insert(index);
+            folded
+                .entry(folded_path_key(&spelled))
+                .or_default()
+                .push(index);
+        }
+        Self {
+            paths: paths.to_vec(),
+            exact,
+            folded,
+        }
+    }
+
+    /// The first reach path that [`same_listed_entry`] accepts for `stored`.
+    pub(crate) fn resolve(&self, stored: &Path) -> Option<&Path> {
+        let spelled = lexical_path(stored);
+        if let Some(&index) = self.exact.get(&spelled) {
+            return Some(self.paths[index].as_path());
+        }
+        let candidates = self.folded.get(&folded_path_key(&spelled))?;
+        for &index in candidates {
+            let path = self.paths[index].as_path();
+            if same_listed_entry(stored, path) {
+                return Some(path);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PATHS_MATCH_IGNORE_CASE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SAME_ENTRY_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PATH_PRESENT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_paths_match_ignore_case_call() {
+    PATHS_MATCH_IGNORE_CASE_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_paths_match_ignore_case_call() {}
+
+#[cfg(test)]
+fn note_same_entry_call() {
+    SAME_ENTRY_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_same_entry_call() {}
+
+#[cfg(test)]
+fn note_path_present_call() {
+    PATH_PRESENT_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_path_present_call() {}
+
+#[cfg(test)]
+pub(crate) fn reset_path_compare_counts() {
+    PATHS_MATCH_IGNORE_CASE_CALLS.with(|calls| calls.set(0));
+    SAME_ENTRY_CALLS.with(|calls| calls.set(0));
+    PATH_PRESENT_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn paths_match_ignore_case_calls() -> u64 {
+    PATHS_MATCH_IGNORE_CASE_CALLS.with(|calls| calls.get())
+}
+
+#[cfg(test)]
+pub(crate) fn same_entry_calls() -> u64 {
+    SAME_ENTRY_CALLS.with(|calls| calls.get())
+}
+
+#[cfg(test)]
+pub(crate) fn path_present_calls() -> u64 {
+    PATH_PRESENT_CALLS.with(|calls| calls.get())
 }
 
 /// Who a path named when a conflict was recorded.
@@ -5701,6 +5856,7 @@ fn entry_key(_path: &Path, _meta: &fs::Metadata) -> Option<EntryKey> {
 /// The path is present as itself. A symlink counts even when its target is gone.
 /// [`Path::exists`] follows the link and would say the link is missing.
 pub(crate) fn path_present(path: &Path) -> bool {
+    note_path_present_call();
     fs::symlink_metadata(path).is_ok()
 }
 
@@ -12254,5 +12410,183 @@ mod split_and_move_regression_tests {
         perms.set_mode(0o755);
         fs::set_permissions(&parent, perms).unwrap();
         assert_eq!(fs::read(&src).unwrap(), b"source-bytes");
+    }
+}
+
+#[cfg(test)]
+mod listed_path_index_tests {
+    use super::*;
+
+    fn listed_refs(paths: &[PathBuf]) -> Vec<&Path> {
+        paths.iter().map(PathBuf::as_path).collect()
+    }
+
+    fn assert_pick_matches(stored: &Path, listed: &[PathBuf]) {
+        let refs = listed_refs(listed);
+        let index = ListedPathIndex::from_paths(refs.iter().copied());
+        assert_eq!(
+            index.pick(stored),
+            pick_listed_path(stored, &refs),
+            "stored={} listed={listed:?}",
+            stored.display()
+        );
+    }
+
+    #[test]
+    fn indexed_pick_matches_pick_listed_path_for_spelling_rules() {
+        let lower = PathBuf::from("folder/a.txt");
+        let upper = PathBuf::from("folder/A.txt");
+        let listed = vec![lower.clone(), upper.clone()];
+        for stored in [
+            "folder/a.txt",
+            "folder/A.txt",
+            "folder/A.TXT",
+            "./folder/a.txt",
+            "folder/a.txt/",
+            "folder/./a.txt",
+            "folder/b.txt",
+            "folder/a.txt/..",
+        ] {
+            assert_pick_matches(Path::new(stored), &listed);
+        }
+        assert_eq!(
+            ListedPathIndex::from_paths(listed.iter().map(PathBuf::as_path))
+                .pick(Path::new("folder/a.txt")),
+            Some(lower.as_path())
+        );
+        assert_eq!(
+            ListedPathIndex::from_paths([lower.as_path()]).pick(Path::new("folder/A.TXT")),
+            Some(lower.as_path())
+        );
+        let both = ListedPathIndex::from_paths(listed.iter().map(PathBuf::as_path));
+        assert_eq!(both.pick(Path::new("folder/A.txt")), Some(upper.as_path()));
+        assert_eq!(
+            both.pick(Path::new("folder/a.TXT")),
+            Some(lower.as_path()),
+            "the first case-only candidate in list order"
+        );
+    }
+
+    #[test]
+    fn indexed_pick_matches_pick_listed_path_on_random_lists() {
+        let mut seed = 0xC0FFEE_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        let names = ["a.txt", "A.txt", "b.txt", "B.TXT", "c.dat", "Readme"];
+        for _ in 0..2000 {
+            let mut listed = Vec::new();
+            let count = 20 + (next() as usize % 40);
+            for i in 0..count {
+                let name = names[next() as usize % names.len()];
+                listed.push(PathBuf::from(format!("dir{}/{name}", i % 5)));
+            }
+            let stored_name = names[next() as usize % names.len()];
+            let stored = match next() % 5 {
+                0 => PathBuf::from(format!("dir0/{stored_name}")),
+                1 => PathBuf::from(format!("./dir1/{stored_name}")),
+                2 => PathBuf::from(format!("dir2/{stored_name}/")),
+                3 => PathBuf::from(format!("dir3/{}", stored_name.to_lowercase())),
+                _ => PathBuf::from("dir4/missing.txt"),
+            };
+            assert_pick_matches(&stored, &listed);
+        }
+    }
+
+    #[test]
+    fn indexed_pick_of_two_thousand_paths_does_not_compare_every_pair() {
+        let listed: Vec<PathBuf> = (0..2000)
+            .map(|i| PathBuf::from(format!("folder/file{i:04}.txt")))
+            .collect();
+        let index = ListedPathIndex::from_paths(listed.iter().map(PathBuf::as_path));
+        reset_path_compare_counts();
+        for path in &listed {
+            assert_eq!(index.pick(path), Some(path.as_path()));
+            let folded = PathBuf::from(path.to_string_lossy().to_uppercase());
+            assert_eq!(index.pick(&folded), Some(path.as_path()));
+        }
+        assert_eq!(
+            paths_match_ignore_case_calls(),
+            0,
+            "the index still walked every listed path with paths_match_ignore_case"
+        );
+        assert_eq!(same_entry_calls(), 0);
+    }
+
+    #[test]
+    fn preferring_a_case_only_candidate_disagrees_with_the_index() {
+        let lower = PathBuf::from("folder/a.txt");
+        let upper = PathBuf::from("folder/A.txt");
+        let listed = [lower.as_path(), upper.as_path()];
+        let index = ListedPathIndex::from_paths(listed);
+        let stored = Path::new("folder/A.txt");
+        assert_eq!(index.pick(stored), Some(upper.as_path()));
+        let case_first = listed
+            .iter()
+            .copied()
+            .find(|path| paths_match_ignore_case(path, stored));
+        assert_eq!(case_first, Some(lower.as_path()));
+        assert_ne!(
+            case_first,
+            index.pick(stored),
+            "a case-only-first pick must not match the exact-spelling rule"
+        );
+    }
+
+    #[test]
+    fn folded_keys_match_paths_match_ignore_case() {
+        let samples = [
+            "folder/a.txt",
+            "folder/A.txt",
+            "./folder/a.txt",
+            "folder/a.txt/",
+            "folder/b.txt",
+            "other/a.txt",
+            "folder/a.txt/..",
+        ];
+        for left in samples {
+            for right in samples {
+                let left_lex = lexical_path(Path::new(left));
+                let right_lex = lexical_path(Path::new(right));
+                let folded_eq = folded_path_key(&left_lex) == folded_path_key(&right_lex);
+                assert_eq!(
+                    folded_eq,
+                    paths_match_ignore_case(&left_lex, &right_lex),
+                    "{left} vs {right}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reach_index_skips_a_case_only_row_that_is_another_inode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lower = tmp.path().join("a.txt");
+        let upper = tmp.path().join("A.txt");
+        fs::write(&lower, b"lower").unwrap();
+        fs::write(&upper, b"upper").unwrap();
+        if same_listed_entry(&upper, &lower) {
+            return;
+        }
+        let paths = vec![lower.clone(), upper.clone()];
+        let index = ReachPathIndex::from_paths(&paths);
+        for stored in [
+            lower.clone(),
+            upper.clone(),
+            tmp.path().join("A.TXT"),
+            PathBuf::from(format!("{}/", lower.display())),
+            tmp.path().join("missing.txt"),
+        ] {
+            let resolved = index.resolve(&stored).map(Path::to_path_buf);
+            let linear = paths
+                .iter()
+                .find(|path| same_listed_entry(&stored, path))
+                .cloned();
+            assert_eq!(resolved, linear, "{}", stored.display());
+        }
+        assert_eq!(index.resolve(&upper), Some(upper.as_path()));
+        assert_eq!(index.resolve(&lower), Some(lower.as_path()));
     }
 }
