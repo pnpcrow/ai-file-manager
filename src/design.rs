@@ -15,7 +15,7 @@ pub enum Desktop {
 
 /// Trash asks before sending. Permanent asks before a delete that cannot
 /// come back (Shift+Delete, or a volume with no trash).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeletePrompt {
     Trash,
     Permanent,

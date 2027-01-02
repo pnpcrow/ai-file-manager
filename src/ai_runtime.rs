@@ -1884,12 +1884,16 @@ impl ModelInstallerHub {
         self.poll_change();
         self.apply_pending_clears(ai, search);
         let Some(dialog) = self.dialog.clone() else {
+            ui_kit::forget_default_focus(ctx, "ai_remove_files");
             return;
         };
         let shown = match dialog {
-            HubDialog::Consent(plan) => ui_kit::modal(ctx, "ai_install_consent", 640.0, |ui| {
-                self.render_consent(ui, ctx, &plan, i18n)
-            }),
+            HubDialog::Consent(plan) => {
+                ui_kit::forget_default_focus(ctx, "ai_remove_files");
+                ui_kit::modal(ctx, "ai_install_consent", 640.0, |ui| {
+                    self.render_consent(ui, ctx, &plan, i18n)
+                })
+            }
             HubDialog::Remove {
                 feature,
                 freed,
@@ -1897,6 +1901,7 @@ impl ModelInstallerHub {
             } => {
                 let Some(layout) = self.layout.clone() else {
                     self.dialog = None;
+                    ui_kit::forget_default_focus(ctx, "ai_remove_files");
                     return;
                 };
                 ui_kit::modal(ctx, "ai_remove_files", 460.0, |ui| {
@@ -1906,6 +1911,9 @@ impl ModelInstallerHub {
         };
         if shown.dismissed {
             self.dialog = None;
+        }
+        if !matches!(self.dialog, Some(HubDialog::Remove { .. })) {
+            ui_kit::forget_default_focus(ctx, "ai_remove_files");
         }
     }
 
@@ -3757,6 +3765,210 @@ mod tests {
             assert!(hub.dialog.is_none(), "{press:?}");
             assert!(hub.change.is_none());
         }
+    }
+
+    /// Closing the remove dialog forgets its one-time default focus. The next
+    /// open focuses Close again, and Tab still leaves that button.
+    #[test]
+    fn reopening_the_remove_model_dialog_focuses_close_again_and_tab_still_moves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.debug.show_interactive_widgets = true);
+        let focused_label = |ctx: &egui::Context| {
+            let id = ctx.memory(|m| m.focused())?;
+            ctx.viewport(|vp| vp.prev_pass.widgets.info(id).and_then(|i| i.label.clone()))
+        };
+        let open = |hub: &mut ModelInstallerHub| {
+            hub.dialog = Some(HubDialog::Remove {
+                feature: Feature::Classify,
+                freed: 1,
+                next: Vec::new(),
+            });
+        };
+        for round in 1..=2 {
+            open(&mut hub);
+            keys_frame(&mut hub, &ctx, &[]);
+            keys_frame(&mut hub, &ctx, &[]);
+            assert_eq!(
+                focused_label(&ctx).as_deref(),
+                Some("닫기"),
+                "open {round}: the remove dialog did not focus Close"
+            );
+            keys_frame(&mut hub, &ctx, &[egui::Key::Tab]);
+            assert_ne!(
+                focused_label(&ctx).as_deref(),
+                Some("닫기"),
+                "open {round}: Tab stayed on Close"
+            );
+            keys_frame(&mut hub, &ctx, &[egui::Key::Escape]);
+            keys_frame(&mut hub, &ctx, &[]);
+            assert!(hub.dialog.is_none(), "open {round}: Escape did not close");
+        }
+    }
+
+    fn open_remove(hub: &mut ModelInstallerHub) {
+        hub.dialog = Some(HubDialog::Remove {
+            feature: Feature::Classify,
+            freed: 1,
+            next: Vec::new(),
+        });
+    }
+
+    fn hub_focused_label(ctx: &egui::Context) -> Option<String> {
+        let id = ctx.memory(|m| m.focused())?;
+        ctx.viewport(|vp| vp.prev_pass.widgets.info(id).and_then(|i| i.label.clone()))
+    }
+
+    fn leave_close_button(hub: &mut ModelInstallerHub, ctx: &egui::Context) {
+        keys_frame(hub, ctx, &[egui::Key::Tab]);
+        assert_ne!(
+            hub_focused_label(ctx).as_deref(),
+            Some("닫기"),
+            "Tab stayed on Close"
+        );
+    }
+
+    fn click_hub_button(hub: &mut ModelInstallerHub, ctx: &egui::Context, name: &str) {
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            predicted_dt: 1.0,
+            ..Default::default()
+        };
+        let update = ctx
+            .run(input, |ctx| {
+                let mut ai = crate::config::AiConfig::default();
+                let mut search = crate::search::models::SearchConfig::default();
+                hub.render_dialogs(
+                    ctx,
+                    &I18n::new(crate::config::Language::Korean),
+                    &mut ai,
+                    &mut search,
+                )
+            })
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let at = update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                if node.role() != egui::accesskit::Role::Button || node.name() != Some(name) {
+                    return None;
+                }
+                let bounds = node.bounds()?;
+                Some(egui::pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                ))
+            })
+            .unwrap_or_else(|| panic!("no button named {name}"));
+        click_frame(hub, ctx, at);
+    }
+
+    /// Close, the backdrop, the consent screen, and a missing dialog each end
+    /// the remove question. Opening it again focuses Close.
+    #[test]
+    fn closing_the_remove_dialog_each_way_focuses_close_on_the_next_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.debug.show_interactive_widgets = true);
+
+        open_remove(&mut hub);
+        keys_frame(&mut hub, &ctx, &[]);
+        keys_frame(&mut hub, &ctx, &[]);
+        assert_eq!(hub_focused_label(&ctx).as_deref(), Some("닫기"));
+        leave_close_button(&mut hub, &ctx);
+        click_hub_button(&mut hub, &ctx, "닫기");
+        assert!(hub.dialog.is_none(), "Close did not end the remove dialog");
+        open_remove(&mut hub);
+        keys_frame(&mut hub, &ctx, &[]);
+        keys_frame(&mut hub, &ctx, &[]);
+        assert_eq!(
+            hub_focused_label(&ctx).as_deref(),
+            Some("닫기"),
+            "after Close, the remove dialog did not focus Close"
+        );
+
+        leave_close_button(&mut hub, &ctx);
+        let backdrop = egui::pos2(8.0, 8.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: backdrop,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (step, event) in [
+            egui::Event::PointerMoved(backdrop),
+            button(true),
+            button(false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                time: Some(20.0 + 0.05 * step as f64),
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let mut ai = crate::config::AiConfig::default();
+                let mut search = crate::search::models::SearchConfig::default();
+                hub.render_dialogs(
+                    ctx,
+                    &I18n::new(crate::config::Language::Korean),
+                    &mut ai,
+                    &mut search,
+                )
+            });
+        }
+        assert!(
+            hub.dialog.is_none(),
+            "the backdrop did not close the remove dialog"
+        );
+        open_remove(&mut hub);
+        keys_frame(&mut hub, &ctx, &[]);
+        keys_frame(&mut hub, &ctx, &[]);
+        assert_eq!(
+            hub_focused_label(&ctx).as_deref(),
+            Some("닫기"),
+            "after the backdrop, the remove dialog did not focus Close"
+        );
+
+        leave_close_button(&mut hub, &ctx);
+        hub.ask_install(Feature::Classify);
+        assert!(matches!(hub.dialog, Some(HubDialog::Consent(_))));
+        keys_frame(&mut hub, &ctx, &[]);
+        keys_frame(&mut hub, &ctx, &[]);
+        open_remove(&mut hub);
+        keys_frame(&mut hub, &ctx, &[]);
+        keys_frame(&mut hub, &ctx, &[]);
+        assert_eq!(
+            hub_focused_label(&ctx).as_deref(),
+            Some("닫기"),
+            "after the consent screen, the remove dialog did not focus Close"
+        );
+
+        leave_close_button(&mut hub, &ctx);
+        hub.dialog = None;
+        keys_frame(&mut hub, &ctx, &[]);
+        open_remove(&mut hub);
+        keys_frame(&mut hub, &ctx, &[]);
+        keys_frame(&mut hub, &ctx, &[]);
+        assert_eq!(
+            hub_focused_label(&ctx).as_deref(),
+            Some("닫기"),
+            "after the dialog was cleared, the remove dialog did not focus Close"
+        );
     }
 
     #[test]

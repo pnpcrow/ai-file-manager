@@ -550,6 +550,22 @@ pub fn describe(response: &egui::Response, text: &str) {
     });
 }
 
+fn default_focus_flag(modal_id: &str) -> egui::Id {
+    egui::Id::new((modal_id, "default_focus_given"))
+}
+
+/// Drops the one-time default-focus flag of [`modal`] `modal_id`.
+///
+/// Call this when that dialog is no longer drawn, so the next open focuses
+/// the safe answer again. [`focus_by_default`] sets the flag while the dialog
+/// stays open, which is what keeps Tab from being pulled back to that button.
+pub fn forget_default_focus(ctx: &egui::Context, modal_id: &str) {
+    let given = default_focus_flag(modal_id);
+    ctx.data_mut(|data| {
+        data.remove::<bool>(given);
+    });
+}
+
 /// Gives `button` the keyboard focus once, when [`modal`] `modal_id` opens
 /// and nothing inside it is focused yet, so a dialog opens on its safe answer.
 ///
@@ -560,13 +576,17 @@ pub fn describe(response: &egui::Response, text: &str) {
 /// A dialog that starts on the modal anchor (a permanent delete with no
 /// default, then a Close row) still takes that anchor once.
 pub fn focus_by_default(button: &egui::Response, modal_id: &str) {
-    let given = egui::Id::new((modal_id, "default_focus_given"));
+    let given = default_focus_flag(modal_id);
     let already = button
         .ctx
         .data(|data| data.get_temp::<bool>(given).unwrap_or(false));
     let focused = button.ctx.memory(|memory| memory.focused());
-    let anchor = modal_focus_anchor(modal_id);
-    if !already && (focused.is_none() || focused == Some(anchor)) {
+    // The first frame of an open takes the default even when the previous
+    // dialog left the keyboard on a button this open draws again under the
+    // same id. Windows puts Cancel after the default, so Tab then Cancel
+    // leaves that reused id focused. Later frames keep the flag, and Tab
+    // can leave the default.
+    if !already && focused != Some(button.id) {
         button.request_focus();
     }
     button.ctx.data_mut(|data| data.insert_temp(given, true));
@@ -646,10 +666,11 @@ pub fn modal<R>(
         Some(inner)
     });
     let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    ModalResponse {
-        inner,
-        dismissed: backdrop_clicked || escape,
+    let dismissed = backdrop_clicked || escape;
+    if dismissed {
+        forget_default_focus(ctx, id);
     }
+    ModalResponse { inner, dismissed }
 }
 
 /// One frame of `run` with AccessKit on.
@@ -850,6 +871,74 @@ mod tests {
                 ui.push_id("second", |ui| ui.button("second"));
             });
         });
+    }
+
+    /// Escape dismisses the modal and forgets its one-time default focus. The
+    /// next open focuses the safe button again. This frame does not go through
+    /// the app's dialog closer, so only `modal` can clear the flag.
+    #[test]
+    fn dismissing_a_modal_lets_the_next_open_focus_the_default_button() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.debug.show_interactive_widgets = true);
+        let draw = |ctx: &egui::Context, open: bool, key: Option<egui::Key>| {
+            let events = key
+                .into_iter()
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .collect();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                predicted_dt: 1.0,
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                if !open {
+                    return;
+                }
+                let shown = modal(ctx, "reopen", 300.0, |ui| {
+                    let yes = ui.button("safe");
+                    focus_by_default(&yes, "reopen");
+                    let _ = ui.button("other");
+                });
+                assert!(!shown.dismissed || key == Some(egui::Key::Escape));
+            });
+        };
+        let label = |ctx: &egui::Context| {
+            let id = ctx.memory(|memory| memory.focused())?;
+            ctx.viewport(|viewport| {
+                viewport
+                    .prev_pass
+                    .widgets
+                    .info(id)
+                    .and_then(|info| info.label.clone())
+            })
+        };
+        for open in 1..=2 {
+            draw(&ctx, true, None);
+            draw(&ctx, true, None);
+            assert_eq!(
+                label(&ctx).as_deref(),
+                Some("safe"),
+                "open {open}: the modal did not focus its default button"
+            );
+            draw(&ctx, true, Some(egui::Key::Tab));
+            assert_ne!(
+                label(&ctx).as_deref(),
+                Some("safe"),
+                "open {open}: Tab stayed on the default button"
+            );
+            draw(&ctx, true, Some(egui::Key::Escape));
+            draw(&ctx, false, None);
+        }
     }
 
     /// Tab from the modal's anchor goes to the modal's first widget, even when the
