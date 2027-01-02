@@ -372,6 +372,9 @@ struct DeleteDialogCache {
     scan_from: usize,
     target_scan_from: usize,
     scanned_pass: u64,
+    /// True when `reach_present` was filled for every path in this rebuild.
+    /// A later frame only restats a batch, so those flags are not a full answer.
+    presence_complete: bool,
 }
 
 /// Names and totals the delete card draws. Kept together so the offer stays
@@ -4231,11 +4234,21 @@ impl AiCommanderApp {
         };
         let mut trashable = Vec::new();
         let mut no_bin = Vec::new();
-        for path in paths {
-            if !path_present(&path) {
+        let present = self
+            .delete_dialog_cache
+            .as_ref()
+            .filter(|cache| cache.presence_complete && cache.reach_present.len() == paths.len())
+            .map(|cache| cache.reach_present.clone());
+        let bins = crate::trash::has_bin_each(&paths);
+        for (index, path) in paths.into_iter().enumerate() {
+            let here = present
+                .as_ref()
+                .and_then(|flags| flags.get(index).copied())
+                .unwrap_or_else(|| path_present(&path));
+            if !here {
                 continue;
             }
-            if crate::trash::has_bin(&path) {
+            if bins.get(index).copied().unwrap_or(false) {
                 trashable.push(path);
             } else {
                 no_bin.push(path);
@@ -5937,11 +5950,13 @@ impl AiCommanderApp {
                         scan_from,
                         target_scan_from,
                         scanned_pass,
+                        presence_complete,
                         ..
                     } = cache;
                     *present_count = scan_presence(reach_present, reach_paths(reach), scan_from);
                     scan_presence(target_present, targets, target_scan_from);
                     *scanned_pass = pass;
+                    *presence_complete = false;
                 }
             }
             return;
@@ -5983,6 +5998,7 @@ impl AiCommanderApp {
             scan_from: 0,
             target_scan_from: 0,
             scanned_pass: self.delete_dialog_pass,
+            presence_complete: true,
         });
     }
 

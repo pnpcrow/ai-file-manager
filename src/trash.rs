@@ -18,6 +18,7 @@
 //! Tests do not touch the real trash. They move into a directory unless a
 //! test asks for the system trash.
 
+use std::collections::HashMap;
 #[cfg(windows)]
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -79,11 +80,148 @@ pub enum TrashMove {
 
 /// Whether `path` can go to a trash. A missing path is not a bin question.
 pub fn has_bin(path: &Path) -> bool {
-    #[cfg(test)]
-    if let Some(available) = test_has_bin(path) {
-        return available;
+    let mut cache = BinCache::new();
+    cache.has_bin(path)
+}
+
+/// Bin answers for `paths`, in the same order. Files that share a parent
+/// folder share one volume lookup. The answer for each path is the same as
+/// [`has_bin`].
+pub fn has_bin_each(paths: &[PathBuf]) -> Vec<bool> {
+    let mut cache = BinCache::new();
+    paths.iter().map(|path| cache.has_bin(path)).collect()
+}
+
+/// Parent folder whose volume decides the bin. A mount folder, a junction,
+/// another drive, and a UNC share can differ from the folder beside them, so
+/// the cache key is the parent and not the volume guessed from the spelling.
+fn bin_parent(path: &Path) -> PathBuf {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Path passed to `volume_root`. A regular file sits on its parent's volume,
+/// so files in one folder share one lookup. A directory, a link, or a missing
+/// path is queried as itself: the directory may be the mount point, and
+/// `GetVolumePathNameW` was called on that path before.
+fn volume_query_path(path: &Path, meta: Option<&fs::Metadata>) -> PathBuf {
+    match meta {
+        Some(meta) if meta.file_type().is_file() => bin_parent(path),
+        _ => path.to_path_buf(),
     }
-    os_has_bin(path)
+}
+
+struct BinCache {
+    roots: HashMap<PathBuf, Option<PathBuf>>,
+    #[cfg(windows)]
+    volumes: HashMap<PathBuf, Option<VolumeBin>>,
+}
+
+#[cfg(windows)]
+struct VolumeBin {
+    kind: u32,
+    recycle: bool,
+    nuke: bool,
+    max: Option<u64>,
+    used: Option<u64>,
+}
+
+impl BinCache {
+    fn new() -> Self {
+        Self {
+            roots: HashMap::new(),
+            #[cfg(windows)]
+            volumes: HashMap::new(),
+        }
+    }
+
+    fn has_bin(&mut self, path: &Path) -> bool {
+        let meta = fs::symlink_metadata(path).ok();
+        let query = volume_query_path(path, meta.as_ref());
+        let root = self.volume_root(&query);
+        #[cfg(test)]
+        if let Some(available) = test_has_bin(path) {
+            let _ = root;
+            return available;
+        }
+        self.os_has_bin(path, root.as_deref(), meta.as_ref())
+    }
+
+    #[cfg(windows)]
+    fn volume_root_for(&mut self, path: &Path) -> Option<PathBuf> {
+        let meta = fs::symlink_metadata(path).ok();
+        let query = volume_query_path(path, meta.as_ref());
+        self.volume_root(&query)
+    }
+
+    fn volume_root(&mut self, parent: &Path) -> Option<PathBuf> {
+        if let Some(root) = self.roots.get(parent) {
+            return root.clone();
+        }
+        let root = volume_root(parent);
+        self.roots.insert(parent.to_path_buf(), root.clone());
+        root
+    }
+
+    fn os_has_bin(
+        &mut self,
+        path: &Path,
+        root: Option<&Path>,
+        meta: Option<&fs::Metadata>,
+    ) -> bool {
+        #[cfg(windows)]
+        {
+            let _ = path;
+            self.windows_has_bin(root, meta)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (root, meta);
+            os_has_bin(path)
+        }
+    }
+
+    #[cfg(windows)]
+    fn windows_has_bin(&mut self, root: Option<&Path>, meta: Option<&fs::Metadata>) -> bool {
+        let Some(root) = root else {
+            return false;
+        };
+        let facts = self.volume_bin(root);
+        let Some(facts) = facts else {
+            return false;
+        };
+        if !volume_has_recycle_bin(facts.kind, facts.recycle) {
+            return false;
+        }
+        let file_bytes = meta.map(|meta| meta.len()).unwrap_or(0);
+        !recycle_query_refuses(facts.used, facts.nuke, facts.max, file_bytes)
+    }
+
+    #[cfg(windows)]
+    fn volume_bin(&mut self, root: &Path) -> Option<&VolumeBin> {
+        if !self.volumes.contains_key(root) {
+            let facts = read_volume_bin(root);
+            self.volumes.insert(root.to_path_buf(), facts);
+        }
+        self.volumes.get(root).and_then(|facts| facts.as_ref())
+    }
+}
+
+#[cfg(windows)]
+fn read_volume_bin(root: &Path) -> Option<VolumeBin> {
+    let kind = drive_type(root);
+    let recycle = crate::fs_engine::path_present(&root.join("$Recycle.Bin"));
+    let (nuke, max) = read_recycle_policy_at(root);
+    let used = query_recycle_bytes_at(root);
+    Some(VolumeBin {
+        kind,
+        recycle,
+        nuke,
+        max,
+        used,
+    })
 }
 
 /// Move `path` into the trash. A symlink is the link, not the file it names.
@@ -1207,28 +1345,69 @@ fn trash_many_os_inner(paths: &[PathBuf]) -> TrashBatch {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn canonical_original(path: &Path) -> PathBuf {
+    let mut parents = HashMap::new();
+    canonical_original_cached(path, &mut parents)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn canonical_original_cached(path: &Path, parents: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
-            let parent = parent
-                .canonicalize()
-                .unwrap_or_else(|_| parent.to_path_buf());
+            let canonical = parents
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| {
+                    parent
+                        .canonicalize()
+                        .unwrap_or_else(|_| parent.to_path_buf())
+                })
+                .clone();
             match path.file_name() {
-                Some(name) => parent.join(name),
-                None => parent,
+                Some(name) => canonical.join(name),
+                None => canonical,
             }
         }
         _ => path.to_path_buf(),
     }
 }
 
-#[cfg(windows)]
+/// `\\?\C:\...` and `C:\...` name the same file. `\\?\UNC\server\share` is
+/// `\\server\share`. The recycle `$I` record stores the spelling without the
+/// verbatim prefix, while `canonicalize` adds it.
+#[cfg(any(windows, test))]
+fn strip_verbatim_original(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = strip_original_prefix(&text, r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = strip_original_prefix(&text, r"\\?\") {
+        return rest.to_string();
+    }
+    text
+}
+
+#[cfg(any(windows, test))]
+fn strip_original_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix = prefix.as_bytes();
+    let bytes = text.as_bytes();
+    if bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&text[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
 fn same_original(left: &Path, right: &Path) -> bool {
-    left == right
-        || left
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&right.to_string_lossy())
+    let left = strip_verbatim_original(left);
+    let right = strip_verbatim_original(right);
+    left == right || left.eq_ignore_ascii_case(&right)
+}
+
+#[cfg(windows)]
+fn original_match_key(path: &Path) -> String {
+    strip_verbatim_original(path).to_ascii_lowercase()
 }
 
 #[cfg(target_os = "macos")]
@@ -1346,16 +1525,6 @@ fn macos_volume(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn os_has_bin(path: &Path) -> bool {
-    let Some(root) = volume_root(path) else {
-        return false;
-    };
-    let kind = drive_type(&root);
-    let recycle = crate::fs_engine::path_present(&root.join("$Recycle.Bin"));
-    volume_has_recycle_bin(kind, recycle) && !recycle_policy_blocks(path)
-}
-
-#[cfg(windows)]
 fn os_trash(path: &Path) -> Result<TrashMove, TrashError> {
     let mut batch = windows_trash_many(std::slice::from_ref(&path.to_path_buf()));
     if let Some(item) = batch.recorded.pop() {
@@ -1374,12 +1543,16 @@ fn os_trash(path: &Path) -> Result<TrashMove, TrashError> {
 #[cfg(windows)]
 fn windows_trash_many(paths: &[PathBuf]) -> TrashBatch {
     let mut batch = TrashBatch::default();
+    let mut cache = BinCache::new();
     let mut todo = Vec::new();
     for path in paths {
         if !crate::fs_engine::path_present(path) {
             continue;
         }
-        if !os_has_bin(path) {
+        let meta = fs::symlink_metadata(path).ok();
+        let query = volume_query_path(path, meta.as_ref());
+        let root = cache.volume_root(&query);
+        if !cache.windows_has_bin(root.as_deref(), meta.as_ref()) {
             batch.failed.push((path.clone(), TrashError::NoBin));
             continue;
         }
@@ -1388,7 +1561,7 @@ fn windows_trash_many(paths: &[PathBuf]) -> TrashBatch {
     if todo.is_empty() {
         return batch;
     }
-    let before_dirs = sid_dirs_of(&todo);
+    let before_dirs = sid_dirs_of(&todo, &mut cache);
     let before = match list_recycle_info(&before_dirs) {
         Ok(list) => list.into_iter().collect::<HashSet<_>>(),
         Err(()) => {
@@ -1405,7 +1578,7 @@ fn windows_trash_many(paths: &[PathBuf]) -> TrashBatch {
     // The shell can return an error after moving some of the paths. List `$I`
     // either way: a new record is still a record, and a missing one is a failure.
     // The shell call can create a SID folder. List again afterwards.
-    let after_dirs = sid_dirs_of(&todo);
+    let after_dirs = sid_dirs_of(&todo, &mut cache);
     let after = match list_recycle_info(&after_dirs) {
         Ok(list) => list,
         Err(()) => {
@@ -1418,12 +1591,15 @@ fn windows_trash_many(paths: &[PathBuf]) -> TrashBatch {
             return batch;
         }
     };
+    let found = newest_recycle_items(&after, &before);
+    let mut parents = HashMap::new();
     for path in &todo {
-        let wanted = canonical_original(path);
-        let found = newest_recycle_item(&after, &before, &wanted);
-        match classify_shell_trash(shell_ok, found.is_some()) {
+        let wanted = canonical_original_cached(path, &mut parents);
+        let item = found.get(&original_match_key(&wanted)).cloned();
+        match classify_shell_trash(shell_ok, item.is_some()) {
             ShellTrashClass::Recorded => {
-                if let Some(item) = found {
+                if let Some(mut item) = item {
+                    item.original = wanted;
                     batch.recorded.push(item);
                 }
             }
@@ -1440,10 +1616,17 @@ fn windows_trash_many(paths: &[PathBuf]) -> TrashBatch {
 }
 
 #[cfg(windows)]
-fn sid_dirs_of(paths: &[PathBuf]) -> Vec<PathBuf> {
+fn sid_dirs_of(paths: &[PathBuf], cache: &mut BinCache) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let mut seen_roots = HashSet::new();
     for path in paths {
-        for dir in recycle_sid_dirs(path) {
+        let Some(root) = cache.volume_root_for(path) else {
+            continue;
+        };
+        if !seen_roots.insert(root.clone()) {
+            continue;
+        }
+        for dir in recycle_sid_dirs_at(&root) {
             if !dirs.iter().any(|have| have == &dir) {
                 dirs.push(dir);
             }
@@ -1452,8 +1635,43 @@ fn sid_dirs_of(paths: &[PathBuf]) -> Vec<PathBuf> {
     dirs
 }
 
-#[cfg(windows)]
+#[cfg(test)]
+thread_local! {
+    static VOLUME_ROOT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_volume_root_call() {
+    VOLUME_ROOT_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_volume_root_call() {}
+
+#[cfg(test)]
+pub(crate) fn reset_volume_root_calls() {
+    VOLUME_ROOT_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn volume_root_calls() -> u64 {
+    VOLUME_ROOT_CALLS.with(|calls| calls.get())
+}
+
 fn volume_root(path: &Path) -> Option<PathBuf> {
+    note_volume_root_call();
+    volume_root_lookup(path)
+}
+
+#[cfg(not(windows))]
+fn volume_root_lookup(path: &Path) -> Option<PathBuf> {
+    // Off Windows the bin answer does not use this path. The parent folder is
+    // enough for the cache test to see one lookup per folder.
+    Some(path.to_path_buf())
+}
+
+#[cfg(windows)]
+fn volume_root_lookup(path: &Path) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -1478,10 +1696,7 @@ fn drive_type(root: &Path) -> u32 {
 }
 
 #[cfg(windows)]
-fn recycle_sid_dirs(path: &Path) -> Vec<PathBuf> {
-    let Some(root) = volume_root(path) else {
-        return Vec::new();
-    };
+fn recycle_sid_dirs_at(root: &Path) -> Vec<PathBuf> {
     let bin = root.join("$Recycle.Bin");
     let Ok(entries) = fs::read_dir(&bin) else {
         return Vec::new();
@@ -1510,15 +1725,13 @@ fn list_recycle_info(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, ()> {
     Ok(names)
 }
 
-/// Newest `$I` whose header path is `original` and that was not in `before`.
-/// FILETIME at offset 16 picks the winner. Hash order does not.
+/// Newest `$I` for each original path that was not in `before`.
+/// FILETIME at offset 16 picks the winner. A later record with the same time
+/// replaces the earlier one, which is the order the old per-path scan used.
+/// Each `$I` is read once.
 #[cfg(windows)]
-fn newest_recycle_item(
-    after: &[PathBuf],
-    before: &HashSet<PathBuf>,
-    original: &Path,
-) -> Option<Trashed> {
-    let mut best: Option<(u64, PathBuf, PathBuf)> = None;
+fn newest_recycle_items(after: &[PathBuf], before: &HashSet<PathBuf>) -> HashMap<String, Trashed> {
+    let mut best: HashMap<String, (u64, Trashed)> = HashMap::new();
     for info in after {
         if before.contains(info) {
             continue;
@@ -1529,43 +1742,37 @@ fn newest_recycle_item(
         let Some(parsed) = parse_recycle_info(&bytes) else {
             continue;
         };
-        if !same_original(Path::new(&parsed), original) {
-            continue;
-        }
-        let stored = recycle_data_path(info)?;
-        if !crate::fs_engine::path_present(&stored) {
-            continue;
-        }
+        let stored = match recycle_data_path(info) {
+            Some(stored) if crate::fs_engine::path_present(&stored) => stored,
+            _ => continue,
+        };
         let when = recycle_deleted_at(&bytes).unwrap_or(0);
-        let replace = best.as_ref().is_none_or(|(old, _, _)| when >= *old);
+        let key = original_match_key(Path::new(&parsed));
+        let replace = best.get(&key).is_none_or(|(old, _)| when >= *old);
         if replace {
-            best = Some((when, stored, info.clone()));
+            best.insert(
+                key,
+                (
+                    when,
+                    Trashed {
+                        original: PathBuf::from(parsed),
+                        stored,
+                        info: Some(info.clone()),
+                        record: TrashRecord::RecycleInfo,
+                    },
+                ),
+            );
         }
     }
-    let (_, stored, info) = best?;
-    Some(Trashed {
-        original: original.to_path_buf(),
-        stored,
-        info: Some(info),
-        record: TrashRecord::RecycleInfo,
-    })
+    best.into_iter()
+        .map(|(key, (_, item))| (key, item))
+        .collect()
 }
 
 #[cfg(windows)]
-fn recycle_policy_blocks(path: &Path) -> bool {
-    let (nuke, max) = read_recycle_policy(path);
-    let used = query_recycle_bytes(path);
-    let file_bytes = fs::symlink_metadata(path)
-        .map(|meta| meta.len())
-        .unwrap_or(0);
-    recycle_query_refuses(used, nuke, max, file_bytes)
-}
-
-#[cfg(windows)]
-fn query_recycle_bytes(path: &Path) -> Option<u64> {
+fn query_recycle_bytes_at(root: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
-    let root = volume_root(path)?;
     let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
     let mut info = SHQUERYRBINFO {
         cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
@@ -1582,7 +1789,7 @@ fn query_recycle_bytes(path: &Path) -> Option<u64> {
 }
 
 #[cfg(windows)]
-fn read_recycle_policy(path: &Path) -> (bool, Option<u64>) {
+fn read_recycle_policy_at(root: &Path) -> (bool, Option<u64>) {
     let global = reg_dword(
         "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket",
         "NukeOnDelete",
@@ -1593,7 +1800,7 @@ fn read_recycle_policy(path: &Path) -> (bool, Option<u64>) {
     );
     let mut nuke = global == Some(1) || policy == Some(1);
     let mut max = None;
-    if let Some(guid) = volume_guid(path) {
+    if let Some(guid) = volume_guid_at(root) {
         let key = format!(
             "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\{guid}"
         );
@@ -1606,10 +1813,9 @@ fn read_recycle_policy(path: &Path) -> (bool, Option<u64>) {
 }
 
 #[cfg(windows)]
-fn volume_guid(path: &Path) -> Option<String> {
+fn volume_guid_at(root: &Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
-    let root = volume_root(path)?;
     let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
     let mut out = vec![0u16; 64];
     // SAFETY: `wide` and `out` live across the call. `out` holds 64 wide
@@ -2009,6 +2215,103 @@ mod tests {
         assert!(linux_trash_available(false, true, false));
         assert!(linux_trash_available(false, false, true));
         assert!(!linux_trash_available(false, false, false));
+    }
+
+    #[test]
+    fn same_original_ignores_a_verbatim_prefix() {
+        assert!(same_original(
+            Path::new(r"\\?\C:\files\f00001.txt"),
+            Path::new(r"C:\files\f00001.txt"),
+        ));
+        assert!(same_original(
+            Path::new(r"C:\files\f00016.txt"),
+            Path::new(r"\\?\C:\files\f00016.txt"),
+        ));
+        assert!(!same_original(
+            Path::new(r"\\?\C:\files\f00001.txt"),
+            Path::new(r"C:\files\f00002.txt"),
+        ));
+    }
+
+    #[test]
+    fn same_original_ignores_a_verbatim_unc_prefix() {
+        assert!(same_original(
+            Path::new(r"\\?\UNC\server\share\dir\a.txt"),
+            Path::new(r"\\server\share\dir\a.txt"),
+        ));
+        assert!(same_original(
+            Path::new(r"\\server\share\dir\a.txt"),
+            Path::new(r"\\?\unc\server\share\dir\a.txt"),
+        ));
+        assert!(!same_original(
+            Path::new(r"\\?\UNC\server\share\dir\a.txt"),
+            Path::new(r"\\server\other\dir\a.txt"),
+        ));
+    }
+
+    #[test]
+    fn same_original_ignores_ascii_case_after_the_prefix() {
+        assert!(same_original(
+            Path::new(r"\\?\C:\Files\A.txt"),
+            Path::new(r"c:\files\a.txt"),
+        ));
+        assert!(same_original(
+            Path::new(r"\\?\UNC\Server\Share\A.txt"),
+            Path::new(r"\\server\share\a.txt"),
+        ));
+    }
+
+    #[test]
+    fn two_thousand_files_in_one_folder_resolve_the_volume_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        fs::create_dir(&dir).unwrap();
+        let paths: Vec<PathBuf> = (0..2000)
+            .map(|index| {
+                let path = dir.join(format!("f{index:04}.txt"));
+                fs::write(&path, b"x").unwrap();
+                path
+            })
+            .collect();
+        reset_volume_root_calls();
+        let answers = has_bin_each(&paths);
+        assert_eq!(answers.len(), paths.len());
+        assert!(answers.iter().all(|answer| *answer == answers[0]));
+        assert_eq!(
+            volume_root_calls(),
+            1,
+            "volume_root ran {} times for {} files in one folder",
+            volume_root_calls(),
+            paths.len()
+        );
+        for path in &paths {
+            assert_eq!(has_bin(path), answers[0]);
+        }
+    }
+
+    #[test]
+    fn each_parent_folder_keeps_its_own_bin_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let with_bin = tmp.path().join("with-bin");
+        let without = tmp.path().join("without-bin");
+        fs::create_dir(&with_bin).unwrap();
+        fs::create_dir(&without).unwrap();
+        let kept = with_bin.join("a.txt");
+        let blocked = without.join("b.txt");
+        fs::write(&kept, b"a").unwrap();
+        fs::write(&blocked, b"b").unwrap();
+        let _guard = override_no_bin_under(without.clone());
+        reset_volume_root_calls();
+        let answers = has_bin_each(&[kept.clone(), blocked.clone(), kept.clone()]);
+        assert_eq!(answers, vec![true, false, true]);
+        assert_eq!(
+            volume_root_calls(),
+            2,
+            "each parent folder should resolve its volume once, got {}",
+            volume_root_calls()
+        );
+        assert_eq!(has_bin(&kept), answers[0]);
+        assert_eq!(has_bin(&blocked), answers[1]);
     }
 
     #[test]
@@ -2637,7 +2940,7 @@ mod tests {
         assert!(sync_dir(&elsewhere).is_ok());
     }
 
-    /// The record kind is chosen inside `newest_recycle_item`, not by the test.
+    /// The record kind is chosen inside `newest_recycle_items`, not by the test.
     #[cfg(windows)]
     #[test]
     fn newest_recycle_item_marks_the_record_recycle_info() {
@@ -2650,12 +2953,13 @@ mod tests {
         let stored = bin.join("$RABC.txt");
         fs::write(&stored, b"body").unwrap();
         fs::write(&info, recycle_v2(&original.to_string_lossy(), 11)).unwrap();
-        let found = newest_recycle_item(
+        let found = newest_recycle_items(
             std::slice::from_ref(&info),
             &std::collections::HashSet::new(),
-            &original,
-        )
-        .expect("a parsed $I is a recycle record");
+        );
+        let found = found
+            .get(&original_match_key(&original))
+            .expect("a parsed $I is a recycle record");
         assert_eq!(found.record, TrashRecord::RecycleInfo);
         assert_eq!(found.stored, stored);
         assert_eq!(found.info.as_deref(), Some(info.as_path()));
