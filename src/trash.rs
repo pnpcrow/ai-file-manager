@@ -1452,24 +1452,20 @@ fn original_components(path: &Path) -> Vec<String> {
 #[cfg(any(windows, test))]
 fn split_original_components(text: &str, slash_is_separator: bool) -> Vec<String> {
     let is_sep = |ch: char| ch == '\\' || (slash_is_separator && ch == '/');
-    let verbatim = strip_original_prefix(text, r"\\?\").is_some();
-    let device = strip_original_prefix(text, r"\\.\").is_some();
-    let unc = text.starts_with(r"\\") && !verbatim && !device;
     let mut parts = Vec::new();
-    if unc {
-        parts.push(r"\\".to_string());
-        for piece in text[2..].split(is_sep) {
-            if !piece.is_empty() {
-                parts.push(piece.to_string());
-            }
-        }
-        return parts;
+    // The leading separator run is the prefix form. Dropping those empty
+    // pieces made `\\server\share` and `\\\server\share` the same key, and
+    // `\\.\C:` and `\.\C:` the same key. Separators after that run still
+    // collapse, which is what `Path` equality did for a repeated separator.
+    let lead = text
+        .chars()
+        .take_while(|ch| is_sep(*ch))
+        .collect::<String>();
+    if !lead.is_empty() {
+        parts.push(lead.clone());
     }
-    let rooted = text.starts_with('\\') || (slash_is_separator && text.starts_with('/'));
-    if rooted {
-        parts.push("\\".to_string());
-    }
-    for piece in text.split(is_sep) {
+    let rest = &text[lead.len()..];
+    for piece in rest.split(is_sep) {
         if !piece.is_empty() {
             parts.push(piece.to_string());
         }
@@ -2390,6 +2386,24 @@ mod tests {
         assert!(same_original(
             Path::new(r"\\server\share\\dir\a.txt"),
             Path::new(r"\\server\share\dir\a.txt"),
+        ));
+    }
+
+    #[test]
+    fn same_original_keeps_the_leading_separator_count() {
+        assert!(!same_original(
+            Path::new(r"\\server\share\a.txt"),
+            Path::new(r"\\\server\share\a.txt"),
+        ));
+        assert!(!same_original(Path::new(r"\\.\C:"), Path::new(r"\.\C:"),));
+        assert!(same_original(
+            Path::new(r"\\server\share\a.txt"),
+            Path::new(r"\\server\share\a.txt"),
+        ));
+        assert!(same_original(Path::new(r"\\?\C:\x"), Path::new(r"C:\x"),));
+        assert!(same_original(
+            Path::new(r"\\?\UNC\s\sh"),
+            Path::new(r"\\s\sh"),
         ));
     }
 
